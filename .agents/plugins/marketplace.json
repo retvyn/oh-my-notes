@@ -1,0 +1,12 @@
+{
+  "name": "oh-my-notes",
+  "interface": { "displayName": "Oh My Notes" },
+  "plugins": [
+    {
+      "name": "oh-my-notes",
+      "source": { "source": "local", "path": "./integrations/codex/plugins/oh-my-notes" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

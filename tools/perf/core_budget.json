@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic allocation/byte budgets and CI-safe p95 latency ceilings for fdl_core core_perf_bench (1M-char synthetic doc).",
+  "sanity": {
+    "min_blocks": 5000,
+    "min_bytes": 1000000,
+    "ascii_hits": 6036,
+    "cjk_hits": 3020
+  },
+  "benchmarks": {
+    "insert_head": {
+      "alloc_p50_max": 0,
+      "bytes_p50_max": 0,
+      "us_p95_max": 50.0
+    },
+    "backspace_head": {
+      "alloc_p50_max": 0,
+      "bytes_p50_max": 0,
+      "us_p95_max": 50.0
+    },
+    "insert_tail": {
+      "alloc_p50_max": 0,
+      "bytes_p50_max": 0,
+      "us_p95_max": 50.0
+    },
+    "backspace_tail": {
+      "alloc_p50_max": 0,
+      "bytes_p50_max": 0,
+      "us_p95_max": 50.0
+    },
+    "ime_preedit": {
+      "alloc_p50_max": 0,
+      "bytes_p50_max": 0,
+      "us_p95_max": 50.0
+    },
+    "find_plain_ascii": {
+      "alloc_p50_max": 6,
+      "bytes_p50_max": 256,
+      "us_p95_max": 15000.0
+    },
+    "find_plain_cjk": {
+      "alloc_p50_max": 6,
+      "bytes_p50_max": 256,
+      "us_p95_max": 50000.0
+    },
+    "undo_redo_text": {
+      "alloc_p50_max": 4,
+      "bytes_p50_max": 1024,
+      "us_p95_max": 100.0
+    }
+  }
+}

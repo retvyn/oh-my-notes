@@ -1,0 +1,567 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0; defaults to v<Cargo.toml version>)'
+        required: false
+        type: string
+        default: ''
+      draft:
+        description: 'Create GitHub Release as draft'
+        required: false
+        type: boolean
+        default: true
+      prerelease:
+        description: 'Mark GitHub Release as pre-release (auto-true if version contains -)'
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Publish GitHub Release (uncheck for artifact-only dry run)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight lint & version check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      draft: ${{ steps.meta.outputs.draft }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Static hygiene & version-lockstep lint
+        run: python3 scripts/lint.py
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ -z "$version" ]; then
+            echo "Could not read [package].version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+            draft="false"
+            should_publish="true"
+          else
+            tag="${INPUT_TAG:-v$version}"
+            draft="${INPUT_DRAFT:-true}"
+            should_publish="${INPUT_PUBLISH:-true}"
+          fi
+          tag_version="${tag#v}"
+          if [ "$tag_version" != "$version" ]; then
+            echo "Tag '$tag' (version '$tag_version') does not match Cargo.toml version '$version'." >&2
+            echo "Bump Cargo.toml, crates/*/Cargo.toml, packaging/windows/oh-my-notes.iss, and plugin manifests in lockstep before releasing." >&2
+            exit 1
+          fi
+          prerelease="false"
+          if [ "${INPUT_PRERELEASE:-false}" = "true" ] || [[ "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$should_publish" >> "$GITHUB_OUTPUT"
+          echo "Preflight passed: tag=$tag version=$version draft=$draft prerelease=$prerelease publish=$should_publish"
+
+  build-macos:
+    name: Build macOS (${{ matrix.label }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Apple Silicon (arm64)
+            arch: arm64
+            target: aarch64-apple-darwin
+            os: macos-15-intel
+          - label: Intel (x86_64)
+            arch: x86_64
+            target: x86_64-apple-darwin
+            os: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      OH_MY_NOTES_COMMIT: ${{ github.sha }}
+      RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust target
+        run: rustup target add "${{ matrix.target }}"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+          cache-on-failure: true
+          env-vars: MACOSX_DEPLOYMENT_TARGET
+
+      - name: Configure macOS signing & notarization (optional)
+        id: sign
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "$APPLE_CERTIFICATE_P12_BASE64" ] && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_SIGNING_IDENTITY" ] && \
+             [ -n "$APPLE_NOTARY_KEY_BASE64" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER_ID" ]; then
+            keychain="$RUNNER_TEMP/release-signing.keychain-db"
+            kc_pass=$(openssl rand -base64 32)
+            p12_path="$RUNNER_TEMP/cert.p12"
+            key_path="$RUNNER_TEMP/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
+            (umask 077; printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$p12_path")
+            (umask 077; printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$key_path")
+            security create-keychain -p "$kc_pass" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$kc_pass" "$keychain"
+            security import "$p12_path" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            rm -f "$p12_path"
+            {
+              echo "SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
+              echo "NOTARY_KEY_PATH=$key_path"
+              echo "NOTARY_KEY_ID=$APPLE_NOTARY_KEY_ID"
+              echo "NOTARY_ISSUER=$APPLE_NOTARY_ISSUER_ID"
+              echo "KEYCHAIN_PATH=$keychain"
+            } >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Developer ID signing & notarization configured."
+          else
+            echo "SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "UNSIGNED_SUFFIX=" >> "$GITHUB_ENV"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Apple Developer ID secrets not configured; falling back to ad-hoc unsigned macOS package."
+          fi
+
+      - name: Ensure Rosetta 2 (for x86_64 self-test on arm64 hosts)
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          if [ "$(uname -m)" = "arm64" ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+
+      - name: Build & package macOS ${{ matrix.arch }} (DMG + ZIP)
+        env:
+          DMG_PLAIN: '1'
+          UNSIGNED_SUFFIX: ''
+        run: scripts/release.sh --target "${{ matrix.target }}"
+
+      - name: Self-test packaged macOS ${{ matrix.arch }} app
+        run: |
+          set -euo pipefail
+          pkg_zip=$(ls dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"${{ matrix.arch }}".zip | head -1)
+          host_arch=$(uname -m)
+          can_exec=false
+          if [ "${{ matrix.arch }}" = "$host_arch" ]; then
+            can_exec=true
+          elif [ "${{ matrix.arch }}" = "x86_64" ] && [ "$host_arch" = "arm64" ] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+            can_exec=true
+          fi
+          has_metal=false
+          if swift -e 'import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)' 2>/dev/null; then
+            has_metal=true
+          fi
+          if [ "$can_exec" = "true" ] && [ "$has_metal" = "true" ]; then
+            scripts/self-test-macos.sh "$pkg_zip" "self-test/macos-${{ matrix.arch }}"
+          else
+            echo "Running packaged bundle verification (host=$host_arch target=${{ matrix.arch }} metal=$has_metal)"
+            place=$(mktemp -d "${TMPDIR:-/tmp}/oh-my-notes-verify.XXXXXX")
+            trap 'rm -rf "$place"' EXIT
+            unzip -q "$pkg_zip" -d "$place"
+            app="$place/Oh My Notes.app"
+            codesign --verify --deep --strict "$app"
+            plutil -lint "$app/Contents/Info.plist"
+            lipo "$app/Contents/MacOS/oh_my_notes" -verify_arch "${{ matrix.arch }}"
+            [ -L "$app/Contents/MacOS/omn" ]
+            [ -f "$app/Contents/Resources/LICENSE" ]
+            [ -f "$app/Contents/Resources/AppIcon.icns" ]
+            if [ "$can_exec" = "true" ]; then
+              OH_MY_NOTES_NO_TELEMETRY=1 "$app/Contents/MacOS/omn" version | grep -q '^omn [0-9]'
+            fi
+          fi
+
+      - name: Clean up signing keychain & notary key
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          if [ -n "${NOTARY_KEY_PATH:-}" ] && [ -f "$NOTARY_KEY_PATH" ]; then
+            rm -f "$NOTARY_KEY_PATH"
+          fi
+
+      - name: Stage macOS ${{ matrix.arch }} release assets
+        run: |
+          set -euo pipefail
+          mkdir -p dist/macos
+          cp dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"${{ matrix.arch }}".dmg dist/macos/
+          cp dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"${{ matrix.arch }}".zip dist/macos/
+          cp dist-release.*/dSYM-oh-my-notes-"$RELEASE_VERSION"-macos-"${{ matrix.arch }}".zip dist/macos/
+
+      - name: Upload macOS ${{ matrix.arch }} release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: |
+            dist/macos/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-${{ matrix.arch }}.dmg
+            dist/macos/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload macOS ${{ matrix.arch }} debug symbols (private)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols-macos-${{ matrix.arch }}
+          path: dist/macos/dSYM-oh-my-notes-${{ needs.preflight.outputs.version }}-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload macOS ${{ matrix.arch }} self-test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-test-macos-${{ matrix.arch }}
+          path: |
+            self-test/
+            !self-test/**/文档库 Library/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build-windows:
+    name: Build Windows (${{ matrix.label }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x64
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            os: windows-latest
+            vs_component: Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+            vs_args: '-arch=x64 -host_arch=x64'
+          - label: ARM64
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            vs_component: Microsoft.VisualStudio.Component.VC.Tools.ARM64
+            vs_args: '-arch=arm64 -host_arch=arm64'
+    env:
+      OH_MY_NOTES_COMMIT: ${{ github.sha }}
+      RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust target
+        run: rustup target add "${{ matrix.target }}"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Configure Windows signing (optional)
+        id: sign
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $sec = ConvertTo-SecureString -String $env:WINDOWS_CERT_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation 'Cert:\CurrentUser\My' -Password $sec
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+            $ts = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { 'http://time.certum.pl' }
+            "CERT_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+            "TIMESTAMP_URL=$ts" >> $env:GITHUB_ENV
+            "mode=signed" >> $env:GITHUB_OUTPUT
+            Write-Output "Windows Authenticode signing configured."
+          } else {
+            "mode=unsigned" >> $env:GITHUB_OUTPUT
+            Write-Output "Windows code-signing secrets not configured; producing unsigned Windows packages."
+          }
+
+      - name: Build & package Windows ${{ matrix.arch }} (Installer + Portable ZIP)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = @(
+            "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe",
+            "${env:ProgramFiles}/Inno Setup 6/ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (!$iscc) {
+            & choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install Inno Setup 6' }
+            $iscc = @(
+              "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe",
+              "${env:ProgramFiles}/Inno Setup 6/ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (!$iscc -or !(Test-Path $iscc)) { throw 'ISCC.exe not found' }
+
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires ${{ matrix.vs_component }} -property installationPath
+          if (!$vs) { throw 'Required Visual Studio C++ tools component ${{ matrix.vs_component }} not found' }
+          Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          $vsArgs = '${{ matrix.vs_args }}'
+          if ('${{ matrix.arch }}' -eq 'arm64' -and !(Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostarm64/arm64/cl.exe" -ErrorAction SilentlyContinue)) {
+            $vsArgs = '-arch=arm64 -host_arch=x64'
+          }
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments $vsArgs
+
+          if ('${{ matrix.arch }}' -eq 'arm64') {
+            if (!(Get-Command clang -ErrorAction SilentlyContinue)) {
+              $clangDir = @(
+                "$vs/VC/Tools/Llvm/ARM64/bin",
+                "$vs/VC/Tools/Llvm/x64/bin",
+                "${env:ProgramFiles}/LLVM/bin",
+                "${env:ProgramFiles(x86)}/LLVM/bin"
+              ) | Where-Object { Test-Path (Join-Path $_ 'clang.exe') } | Select-Object -First 1
+              if (!$clangDir) {
+                & choco install llvm -y --no-progress
+                if ($LASTEXITCODE -ne 0) { throw 'Failed to install LLVM/clang for Windows ARM64' }
+                $clangDir = "${env:ProgramFiles}/LLVM/bin"
+              }
+              $env:PATH = "$clangDir;$env:PATH"
+            }
+            & clang --version
+            if ($LASTEXITCODE -ne 0) { throw 'clang must be on PATH for ring on Windows ARM64' }
+            $sdkBin = "${env:ProgramFiles(x86)}/Windows Kits/10/bin"
+            $armFxc = Get-ChildItem -Path $sdkBin -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.Directory.Name -ieq 'arm64' } | Sort-Object FullName -Descending | Select-Object -First 1
+            if (!$armFxc) {
+              $x64Fxc = Get-ChildItem -Path $sdkBin -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.Directory.Name -ieq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+              if ($x64Fxc) { $env:GPUI_FXC_PATH = $x64Fxc.FullName }
+            }
+          }
+
+          $pkgArgs = @{ Target = '${{ matrix.target }}'; Iscc = $iscc }
+          if ($env:CERT_THUMBPRINT) {
+            $pkgArgs.CertificateThumbprint = $env:CERT_THUMBPRINT
+            $pkgArgs.TimestampUrl = $env:TIMESTAMP_URL
+          }
+          & scripts/package-windows.ps1 @pkgArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Windows ${{ matrix.arch }} packaging failed' }
+
+          $mode = '${{ steps.sign.outputs.mode }}'
+          $pdb = "dist/windows/$mode/oh-my-notes-$env:RELEASE_VERSION-windows-${{ matrix.arch }}.pdb"
+          if (!(Test-Path $pdb)) { throw "Debug symbols missing: $pdb" }
+          Compress-Archive -LiteralPath $pdb -DestinationPath "$pdb.zip" -Force
+
+      - name: Self-test Windows ${{ matrix.arch }} installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mode = '${{ steps.sign.outputs.mode }}'
+          $setup = "dist/windows/$mode/oh-my-notes-$env:RELEASE_VERSION-windows-${{ matrix.arch }}-setup.exe"
+          & scripts/self-test-windows.ps1 -Installer $setup -Output "self-test/windows-${{ matrix.arch }}"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows ${{ matrix.arch }} installer self-test failed' }
+
+      - name: Self-test Windows ${{ matrix.arch }} portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mode = '${{ steps.sign.outputs.mode }}'
+          $zip = "dist/windows/$mode/oh-my-notes-$env:RELEASE_VERSION-windows-${{ matrix.arch }}-portable.zip"
+          if (!(Test-Path $zip)) { throw "Portable ZIP not found: $zip" }
+          $cjk = -join ([char]0x4FBF, [char]0x643A, ' ', [char]0x81EA, [char]0x68C0)
+          $place = Join-Path ([IO.Path]::GetTempPath()) "oh-my-notes $cjk $([guid]::NewGuid().ToString('N').Substring(0, 8))"
+          $out = Join-Path (Resolve-Path '.').Path "self-test/windows-${{ matrix.arch }}-portable"
+          New-Item -ItemType Directory -Force $place, $out | Out-Null
+          try {
+            Expand-Archive -LiteralPath $zip -DestinationPath $place -Force
+            foreach ($req in 'oh_my_notes.exe', 'omn.exe', 'vcruntime140.dll', 'portable.txt', 'LICENSE') {
+              if (!(Test-Path -LiteralPath (Join-Path $place $req))) { throw "Portable ZIP missing $req" }
+            }
+            $env:OH_MY_NOTES_NO_TELEMETRY = '1'
+            $ver = & (Join-Path $place 'omn.exe') version
+            if ($LASTEXITCODE -ne 0 -or "$ver" -notmatch '^omn \d') { throw "portable omn.exe version printed: $ver" }
+            $run = Start-Process -FilePath (Join-Path $place 'oh_my_notes.exe') -Wait -PassThru -NoNewWindow `
+              -ArgumentList @('--self-test', "`"$out\run`"", "`"$out\report.json`"") `
+              -RedirectStandardOutput "$out\self-test.txt" -RedirectStandardError "$out\self-test-err.txt"
+            Get-Content -LiteralPath "$out\self-test.txt", "$out\self-test-err.txt" -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($run.ExitCode -ne 0) { throw "Portable ZIP self-test failed with exit code $($run.ExitCode)" }
+          } finally {
+            Remove-Item -LiteralPath $place -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Clean up Windows signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:CERT_THUMBPRINT -and (Test-Path "Cert:\CurrentUser\My\$env:CERT_THUMBPRINT")) {
+            Remove-Item -Path "Cert:\CurrentUser\My\$env:CERT_THUMBPRINT" -Force -ErrorAction SilentlyContinue
+          }
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'codesign.pfx') -Force -ErrorAction SilentlyContinue
+
+      - name: Upload Windows ${{ matrix.arch }} release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: |
+            dist/windows/${{ steps.sign.outputs.mode }}/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-${{ matrix.arch }}-setup.exe
+            dist/windows/${{ steps.sign.outputs.mode }}/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-${{ matrix.arch }}-portable.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Windows ${{ matrix.arch }} debug symbols (private)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols-windows-${{ matrix.arch }}
+          path: dist/windows/${{ steps.sign.outputs.mode }}/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-${{ matrix.arch }}.pdb.zip
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload Windows ${{ matrix.arch }} self-test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-test-windows-${{ matrix.arch }}
+          path: |
+            self-test/
+            !self-test/**/文档库 Library/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: [preflight, build-macos, build-windows]
+    if: needs.preflight.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Download all 4 platform release bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Verify completeness, compute SHA256SUMS.txt & build release notes
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          MACOS_SIGNED: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' && secrets.APPLE_NOTARY_KEY_BASE64 != '' && secrets.APPLE_NOTARY_KEY_ID != '' && secrets.APPLE_NOTARY_ISSUER_ID != '' }}
+          WINDOWS_SIGNED: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' && secrets.WINDOWS_CERT_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          find release-assets -mindepth 2 -type f -exec mv -t release-assets {} +
+          expected=(
+            "oh-my-notes-${VERSION}-macos-arm64.dmg"
+            "oh-my-notes-${VERSION}-macos-arm64.zip"
+            "oh-my-notes-${VERSION}-macos-x86_64.dmg"
+            "oh-my-notes-${VERSION}-macos-x86_64.zip"
+            "oh-my-notes-${VERSION}-windows-x64-setup.exe"
+            "oh-my-notes-${VERSION}-windows-x64-portable.zip"
+            "oh-my-notes-${VERSION}-windows-arm64-setup.exe"
+            "oh-my-notes-${VERSION}-windows-arm64-portable.zip"
+          )
+          for f in "${expected[@]}"; do
+            if [ ! -f "release-assets/$f" ]; then
+              echo "Missing expected release asset: $f" >&2
+              ls -la release-assets >&2
+              exit 1
+            fi
+          done
+          (cd release-assets && LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+          python3 - "$VERSION" "$TAG" "$MACOS_SIGNED" "$WINDOWS_SIGNED" <<'PY'
+          import sys
+          version, tag, mac_signed, win_signed = sys.argv[1:5]
+          lines = [
+              f"## Downloads — Oh-My-Notes {tag}",
+              "",
+              "| Platform | Architecture | Installer | Archive / Portable |",
+              "|---|---|---|---|",
+              f"| **macOS** | Apple Silicon (`arm64`) | `oh-my-notes-{version}-macos-arm64.dmg` | `oh-my-notes-{version}-macos-arm64.zip` |",
+              f"| **macOS** | Intel (`x86_64`) | `oh-my-notes-{version}-macos-x86_64.dmg` | `oh-my-notes-{version}-macos-x86_64.zip` |",
+              f"| **Windows** | `x64` | `oh-my-notes-{version}-windows-x64-setup.exe` | `oh-my-notes-{version}-windows-x64-portable.zip` |",
+              f"| **Windows** | `ARM64` | `oh-my-notes-{version}-windows-arm64-setup.exe` | `oh-my-notes-{version}-windows-arm64-portable.zip` |",
+              "",
+              "Verify downloads against `SHA256SUMS.txt`:",
+              "- macOS / Linux: `shasum -a 256 -c SHA256SUMS.txt`",
+              "- Windows (PowerShell): `Get-FileHash <file> -Algorithm SHA256`",
+          ]
+          if mac_signed != "true":
+              lines += [
+                  "",
+                  '> **macOS note:** This build is ad-hoc signed without Apple notarization. If Gatekeeper blocks first launch, run `xattr -cr "/Applications/Oh My Notes.app"` (or Right-click → Open).',
+              ]
+          if win_signed != "true":
+              lines += [
+                  "",
+                  "> **Windows note:** This build is unsigned. If SmartScreen prompts on first launch, choose **More info → Run anyway**.",
+              ]
+          with open("release-notes.md", "w", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          tag_name: ${{ needs.preflight.outputs.tag }}
+          name: Oh-My-Notes ${{ needs.preflight.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          draft: ${{ needs.preflight.outputs.draft == 'true' }}
+          prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-arm64.dmg
+            release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-arm64.zip
+            release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-x86_64.dmg
+            release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-x86_64.zip
+            release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-x64-setup.exe
+            release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-x64-portable.zip
+            release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-arm64-setup.exe
+            release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-arm64-portable.zip
+            release-assets/SHA256SUMS.txt

@@ -1,0 +1,12 @@
+{
+  "name": "oh-my-notes",
+  "version": "0.0.1",
+  "description": "Oh My Notes itself in the side panel: your notes, editable, beside the conversation; send a selection or a comment to the thread.",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Oh My Notes",
+    "shortDescription": "Edit your Oh My Notes notes beside the conversation",
+    "category": "Productivity",
+    "defaultPrompt": ["Open my Oh My Notes notes"]
+  }
+}

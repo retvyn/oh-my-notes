@@ -1,0 +1,667 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'site/**'
+  pull_request:
+  schedule:
+    - cron: '0 7 * * *'
+  workflow_dispatch:
+    inputs:
+      quick_only:
+        description: 'Run only the fast lint/clippy/vendor-sync quick matrix'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+jobs:
+  quick:
+    name: quick
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.quick_only)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64 lint + clippy + vendor-sync
+            target: aarch64-apple-darwin
+            os: macos-15-intel
+          - name: macOS x86_64 cfg clippy
+            target: x86_64-apple-darwin
+            os: macos-15-intel
+          - name: Windows x64 cfg clippy
+            target: x86_64-pc-windows-gnu
+            os: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Static hygiene lint
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          if [ -f scripts/lint.py ]; then
+            python3 scripts/lint.py
+          fi
+
+      - name: Install dependencies
+        run: |
+          if [ "${{ matrix.target }}" = x86_64-pc-windows-gnu ]; then
+            sudo apt-get update
+            sudo apt-get install -y gcc-mingw-w64-x86-64
+            rustup target add x86_64-pc-windows-gnu
+            rustup component add clippy
+          else
+            rustup target add "${{ matrix.target }}"
+            rustup component add clippy
+          fi
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: quick-${{ matrix.target }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache vendored GPUI upstream clone
+        if: matrix.target == 'aarch64-apple-darwin'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/oh-my-notes/gpui
+          key: gpui-upstream-${{ hashFiles('vendor/gpui/upstream.toml') }}
+          restore-keys: |
+            gpui-upstream-
+
+      - name: Vendor patch series check
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          cargo run --locked --manifest-path tools/vendor-sync/Cargo.toml --target-dir target/tools -- check
+          cargo test --locked --manifest-path tools/vendor-sync/Cargo.toml --target-dir target/tools
+
+      - name: Clippy
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          CFLAGS_x86_64_pc_windows_gnu: -D_WIN32_WINNT=0x0A00
+        run: |
+          cargo clippy --workspace --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+          cargo clippy --workspace --locked --all-targets --target ${{ matrix.target }} --features devtools -- -D warnings
+
+  gate:
+    name: full run gate
+    if: github.event_name != 'push' && !(github.event_name == 'workflow_dispatch' && inputs.quick_only)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      full: ${{ steps.gate.outputs.full }}
+    steps:
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          full=true
+          last=$(gh run list --repo "${{ github.repository }}" --workflow ci.yml --event schedule --branch main --status completed -L 20 \
+            --json headSha,conclusion --jq '[.[] | select(.conclusion != "cancelled")][0].headSha // ""')
+          echo "Last finished nightly: ${last:-none}"
+          if [ "${{ github.event_name }}" = schedule ] && [ "$last" = "${{ github.sha }}" ]; then
+            full=false; echo "No new commits since the last nightly; skipping."
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+
+  macos-arm64:
+    name: macOS arm64 build, test & package
+    needs: gate
+    if: needs.gate.outputs.full == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      OH_MY_NOTES_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Static hygiene lint
+        run: |
+          if [ -f scripts/lint.py ]; then
+            python3 scripts/lint.py
+          fi
+
+      - name: Check for code changes
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(gh pr diff ${{ github.event.pull_request.number }} --name-only || true)
+            if [ -n "$CHANGED" ] && ! echo "$CHANGED" | grep -q -v -E '^(.*\.md$|docs/|site/)' && ! echo "$CHANGED" | grep -q '^skills/'; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Only docs/site/markdown changed; skipping build."
+            fi
+          fi
+
+      - name: Install toolchain
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          rustup target add aarch64-apple-darwin
+          rustup component add clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.filter.outputs.skip != 'true'
+        with:
+          key: ci-macos-arm64
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: MACOSX_DEPLOYMENT_TARGET
+
+      - name: Cache vendored GPUI upstream clone
+        if: steps.filter.outputs.skip != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/oh-my-notes/gpui
+          key: gpui-upstream-${{ hashFiles('vendor/gpui/upstream.toml') }}
+          restore-keys: |
+            gpui-upstream-
+
+      - name: Vendor patch series check
+        if: steps.filter.outputs.skip != 'true'
+        run: cargo run --locked --manifest-path tools/vendor-sync/Cargo.toml --target-dir target/tools -- check
+
+      - name: Build application
+        if: steps.filter.outputs.skip != 'true'
+        run: cargo build --release --locked
+
+      - name: Tests, bundled guides, clippy, fuzz and perf budget
+        if: steps.filter.outputs.skip != 'true'
+        run: python3 scripts/check.py --full
+
+      - name: Sync fuzz (multi-device, faulty network)
+        if: steps.filter.outputs.skip != 'true'
+        env:
+          FDL_FUZZ_SEEDS: "200"
+        run: cargo test --release --locked -p fdl_core devices_converge_through_a_bad_network
+
+      - name: Package macOS arm64 (DMG + ZIP)
+        if: steps.filter.outputs.skip != 'true'
+        env:
+          SIGNING_IDENTITY: '-'
+          DMG_PLAIN: '1'
+        run: scripts/release.sh --target aarch64-apple-darwin
+
+      - name: Release self-test (macOS arm64)
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          pkg_zip=$(ls dist-release.*/oh-my-notes-*-macos-arm64-unsigned.zip | head -1)
+          if [ "$(uname -m)" = "arm64" ] && swift -e 'import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)' 2>/dev/null; then
+            scripts/self-test-macos.sh "$pkg_zip" "self-test/macos-arm64"
+          else
+            echo "Running packaged bundle verification (host=$(uname -m) target=arm64)"
+            place=$(mktemp -d "${TMPDIR:-/tmp}/oh-my-notes-verify.XXXXXX")
+            trap 'rm -rf "$place"' EXIT
+            unzip -q "$pkg_zip" -d "$place"
+            app="$place/Oh My Notes.app"
+            codesign --verify --deep --strict "$app"
+            plutil -lint "$app/Contents/Info.plist"
+            lipo "$app/Contents/MacOS/oh_my_notes" -verify_arch arm64
+            [ -L "$app/Contents/MacOS/omn" ]
+            [ -f "$app/Contents/Resources/LICENSE" ]
+            [ -f "$app/Contents/Resources/AppIcon.icns" ]
+          fi
+
+      - name: Upload self-test report
+        if: always() && steps.filter.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-test-macos-arm64
+          path: |
+            self-test/
+            !self-test/**/文档库 Library/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload macOS arm64 packages
+        if: steps.filter.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64-packages
+          path: |
+            dist-release.*/oh-my-notes-*-macos-arm64-unsigned.dmg
+            dist-release.*/oh-my-notes-*-macos-arm64-unsigned.dmg.sha256
+            dist-release.*/oh-my-notes-*-macos-arm64-unsigned.zip
+            dist-release.*/oh-my-notes-*-macos-arm64-unsigned.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-x86_64:
+    name: macOS x86_64 build, test & package
+    needs: gate
+    if: needs.gate.outputs.full == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      OH_MY_NOTES_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Static hygiene lint
+        run: |
+          if [ -f scripts/lint.py ]; then
+            python3 scripts/lint.py
+          fi
+
+      - name: Check for code changes
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(gh pr diff ${{ github.event.pull_request.number }} --name-only || true)
+            if [ -n "$CHANGED" ] && ! echo "$CHANGED" | grep -q -v -E '^(.*\.md$|docs/|site/)' && ! echo "$CHANGED" | grep -q '^skills/'; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Only docs/site/markdown changed; skipping build."
+            fi
+          fi
+
+      - name: Install toolchain
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          rustup target add x86_64-apple-darwin
+          rustup component add clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.filter.outputs.skip != 'true'
+        with:
+          key: ci-macos-x86_64
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: MACOSX_DEPLOYMENT_TARGET
+
+      - name: Clippy (macOS x86_64)
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          cargo clippy --workspace --locked --all-targets --target x86_64-apple-darwin -- -D warnings
+          cargo clippy --workspace --locked --all-targets --target x86_64-apple-darwin --features devtools -- -D warnings
+
+      - name: Ensure Rosetta 2 (for x86_64 self-test)
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          if [ "$(uname -m)" = "arm64" ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+
+      - name: Package macOS x86_64 (DMG + ZIP)
+        if: steps.filter.outputs.skip != 'true'
+        env:
+          SIGNING_IDENTITY: '-'
+          DMG_PLAIN: '1'
+        run: scripts/release.sh --target x86_64-apple-darwin
+
+      - name: Release self-test (macOS x86_64)
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          pkg_zip=$(ls dist-release.*/oh-my-notes-*-macos-x86_64-unsigned.zip | head -1)
+          if swift -e 'import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)' 2>/dev/null; then
+            scripts/self-test-macos.sh "$pkg_zip" "self-test/macos-x86_64"
+          else
+            echo "Metal GPU unavailable on runner; running bundle, codesign, arch, and CLI verification."
+            place=$(mktemp -d "${TMPDIR:-/tmp}/oh-my-notes-verify.XXXXXX")
+            trap 'rm -rf "$place"' EXIT
+            unzip -q "$pkg_zip" -d "$place"
+            app="$place/Oh My Notes.app"
+            codesign --verify --deep --strict "$app"
+            plutil -lint "$app/Contents/Info.plist"
+            lipo "$app/Contents/MacOS/oh_my_notes" -verify_arch x86_64
+            [ -L "$app/Contents/MacOS/omn" ]
+            [ -f "$app/Contents/Resources/LICENSE" ]
+            [ -f "$app/Contents/Resources/AppIcon.icns" ]
+            OH_MY_NOTES_NO_TELEMETRY=1 "$app/Contents/MacOS/omn" version | grep -q '^omn [0-9]'
+          fi
+
+      - name: Upload self-test report
+        if: always() && steps.filter.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-test-macos-x86_64
+          path: |
+            self-test/
+            !self-test/**/文档库 Library/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload macOS x86_64 packages
+        if: steps.filter.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-x86_64-packages
+          path: |
+            dist-release.*/oh-my-notes-*-macos-x86_64-unsigned.dmg
+            dist-release.*/oh-my-notes-*-macos-x86_64-unsigned.dmg.sha256
+            dist-release.*/oh-my-notes-*-macos-x86_64-unsigned.zip
+            dist-release.*/oh-my-notes-*-macos-x86_64-unsigned.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-x64:
+    name: Windows x64 build, test & package
+    needs: gate
+    if: needs.gate.outputs.full == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      OH_MY_NOTES_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Static hygiene lint
+        shell: pwsh
+        run: |
+          if (Test-Path scripts/lint.py) {
+            python scripts/lint.py
+            if ($LASTEXITCODE -ne 0) { throw 'Static hygiene lint failed' }
+          }
+
+      - name: Check for code changes
+        id: filter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(gh pr diff ${{ github.event.pull_request.number }} --name-only || true)
+            if [ -n "$CHANGED" ] && ! echo "$CHANGED" | grep -q -v -E '^(.*\.md$|docs/|site/)' && ! echo "$CHANGED" | grep -q '^skills/'; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Only docs/site/markdown changed; skipping build."
+            fi
+          fi
+
+      - name: Install toolchain
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          rustup component add clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.filter.outputs.skip != 'true'
+        with:
+          key: ci-windows-x64
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build, test and package Windows x64
+        if: steps.filter.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = @(
+            "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe",
+            "${env:ProgramFiles}/Inno Setup 6/ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (!$iscc) {
+            & choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install Inno Setup 6' }
+            $iscc = @(
+              "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe",
+              "${env:ProgramFiles}/Inno Setup 6/ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (!$iscc -or !(Test-Path $iscc)) { throw 'ISCC.exe not found' }
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ x64 tools were not found' }
+          Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          & cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Windows x64 build failed' }
+          & python scripts/check.py --full
+          if ($LASTEXITCODE -ne 0) { throw 'Windows x64 checks failed' }
+          & scripts/package-windows.ps1 -Target x86_64-pc-windows-msvc -Iscc $iscc
+          if ($LASTEXITCODE -ne 0) { throw 'Windows x64 packaging failed' }
+
+      - name: Release self-test (Windows x64 installer)
+        if: steps.filter.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist/windows/unsigned/oh-my-notes-*-windows-x64-setup.exe | Select-Object -First 1
+          & scripts/self-test-windows.ps1 -Installer $setup.FullName -Output self-test/windows-x64
+          if ($LASTEXITCODE -ne 0) { throw 'Release self-test (installer) failed' }
+
+      - name: Release self-test (Windows x64 portable ZIP)
+        if: steps.filter.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem dist/windows/unsigned/oh-my-notes-*-windows-x64-portable.zip | Select-Object -First 1
+          if (!$zip) { throw 'Portable ZIP not found' }
+          $cjk = -join ([char]0x4FBF, [char]0x643A, ' ', [char]0x81EA, [char]0x68C0)
+          $place = Join-Path ([IO.Path]::GetTempPath()) "oh-my-notes $cjk $([guid]::NewGuid().ToString('N').Substring(0, 8))"
+          $out = Join-Path (Resolve-Path '.').Path 'self-test/windows-x64-portable'
+          New-Item -ItemType Directory -Force $place, $out | Out-Null
+          try {
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $place -Force
+            foreach ($req in 'oh_my_notes.exe', 'omn.exe', 'vcruntime140.dll', 'portable.txt', 'LICENSE') {
+              if (!(Test-Path -LiteralPath (Join-Path $place $req))) { throw "Portable ZIP missing $req" }
+            }
+            $env:OH_MY_NOTES_NO_TELEMETRY = '1'
+            $ver = & (Join-Path $place 'omn.exe') version
+            if ($LASTEXITCODE -ne 0 -or "$ver" -notmatch '^omn \d') { throw "portable omn.exe version printed: $ver" }
+            $run = Start-Process -FilePath (Join-Path $place 'oh_my_notes.exe') -Wait -PassThru -NoNewWindow `
+              -ArgumentList @('--self-test', "`"$out\run`"", "`"$out\report.json`"") `
+              -RedirectStandardOutput "$out\self-test.txt" -RedirectStandardError "$out\self-test-err.txt"
+            Get-Content -LiteralPath "$out\self-test.txt", "$out\self-test-err.txt" -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($run.ExitCode -ne 0) { throw "Portable ZIP self-test failed with exit code $($run.ExitCode)" }
+          } finally {
+            Remove-Item -LiteralPath $place -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload self-test report
+        if: always() && steps.filter.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-test-windows-x64
+          path: |
+            self-test/
+            !self-test/**/文档库 Library/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Windows x64 packages
+        if: steps.filter.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-packages
+          path: |
+            dist/windows/unsigned/oh-my-notes-*-windows-x64-setup.exe
+            dist/windows/unsigned/oh-my-notes-*-windows-x64-setup.exe.sha256
+            dist/windows/unsigned/oh-my-notes-*-windows-x64-portable.zip
+            dist/windows/unsigned/oh-my-notes-*-windows-x64-portable.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-arm64:
+    name: Windows ARM64 build, test & package
+    needs: gate
+    if: needs.gate.outputs.full == 'true'
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    env:
+      OH_MY_NOTES_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Static hygiene lint
+        shell: pwsh
+        run: |
+          if (Test-Path scripts/lint.py) {
+            python scripts/lint.py
+            if ($LASTEXITCODE -ne 0) { throw 'Static hygiene lint failed' }
+          }
+
+      - name: Check for code changes
+        id: filter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(gh pr diff ${{ github.event.pull_request.number }} --name-only || true)
+            if [ -n "$CHANGED" ] && ! echo "$CHANGED" | grep -q -v -E '^(.*\.md$|docs/|site/)' && ! echo "$CHANGED" | grep -q '^skills/'; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Only docs/site/markdown changed; skipping build."
+            fi
+          fi
+
+      - name: Install toolchain
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          rustup component add clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.filter.outputs.skip != 'true'
+        with:
+          key: ci-windows-arm64
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build, test and package Windows ARM64
+        if: steps.filter.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = @(
+            "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe",
+            "${env:ProgramFiles}/Inno Setup 6/ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (!$iscc) {
+            & choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install Inno Setup 6' }
+            $iscc = @(
+              "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe",
+              "${env:ProgramFiles}/Inno Setup 6/ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (!$iscc -or !(Test-Path $iscc)) { throw 'ISCC.exe not found' }
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ ARM64 tools were not found' }
+          Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          $vsArgs = '-arch=arm64 -host_arch=arm64'
+          if (!(Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostarm64/arm64/cl.exe" -ErrorAction SilentlyContinue)) {
+            $vsArgs = '-arch=arm64 -host_arch=x64'
+          }
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments $vsArgs
+          # Keep default MSVC cl.exe for rquickjs-sys/sqlite; expose clang on PATH for ring's ARM64 .S assembly.
+          if (!(Get-Command clang -ErrorAction SilentlyContinue)) {
+            $clangDir = @(
+              "$vs/VC/Tools/Llvm/ARM64/bin",
+              "$vs/VC/Tools/Llvm/x64/bin",
+              "${env:ProgramFiles}/LLVM/bin",
+              "${env:ProgramFiles(x86)}/LLVM/bin"
+            ) | Where-Object { Test-Path (Join-Path $_ 'clang.exe') } | Select-Object -First 1
+            if (!$clangDir) {
+              & choco install llvm -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw 'Failed to install LLVM/clang for Windows ARM64' }
+              $clangDir = "${env:ProgramFiles}/LLVM/bin"
+            }
+            $env:PATH = "$clangDir;$env:PATH"
+          }
+          & clang --version
+          if ($LASTEXITCODE -ne 0) { throw 'clang must be on PATH for ring on Windows ARM64' }
+          $sdkBin = "${env:ProgramFiles(x86)}/Windows Kits/10/bin"
+          $armFxc = Get-ChildItem -Path $sdkBin -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -ieq 'arm64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$armFxc) {
+            $x64Fxc = Get-ChildItem -Path $sdkBin -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.Directory.Name -ieq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($x64Fxc) { $env:GPUI_FXC_PATH = $x64Fxc.FullName }
+          }
+          & cargo build --release --locked --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Windows ARM64 build failed' }
+          & cargo clippy --release --workspace --locked --all-targets --target aarch64-pc-windows-msvc -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Windows ARM64 clippy failed' }
+          & cargo clippy --release --workspace --locked --all-targets --target aarch64-pc-windows-msvc --features devtools -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Windows ARM64 devtools clippy failed' }
+          & cargo test --release --locked --workspace --target aarch64-pc-windows-msvc --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { throw 'Windows ARM64 tests failed' }
+          & scripts/package-windows.ps1 -Target aarch64-pc-windows-msvc -Iscc $iscc
+          if ($LASTEXITCODE -ne 0) { throw 'Windows ARM64 packaging failed' }
+
+      - name: Release self-test (Windows ARM64 installer)
+        if: steps.filter.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist/windows/unsigned/oh-my-notes-*-windows-arm64-setup.exe | Select-Object -First 1
+          & scripts/self-test-windows.ps1 -Installer $setup.FullName -Output self-test/windows-arm64
+          if ($LASTEXITCODE -ne 0) { throw 'Release self-test (installer) failed' }
+
+      - name: Release self-test (Windows ARM64 portable ZIP)
+        if: steps.filter.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem dist/windows/unsigned/oh-my-notes-*-windows-arm64-portable.zip | Select-Object -First 1
+          if (!$zip) { throw 'Portable ZIP not found' }
+          $cjk = -join ([char]0x4FBF, [char]0x643A, ' ', [char]0x81EA, [char]0x68C0)
+          $place = Join-Path ([IO.Path]::GetTempPath()) "oh-my-notes $cjk $([guid]::NewGuid().ToString('N').Substring(0, 8))"
+          $out = Join-Path (Resolve-Path '.').Path 'self-test/windows-arm64-portable'
+          New-Item -ItemType Directory -Force $place, $out | Out-Null
+          try {
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $place -Force
+            foreach ($req in 'oh_my_notes.exe', 'omn.exe', 'vcruntime140.dll', 'portable.txt', 'LICENSE') {
+              if (!(Test-Path -LiteralPath (Join-Path $place $req))) { throw "Portable ZIP missing $req" }
+            }
+            $env:OH_MY_NOTES_NO_TELEMETRY = '1'
+            $ver = & (Join-Path $place 'omn.exe') version
+            if ($LASTEXITCODE -ne 0 -or "$ver" -notmatch '^omn \d') { throw "portable omn.exe version printed: $ver" }
+            $run = Start-Process -FilePath (Join-Path $place 'oh_my_notes.exe') -Wait -PassThru -NoNewWindow `
+              -ArgumentList @('--self-test', "`"$out\run`"", "`"$out\report.json`"") `
+              -RedirectStandardOutput "$out\self-test.txt" -RedirectStandardError "$out\self-test-err.txt"
+            Get-Content -LiteralPath "$out\self-test.txt", "$out\self-test-err.txt" -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($run.ExitCode -ne 0) { throw "Portable ZIP self-test failed with exit code $($run.ExitCode)" }
+          } finally {
+            Remove-Item -LiteralPath $place -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload self-test report
+        if: always() && steps.filter.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-test-windows-arm64
+          path: |
+            self-test/
+            !self-test/**/文档库 Library/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Windows ARM64 packages
+        if: steps.filter.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-arm64-packages
+          path: |
+            dist/windows/unsigned/oh-my-notes-*-windows-arm64-setup.exe
+            dist/windows/unsigned/oh-my-notes-*-windows-arm64-setup.exe.sha256
+            dist/windows/unsigned/oh-my-notes-*-windows-arm64-portable.zip
+            dist/windows/unsigned/oh-my-notes-*-windows-arm64-portable.zip.sha256
+          if-no-files-found: error
+          retention-days: 14

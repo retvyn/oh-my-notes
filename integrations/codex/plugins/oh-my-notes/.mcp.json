@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "oh-my-notes": {
+      "command": "/bin/sh",
+      "args": ["./launch.sh"],
+      "cwd": "."
+    }
+  }
+}

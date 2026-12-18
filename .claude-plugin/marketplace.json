@@ -1,0 +1,7 @@
+{
+  "name": "oh-my-notes",
+  "owner": { "name": "Oh My Notes", "url": "https://github.com/retvyn/oh-my-notes" },
+  "plugins": [
+    { "name": "oh-my-notes", "source": "./integrations/claude/plugins/oh-my-notes", "description": "Oh My Notes, your notes app, in Claude: read and edit your notes and tables with the omn tools, and Oh My Notes itself as a panel where the host shows MCP Apps." }
+  ]
+}

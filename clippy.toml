@@ -1,0 +1,13 @@
+# Desktop Clippy configuration for Oh My Notes (macOS arm64 & Windows x64).
+# Keep test assertions ergonomic while enabling stricter production panic/hygiene lints.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+avoid-breaking-exported-api = false
+cognitive-complexity-threshold = 30
+too-many-lines-threshold = 200
+disallowed-methods = [
+    { path = "gpui::Styled::cursor_pointer", reason = "Use crate::design::Pointer::cursor_control() instead of cursor_pointer()" },
+]

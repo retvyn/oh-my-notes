@@ -1,0 +1,75 @@
+gpui: trailing spaces do not pull preceding cluster onto next line (#764)
+
+diff --git a/crates/gpui/src/text_system/line_layout.rs b/crates/gpui/src/text_system/line_layout.rs
+index 84e692c807e6d0d44f953b1baa2a542ae877fbe2..90949cb6c265c0c23d69a77ab1fe128f3b9dc8b1 100644
+--- a/crates/gpui/src/text_system/line_layout.rs
++++ b/crates/gpui/src/text_system/line_layout.rs
+@@ -429,8 +429,10 @@ impl LineLayout {
+             if byte == b'\n' {
+                 continue;
+             }
++            // oh-my-note: trailing spaces hang on the current line instead of pulling the preceding cluster (#764)
++            let is_space = byte == b' ' || text[index..].starts_with('\u{3000}');
+ 
+-            if byte != b' '
++            if !is_space
+                 && current_segment
+                     .as_ref()
+                     .is_none_or(|segment| !segment.contains(&index))
+@@ -455,7 +457,7 @@ impl LineLayout {
+             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
+             let width = next_x - last_boundary_x;
+ 
+-            if width > wrap_width && boundary > last_boundary {
++            if !is_space && width > wrap_width && boundary > last_boundary {
+                 // When used line_clamp, we should limit the number of lines.
+                 if let Some(max_lines) = max_lines
+                     && boundaries.len() >= max_lines.saturating_sub(1)
+@@ -1508,6 +1510,47 @@ mod tests {
+         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
+         assert!(clamped.wrap_boundaries.is_empty());
+     }
++
++    #[test]
++    fn test_wrap_trailing_spaces_do_not_pull_cjk_cluster_early() {
++        let text = "建仓积极。        ";
++        let mut x = 0f32;
++        let mut glyphs = Vec::new();
++        for (ix, ch) in text.char_indices() {
++            glyphs.push(glyph_at(x, ix));
++            x += if ch == ' ' { 5. } else { 15. };
++        }
++        let mut layout = make_layout(glyphs);
++        layout.width = px(x);
++        layout.len = text.len();
++        assert!(
++            layout
++                .compute_wrap_boundaries(text, px(100.), None, &mut WrapScratch::default())
++                .is_empty(),
++            "trailing spaces overflowing wrap_width must not pull 极。 onto line 2"
++        );
++
++        let text2 = "建仓积极。        下";
++        let mut x2 = 0f32;
++        let mut glyphs2 = Vec::new();
++        for (ix, ch) in text2.char_indices() {
++            glyphs2.push(glyph_at(x2, ix));
++            x2 += if ch == ' ' { 5. } else { 15. };
++        }
++        let mut layout2 = make_layout(glyphs2);
++        layout2.width = px(x2);
++        layout2.len = text2.len();
++        let next_glyph_ix = text2.chars().count() - 1;
++        assert_eq!(
++            layout2
++                .compute_wrap_boundaries(text2, px(100.), None, &mut WrapScratch::default())
++                .as_slice(),
++            &[WrapBoundary {
++                run_ix: 0,
++                glyph_ix: next_glyph_ix
++            }]
++        );
++    }
+ }
+ 
+ /// oh-my-note: characters of right-to-left scripts (Hebrew, Arabic, Syriac,

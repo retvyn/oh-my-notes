@@ -1,0 +1,1573 @@
+mod priority;
+mod board_reload;
+mod board_state;
+
+use gpui::*;
+use std::sync::Mutex;
+use std::time::Duration;
+use web_time::Instant;
+
+fn fps() -> f64 {
+    std::env::var("FDL_RECORD_FPS").ok().and_then(|v| v.parse().ok()).filter(|&f: &f64| f > 0.).unwrap_or(30.)
+}
+
+pub fn scripted() -> bool { std::env::var_os("FDL_SCRIPT").is_some() || crate::selftest::active() }
+
+pub fn before_windows() {
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("FDL_SCRIPT").is_some() && std::env::var_os("FDL_NOPARK").is_none() { native::keep_windows_off_screen(); }
+}
+
+pub fn hide_cursor(cx: &mut App) { if !scripted() { cx.hide_cursor_until_mouse_moves(); } }
+
+pub fn parks() -> bool { std::env::var_os("FDL_SCRIPT").is_some() && std::env::var_os("FDL_NOPARK").is_none() }
+
+pub static RENDER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static POINTER: Mutex<(f32, f32)> = Mutex::new((640., 400.));
+static CURSOR_LOG: Mutex<Option<(Instant, std::fs::File)>> = Mutex::new(None);
+static PICK: Mutex<Option<Vec<std::path::PathBuf>>> = Mutex::new(None);
+static BENCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DRAG_AT: Mutex<(f32, f32)> = Mutex::new((0., 0.));
+static ORIGIN: Mutex<(f32, f32)> = Mutex::new((0., 0.));
+static MODS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn held() -> Modifiers {
+    let m = MODS.load(std::sync::atomic::Ordering::Relaxed);
+    Modifiers { shift: m & 1 << 17 != 0, control: m & 1 << 18 != 0, alt: m & 1 << 19 != 0, platform: m & 1 << 20 != 0, function: false }
+}
+
+static FILE_DRAG: std::sync::Mutex<Option<Vec<std::path::PathBuf>>> = std::sync::Mutex::new(None);
+
+pub fn file_drag() -> bool { FILE_DRAG.lock().unwrap().is_some() }
+
+pub fn take_pick() -> Option<Vec<std::path::PathBuf>> {
+    PICK.lock().unwrap().take()
+}
+
+fn log_pointer(x: f32, y: f32, what: &str) {
+    use std::io::Write;
+    *POINTER.lock().unwrap() = (x, y);
+    if let Some((start, f)) = CURSOR_LOG.lock().unwrap().as_mut() {
+        let _ = writeln!(f, "{:.4} {x:.1} {y:.1} {what}", start.elapsed().as_secs_f64());
+    }
+}
+
+fn ease(t: f32) -> f32 {
+    if t < 0.5 { 4. * t * t * t } else { 1. - (-2. * t + 2.).powi(3) / 2. }
+}
+
+thread_local! { static CURRENT: std::cell::Cell<Option<(AnyWindowHandle, usize)>> = const { std::cell::Cell::new(None) }; }
+thread_local! { static MAIN: std::cell::Cell<Option<(AnyWindowHandle, usize)>> = const { std::cell::Cell::new(None) }; }
+type Frames = std::sync::mpsc::Sender<(f64, usize, usize, Vec<u8>)>;
+thread_local! { static RECORDING: std::cell::RefCell<Option<(Instant, Frames)>> = const { std::cell::RefCell::new(None) }; }
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+pub fn parked(mut options: WindowOptions, cx: &App) -> WindowOptions {
+    let _ = cx;
+    if std::env::var_os("FDL_SCRIPT").is_none() || std::env::var_os("FDL_NOPARK").is_some() { return options }
+    #[cfg(target_os = "macos")]
+    {
+        let size = match options.window_bounds { Some(WindowBounds::Windowed(b)) => b.size, _ => gpui::size(px(1280.), px(800.)) };
+        if let Some((display, x, y)) = native::open_spot(f32::from(size.width) as f64, f32::from(size.height) as f64) {
+            options.window_bounds = Some(WindowBounds::Windowed(Bounds { origin: point(px(x as f32), px(y as f32)), size }));
+            options.display_id = Some(DisplayId::new(display));
+        }
+    }
+    options
+}
+
+async fn park(ns_view: usize, cx: &mut AsyncApp) {
+    let _ = ns_view;
+    cx.background_executor().timer(Duration::from_millis(800)).await;
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("FDL_NOPARK").is_none() {
+        native::float(ns_view);
+        cx.background_executor().timer(Duration::from_millis(250)).await;
+        if native::is_visible(ns_view) && native::off_screen(ns_view) { return }
+        for origin in native::park_candidates(ns_view) {
+            native::place(ns_view, origin);
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            if native::is_visible(ns_view) { return }
+        }
+        eprintln!("devtools: no visible off-screen spot; window may stop rendering");
+    }
+}
+
+thread_local! { static WINDOWS: std::cell::RefCell<Vec<(AnyWindowHandle, usize)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+pub fn opened(window: &mut Window, cx: &mut App) {
+    if std::env::var_os("FDL_SCRIPT").is_none() { return }
+    if !RUNNING.load(std::sync::atomic::Ordering::Relaxed) { return start(window, cx) }
+    #[cfg(target_os = "macos")]
+    let Some(ns_view) = ns_view_of(window) else { return };
+    #[cfg(not(target_os = "macos"))]
+    let ns_view = 0usize;
+    WINDOWS.with(|w| w.borrow_mut().push((window.window_handle(), ns_view)));
+    cx.spawn(async move |cx| park(ns_view, cx).await).detach();
+}
+
+fn script_windows(main: (AnyWindowHandle, usize), cx: &mut AsyncApp) -> Vec<(AnyWindowHandle, usize)> {
+    let open: Vec<AnyWindowHandle> = cx.update(|cx| cx.windows());
+    WINDOWS.with(|w| {
+        w.borrow_mut().retain(|(h, _)| open.contains(h));
+        std::iter::once(main).chain(w.borrow().iter().copied().filter(|(h, _)| *h != main.0)).collect()
+    })
+}
+
+pub fn start(window: &mut Window, cx: &mut App) {
+    let Ok(path) = std::env::var("FDL_SCRIPT") else { return };
+    let Ok(script) = std::fs::read_to_string(&path) else {
+        eprintln!("devtools: cannot read {path}");
+        return;
+    };
+    let handle = window.window_handle();
+    #[cfg(target_os = "macos")]
+    let Some(ns_view) = ns_view_of(window) else { return };
+    #[cfg(not(target_os = "macos"))]
+    let ns_view = 0usize;
+    #[cfg(target_os = "macos")]
+    native::no_app_nap();
+    CURRENT.with(|c| c.set(Some((handle, ns_view))));
+    MAIN.with(|c| c.set(Some((handle, ns_view))));
+    if RUNNING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        cx.spawn(async move |cx| park(ns_view, cx).await).detach();
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let mut recording: Option<std::rc::Rc<std::cell::Cell<bool>>> = std::env::var("FDL_RECORD_START").ok().map(|f| start_recording(handle, &f, cx));
+        park(ns_view, cx).await;
+        for line in script.lines().map(str::trim_start).filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+            let Some((handle, ns_view)) = CURRENT.with(|c| c.get()) else { break };
+            let _ = ns_view;
+            let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let resolved;
+            let (cmd, rest) = match cmd {
+                "row" | "rrow" | "hoverrow" | "anchor" => {
+                    let name = rest.trim();
+                    let at = handle.update(cx, |root, window, cx| {
+                        rows_begin(window);
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                        if cmd != "anchor" { return row_center(window, name); }
+                        let ws = root.downcast::<crate::app::Workspace>().map_err(|_| "no workspace window".to_string())?;
+                        let b = ws.read(cx).folder_page.anchor(name).or_else(|| probed_anchor(window, name)).ok_or(format!("no anchor {name:?}"))?;
+                        Ok((f32::from(b.center().x).round(), f32::from(b.center().y).round()))
+                    }).unwrap_or_else(|e| Err(e.to_string()));
+                    match at {
+                        Ok((x, y)) => {
+                            eprintln!("devtools: {cmd} {name:?} at {x} {y}");
+                            resolved = format!("{x} {y}");
+                            (match cmd { "rrow" => "rclick", "hoverrow" => "move", _ => "click" }, resolved.as_str())
+                        }
+                        Err(e) => {
+                            eprintln!("devtools: {cmd}: {e}");
+                            std::process::exit(3);
+                        }
+                    }
+                }
+                "bounds" => {
+                    let name = rest.trim().to_string();
+                    let b = handle.update(cx, |_, window, cx| {
+                        rows_begin(window);
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                        probed_anchor(window, &name)
+                    }).ok().flatten();
+                    match b {
+                        Some(b) => eprintln!("devtools: bounds {name:?} {} {} {} {}", f32::from(b.left()), f32::from(b.top()), f32::from(b.size.width), f32::from(b.size.height)),
+                        None => eprintln!("devtools: bounds {name:?} none"),
+                    }
+                    continue
+                }
+                "downat" | "dragat" | "upat" | "moveat" | "clickat" | "dclickat" | "rclickat" => {
+                    let words: Vec<&str> = rest.split_whitespace().collect();
+                    let frac = (words.len() >= 3).then(|| (words[words.len() - 2].parse::<f32>().ok(), words[words.len() - 1].parse::<f32>().ok())).and_then(|(x, y)| x.zip(y));
+                    let name = if frac.is_some() { words[..words.len() - 2].join(" ") } else { words.join(" ") };
+                    let (fx, fy) = frac.unwrap_or((0.5, 0.5));
+                    let at = handle.update(cx, |root, window, cx| {
+                        rows_begin(window);
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                        let ws = root.downcast::<crate::app::Workspace>().map_err(|_| "no workspace window".to_string())?;
+                        let b = ws.read(cx).folder_page.anchor(&name).or_else(|| probed_anchor(window, &name)).map_or_else(|| row_bounds(window, &name), Ok)?;
+                        Ok((f32::from(b.left() + b.size.width * fx).round(), f32::from(b.top() + b.size.height * fy).round()))
+                    }).unwrap_or_else(|e| Err(e.to_string()));
+                    match at {
+                        Ok((x, y)) => {
+                            eprintln!("devtools: {cmd} {name:?} at {x} {y}");
+                            resolved = format!("{x} {y}");
+                            (match cmd { "downat" => "down", "dragat" => "dragto", "upat" => "up", "clickat" => "click", "dclickat" => "dclick", "rclickat" => "rclick", _ => "move" }, resolved.as_str())
+                        }
+                        Err(e) => { eprintln!("devtools: {cmd}: {e}"); std::process::exit(3); }
+                    }
+                }
+                "origin" => {
+                    let at = match rest.trim() {
+                        "window" => Ok((0., 0.)),
+                        "board" => handle.update(cx, |root, window, cx| {
+                            if window.needs_draw() { window.draw(cx).clear(cx); }
+                            let ws = root.downcast::<crate::app::Workspace>().map_err(|_| "no workspace window".to_string())?;
+                            let b = ws.read(cx).editor.as_ref().and_then(|e| e.read(cx).board_view()).ok_or("no board open")?.read(cx).bounds.get();
+                            Ok((f32::from(b.origin.x).round(), f32::from(b.origin.y).round()))
+                        }).unwrap_or_else(|e| Err(e.to_string())),
+                        o => Err(format!("unknown origin {o:?}")),
+                    };
+                    match at {
+                        Ok(o) => { eprintln!("devtools: origin {} at {} {}", rest.trim(), o.0, o.1); *ORIGIN.lock().unwrap() = o; continue }
+                        Err(e) => { eprintln!("devtools: origin: {e}"); std::process::exit(3); }
+                    }
+                }
+                "window" | "windows" => {
+                    let all = match MAIN.with(|c| c.get()) { Some(main) => script_windows(main, cx), None => vec![] };
+                    let n: usize = rest.trim().parse().unwrap_or(usize::MAX);
+                    if cmd == "windows" && all.len() == n { eprintln!("devtools: windows {n}"); continue }
+                    if cmd == "window" && let Some(w) = all.get(n) {
+                        CURRENT.with(|c| c.set(Some(*w)));
+                        let _ = w.0.update(cx, |_, window, cx| { window.refresh(); window.draw(cx).clear(cx); });
+                        eprintln!("devtools: window {n}");
+                        continue
+                    }
+                    eprintln!("devtools: {cmd}: wanted {}, {} open", rest.trim(), all.len());
+                    std::process::exit(3);
+                }
+                "url" => {
+                    let link = match rest.trim().strip_prefix('@') { Some(f) => std::fs::read_to_string(f).unwrap_or_default().trim().to_string(), None => rest.trim().to_string() };
+                    let picked = handle.update(cx, |root, window, cx| {
+                        let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                        ws.update(cx, |w, cx| {
+                            w.open_link(&link, window, cx);
+                            let ed = w.editor.as_ref()?.read(cx);
+                            let id = *ed.core.block_sel_ids().first()?;
+                            fdl_core::block_ref::items(&ed.core.doc).into_iter().find(|it| it.block.id == id).map(|it| fdl_core::block_ref::text_of(it.block))
+                        })
+                    }).ok().flatten();
+                    eprintln!("devtools: url selected {picked:?}");
+                    continue
+                }
+                "openfile" => {
+                    let path = std::path::absolute(rest.trim()).unwrap_or_else(|_| rest.trim().into());
+                    crate::local_files::hand_over(vec![format!("file://{}", path.display())]);
+                    eprintln!("devtools: openfile {}", path.display());
+                    continue
+                }
+                "tabs" => {
+                    let n: usize = rest.trim().parse().unwrap_or(usize::MAX);
+                    let (have, typing) = handle.update(cx, |root, window, cx| root.downcast::<crate::app::Workspace>().ok().map(|ws| {
+                        let w = ws.read(cx);
+                        (w.tabs.count(), w.editor.as_ref().is_some_and(|e| e.read(cx).focus.is_focused(window)))
+                    })).ok().flatten().unwrap_or((0, false));
+                    if have == n { eprintln!("devtools: tabs {n}, typing {typing}"); continue }
+                    eprintln!("devtools: tabs: wanted {n}, {have} open");
+                    std::process::exit(3);
+                }
+                "showing" => {
+                    let want = rest.trim();
+                    let shown = handle.update(cx, |root, _, cx| {
+                        let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                        let w = ws.read(cx);
+                        let id = match w.view { crate::app::View::Doc => w.current.as_deref()?, crate::app::View::Folder => w.folder_current.as_deref()?, _ => return None };
+                        w.entries.iter().find(|e| e.id == id).map(|e| e.title.trim().to_string())
+                    }).ok().flatten();
+                    if shown.as_deref() == Some(want) { eprintln!("devtools: showing {want:?}"); continue }
+                    eprintln!("devtools: showing: wanted {want:?}, in front: {shown:?}");
+                    std::process::exit(3);
+                }
+                "frame" => {
+                    let at = handle.update(cx, |root, window, cx| {
+                        let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                        let w = ws.read(cx);
+                        let s = window.window_bounds().get_bounds().size;
+                        Some(format!("{} {} sidebar {} {}", f32::from(s.width).round(), f32::from(s.height).round(), w.sidebar_open, w.sidebar_w(window).round()))
+                    }).ok().flatten();
+                    eprintln!("devtools: frame {}", at.as_deref().unwrap_or("none"));
+                    continue
+                }
+                "sel" => {
+                    let at = handle.update(cx, |root, _, cx| {
+                        let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                        Some(ws.read(cx).editor.as_ref()?.read(cx).sel_probe())
+                    }).ok().flatten();
+                    eprintln!("devtools: sel {} {}", rest.trim(), at.unwrap_or_else(|| "none".into()));
+                    continue
+                }
+                "spot" => {
+                    let at = handle.update(cx, |root, _, cx| {
+                        let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                        let w = ws.read(cx);
+                        let title = |id: &str| w.entries.iter().find(|e| e.id == id).map_or_else(|| id.to_string(), |e| e.title.to_string());
+                        let page = match w.view { crate::app::View::Folder => w.folder_current.as_deref().map(title), _ => w.current.as_deref().map(title) };
+                        let mut open: Vec<String> = w.expanded.iter().map(|id| title(id)).collect();
+                        open.sort();
+                        let ed = w.editor.as_ref().map(|e| e.read(cx));
+                        Some(format!("view {:?} page {:?} open {open:?} scroll {:?} caret {:?}", w.view, page.unwrap_or_default(), ed.and_then(|e| e.scroll_top()), ed.and_then(|e| e.caret_place())))
+                    }).ok().flatten();
+                    eprintln!("devtools: spot {} {}", rest.trim(), at.unwrap_or_else(|| "none".into()));
+                    continue
+                }
+                "die" => { eprintln!("devtools: die"); std::process::exit(0) }
+                "native-cursors" => {
+                    let s = cx.update(|cx| cx.debug_state());
+                    eprintln!("devtools: native-cursors ok {}", s["platform"]["current_cursor_style"]);
+                    continue
+                }
+                "pointer" | "pointers" => {
+                    let code = |c: Option<CursorStyle>| match c {
+                        None | Some(CursorStyle::Arrow) => '.', Some(CursorStyle::PointingHand) => 'h', Some(CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout) => 'i',
+                        Some(CursorStyle::OpenHand) => 'g', Some(CursorStyle::ClosedHand) => 'G', Some(c) if format!("{c:?}").starts_with("Resize") => 'r', _ => 'x',
+                    };
+                    let mut it = rest.split_whitespace();
+                    if cmd == "pointer" {
+                        let n: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();
+                        if n.len() < 2 { continue }
+                        let (ox, oy) = *ORIGIN.lock().unwrap();
+                        let c = handle.update(cx, |_, window, _| window.cursor_style_at(point(px(n[0] + ox), px(n[1] + oy)))).ok().flatten();
+                        eprintln!("devtools: pointer {} {} {}", n[0], n[1], c.map_or("Arrow".to_string(), |c| format!("{c:?}")));
+                        continue
+                    }
+                    let name = it.next().unwrap_or("pointers").to_string();
+                    let step = it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(4.).max(1.);
+                    let grid = handle.update(cx, |_, window, _| {
+                        let s = window.viewport_size();
+                        let (w, h) = ((f32::from(s.width) / step) as usize, (f32::from(s.height) / step) as usize);
+                        let mut out = format!("{step} {w} {h}\n");
+                        for r in 0..h {
+                            for c in 0..w { out.push(code(window.cursor_style_at(point(px((c as f32 + 0.5) * step), px((r as f32 + 0.5) * step))))); }
+                            out.push('\n');
+                        }
+                        out
+                    }).unwrap_or_default();
+                    let path = format!("{}/{name}.pointers", std::env::var("FDL_SHOTS").unwrap_or_else(|_| "/tmp".into()));
+                    match std::fs::write(&path, grid) { Ok(()) => eprintln!("devtools: saved {path}"), Err(e) => eprintln!("devtools: pointers failed: {e}") }
+                    continue
+                }
+                "selection" => {
+                    let selected = handle.update(cx, |root, _, cx| {
+                        let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                        Some(ws.read(cx).editor.as_ref()?.read(cx).core.selected_text())
+                    }).ok().flatten();
+                    let result = selected.ok_or_else(|| std::io::Error::other("no document editor"))
+                        .and_then(|text| std::fs::write(rest.trim(), text));
+                    if let Err(e) = result {
+                        eprintln!("devtools: selection: {e}");
+                        std::process::exit(3);
+                    }
+                    continue
+                }
+                "listed" => {
+                    let end = Instant::now() + Duration::from_secs(600);
+                    while Instant::now() < end && !LISTED.load(std::sync::atomic::Ordering::Relaxed) {
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    }
+                    continue
+                }
+                "update" => {
+                    cx.update(|cx| if matches!(crate::update::state(cx), crate::update::State::Idle | crate::update::State::Failed(_)) { crate::update::check(true, cx) });
+                    let end = Instant::now() + Duration::from_secs(60);
+                    while Instant::now() < end && !cx.update(|cx| matches!(crate::update::state(cx), crate::update::State::Ready(..))) {
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    }
+                    emit(format!("devtools: update-restart epoch-ms {:.1}", epoch_ms()));
+                    cx.update(crate::update::install);
+                    continue
+                }
+                "trace" => {
+                    let mut it = rest.split_whitespace();
+                    let ms: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(300);
+                    let label = it.next().unwrap_or("").to_string();
+                    let n: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();
+                    let (lines, count, gap) = (n.first().copied().unwrap_or(0.), n.get(1).copied().unwrap_or(0.) as u32, n.get(2).copied().unwrap_or(50.));
+                    let start = Instant::now();
+                    let end = start + Duration::from_millis(ms);
+                    let mut sent = 0;
+                    loop {
+                        if sent < count && start.elapsed().as_secs_f32() * 1e3 >= sent as f32 * gap {
+                            sent += 1;
+                            let _ = handle.update(cx, |_, window, cx| {
+                                let s = window.viewport_size();
+                                let event = ScrollEvent { position: point(s.width / 2., s.height / 2.), delta: ScrollDelta::Lines(point(0., -lines)), modifiers: held(), ..Default::default() };
+                                window.dispatch_event(PlatformInput::Scroll(event), cx);
+                            });
+                        }
+                        if Instant::now() >= end { break }
+                        cx.background_executor().timer(Duration::from_millis(8)).await;
+                        let y = handle.update(cx, |root, window, cx| {
+                            window.run_next_frame_callbacks(cx);
+                            if window.needs_draw() { window.draw(cx).clear(cx); }
+                            let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                            let w = ws.read(cx);
+                            Some(if w.view == crate::app::View::Settings { -f32::from(w.settings_scroll.offset().y) }
+                                 else { f32::from(w.editor.as_ref()?.read(cx).list.scroll_px_offset_for_scrollbar().y).abs() })
+                        }).ok().flatten();
+                        eprintln!("devtools: trace {label} {:.1} {}", start.elapsed().as_secs_f64() * 1e3, y.map_or("none".into(), |y| format!("{y:.1}")));
+                    }
+                    continue
+                }
+                "caret" => {
+                    let at = handle.update(cx, |root, _, cx| {
+                        let ws = root.downcast::<crate::app::Workspace>().ok()?;
+                        ws.read(cx).editor.as_ref()?.read(cx).caret_probe()
+                    }).ok().flatten();
+                    match at { Some((y, h, top)) => eprintln!("devtools: caret {y:.1} of {h:.1} at {top:.1}"), None => eprintln!("devtools: caret none") }
+                    continue
+                }
+                _ => { resolved = shifted(cmd, rest); (cmd, resolved.as_str()) }
+            };
+            if cmd == "wait" {
+                let end = Instant::now() + Duration::from_millis(rest.trim().parse().unwrap_or(100));
+                if std::env::var_os("FDL_ANIMATE").is_some() {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        while Instant::now() < end {
+                            let t = Instant::now();
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                            RECORDING.with(|r| {
+                                if let Some((start, tx)) = &*r.borrow()
+                                    && let Ok((w, h, px)) = frame(window, cx)
+                                {
+                                    let _ = tx.send((start.elapsed().as_secs_f64(), w, h, px));
+                                }
+                            });
+                            while t.elapsed() < Duration::from_millis(16) && Instant::now() < end {
+                                std::thread::yield_now();
+                            }
+                        }
+                    });
+                    continue;
+                }
+                let pace = frames_on();
+                while Instant::now() < end {
+                    cx.background_executor().timer(Duration::from_millis(if pace { 8 } else { 16 }).min(end - Instant::now())).await;
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if pace { window.refresh(); }
+                        if window.needs_draw() {
+                            let t = Instant::now();
+                            window.draw(cx).clear(cx);
+                            if pace { frame_log(format!("devtools: whole-draw {:.4} {:.2}", since_launch(t), t.elapsed().as_secs_f64() * 1e3)); }
+                        }
+                    });
+                }
+                flush_frames();
+                continue;
+            }
+            if cmd == "burst" {
+                let (name, n) = rest.trim().split_once(' ').unwrap_or((rest.trim(), "10"));
+                let dir = std::env::var("FDL_SHOTS").unwrap_or_else(|_| "/tmp".into());
+                for i in 0..n.trim().parse().unwrap_or(10) {
+                    let path = format!("{dir}/{name}-{i:02}.png");
+                    let _ = handle.update(cx, |_, window, cx| capture(window, cx, &path));
+                    cx.background_executor().timer(Duration::from_millis(8)).await;
+                }
+                continue;
+            }
+            if cmd == "bench" {
+                let (n, step) = rest.trim().split_once(' ').unwrap_or((rest.trim(), "noop"));
+                let (scmd, srest) = step.split_once(' ').unwrap_or((step, ""));
+                let srest_trimmed = srest.trim();
+                let mut samples = vec![];
+                for iter in 0..n.parse().unwrap_or(20) {
+                    crate::big_alloc::reset_alloc_stats();
+                    crate::big_alloc::set_track_allocs(true);
+                    let t0 = Instant::now();
+                    let _ = handle.update(cx, |root, window, cx| {
+                        BENCHING.store(true, std::sync::atomic::Ordering::Relaxed);
+                        match scmd {
+                            "switch" | "preedit" | "findtype" => {
+                                if let Ok(ws) = root.downcast::<crate::app::Workspace>() {
+                                    match scmd {
+                                        "switch" => ws.update(cx, |w, cx| {
+                                            let Some(cur) = w.current.clone() else { return };
+                                            let parent = w.entries.iter().find(|e| e.id == cur).and_then(|e| e.meta.parent.clone());
+                                            let docs: Vec<String> = w.entries.iter().filter(|e| e.meta.parent == parent && e.meta.folder.is_none() && e.meta.kind.is_doc()).map(|e| e.id.clone()).collect();
+                                            let at = docs.iter().position(|d| *d == cur).map_or(0, |i| (i + 1) % docs.len());
+                                            if let Some(next) = docs.get(at).cloned() { w.open(&next, window, cx); }
+                                        }),
+                                        "preedit" => {
+                                            const PREEDIT: &[&str] = &["n", "ni", "nih", "niha", "nihao", "你好", "nihaoa", "你好啊", "n", "ni"];
+                                            let text = if srest_trimmed.is_empty() { PREEDIT[iter % PREEDIT.len()] } else { srest_trimmed };
+                                            if let Some(ed) = ws.read(cx).editor.clone() {
+                                                ed.update(cx, |e, cx| {
+                                                    <crate::editor::view::Editor as gpui::EntityInputHandler>::replace_and_mark_text_in_range(e, None, text, None, window, cx);
+                                                });
+                                            }
+                                        }
+                                        "findtype" => {
+                                            const QUERIES: &[&str] = &["t", "te", "tex", "text", "tex", "te", "t", "产", "产品", "产品知", "产品", "产"];
+                                            let q = if srest_trimmed.is_empty() { QUERIES[iter % QUERIES.len()] } else { srest_trimmed };
+                                            if let Some(ff) = ws.read(cx).editor.as_ref().map(|e| e.read(cx).find_field.clone()) {
+                                                ff.update(cx, |f, cx| f.set_text_typed_over("", q, cx));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => run(scmd, srest, window, cx),
+                        }
+                        BENCHING.store(false, std::sync::atomic::Ordering::Relaxed);
+                    });
+                    let t1 = Instant::now();
+                    let _ = handle.update(cx, |_, window, cx| {
+                        RENDER_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+                        window.draw(cx).clear(cx);
+                        let frame_ms = t1.elapsed().as_secs_f64() * 1e3;
+                        let (alloc_ops, alloc_bytes) = {
+                            crate::big_alloc::set_track_allocs(false);
+                            let (ops, bytes, _) = crate::big_alloc::alloc_stats();
+                            (ops, bytes)
+                        };
+                        let render = RENDER_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                        samples.push(((t1 - t0).as_secs_f64() * 1e3, frame_ms, render, alloc_ops, alloc_bytes));
+                    });
+                    cx.background_executor().timer(Duration::from_millis(10)).await;
+                }
+                let stat = |f: fn(&(f64, f64, f64, u64, u64)) -> f64| {
+                    let mut v: Vec<f64> = samples.iter().map(f).collect();
+                    v.sort_by(f64::total_cmp);
+                    let at = |q: f64| v.get(((v.len() as f64 - 1.) * q).round() as usize).copied().unwrap_or(0.);
+                    format!("p50 {:.2} p95 {:.2} max {:.2}", at(0.5), at(0.95), at(1.))
+                };
+                let q_at = |f: fn(&(f64, f64, f64, u64, u64)) -> f64| -> (f64, f64, f64) {
+                    let mut v: Vec<f64> = samples.iter().map(f).collect();
+                    v.sort_by(f64::total_cmp);
+                    let at = |q: f64| v.get(((v.len() as f64 - 1.) * q).round() as usize).copied().unwrap_or(0.);
+                    let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+                    (at(0.5), at(0.95), mean)
+                };
+                let mean = samples.iter().map(|s| s.1).sum::<f64>() / samples.len().max(1) as f64;
+                let drops = samples.iter().filter(|s| s.1 > 1000. / 60.).count();
+                let drops120 = samples.iter().filter(|s| s.1 > 1000. / 120.).count();
+                let (ap50, ap95, amean) = q_at(|s| s.3 as f64);
+                let (bp50, bp95, bmean) = q_at(|s| s.4 as f64 / 1024.);
+                eprintln!(
+                    "bench {step:?} x{}: frame mean {mean:.2} drops {drops} over 8.3 {drops120}: step [{}] frame [{}] editor render [{}] ms | allocs [p50 {ap50:.0} p95 {ap95:.0} mean {amean:.0}] bytes [p50 {bp50:.1} p95 {bp95:.1} mean {bmean:.1} KB]",
+                    samples.len(),
+                    stat(|s| s.0),
+                    stat(|s| s.1),
+                    stat(|s| s.2)
+                );
+                continue;
+            }
+            if frames_on() && matches!(cmd, "click" | "dclick" | "key") { *STEP.lock().unwrap() = Some((format!("{cmd} {}", rest.trim()), Instant::now())); }
+            let quit = cmd == "quit";
+            if cmd == "record" || (quit && recording.is_some()) {
+                if let Some(stop) = recording.take() {
+                    stop.set(true);
+                    RECORDING.with(|r| *r.borrow_mut() = None);
+                    *CURSOR_LOG.lock().unwrap() = None;
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                }
+                if cmd == "record" && rest.trim() != "stop" {
+                    recording = Some(start_recording(handle, rest.trim(), cx));
+                }
+                if !quit {
+                    continue;
+                }
+            }
+            if cmd == "caption" {
+                let (x, y) = *POINTER.lock().unwrap();
+                log_pointer(x, y, &format!("caption {}", rest.trim()));
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if cmd == "glide" {
+                let n = nums(rest);
+                if n.len() >= 3 {
+                    let (x0, y0) = *POINTER.lock().unwrap();
+                    let steps = (n[2] / 16.).max(1.) as usize;
+                    for i in 1..=steps {
+                        let t = ease(i as f32 / steps as f32);
+                        let (x, y) = (x0 + (n[0] - x0) * t, y0 + (n[1] - y0) * t);
+                        native::send(ns_view, native::MOVED, x, y, 0);
+                        log_pointer(x, y, "move");
+                        cx.background_executor().timer(Duration::from_millis(16)).await;
+                    }
+                }
+                continue;
+            }
+            if cmd == "scroll" {
+                let n = nums(rest);
+                if n.len() >= 4 {
+                    let steps = (n[3] / 16.).max(1.) as usize;
+                    let mut done = 0.;
+                    for i in 1..=steps {
+                        let to = n[2] * ease(i as f32 / steps as f32);
+                        let event = ScrollEvent {
+                            position: point(px(n[0]), px(n[1])),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(done - to))),
+                            ..Default::default()
+                        };
+                        done = to;
+                        let _ = handle.update(cx, |_, window, cx| {
+                            window.dispatch_event(PlatformInput::Scroll(event), cx);
+                        });
+                        cx.background_executor().timer(Duration::from_millis(16)).await;
+                    }
+                }
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if cmd == "activate" {
+                native::activate(ns_view);
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if cmd == "nkey" {
+                native::key(ns_view, rest.trim());
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if cmd == "mark" || cmd == "commit" {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if window.needs_draw() {
+                        window.draw(cx).clear(cx);
+                    }
+                });
+                native::ime(ns_view, cmd == "commit", rest);
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                continue;
+            }
+            if cmd == "check-export-safety" {
+                cx.update(|cx| {
+                    let handle = cx.windows().into_iter().find_map(|w| w.downcast::<crate::app::Workspace>()).unwrap();
+                    handle.update(cx, |ws, window, cx| ws.check_export_safety(window, cx)).unwrap();
+                });
+                continue;
+            }
+            if matches!(cmd, "filedrag" | "filedrop" | "fileleave") {
+                let mut it = rest.trim().splitn(3, ' ');
+                let x: f32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.);
+                let y: f32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.);
+                let at = point(px(x), px(y));
+                if cmd == "filedrag" {
+                    let paths: Vec<std::path::PathBuf> = it.next().unwrap_or("").split('|').filter(|p| !p.is_empty()).map(std::path::PathBuf::from).collect();
+                    *FILE_DRAG.lock().unwrap() = Some(paths);
+                }
+                let paths = if cmd == "fileleave" { FILE_DRAG.lock().unwrap().take(); None } else { FILE_DRAG.lock().unwrap().clone() };
+                let drop = cmd == "filedrop";
+                cx.update(|cx| {
+                    let handle = cx.windows().into_iter().find_map(|w| w.downcast::<crate::app::Workspace>()).unwrap();
+                    let board = handle.update(cx, |ws, _, cx| ws.editor.as_ref().and_then(|e| e.read(cx).board_view())).ok().flatten();
+                    if let (Some(b), Some(p), true) = (board.as_ref(), paths.as_ref(), drop) {
+                        FILE_DRAG.lock().unwrap().take();
+                        let p = p.clone();
+                        handle.update(cx, |_, window, cx| b.update(cx, |me, cx| { me.pointer = at; crate::board::tools::image::drop_files(me, p, window, cx) })).unwrap();
+                        return;
+                    }
+                    let page = handle.update(cx, |ws, _, _| (!matches!(ws.view, crate::app::View::Default | crate::app::View::Folder)).then(|| ws.editor.clone()).flatten()).ok().flatten();
+                    if let (Some(ed), Some(p)) = (page, paths.as_ref()) {
+                        let p = p.clone();
+                        handle.update(cx, |_, window, cx| ed.update(cx, |e, cx| {
+                            e.file_drag_over(at, &p, true, cx);
+                            if drop { FILE_DRAG.lock().unwrap().take(); e.drop_file_paths(&p, window, cx); }
+                        })).unwrap();
+                        return;
+                    }
+                    handle.update(cx, |ws, window, cx| match paths {
+                        Some(p) if drop => { FILE_DRAG.lock().unwrap().take(); if ws.sidebar_drop_at(at, cx) { ws.sidebar_files_dropped(p, cx); } else { ws.file_drag_at(at, p.clone(), cx); ws.file_drop_paths(p, window, cx); } }
+                        Some(p) => { if !ws.sidebar_drop_at(at, cx) { ws.file_drag_at(at, p, cx); } }
+                        None => cx.notify(),
+                    }).unwrap();
+                });
+                continue;
+            }
+            if cmd == "mods" {
+                let flag = |w: &str| match w { "shift" => 1u64 << 17, "ctrl" => 1 << 18, "alt" => 1 << 19, "cmd" => 1 << 20, _ => 0 };
+                MODS.store(rest.split_whitespace().map(flag).fold(0, |a, b| a | b), std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            if cmd == "check-priority" {
+                let ws = handle.downcast::<crate::app::Workspace>().unwrap();
+                ws.update(cx, |ws, window, cx| priority::step(rest, ws, window, cx)).unwrap();
+                continue;
+            }
+            if cmd == "board-focus" {
+                let ws = handle.downcast::<crate::app::Workspace>().unwrap();
+                ws.update(cx, |ws, window, cx| {
+                    if window.needs_draw() { window.draw(cx).clear(cx); }
+                    match ws.editor.as_ref().and_then(|e| e.read(cx).board_view()) {
+                        Some(b) => eprintln!("devtools: board-focus {}", crate::board::chrome::devtools_state(&b, window, cx)),
+                        None => eprintln!("devtools: board-focus none"),
+                    }
+                }).unwrap();
+                continue;
+            }
+            if cmd == "check-board-reload" {
+                let ws = handle.downcast::<crate::app::Workspace>().unwrap();
+                ws.update(cx, |ws, window, cx| board_reload::step(rest, ws, window, cx)).unwrap();
+                continue;
+            }
+            if cmd == "board-state" {
+                let ws = handle.downcast::<crate::app::Workspace>().unwrap();
+                ws.update(cx, |ws, _, cx| board_state::step(rest.trim(), ws, cx)).unwrap();
+                continue;
+            }
+            if cmd == "check-save-safety" {
+                crate::app::check_save_safety(rest.trim(), cx).await;
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            let handled = mouse_step(ns_view, cmd, &nums(rest));
+            #[cfg(not(target_os = "macos"))]
+            let handled = false;
+            if !handled {
+                let _ = handle.update(cx, |_, window, cx| run(cmd, rest, window, cx));
+            }
+            if quit {
+                cx.update(|cx| cx.quit());
+                return;
+            }
+            cx.background_executor().timer(Duration::from_millis(120)).await;
+        }
+        if std::env::var_os("FDL_KEEP_OPEN").is_none() {
+            if let Some(stop) = recording.take() {
+                stop.set(true);
+                RECORDING.with(|r| *r.borrow_mut() = None);
+                *CURSOR_LOG.lock().unwrap() = None;
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+            }
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
+type Drawn = std::cell::RefCell<std::collections::HashMap<WindowId, Vec<(String, Bounds<Pixels>)>>>;
+
+thread_local! {
+    static ROWS: Drawn = Default::default();
+    static ANCHORS: Drawn = Default::default();
+}
+
+pub fn rows_begin(window: &Window) {
+    let id = window.window_handle().window_id();
+    ROWS.with(|r| r.borrow_mut().insert(id, vec![]));
+    ANCHORS.with(|r| r.borrow_mut().insert(id, vec![]));
+}
+
+fn probe(list: &'static std::thread::LocalKey<Drawn>, title: SharedString) -> Option<AnyElement> {
+    Some(canvas(move |b, window, _| {
+        let shown = window.content_mask().bounds.intersect(&b);
+        if shown.size.width > px(2.) && shown.size.height > px(2.) {
+            list.with(|r| r.borrow_mut().entry(window.window_handle().window_id()).or_default().push((title.to_string(), shown)));
+        }
+    }, |_, _, _, _| {}).absolute().inset_0().into_any_element())
+}
+
+pub fn row_probe(title: impl Into<SharedString>) -> Option<AnyElement> { probe(&ROWS, title.into()) }
+
+fn frames_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("FDL_FRAMES").is_some();
+        #[cfg(target_os = "macos")]
+        if on { native::no_nap(); }
+        on
+    })
+}
+fn since_launch(t: Instant) -> f64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    t.duration_since(*T0.get_or_init(Instant::now)).as_secs_f64()
+}
+thread_local! { static FRAME: std::cell::Cell<(Option<Instant>, Option<Instant>)> = const { std::cell::Cell::new((None, None)) }; }
+thread_local! { static FRAME_INSTR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+fn instructions() -> u64 {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        unsafe extern "C" { fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32; }
+        let mut buf = [0u64; 64];
+        if proc_pid_rusage(std::process::id() as i32, 4, buf.as_mut_ptr()) == 0 { return buf[2 + 29] }
+    }
+    0
+}
+static FRAME_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+fn frame_log(line: String) { FRAME_LOG.lock().unwrap().push(line); }
+fn flush_frames() {
+    let lines = std::mem::take(&mut *FRAME_LOG.lock().unwrap());
+    if !lines.is_empty() { use std::io::Write; let _ = std::io::stderr().write_all((lines.join("\n") + "\n").as_bytes()); }
+}
+
+static STEP: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+pub fn epoch_ms() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |d| d.as_secs_f64() * 1e3) }
+
+pub fn mark(what: &str) {
+    if what == "listed" { LISTED.store(true, std::sync::atomic::Ordering::Relaxed) }
+    if frames_on() { emit(format!("devtools: {what} epoch-ms {:.1}", epoch_ms())) }
+}
+static LISTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn emit(line: String) {
+    eprintln!("{line}");
+    if let Some(path) = std::env::var_os("FDL_MARKS") && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn exec_epoch_ms() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" { fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32; }
+        let mut info = [0u8; 136];
+        if unsafe { proc_pidinfo(std::process::id() as i32, 3, 0, info.as_mut_ptr(), 136) } == 136 {
+            let at = |o: usize| u64::from_ne_bytes(info[o..o + 8].try_into().unwrap_or_default()) as f64;
+            return at(120) * 1e3 + at(128) / 1e3;
+        }
+    }
+    0.
+}
+
+static FIRST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn frame_begin() {
+    if frames_on() { FRAME_INSTR.with(|i| i.set(instructions())); FRAME.with(|f| f.set((Some(Instant::now()), f.get().1))); }
+}
+
+pub fn frame_probe() -> Option<AnyElement> {
+    if !frames_on() { return None }
+    Some(canvas(|_, _, _| {}, |_, _, _, _| FRAME.with(|f| {
+        let (Some(t0), last) = f.get() else { return };
+        let gap = last.map_or(0., |l| t0.duration_since(l).as_secs_f64() * 1e3);
+        let instr = instructions().saturating_sub(FRAME_INSTR.with(|i| i.get())) as f64 / 1e6;
+        if FIRST_FRAME.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            emit(format!("devtools: first-frame epoch-ms {:.1} draw {:.2} exec epoch-ms {:.1}", epoch_ms(), t0.elapsed().as_secs_f64() * 1e3, exec_epoch_ms()));
+        }
+        if let Some((step, at)) = STEP.lock().unwrap().take() { frame_log(format!("devtools: step {step} to frame {:.2}", at.elapsed().as_secs_f64() * 1e3)); }
+        frame_log(format!("devtools: frame-time {:.4} draw {:.2} gap {gap:.2} minstr {instr:.2}", since_launch(t0), t0.elapsed().as_secs_f64() * 1e3));
+        f.set((None, Some(t0)));
+    })).absolute().size_0().into_any_element())
+}
+
+pub struct Span(&'static str, Instant);
+impl Drop for Span {
+    fn drop(&mut self) {
+        let ms = self.1.elapsed().as_secs_f64() * 1e3;
+        if ms > 1. { frame_log(format!("devtools: busy {} at {:.4} {ms:.2}", self.0, since_launch(self.1))); }
+    }
+}
+pub fn span(what: &'static str) -> Option<Span> { frames_on().then(|| Span(what, Instant::now())) }
+
+pub fn anchor_probe(name: impl Into<SharedString>) -> Option<AnyElement> { probe(&ANCHORS, name.into()) }
+
+fn probed_anchor(window: &Window, name: &str) -> Option<Bounds<Pixels>> {
+    ANCHORS.with(|r| r.borrow().get(&window.window_handle().window_id()).and_then(|v| v.iter().find(|(t, _)| t == name).map(|(_, b)| *b)))
+}
+
+fn row_center(window: &Window, title: &str) -> Result<(f32, f32), String> {
+    row_bounds(window, title).map(|b| (f32::from(b.center().x).round(), f32::from(b.center().y).round()))
+}
+
+fn row_bounds(window: &Window, title: &str) -> Result<Bounds<Pixels>, String> {
+    ROWS.with(|r| {
+        let r = r.borrow();
+        let rows = r.get(&window.window_handle().window_id()).map_or(&[][..], |v| &v[..]);
+        rows.iter().filter(|(t, _)| t == title).min_by(|a, b| a.1.origin.y.partial_cmp(&b.1.origin.y).unwrap()).map(|(_, b)| *b)
+            .ok_or_else(|| format!("no sidebar row or menu item titled {title:?}; shown: {:?}", rows.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()))
+    })
+}
+
+fn shifted(cmd: &str, rest: &str) -> String {
+    let (ox, oy) = *ORIGIN.lock().unwrap();
+    if (ox, oy) == (0., 0.) { return rest.to_string() }
+    let points = match cmd {
+        "move" | "click" | "dclick" | "rclick" | "down" | "dragto" | "up" | "mdown" | "mdragto" | "mup" | "rdown" | "rdragto" | "rup" | "wheel" | "pinch" | "glide" | "scroll" | "filedrag" | "filedrop" => 1,
+        "drag" => 2,
+        "bench" => {
+            let (n, step) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+            let (scmd, srest) = step.split_once(' ').unwrap_or((step, ""));
+            return format!("{n} {scmd} {}", shifted(scmd, srest));
+        }
+        _ => 0,
+    };
+    if points == 0 { return rest.to_string() }
+    let mut out = vec![];
+    let mut tail = rest.trim_start();
+    for i in 0..points * 2 {
+        let (v, t) = tail.split_once(' ').unwrap_or((tail, ""));
+        let Ok(v) = v.parse::<f32>() else { break };
+        out.push((v + if i % 2 == 0 { ox } else { oy }).to_string());
+        tail = t.trim_start();
+    }
+    if !tail.is_empty() { out.push(tail.to_string()); }
+    out.join(" ")
+}
+
+fn nums(s: &str) -> Vec<f32> {
+    s.split_whitespace().filter_map(|n| n.parse().ok()).collect()
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use core_graphics::geometry::{CGPoint, CGRect};
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    pub fn keep_windows_off_screen() {
+        use objc::runtime::{Class, Sel, class_addMethod};
+        extern "C" fn keep(_: &Object, _: Sel, frame: CGRect, _: *mut Object) -> CGRect { frame }
+        extern "C" fn no_animation(_: &Object, _: Sel) -> isize { 2 }
+        unsafe {
+            for name in ["GPUIWindow", "GPUIPanel"] {
+                let Some(cls) = Class::get(name) else { continue };
+                let cls = cls as *const Class as *mut Class;
+                type Keep = extern "C" fn(&Object, Sel, CGRect, *mut Object) -> CGRect;
+                type NoAnimation = extern "C" fn(&Object, Sel) -> isize;
+                class_addMethod(cls, sel!(constrainFrameRect:toScreen:), std::mem::transmute::<Keep, objc::runtime::Imp>(keep), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}@".as_ptr());
+                class_addMethod(cls, sel!(animationBehavior), std::mem::transmute::<NoAnimation, objc::runtime::Imp>(no_animation), c"q@:".as_ptr());
+            }
+        }
+    }
+
+    pub const MOVED: u64 = 5;
+
+    pub fn no_nap() {
+        let options: u64 = 0x00FFFFFF | 0xFF00000000;
+        unsafe {
+            let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+            let reason: *mut Object = msg_send![class!(NSString), stringWithUTF8String: c"frame timing".as_ptr()];
+            let token: *mut Object = msg_send![info, beginActivityWithOptions: options reason: reason];
+            let _: *mut Object = msg_send![token, retain];
+        }
+    }
+    pub const LEFT_DOWN: u64 = 1;
+    pub const LEFT_UP: u64 = 2;
+    pub const RIGHT_DOWN: u64 = 3;
+    pub const RIGHT_UP: u64 = 4;
+    pub const LEFT_DRAGGED: u64 = 6;
+    pub const RIGHT_DRAGGED: u64 = 7;
+    pub const OTHER_DOWN: u64 = 25;
+    pub const OTHER_UP: u64 = 26;
+    pub const OTHER_DRAGGED: u64 = 27;
+
+    pub fn park_candidates(ns_view: usize) -> Vec<CGPoint> {
+        let w: CGRect = unsafe { let win: *mut Object = msg_send![ns_view as *mut Object, window]; msg_send![win, frame] };
+        spots(w.size.width, w.size.height).into_iter().map(|(_, o)| o).collect()
+    }
+
+    pub fn open_spot(ww: f64, wh: f64) -> Option<(u64, f64, f64)> {
+        let (screen, o) = spots(ww, wh).into_iter().next()?;
+        unsafe {
+            let list: *mut Object = msg_send![class!(NSScreen), screens];
+            let sc: *mut Object = msg_send![list, objectAtIndex: screen];
+            let f: CGRect = msg_send![sc, frame];
+            let info: *mut Object = msg_send![sc, deviceDescription];
+            let key: *mut Object = msg_send![class!(NSString), stringWithUTF8String: c"NSScreenNumber".as_ptr()];
+            let number: *mut Object = msg_send![info, objectForKey: key];
+            if number.is_null() { return None }
+            let id: u32 = msg_send![number, unsignedIntValue];
+            Some((id as u64, o.x - f.origin.x, f.origin.y + f.size.height - (o.y + wh)))
+        }
+    }
+
+    fn spots(ww: f64, wh: f64) -> Vec<(usize, CGPoint)> {
+        use core_graphics::geometry::CGSize;
+        const SLIVER: f64 = 24.;
+        fn intersects(a: &CGRect, b: &CGRect) -> bool {
+            a.origin.x < b.origin.x + b.size.width
+                && b.origin.x < a.origin.x + a.size.width
+                && a.origin.y < b.origin.y + b.size.height
+                && b.origin.y < a.origin.y + a.size.height
+        }
+        unsafe {
+            let list: *mut Object = msg_send![class!(NSScreen), screens];
+            let n: usize = msg_send![list, count];
+            let screens: Vec<CGRect> = (0..n)
+                .map(|i| {
+                    let sc: *mut Object = msg_send![list, objectAtIndex: i];
+                    let f: CGRect = msg_send![sc, frame];
+                    f
+                })
+                .collect();
+            let mut out = vec![];
+            for (i, s) in screens.iter().enumerate() {
+                let (sx, sy, sw, sh) = (s.origin.x, s.origin.y, s.size.width, s.size.height);
+                let mid_y = sy + (sh - wh) / 2.;
+                for o in [
+                    CGPoint::new(sx + sw - SLIVER, mid_y),
+                    CGPoint::new(sx - ww + SLIVER, mid_y),
+                    CGPoint::new(sx, sy - wh + SLIVER),
+                    CGPoint::new(sx + sw - ww, sy - wh + SLIVER),
+                    CGPoint::new(sx + (sw - ww) / 2., sy - wh + SLIVER),
+                ] {
+                    let r = CGRect::new(&o, &CGSize::new(ww, wh));
+                    if !screens.iter().enumerate().any(|(j, f)| j != i && intersects(&r, f)) {
+                        out.push((i, o));
+                    }
+                }
+            }
+            out.sort_by(|a, b| b.1.x.total_cmp(&a.1.x));
+            out
+        }
+    }
+
+    pub fn place_top_left(ns_view: usize, x: f64, y: f64) {
+        unsafe {
+            let win: *mut Object = msg_send![ns_view as *mut Object, window];
+            let frame: CGRect = msg_send![win, frame];
+            let list: *mut Object = msg_send![class!(NSScreen), screens];
+            let main: *mut Object = msg_send![list, objectAtIndex: 0usize];
+            let screen: CGRect = msg_send![main, frame];
+            place(ns_view, CGPoint::new(x, screen.size.height - y - frame.size.height));
+        }
+    }
+
+    pub fn place(ns_view: usize, origin: CGPoint) {
+        float(ns_view);
+        unsafe {
+            let win: *mut Object = msg_send![ns_view as *mut Object, window];
+            let _: () = msg_send![win, setFrameOrigin: origin];
+        }
+    }
+
+    pub fn float(ns_view: usize) {
+        unsafe {
+            let win: *mut Object = msg_send![ns_view as *mut Object, window];
+            let _: () = msg_send![win, setLevel: 3isize];
+            let _: () = msg_send![win, setCollectionBehavior: (1usize | 1 << 4 | 1 << 6 | 1 << 8)];
+        }
+    }
+
+    pub fn off_screen(ns_view: usize) -> bool {
+        unsafe {
+            let win: *mut Object = msg_send![ns_view as *mut Object, window];
+            let w: CGRect = msg_send![win, frame];
+            let list: *mut Object = msg_send![class!(NSScreen), screens];
+            let n: usize = msg_send![list, count];
+            let shown: f64 = (0..n).map(|i| {
+                let sc: *mut Object = msg_send![list, objectAtIndex: i];
+                let f: CGRect = msg_send![sc, frame];
+                let x = (w.origin.x + w.size.width).min(f.origin.x + f.size.width) - w.origin.x.max(f.origin.x);
+                let y = (w.origin.y + w.size.height).min(f.origin.y + f.size.height) - w.origin.y.max(f.origin.y);
+                x.max(0.) * y.max(0.)
+            }).sum();
+            shown < 0.1 * w.size.width * w.size.height
+        }
+    }
+
+    pub fn no_app_nap() {
+        unsafe {
+            let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+            let reason: *mut Object = msg_send![class!(NSString), alloc];
+            let text = "scripted UI run";
+            let reason: *mut Object = msg_send![reason, initWithBytes: text.as_ptr() length: text.len() encoding: 4usize];
+            let activity: *mut Object = msg_send![info, beginActivityWithOptions: 0x00EF_FFFFu64 | 0xFF_0000_0000u64 reason: reason];
+            let _: *mut Object = msg_send![activity, retain];
+        }
+    }
+
+    pub fn is_visible(ns_view: usize) -> bool {
+        const NS_WINDOW_OCCLUSION_STATE_VISIBLE: u64 = 1 << 1;
+        unsafe {
+            let win: *mut Object = msg_send![ns_view as *mut Object, window];
+            let state: u64 = msg_send![win, occlusionState];
+            state & NS_WINDOW_OCCLUSION_STATE_VISIBLE != 0
+        }
+    }
+
+    pub fn ime(ns_view: usize, commit: bool, text: &str) {
+        #[repr(C)]
+        struct NSRange {
+            location: usize,
+            length: usize,
+        }
+        unsafe impl objc::Encode for NSRange {
+            fn encode() -> objc::Encoding {
+                unsafe { objc::Encoding::from_str("{_NSRange=QQ}") }
+            }
+        }
+        unsafe {
+            let view = ns_view as *mut Object;
+            let s: *mut Object = msg_send![class!(NSString), alloc];
+            let s: *mut Object = msg_send![s,
+                initWithBytes: text.as_ptr()
+                length: text.len()
+                encoding: 4usize];
+            let none = NSRange { location: isize::MAX as usize, length: 0 };
+            if commit {
+                let _: () = msg_send![view, insertText: s replacementRange: none];
+            } else {
+                let n = text.encode_utf16().count();
+                let sel = NSRange { location: n, length: 0 };
+                let _: () = msg_send![view, setMarkedText: s selectedRange: sel replacementRange: none];
+            }
+        }
+    }
+
+    pub fn activate(ns_view: usize) {
+        unsafe {
+            let win: *mut Object = msg_send![ns_view as *mut Object, window];
+            let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+            let _: () = msg_send![app, activateIgnoringOtherApps: objc::runtime::YES];
+            let nil: *mut Object = std::ptr::null_mut();
+            let _: () = msg_send![win, makeKeyAndOrderFront: nil];
+        }
+    }
+
+    pub fn key(ns_view: usize, stroke: &str) {
+        const CODES: &str = "asdfhgzxcv_bqweryt123465=97-80]ou[ip_lj'k;\\,/nm.";
+        let Ok(key) = crate::shortcuts::parse_key(stroke) else { return };
+        let Some(code) = CODES.find(key.key.as_str()).filter(|_| key.key.len() == 1 && key.key != "_") else { return };
+        let m = key.modifiers;
+        let flags = (u64::from(m.shift) << 17) | (u64::from(m.control) << 18) | (u64::from(m.alt) << 19)
+            | (u64::from(m.platform) << 20) | (u64::from(m.function) << 23);
+        unsafe {
+            let view = ns_view as *mut Object;
+            let win: *mut Object = msg_send![view, window];
+            let number: isize = msg_send![win, windowNumber];
+            let nil: *mut Object = std::ptr::null_mut();
+            let ns_string = |text: &str| -> *mut Object {
+                let s: *mut Object = msg_send![class!(NSString), alloc];
+                let s: *mut Object = msg_send![s, initWithBytes: text.as_ptr() length: text.len() encoding: 4usize];
+                msg_send![s, autorelease]
+            };
+            let letter = ns_string(&key.key);
+            let characters = ns_string(key.key_char.as_deref().unwrap_or(&key.key));
+            for (kind, sel) in [(10u64, true), (11u64, false)] {
+                let ev: *mut Object = msg_send![class!(NSEvent),
+                    keyEventWithType: kind
+                    location: CGPoint::new(0., 0.)
+                    modifierFlags: flags
+                    timestamp: 0f64
+                    windowNumber: number
+                    context: nil
+                    characters: characters
+                    charactersIgnoringModifiers: letter
+                    isARepeat: objc::runtime::NO
+                    keyCode: code as u16];
+                if sel {
+                    let handled: objc::runtime::BOOL = if m.platform { msg_send![view, performKeyEquivalent: ev] } else { objc::runtime::NO };
+                    if handled == objc::runtime::NO {
+                        let _: () = msg_send![view, keyDown: ev];
+                    }
+                } else {
+                    let _: () = msg_send![view, keyUp: ev];
+                }
+            }
+        }
+    }
+
+    pub fn send(ns_view: usize, kind: u64, x: f32, y: f32, clicks: i64) {
+        unsafe {
+            let view = ns_view as *mut Object;
+            let win: *mut Object = msg_send![view, window];
+            let frame: CGRect = msg_send![view, frame];
+            let loc = CGPoint::new(x as f64, frame.size.height - y as f64);
+            let number: isize = msg_send![win, windowNumber];
+            let nil: *mut Object = std::ptr::null_mut();
+            let ev: *mut Object = msg_send![class!(NSEvent),
+                mouseEventWithType: kind
+                location: loc
+                modifierFlags: super::MODS.load(std::sync::atomic::Ordering::Relaxed)
+                timestamp: 0f64
+                windowNumber: number
+                context: nil
+                eventNumber: 0isize
+                clickCount: clicks
+                pressure: 1.0f32];
+            let button = match kind { OTHER_DOWN | OTHER_UP | OTHER_DRAGGED => 2, RIGHT_DOWN | RIGHT_UP | RIGHT_DRAGGED => 1, _ => 0 };
+            let ev: *mut Object = if button != 0 {
+                unsafe extern "C" { fn CGEventSetIntegerValueField(event: *mut std::ffi::c_void, field: u32, value: i64); }
+                let cg: *mut std::ffi::c_void = msg_send![ev, CGEvent];
+                CGEventSetIntegerValueField(cg, 3, button);
+                msg_send![class!(NSEvent), eventWithCGEvent: cg]
+            } else { ev };
+            match kind {
+                LEFT_DOWN => msg_send![view, mouseDown: ev],
+                LEFT_UP => msg_send![view, mouseUp: ev],
+                RIGHT_DOWN => msg_send![view, rightMouseDown: ev],
+                RIGHT_UP => msg_send![view, rightMouseUp: ev],
+                LEFT_DRAGGED => msg_send![view, mouseDragged: ev],
+                RIGHT_DRAGGED => msg_send![view, rightMouseDragged: ev],
+                OTHER_DOWN => msg_send![view, otherMouseDown: ev],
+                OTHER_UP => msg_send![view, otherMouseUp: ev],
+                OTHER_DRAGGED => msg_send![view, otherMouseDragged: ev],
+                _ => msg_send![view, mouseMoved: ev],
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ns_view_of(window: &Window) -> Option<usize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(h) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
+    Some(h.ns_view.as_ptr() as usize)
+}
+
+#[cfg(target_os = "macos")]
+fn mouse_step(view: usize, cmd: &str, n: &[f32]) -> bool {
+    use native::*;
+    if n.len() >= 2 && matches!(cmd, "move" | "click" | "dclick" | "rclick") {
+        log_pointer(n[0], n[1], if cmd == "move" { "move" } else { "click" });
+    }
+    match cmd {
+        "move" if n.len() >= 2 => send(view, MOVED, n[0], n[1], 0),
+        "click" if n.len() >= 2 => {
+            send(view, MOVED, n[0], n[1], 0);
+            send(view, LEFT_DOWN, n[0], n[1], 1);
+            send(view, LEFT_UP, n[0], n[1], 1);
+        }
+        "dclick" if n.len() >= 2 => {
+            send(view, LEFT_DOWN, n[0], n[1], 1);
+            send(view, LEFT_UP, n[0], n[1], 1);
+            send(view, LEFT_DOWN, n[0], n[1], 2);
+            send(view, LEFT_UP, n[0], n[1], 2);
+        }
+        "drag" if n.len() >= 4 => {
+            send(view, MOVED, n[0], n[1], 0);
+            send(view, LEFT_DOWN, n[0], n[1], 1);
+            for i in 1..=8 {
+                let t = i as f32 / 8.;
+                send(view, LEFT_DRAGGED, n[0] + (n[2] - n[0]) * t, n[1] + (n[3] - n[1]) * t, 1);
+            }
+            send(view, LEFT_UP, n[2], n[3], 1);
+        }
+        "down" if n.len() >= 2 => {
+            *DRAG_AT.lock().unwrap() = (n[0], n[1]);
+            send(view, MOVED, n[0], n[1], 0);
+            send(view, LEFT_DOWN, n[0], n[1], n.get(2).map_or(1, |c| *c as i64));
+        }
+        "dragto" if n.len() >= 2 => { *DRAG_AT.lock().unwrap() = (n[0], n[1]); send(view, LEFT_DRAGGED, n[0], n[1], 1) }
+        "dragby" if n.len() >= 2 => {
+            let (x, y) = { let mut d = DRAG_AT.lock().unwrap(); d.0 += n[0]; d.1 += n[1]; *d };
+            send(view, LEFT_DRAGGED, x, y, 1)
+        }
+        "place" if n.len() >= 2 => place_top_left(view, n[0] as f64, n[1] as f64),
+        "up" if n.len() >= 2 => send(view, LEFT_UP, n[0], n[1], n.get(2).map_or(1, |c| *c as i64)),
+        "mdown" if n.len() >= 2 => { send(view, MOVED, n[0], n[1], 0); send(view, OTHER_DOWN, n[0], n[1], 1) }
+        "mdragto" if n.len() >= 2 => send(view, OTHER_DRAGGED, n[0], n[1], 1),
+        "mup" if n.len() >= 2 => send(view, OTHER_UP, n[0], n[1], 1),
+        "rdown" if n.len() >= 2 => { send(view, MOVED, n[0], n[1], 0); send(view, RIGHT_DOWN, n[0], n[1], 1) }
+        "rdragto" if n.len() >= 2 => send(view, RIGHT_DRAGGED, n[0], n[1], 1),
+        "rup" if n.len() >= 2 => send(view, RIGHT_UP, n[0], n[1], 1),
+        _ => return false,
+    }
+    true
+}
+
+fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
+    match cmd {
+        "move" | "dragto" | "dragby" if cfg!(windows) || BENCHING.load(std::sync::atomic::Ordering::Relaxed) => {
+            let n = nums(rest);
+            if n.len() >= 2 {
+                let (x, y) = match cmd {
+                    "move" => (n[0], n[1]),
+                    "dragto" => { *DRAG_AT.lock().unwrap() = (n[0], n[1]); (n[0], n[1]) }
+                    _ => { let mut d = DRAG_AT.lock().unwrap(); d.0 += n[0]; d.1 += n[1]; *d }
+                };
+                let pressed_button = (cmd != "move").then_some(MouseButton::Left);
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(y)), pressed_button, modifiers: Modifiers::default() }), cx);
+            }
+        }
+        #[cfg(windows)]
+        "click" | "down" | "up" => {
+            let n = nums(rest);
+            if n.len() >= 2 {
+                let position = point(px(n[0]), px(n[1]));
+                let modifiers = held();
+                let button = MouseButton::Left;
+                if cmd != "up" {
+                    *DRAG_AT.lock().unwrap() = (n[0], n[1]);
+                    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }), cx);
+                }
+                if cmd != "down" {
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }), cx);
+                }
+            }
+        }
+        "tdown" | "tmove" | "tup" => {
+            let n = nums(rest);
+            if n.len() >= 2 {
+                let phase = match cmd { "tdown" => TouchPhase::Started, "tmove" => TouchPhase::Moved, _ => TouchPhase::Ended };
+                window.dispatch_event(PlatformInput::Touch(TouchEvent { id: TouchId(1), phase, position: point(px(n[0]), px(n[1])), predicted_position: None, force: None }), cx);
+            }
+        }
+        "forget-uploads" => eprintln!("devtools: forgot {} uploads", crate::editor::image::forget_uploads(window, cx)),
+        "rclick" => {
+            let n = nums(rest);
+            if n.len() >= 2 {
+                let position = point(px(n[0]), px(n[1]));
+                let modifiers = Modifiers::default();
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Right, position, modifiers, click_count: 1, first_mouse: false }),
+                    cx,
+                );
+                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Right, position, modifiers, click_count: 1 }), cx);
+            }
+        }
+        "nav" => {
+            let button = match rest.trim() {
+                "back" => MouseButton::Navigate(NavigationDirection::Back),
+                "forward" => MouseButton::Navigate(NavigationDirection::Forward),
+                other => { eprintln!("devtools: nav: {other:?} is neither back nor forward"); return }
+            };
+            let size = window.window_bounds().get_bounds().size;
+            let position = point(size.width * 0.5, size.height * 0.5);
+            let modifiers = Modifiers::default();
+            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }), cx);
+            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }), cx);
+        }
+        "key" => {
+            for k in rest.split_whitespace() {
+                match crate::shortcuts::parse_key(k) {
+                    Ok(ks) => {
+                        let handled = window.dispatch_keystroke(ks.clone(), cx);
+                        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: ks }), cx);
+                        if std::env::var_os("FDL_TRACE").is_some() {
+                            eprintln!("devtools: key {k} handled={handled} focused={:?}", window.focused(cx).is_some());
+                        }
+                    }
+                    Err(e) => eprintln!("devtools: bad keystroke {k}: {e:?}"),
+                }
+            }
+        }
+        "type" => {
+            let text = match rest.strip_prefix('@') { Some(f) => std::fs::read_to_string(f.trim()).unwrap_or_default().trim().to_string(), None => rest.to_string() };
+            for ch in text.chars() {
+                let s = ch.to_string();
+                let ks = Keystroke { modifiers: Modifiers::default(), key: if ch == ' ' { "space".into() } else { s.clone() }, key_char: Some(s) };
+                window.dispatch_keystroke(ks, cx);
+            }
+        }
+        "clip" => {
+            let (kind, path) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+            let mut fake = crate::clipboard::FAKE_CLIPBOARD.lock().unwrap();
+            let cur = fake.get_or_insert_with(Default::default);
+            match kind {
+                "clear" => *cur = Default::default(),
+                "save" => { let _ = std::fs::write(path.trim(), &cur.text); }
+                "image" => {
+                    let bytes = std::fs::read(path.trim()).expect("clip image file");
+                    let format = image::guess_format(&bytes).ok().and_then(|f| ImageFormat::from_mime_type(f.to_mime_type())).expect("clip image format");
+                    cur.images.push(Image::from_bytes(format, bytes));
+                }
+                "html" => cur.html = Some(std::fs::read_to_string(path.trim()).unwrap_or_default()),
+                _ => cur.text = std::fs::read_to_string(path.trim()).unwrap_or_default(),
+            }
+        }
+        "pick" => *PICK.lock().unwrap() = Some(rest.trim().split('|').map(std::path::PathBuf::from).collect()),
+        #[cfg(target_os = "macos")]
+        "deskshot" => {
+            let mut it = rest.split_whitespace();
+            let name = it.next().unwrap_or("desk").to_string();
+            let margin: f64 = it.next().and_then(|m| m.parse().ok()).unwrap_or(48.);
+            let dir = std::env::var("FDL_SHOTS").unwrap_or_else(|_| "/tmp".into());
+            let path = format!("{dir}/{name}.png");
+            match desk_grab(window, margin).and_then(|(w, h, mut px)| {
+                for p in px.as_chunks_mut::<4>().0 { p.swap(0, 2); p[3] = 255; }
+                image::save_buffer(&path, &px, w as u32, h as u32, image::ColorType::Rgba8).map_err(Into::into)
+            }) {
+                Ok(()) => eprintln!("devtools: saved {path}"),
+                Err(e) => eprintln!("devtools: capture failed: {e}"),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        "winshot" => {
+            let name = rest.trim().to_string();
+            let dir = std::env::var("FDL_SHOTS").unwrap_or_else(|_| "/tmp".into());
+            let path = format!("{dir}/{name}.png");
+            match grab(window).and_then(|(w, h, mut px)| {
+                for p in px.as_chunks_mut::<4>().0 { p.swap(0, 2); }
+                image::save_buffer(&path, &px, w as u32, h as u32, image::ColorType::Rgba8).map_err(Into::into)
+            }) {
+                Ok(()) => eprintln!("devtools: saved {path}"),
+                Err(e) => eprintln!("devtools: capture failed: {e}"),
+            }
+        }
+        "shot" => {
+            let name = rest.trim().to_string();
+            let dir = std::env::var("FDL_SHOTS").unwrap_or_else(|_| "/tmp".into());
+            let path = format!("{dir}/{name}.png");
+            match capture(window, cx, &path) {
+                Ok(()) => eprintln!("devtools: saved {path}"),
+                Err(e) => eprintln!("devtools: capture failed: {e}"),
+            }
+        }
+        "wheel" => {
+            let n = nums(rest);
+            if n.len() >= 3 {
+                let event = ScrollEvent {
+                    position: point(px(n[0]), px(n[1])),
+                    delta: ScrollDelta::Pixels(point(px(-n.get(3).copied().unwrap_or(0.)), px(-n[2]))),
+                    modifiers: held(),
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::Scroll(event), cx);
+            }
+        }
+        "notch" => {
+            let n = nums(rest);
+            if n.len() >= 3 {
+                let event = ScrollEvent { position: point(px(n[0]), px(n[1])), delta: ScrollDelta::Lines(point(0., -n[2])), modifiers: held(), ..Default::default() };
+                window.dispatch_event(PlatformInput::Scroll(event), cx);
+            }
+        }
+        "wheelglide" => gpui::set_wheel_glide(rest.trim() != "off"),
+        "pinch" => {
+            let n = nums(rest);
+            if n.len() >= 3 {
+                let event = PinchEvent { position: point(px(n[0]), px(n[1])), delta: n[2], modifiers: held(), ..Default::default() };
+                window.dispatch_event(PlatformInput::Pinch(event), cx);
+            }
+        }
+        "resize" => {
+            let n = nums(rest);
+            if n.len() >= 2 {
+                window.resize(size(px(n[0]), px(n[1])));
+            }
+        }
+        "noop" => window.refresh(),
+        "quit" => {}
+        _ => eprintln!("devtools: unknown step {cmd} {rest}"),
+    }
+}
+
+fn frame(window: &mut Window, cx: &mut App) -> anyhow::Result<(usize, usize, Vec<u8>)> {
+    if std::env::var_os("FDL_WINDOW_CAPTURE").is_none()
+        && let Ok(image) = window.render_offscreen(cx)
+    {
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        let mut px = image.into_raw();
+        for p in px.as_chunks_mut::<4>().0 { p.swap(0, 2); }
+        return Ok((w, h, px));
+    }
+    grab(window)
+}
+
+#[cfg(target_os = "macos")]
+fn capture(window: &mut Window, cx: &mut App, path: &str) -> anyhow::Result<()> {
+    let (w, h, mut px) = frame(window, cx)?;
+    let bg = Rgba::from(crate::theme::ca(crate::theme::craft::WINDOW, 1.));
+    let bg = [bg.r, bg.g, bg.b].map(|c| c * 255.);
+    for p in px.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        let rest = 1. - p[3] as f32 / 255.;
+        for i in 0..3 { p[i] = (p[i] as f32 + bg[i] * rest).round().min(255.) as u8; }
+        p[3] = 255;
+    }
+    image::save_buffer(path, &px, w as u32, h as u32, image::ColorType::Rgba8)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn desk_grab(window: &Window, margin: f64) -> anyhow::Result<(usize, usize, Vec<u8>)> {
+    use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+    use core_graphics::window::{create_image, kCGWindowImageBestResolution, kCGWindowListOptionIncludingWindow, kCGWindowListOptionOnScreenBelowWindow};
+    use objc::{class, msg_send, sel, sel_impl};
+    let view = ns_view_of(window).ok_or_else(|| anyhow::anyhow!("not an AppKit window"))? as *mut objc::runtime::Object;
+    let (number, frame, screen_h): (isize, CGRect, f64) = unsafe {
+        let win: *mut objc::runtime::Object = msg_send![view, window];
+        let list: *mut objc::runtime::Object = msg_send![class!(NSScreen), screens];
+        let main: *mut objc::runtime::Object = msg_send![list, objectAtIndex: 0usize];
+        let screen: CGRect = msg_send![main, frame];
+        (msg_send![win, windowNumber], msg_send![win, frame], screen.size.height)
+    };
+    let top = screen_h - frame.origin.y - frame.size.height;
+    let rect = CGRect::new(&CGPoint::new(frame.origin.x - margin, top - margin), &CGSize::new(frame.size.width + 2. * margin, frame.size.height + 2. * margin));
+    let img = create_image(rect, kCGWindowListOptionOnScreenBelowWindow | kCGWindowListOptionIncludingWindow, number as u32, kCGWindowImageBestResolution)
+        .ok_or_else(|| anyhow::anyhow!("CGWindowListCreateImage returned null"))?;
+    let (w, h, stride) = (img.width(), img.height(), img.bytes_per_row());
+    let data = img.data();
+    let bytes = data.bytes();
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        out.extend_from_slice(&bytes[y * stride..y * stride + w * 4]);
+    }
+    Ok((w, h, out))
+}
+
+#[cfg(target_os = "macos")]
+fn grab(window: &Window) -> anyhow::Result<(usize, usize, Vec<u8>)> {
+    use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+    use core_graphics::window::{create_image, kCGWindowImageBoundsIgnoreFraming, kCGWindowListOptionIncludingWindow};
+    use objc::{msg_send, sel, sel_impl};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let RawWindowHandle::AppKit(h) = HasWindowHandle::window_handle(window).map_err(|e| anyhow::anyhow!("{e:?}"))?.as_raw() else { anyhow::bail!("not an AppKit window") };
+    let view = h.ns_view.as_ptr() as *mut objc::runtime::Object;
+    let number: isize = unsafe {
+        let ns_window: *mut objc::runtime::Object = msg_send![view, window];
+        msg_send![ns_window, windowNumber]
+    };
+    let img = create_image(CGRect::new(&CGPoint::new(f64::INFINITY, f64::INFINITY), &CGSize::new(0., 0.)), kCGWindowListOptionIncludingWindow, number as u32, kCGWindowImageBoundsIgnoreFraming)
+        .ok_or_else(|| anyhow::anyhow!("CGWindowListCreateImage returned null"))?;
+    let (w, h, stride) = (img.width(), img.height(), img.bytes_per_row());
+    let data = img.data();
+    let bytes = data.bytes();
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        out.extend_from_slice(&bytes[y * stride..y * stride + w * 4]);
+    }
+    Ok((w, h, out))
+}
+
+fn start_recording(handle: AnyWindowHandle, path: &str, cx: &mut AsyncApp) -> std::rc::Rc<std::cell::Cell<bool>> {
+    let stop = std::rc::Rc::new(std::cell::Cell::new(false));
+    let start = Instant::now();
+    *CURSOR_LOG.lock().unwrap() = std::fs::File::create(format!("{path}.cursor")).ok().map(|f| (start, f));
+    let (x, y) = *POINTER.lock().unwrap();
+    log_pointer(x, y, "move");
+    let (tx, rx) = std::sync::mpsc::channel::<(f64, usize, usize, Vec<u8>)>();
+    let out = path.to_string();
+    let fps = fps();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut ffmpeg: Option<std::process::Child> = None;
+        let mut next = 0u64;
+        while let Ok((t, w, h, mut px)) = rx.recv() {
+            let enc = ffmpeg.get_or_insert_with(|| {
+                let mut c = std::process::Command::new("ffmpeg");
+                c.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-"])
+                    .args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "6", "-pix_fmt", "yuv444p", &out])
+                    .stdin(std::process::Stdio::piped());
+                #[cfg(target_os = "windows")]
+                { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); }
+                c.spawn().expect("ffmpeg")
+            });
+            for p in px.as_chunks_mut::<4>().0 {
+                p[3] = 255;
+            }
+            let stdin = enc.stdin.as_mut().unwrap();
+            while next as f64 <= t * fps {
+                if stdin.write_all(&px).is_err() {
+                    return;
+                }
+                next += 1;
+            }
+        }
+        if let Some(mut enc) = ffmpeg {
+            drop(enc.stdin.take());
+            let _ = enc.wait();
+        }
+        eprintln!("devtools: recorded {out} ({next} frames)");
+    });
+    RECORDING.with(|r| *r.borrow_mut() = Some((start, tx.clone())));
+    let flag = stop.clone();
+    cx.spawn(async move |cx| {
+        while !flag.get() {
+            let t = start.elapsed().as_secs_f64();
+            if let Ok(Ok((w, h, px))) = handle.update(cx, |_, window, cx| frame(window, cx)) {
+                let _ = tx.send((t, w, h, px));
+            }
+            cx.background_executor().timer(Duration::from_millis(12)).await;
+        }
+    })
+    .detach();
+    stop
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture(window: &mut Window, cx: &mut App, path: &str) -> anyhow::Result<()> {
+    window.render_offscreen(cx)?.save(path)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn grab(_: &Window) -> anyhow::Result<(usize, usize, Vec<u8>)> {
+    anyhow::bail!("capture is only implemented on macOS")
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "oh-my-notes": {
+      "command": "/bin/sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/launch.sh"]
+    }
+  }
+}
