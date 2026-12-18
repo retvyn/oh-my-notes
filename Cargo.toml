@@ -107,19 +107,16 @@ gpui_platform = { path = "vendor/gpui/crates/gpui_platform" }
 gpui_platform_apple = { path = "vendor/gpui/crates/gpui_platform_apple" }
 gpui_platform_windows = { path = "vendor/gpui/crates/gpui_platform_windows" }
 
-# Shipped packages (scripts/release.sh and the other packaging scripts) build
-# with `--profile dist` into target/dist: whole-program LTO and no symbol table,
-# a third smaller than `release`. `release` stays the quick everyday build that
-# tests, the harness and the preview use. Line tables go to a separate file
-# (oh_my_notes.dSYM, .pdb, .dwp) that release.sh keeps beside the package, so
-# the raw addresses a panic logs can still be resolved (src/logging.rs).
+# Shipped packages (scripts/release.sh and scripts/package-windows.ps1) build
+# with `--profile dist` into target/dist: parallel ThinLTO with symbols stripped
+# and no debug info, keeping packages compact and CI builds fast. `release`
+# stays the everyday build that tests, the harness and the preview use.
 [profile.dist]
 inherits = "release"
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = "symbols"
-debug = "line-tables-only"
-split-debuginfo = "packed"
+debug = false
 # Small over fast, except where the time goes (layout, text, the document engine, decoding and
 # drawing pictures, SQLite, hashing, regex): 2.4 MB less in the DMG than opt-level 3, typing in a
 # million-character note ~3% slower per frame where all-"s" was ~12% (docs/performance/size-2026-12-10.md).

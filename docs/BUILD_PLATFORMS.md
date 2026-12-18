@@ -58,7 +58,7 @@ rm -rf "$tmp"
 
 ### Packaging macOS `arm64` & `x86_64` (`.dmg` + `.zip`)
 ```sh
-# Ad-hoc signed validation packages (DMG + ZIP + SHA-256 + dSYM)
+# Ad-hoc signed validation packages (DMG + ZIP + SHA-256)
 SIGNING_IDENTITY='-' DMG_PLAIN=1 scripts/release.sh --target aarch64-apple-darwin
 SIGNING_IDENTITY='-' DMG_PLAIN=1 scripts/release.sh --target x86_64-apple-darwin
 
@@ -74,7 +74,6 @@ scripts/release.sh --target aarch64-apple-darwin
 Artifacts produced under `dist-release.<id>/`:
 - `oh-my-notes-<version>-macos-<arch>[-unsigned].dmg` (+ `.sha256`) — Finder drag-to-Applications disk image containing `Oh My Notes.app` (`com.ohmynotes.app`, `ohmynotes://` + legacy `ohmynote://`, embedded `Contents/MacOS/omn -> oh_my_notes` symlink).
 - `oh-my-notes-<version>-macos-<arch>[-unsigned].zip` (+ `.sha256`) — zip archive of `Oh My Notes.app`.
-- `dSYM-oh-my-notes-<version>-macos-<arch>.zip` — debug line tables (keep privately for symbolication; never published).
 
 ---
 
@@ -127,7 +126,6 @@ scripts/self-test-windows.ps1 -Installer $setup.FullName -Output self-test/windo
 Artifacts produced under `dist/windows/{unsigned,signed}/`:
 - `oh-my-notes-<version>-windows-<x64|arm64>-setup.exe` (+ `.sha256`) — per-user Inno Setup installer (`packaging/windows/oh-my-notes.iss`) registering `OhMyNotes.Markdown`, optional Explorer folder menu (`Directory\shell\OhMyNotes`), `ohmynotes://` (plus legacy `ohmynote://`) URL protocol, `oh_my_notes.exe`, and `omn.exe` on PATH.
 - `oh-my-notes-<version>-windows-<x64|arm64>-portable.zip` (+ `.sha256`) — self-contained portable archive with `portable.txt`.
-- `oh-my-notes-<version>-windows-<x64|arm64>.pdb` — MSVC debug symbols (keep privately; never published).
 
 ### Cross-Checking `cfg(windows)` Code from macOS / Linux
 ```sh
@@ -147,14 +145,10 @@ cargo test --profile quick --test windows_installer
 ## GitHub Actions CI & Releases
 
 ### Continuous Integration (`.github/workflows/ci.yml`)
-- **`quick`** (pushes to `main`): `macos-arm64` lint + vendor-sync + clippy, `macos-x86_64` cross-cfg clippy, and `x86_64-pc-windows-gnu` cfg clippy (default + `devtools`, `-D warnings`).
-- **`macos-arm64`** (`macos-15`): full release build, `scripts/check.py --full`, multi-device sync fuzzing, `scripts/release.sh --target aarch64-apple-darwin`, `scripts/self-test-macos.sh`.
-- **`macos-x86_64`** (`macos-15` cross-compile + Rosetta 2): workspace clippy, `scripts/release.sh --target x86_64-apple-darwin`, `scripts/self-test-macos.sh`.
-- **`windows-x64`** (`windows-latest`): full MSVC release build, `scripts/check.py --full`, `scripts/package-windows.ps1 -Target x86_64-pc-windows-msvc`, installer + portable ZIP self-tests.
-- **`windows-arm64`** (`windows-11-arm`): native ARM64 MSVC + Clang (`ring`) build, clippy, workspace tests, `scripts/package-windows.ps1 -Target aarch64-pc-windows-msvc`, native installer + portable ZIP self-tests.
+- **`lint`** (`ubuntu-latest`, on `push` to `main`, `pull_request`, and `workflow_dispatch`): runs all 14 static hygiene, version-lockstep, doc-link, and boundary gates via `python3 scripts/lint.py` (~15s). Full unit tests, clippy, fuzzing, and perf budgets run locally via `scripts/check.sh` / `python3 scripts/check.py --full`.
 
 ### Automated 4-Platform Releases (`.github/workflows/release.yml`)
 - Triggers on version tags (`v*`) or manual `workflow_dispatch` (with `draft`, `prerelease`, optional `tag`, and `publish_release` inputs).
 - **`preflight`**: runs `python3 scripts/lint.py` and enforces exact version lockstep between the release tag and `Cargo.toml` / workspace manifests.
-- **`build-macos`** (`arm64` & `x86_64` on `macos-15`) and **`build-windows`** (`x64` on `windows-latest` & `arm64` on `windows-11-arm`): build, verify binary architectures (`lipo` / PE COFF machine header), run `--self-test`, optionally sign & notarize when repository secrets are configured (with clean unsigned fallback), and archive debug symbols privately (`dSYM-*.zip`, `*.pdb.zip`).
+- **`build-macos`** (`arm64` & `x86_64` on `macos-15-intel`) and **`build-windows`** (`x64` on `windows-latest` & `arm64` on `windows-11-arm`): build with `[profile.dist]` (parallel ThinLTO, `debug = false`, symbols stripped), verify binary architectures (`lipo` / PE COFF machine header), run `--self-test`, and optionally sign & notarize when repository secrets are configured (with clean unsigned fallback).
 - **`publish`**: verifies all 8 platform assets exist, generates `SHA256SUMS.txt`, and publishes the GitHub Release via `softprops/action-gh-release`.

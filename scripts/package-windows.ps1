@@ -62,9 +62,6 @@ $output = Join-Path $root "dist/windows/$mode"
 $stage = Join-Path $output ([guid]::NewGuid().ToString('N'))
 Push-Location $root
 try {
-    # The dist profile (Cargo.toml), minus `strip`: MSVC keeps symbols out of
-    # the exe anyway, and stripping would drop the .pdb kept below.
-    $env:CARGO_PROFILE_DIST_STRIP = 'none'
     if (!$env:OH_MY_NOTES_COMMIT) {
         if ($env:OH_MY_NOTE_COMMIT) { $env:OH_MY_NOTES_COMMIT = $env:OH_MY_NOTE_COMMIT }
         else {
@@ -165,8 +162,6 @@ try {
     } finally { $archive.Dispose() }
     $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     [System.IO.File]::WriteAllText("$zip.sha256", "$zipHash  $zipName`n", [System.Text.Encoding]::ASCII)
-    # Debug symbols for the logged panic addresses; kept, not published.
-    Copy-Item (Join-Path $distDir 'oh_my_notes.pdb') (Join-Path $output "oh-my-notes-$version-windows-$arch.pdb") -Force
     Write-Output "$mode installer: $(Join-Path $output $name)"
     Write-Output "$mode portable: $zip"
 } finally { Pop-Location }

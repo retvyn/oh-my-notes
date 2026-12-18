@@ -122,7 +122,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.target }}
+          key: release-thin-${{ matrix.target }}
           cache-on-failure: true
           env-vars: MACOSX_DEPLOYMENT_TARGET
 
@@ -231,7 +231,6 @@ jobs:
           mkdir -p dist/macos
           cp dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"${{ matrix.arch }}".dmg dist/macos/
           cp dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"${{ matrix.arch }}".zip dist/macos/
-          cp dist-release.*/dSYM-oh-my-notes-"$RELEASE_VERSION"-macos-"${{ matrix.arch }}".zip dist/macos/
 
       - name: Upload macOS ${{ matrix.arch }} release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -242,14 +241,6 @@ jobs:
             dist/macos/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-${{ matrix.arch }}.zip
           if-no-files-found: error
           retention-days: 30
-
-      - name: Upload macOS ${{ matrix.arch }} debug symbols (private)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: symbols-macos-${{ matrix.arch }}
-          path: dist/macos/dSYM-oh-my-notes-${{ needs.preflight.outputs.version }}-macos-${{ matrix.arch }}.zip
-          if-no-files-found: error
-          retention-days: 90
 
       - name: Upload macOS ${{ matrix.arch }} self-test report
         if: always()
@@ -294,7 +285,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.target }}
+          key: release-thin-${{ matrix.target }}
           cache-on-failure: true
 
       - name: Configure Windows signing (optional)
@@ -389,11 +380,6 @@ jobs:
           & scripts/package-windows.ps1 @pkgArgs
           if ($LASTEXITCODE -ne 0) { throw 'Windows ${{ matrix.arch }} packaging failed' }
 
-          $mode = '${{ steps.sign.outputs.mode }}'
-          $pdb = "dist/windows/$mode/oh-my-notes-$env:RELEASE_VERSION-windows-${{ matrix.arch }}.pdb"
-          if (!(Test-Path $pdb)) { throw "Debug symbols missing: $pdb" }
-          Compress-Archive -LiteralPath $pdb -DestinationPath "$pdb.zip" -Force
-
       - name: Self-test Windows ${{ matrix.arch }} installer
         shell: pwsh
         run: |
@@ -449,14 +435,6 @@ jobs:
             dist/windows/${{ steps.sign.outputs.mode }}/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-${{ matrix.arch }}-portable.zip
           if-no-files-found: error
           retention-days: 30
-
-      - name: Upload Windows ${{ matrix.arch }} debug symbols (private)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: symbols-windows-${{ matrix.arch }}
-          path: dist/windows/${{ steps.sign.outputs.mode }}/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-${{ matrix.arch }}.pdb.zip
-          if-no-files-found: error
-          retention-days: 90
 
       - name: Upload Windows ${{ matrix.arch }} self-test report
         if: always()

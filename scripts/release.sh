@@ -61,7 +61,6 @@ if [ "$target" = "$host" ] || { [ "$target" = x86_64-apple-darwin ] && arch -x86
 else
   echo "Skipping Contents/MacOS/omn execution check (cross-compiled $target on $host without Rosetta 2)" >&2
 fi
-ditto -c -k --norsrc --noextattr --noqtn --keepParent "$binary.dSYM/" "$out/dSYM-oh-my-notes-$version-macos-$arch.zip"
 cp LICENSE "$app/Contents/Resources/"
 icons="$out/AppIcon.iconset"
 mkdir -p "$icons"
@@ -160,8 +159,4 @@ codesign --verify --deep --strict "$mount/Oh My Notes.app" && [ -L "$mount/Appli
 hdiutil detach -quiet "$mount"; rmdir "$mount"
 [ $check = 0 ] || { echo "$dmg: the app inside does not verify" >&2; exit 1; }
 (cd "$out" && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
-if [ "$SIGNING_IDENTITY" != - ] && [ "${UPLOAD_SYMBOLS:-0}" = 1 ]; then
-  symbols_arch=$arch; [ "$arch" = arm64 ] && symbols_arch=aarch64
-  scripts/upload-symbols.sh "$version" "macos-$symbols_arch" "$out/dSYM-oh-my-notes-$version-macos-$arch.zip"
-fi
-printf 'Release artifacts: %s (download), %s (in-app update)\nDebug symbols (keep, do not publish): %s\n' "$dmg" "$archive" "$out/dSYM-oh-my-notes-$version-macos-$arch.zip"
+printf 'Release artifacts: %s (download), %s (in-app update)\n' "$dmg" "$archive"
