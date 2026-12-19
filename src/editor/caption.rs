@@ -11,10 +11,9 @@ use gpui::*;
 
 pub const CODE_CAPTION: &str = "代码块";
 
-pub fn code_name(caption: Option<&str>, lang: &str) -> String {
-    match caption {
+pub fn code_name(caption: Option<&str>, _lang: &str) -> String {
+    match caption.filter(|c| !c.trim().is_empty()) {
         Some(c) => c.to_string(),
-        None if !lang.trim().is_empty() && lang != fdl_core::lang::PLAIN => lang.to_string(),
         None => crate::settings::text(CODE_CAPTION).into(),
     }
 }
@@ -32,7 +31,7 @@ pub(super) fn table_caption_placeholder() -> &'static str {
 
 fn caption_text(b: &Block) -> Option<(CaptionKind, String)> {
     match &b.kind {
-        BlockKind::Code { caption, lang, .. } => Some((CaptionKind::Code, code_name(caption.as_deref(), lang))),
+        BlockKind::Code { caption, .. } => Some((CaptionKind::Code, caption.as_deref().filter(|c| !c.trim().is_empty()).unwrap_or_default().to_string())),
         BlockKind::Image { caption, .. } => Some((CaptionKind::Image, caption.clone().unwrap_or_default())),
         BlockKind::Table(t) => Some((CaptionKind::Table, t.caption.clone().unwrap_or_default())),
         _ => None,
@@ -180,14 +179,41 @@ impl Editor {
                 f.color = Theme::caption();
                 f.size = 13.;
                 f.line_height = if kind == CaptionKind::Code { 30. } else { 20. };
-                if kind != CaptionKind::Code {
+                if kind == CaptionKind::Code {
+                    f.blur_placeholder = Some(CODE_CAPTION.into());
+                } else {
                     f.align = Align::Center;
                     f.wrap = true;
                 }
                 f.set_text(&text, cx);
                 f
             });
-            let subs = vec![cx.subscribe_in(&f, window, move |e, _, ev: &TextFieldEvent, window, cx| e.on_caption_event(id, ev, window, cx))];
+            let mut subs = vec![cx.subscribe_in(&f, window, move |e, _, ev: &TextFieldEvent, window, cx| e.on_caption_event(id, ev, window, cx))];
+            if kind == CaptionKind::Code {
+                let fh = f.read(cx).focus_handle(cx);
+                let field_focus = f.clone();
+                subs.push(cx.on_focus(&fh, window, move |_, _, cx| {
+                    field_focus.update(cx, |_, cx| cx.notify());
+                }));
+                let field_blur = f.clone();
+                subs.push(cx.on_blur(&fh, window, move |e, _, cx| {
+                    let blank = field_blur.read(cx).text.trim().is_empty();
+                    let nonempty = !field_blur.read(cx).text.is_empty();
+                    if blank && nonempty {
+                        field_blur.update(cx, |f, cx| f.set_text("", cx));
+                        if let Some(BlockKind::Code { caption, .. }) = e.core.block_mut(id).map(|b| &mut b.kind)
+                            && caption.is_some()
+                        {
+                            *caption = None;
+                            e.core.dirty = false;
+                            cx.emit(EditorEvent::Changed);
+                        }
+                    } else {
+                        field_blur.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.notify();
+                }));
+            }
             self.captions.insert(id, (f, subs));
         }
     }
@@ -263,7 +289,8 @@ impl Editor {
                 self.core.checkpoint(core::EditKind::Typing);
                 if let Some(b) = self.core.block_mut(id) {
                     match &mut b.kind {
-                        BlockKind::Code { caption, .. } | BlockKind::Image { caption, .. } => *caption = Some(text),
+                        BlockKind::Code { caption, .. } => *caption = (!text.trim().is_empty()).then_some(text),
+                        BlockKind::Image { caption, .. } => *caption = Some(text),
                         BlockKind::Table(t) => t.caption = (!text.is_empty()).then_some(text),
                         _ => {}
                     }
@@ -279,6 +306,7 @@ impl Editor {
                 self.core.sel = core::Selection::caret(Pos::new(id, 0));
                 self.changed(window, cx);
             }
+            TextFieldEvent::BackspaceEmpty if kind == Some(CaptionKind::Code) => {}
             TextFieldEvent::Submit if kind == Some(CaptionKind::Table) => {
                 window.focus(&self.focus, cx);
                 self.core.clear_block_sel();
@@ -288,6 +316,7 @@ impl Editor {
             TextFieldEvent::Cancel | TextFieldEvent::Up | TextFieldEvent::BackspaceEmpty if kind == Some(CaptionKind::Table) => {
                 window.focus(&self.focus, cx);
                 self.core.select_block(id);
+                self.toolbar_hidden = true;
                 self.changed(window, cx);
             }
             TextFieldEvent::Submit => {
@@ -301,6 +330,7 @@ impl Editor {
             TextFieldEvent::Cancel | TextFieldEvent::Up | TextFieldEvent::BackspaceEmpty => {
                 window.focus(&self.focus, cx);
                 self.core.select_block(id);
+                self.toolbar_hidden = true;
                 self.changed(window, cx);
             }
             _ => {}
@@ -367,5 +397,34 @@ mod tests {
             RichText::default(),
         );
         assert_eq!(captions_in(&bare), vec![(bare.id, CaptionKind::Table, String::new())]);
+    }
+
+    #[test]
+    fn code_name_defaults_to_code_block_not_language() {
+        let fallback = crate::settings::text(super::CODE_CAPTION);
+        assert_eq!(super::code_name(None, "Plain Text"), fallback);
+        assert_eq!(super::code_name(None, "Rust"), fallback);
+        assert_eq!(super::code_name(Some(""), "Python"), fallback);
+        assert_eq!(super::code_name(Some("   \t "), "JavaScript"), fallback);
+        assert_eq!(super::code_name(Some("main.rs"), "Rust"), "main.rs");
+    }
+
+    #[test]
+    fn code_captions_start_empty_for_unset_and_whitespace() {
+        let bare = Block::new(
+            BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, raw: false, lines: true },
+            RichText::plain("fn main() {}"),
+        );
+        let blank = Block::new(
+            BlockKind::Code { lang: "Python".into(), caption: Some("   ".into()), wrap: false, show_code: false, raw: false, lines: true },
+            RichText::plain("print(1)"),
+        );
+        let named = Block::new(
+            BlockKind::Code { lang: "Go".into(), caption: Some("server.go".into()), wrap: false, show_code: false, raw: false, lines: true },
+            RichText::plain("package main"),
+        );
+        assert_eq!(captions_in(&bare), vec![(bare.id, CaptionKind::Code, String::new())]);
+        assert_eq!(captions_in(&blank), vec![(blank.id, CaptionKind::Code, String::new())]);
+        assert_eq!(captions_in(&named), vec![(named.id, CaptionKind::Code, "server.go".into())]);
     }
 }

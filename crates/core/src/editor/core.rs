@@ -4752,9 +4752,14 @@ impl Core {
         self.sel = Selection::caret(Pos::new(target, len));
     }
 
+    pub fn paste_target_block(&self) -> BlockId {
+        let (s, e) = self.ordered();
+        if s == e || self.text_of(s.block).is_some() { s.block } else { e.block }
+    }
+
     pub fn paste_text(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
-        if !s.contains('\n') || self.is_code(self.sel.head.block) {
+        if !s.contains('\n') || self.is_code(self.paste_target_block()) {
             self.break_coalescing();
             self.insert_text(&s);
             self.break_coalescing();
@@ -4767,7 +4772,7 @@ impl Core {
     pub fn paste_markdown(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         let s = crate::paste::terminal_text(&s).unwrap_or(s);
-        let id = self.sel.head.block;
+        let id = self.paste_target_block();
         if id == TITLE || self.is_code(id) {
             return self.paste_text(&s);
         }
@@ -4816,6 +4821,9 @@ impl Core {
                 out.push(b.clone());
             }
             return out;
+        }
+        if s.block == TITLE && s.offset < self.doc.title.len() {
+            out.push(Block::new(BlockKind::Text, self.doc.title.slice(s.offset..self.doc.title.len())));
         }
         let (si, ei) = (pos.get(&s.block).copied().unwrap_or(0), pos.get(&e.block).copied().unwrap_or(0));
         let range = |id: BlockId, len: usize| {
@@ -7252,5 +7260,57 @@ mod tests {
         let c_ranges: Vec<_> = spans.into_iter().filter(|s| s.id == cid).filter_map(|s| s.range).collect();
         assert_eq!(c_ranges, vec![0..12]);
         c2.check_invariants();
+    }
+
+    #[test]
+    fn copy_paste_text_and_code_preserves_both() {
+        let mut c = doc("<title>标题文字</title><pre lang=\"rust\"><code>fn main() {}</code></pre><p></p>");
+        let code_id = id(&c, 1);
+        let empty_id = id(&c, 2);
+        c.sel = Selection { anchor: Pos::new(TITLE, 0), head: Pos::new(code_id, 12) };
+        let (_, blocks) = c.copied().expect("copied blocks");
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(matches!(blocks[0].kind, BlockKind::Text) && blocks[0].text.text == "标题文字");
+        assert!(matches!(blocks[1].kind, BlockKind::Code { .. }) && blocks[1].text.text == "fn main() {}");
+        c.sel = Selection::caret(Pos::new(empty_id, 0));
+        c.paste_blocks(blocks);
+        assert_eq!(c.doc.blocks.len(), 3);
+        assert_eq!(c.doc.blocks[1].text.text, "标题文字");
+        assert!(matches!(c.doc.blocks[2].kind, BlockKind::Code { .. }));
+        c.check_invariants();
+
+        let mut c2 = doc("<title>T</title><p>前面说明</p><pre lang=\"python\"><code>print(1)</code></pre><p></p>");
+        let p_id = id(&c2, 1);
+        let py_id = id(&c2, 2);
+        let dst_id = id(&c2, 3);
+        for (anchor, head) in [(Pos::new(p_id, 0), Pos::new(py_id, 8)), (Pos::new(py_id, 8), Pos::new(p_id, 0))] {
+            c2.clear_block_sel();
+            c2.sel = Selection { anchor, head };
+            let (_, copied) = c2.copied().unwrap();
+            assert_eq!(copied.len(), 2);
+            assert!(matches!(copied[0].kind, BlockKind::Text) && copied[0].text.text == "前面说明");
+            assert!(matches!(copied[1].kind, BlockKind::Code { .. }) && copied[1].text.text == "print(1)");
+        }
+        c2.select_blocks(p_id, py_id);
+        let (_, copied) = c2.copied().unwrap();
+        c2.clear_block_sel();
+        c2.sel = Selection::caret(Pos::new(dst_id, 0));
+        c2.paste_blocks(copied);
+        assert_eq!(c2.doc.blocks.len(), 4);
+        assert_eq!(c2.doc.blocks[2].text.text, "前面说明");
+        assert!(matches!(c2.doc.blocks[3].kind, BlockKind::Code { .. }));
+        c2.check_invariants();
+
+        let mut c3 = doc("<title>T</title><p>old text</p><pre lang=\"rust\"><code>old_code()</code></pre>");
+        let t3 = id(&c3, 1);
+        let code3 = id(&c3, 2);
+        c3.sel = Selection { anchor: Pos::new(t3, 0), head: Pos::new(code3, 10) };
+        assert_eq!(c3.paste_target_block(), t3);
+        c3.paste_markdown("新说明\n```python\nprint(42)\n```");
+        assert_eq!(c3.doc.blocks.len(), 2, "{:?}", c3.doc.blocks);
+        assert!(matches!(c3.doc.blocks[0].kind, BlockKind::Text) && c3.doc.blocks[0].text.text == "新说明");
+        assert!(matches!(&c3.doc.blocks[1].kind, BlockKind::Code { lang, .. } if lang == "Python"));
+        assert_eq!(c3.doc.blocks[1].text.text, "print(42)");
+        c3.check_invariants();
     }
 }

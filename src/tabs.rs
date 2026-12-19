@@ -731,6 +731,25 @@ impl Workspace {
         self.editor.iter().cloned().chain(self.tabs.panes.iter().flat_map(|p| p.tabs.iter()).filter_map(|t| t.state.as_ref()?.editor.clone())).collect()
     }
 
+    pub(crate) fn visible_editors(&self) -> Vec<Entity<Editor>> {
+        let mut out = Vec::new();
+        if self.view == View::Doc && let Some(ed) = &self.editor {
+            out.push(ed.clone());
+        }
+        if self.tabs.split() {
+            for p in &self.tabs.panes {
+                if p.id == self.tabs.focus { continue }
+                if let Some(st) = p.tabs.get(p.active).and_then(|t| t.state.as_ref())
+                    && st.view == View::Doc
+                    && let Some(ed) = &st.editor
+                {
+                    out.push(ed.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn parked_unsaved(&mut self, id: &str, twins: &[String], unsaved: bool) {
         for s in self.tabs.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).filter_map(|t| t.state.as_mut()) {
             if s.current.as_ref().is_some_and(|c| c == id || twins.contains(c)) {

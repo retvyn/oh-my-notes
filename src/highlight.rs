@@ -49,6 +49,9 @@ struct Syntax {
     case_insensitive: bool,
     py_strings: bool,
     directives: bool,
+    decorators: bool,
+    calls: bool,
+    rust_attrs: bool,
 }
 
 const C_LIKE_LITERALS: &[&str] = &["true", "false", "null", "nullptr", "NULL", "undefined", "nil", "None", "True", "False"];
@@ -58,7 +61,7 @@ fn syntax(lang: &str) -> Option<Syntax> {
         "Rust" => Syntax {
             line_comments: &["//"],
             block_comment: Some(("/*", "*/")),
-            quotes: "\"",
+            quotes: "\"'",
             keywords: &[
                 "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "fn", "for", "if",
                 "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static",
@@ -67,30 +70,42 @@ fn syntax(lang: &str) -> Option<Syntax> {
             literals: &["true", "false", "Some", "None", "Ok", "Err"],
             types: &[
                 "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "str",
-                "char", "bool", "Box", "Option", "Result", "String", "Vec",
+                "char", "bool", "Box", "Option", "Result", "String", "Vec", "Arc", "Rc", "HashMap", "HashSet", "BTreeMap",
+                "Path", "PathBuf", "Cow", "Pin", "Future",
             ],
             defs: &["fn", "struct", "enum", "trait", "mod", "type", "union"],
             bang_macros: true,
+            caps_types: true,
+            calls: true,
+            rust_attrs: true,
             ..Default::default()
         },
-        "JavaScript" | "TypeScript" | "CoffeeScript" | "JSON" => Syntax {
-            line_comments: &["//"],
-            block_comment: Some(("/*", "*/")),
+        "JavaScript" | "TypeScript" | "CoffeeScript" => Syntax {
+            line_comments: if lang == "CoffeeScript" { &["#"] } else { &["//"] },
+            block_comment: if lang == "CoffeeScript" { Some(("###", "###")) } else { Some(("/*", "*/")) },
             quotes: "\"'`",
             keywords: &[
                 "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete",
                 "do", "else", "enum", "export", "extends", "finally", "for", "from", "function", "get", "if", "implements",
                 "import", "in", "instanceof", "interface", "let", "new", "of", "private", "protected", "public", "readonly",
                 "return", "set", "static", "super", "switch", "this", "throw", "try", "type", "typeof", "var", "void", "while",
-                "with", "yield", "declare", "namespace", "abstract", "keyof",
+                "with", "yield", "declare", "namespace", "abstract", "keyof", "infer", "satisfies", "is", "override", "unless",
+                "then", "until", "loop", "when",
             ],
             literals: &["true", "false", "null", "undefined", "NaN", "Infinity"],
             builtins: &[
                 "console", "window", "document", "Math", "JSON", "Promise", "Object", "Array", "String", "Number", "Boolean",
                 "Symbol", "Map", "Set", "Date", "Error", "RegExp", "require", "module", "exports", "parseInt", "parseFloat",
+                "fetch", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "URL", "Buffer", "process", "globalThis",
             ],
-            types: &["string", "number", "boolean", "any", "unknown", "never", "object", "bigint"],
+            types: &[
+                "string", "number", "boolean", "any", "unknown", "never", "object", "bigint", "symbol", "Record", "Partial",
+                "Required", "Readonly", "Pick", "Omit", "Exclude", "Extract", "ReturnType", "Awaited",
+            ],
             defs: &["function", "class", "interface"],
+            caps_types: true,
+            decorators: true,
+            calls: true,
             ..Default::default()
         },
         "Python" => Syntax {
@@ -103,11 +118,15 @@ fn syntax(lang: &str) -> Option<Syntax> {
             ],
             literals: &["True", "False", "None"],
             builtins: &[
-                "print", "len", "range", "int", "str", "float", "list", "dict", "set", "tuple", "open", "super", "isinstance",
-                "enumerate", "zip", "map", "filter", "sorted", "sum", "min", "max", "abs", "type", "object", "self",
+                "print", "len", "range", "int", "str", "float", "bool", "bytes", "list", "dict", "set", "tuple", "open", "super",
+                "isinstance", "issubclass", "enumerate", "zip", "map", "filter", "sorted", "reversed", "sum", "min", "max", "abs",
+                "type", "object", "self", "cls", "any", "all", "next", "iter", "getattr", "setattr", "hasattr", "id", "repr",
+                "input", "round", "pow", "divmod", "chr", "ord", "hex", "bin", "oct", "staticmethod", "classmethod", "property",
             ],
             defs: &["def", "class"],
             py_strings: true,
+            decorators: true,
+            calls: true,
             ..Default::default()
         },
         "Go" => Syntax {
@@ -120,12 +139,16 @@ fn syntax(lang: &str) -> Option<Syntax> {
                 "var",
             ],
             literals: &["true", "false", "nil", "iota"],
-            builtins: &["append", "cap", "close", "copy", "delete", "len", "make", "new", "panic", "print", "println", "recover"],
+            builtins: &[
+                "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max", "min", "new",
+                "panic", "print", "println", "real", "recover",
+            ],
             types: &[
-                "bool", "byte", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string",
-                "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "any",
+                "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16",
+                "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "any",
             ],
             defs: &["func"],
+            calls: true,
             ..Default::default()
         },
         "Objective-C" => Syntax {
@@ -148,46 +171,193 @@ fn syntax(lang: &str) -> Option<Syntax> {
             defs: &["@interface", "@implementation", "@protocol", "@class"],
             caps_types: true,
             directives: true,
+            calls: true,
             ..Default::default()
         },
-        "Java" | "Kotlin" | "C#" | "C" | "C++" | "Swift" | "Dart" | "Scala" | "Groovy" | "D" | "Apex"
-        | "Solidity" | "OpenGL Shading Language" | "ProtoBuf" | "Thrift" | "PHP" => Syntax {
+        "C" | "C++" => Syntax {
             line_comments: &["//"],
             block_comment: Some(("/*", "*/")),
             quotes: "\"'",
             keywords: &[
-                "abstract", "auto", "break", "case", "catch", "class", "const", "continue", "default", "delete", "do", "else",
-                "enum", "explicit", "export", "extends", "extern", "final", "finally", "for", "fun", "func", "function", "goto",
-                "if", "implements", "import", "include", "inline", "interface", "internal", "let", "namespace", "new",
-                "object", "operator", "override", "package", "private", "protected", "public", "return", "sealed", "sizeof",
-                "static", "struct", "switch", "template", "this", "throw", "throws", "try", "typedef", "typename", "union",
-                "using", "val", "var", "virtual", "volatile", "while", "when", "yield", "async", "await", "guard", "in", "is",
-                "as", "self", "super", "message", "service", "rpc", "returns", "contract", "pragma", "echo",
+                "alignas", "alignof", "and", "asm", "auto", "break", "case", "catch", "class", "co_await", "co_return",
+                "co_yield", "concept", "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "decltype",
+                "default", "delete", "do", "dynamic_cast", "else", "enum", "explicit", "export", "extern", "final", "for",
+                "friend", "goto", "if", "inline", "mutable", "namespace", "new", "noexcept", "not", "operator", "or", "override",
+                "private", "protected", "public", "register", "reinterpret_cast", "requires", "restrict", "return", "sizeof",
+                "static", "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "try",
+                "typedef", "typeid", "typename", "union", "using", "virtual", "volatile", "while",
+            ],
+            literals: &["true", "false", "nullptr", "NULL"],
+            builtins: &["printf", "fprintf", "sprintf", "snprintf", "scanf", "malloc", "calloc", "realloc", "free", "memcpy", "memset", "strlen", "std"],
+            types: &[
+                "void", "bool", "char", "wchar_t", "char8_t", "char16_t", "char32_t", "short", "int", "long", "signed",
+                "unsigned", "float", "double", "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t", "int8_t", "int16_t",
+                "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "FILE", "string", "vector", "map", "set",
+                "unordered_map", "unordered_set", "optional", "variant", "unique_ptr", "shared_ptr", "string_view", "span",
+            ],
+            defs: &["class", "struct", "enum", "union", "namespace"],
+            directives: true,
+            calls: true,
+            ..Default::default()
+        },
+        "Java" | "Kotlin" | "C#" | "Swift" | "Dart" | "Scala" | "Groovy" | "D" | "Apex"
+        | "Solidity" | "OpenGL Shading Language" | "ProtoBuf" | "Thrift" | "PHP" => Syntax {
+            line_comments: if matches!(lang, "PHP" | "Thrift") { &["//", "#"] } else { &["//"] },
+            block_comment: Some(("/*", "*/")),
+            quotes: "\"'",
+            keywords: &[
+                "abstract", "as", "async", "await", "break", "case", "catch", "class", "companion", "const", "continue",
+                "contract", "data", "default", "defer", "delegate", "delete", "do", "echo", "else", "enum", "event", "explicit",
+                "export", "extends", "extension", "extern", "fallthrough", "fileprivate", "final", "finally", "fn", "for",
+                "foreach", "from", "fun", "func", "function", "get", "goto", "guard", "if", "implements", "import", "in",
+                "include", "infix", "init", "inline", "inout", "interface", "internal", "is", "late", "lateinit", "let", "lock",
+                "mapping", "match", "memory", "message", "mixin", "modifier", "mutating", "namespace", "new", "object", "oneof",
+                "open", "operator", "optional", "out", "override", "package", "params", "payable", "pragma", "private",
+                "protected", "protocol", "public", "pure", "readonly", "record", "ref", "repeat", "repeated", "require",
+                "required", "return", "returns", "rpc", "sealed", "select", "self", "service", "set", "sizeof", "static",
+                "storage", "struct", "super", "suspend", "switch", "synchronized", "syntax", "template", "this", "throw",
+                "throws", "trait", "try", "typealias", "typedef", "typeof", "unchecked", "union", "unsafe", "use", "using",
+                "val", "var", "view", "virtual", "volatile", "when", "where", "while", "with", "yield",
             ],
             literals: C_LIKE_LITERALS,
             types: &[
-                "int", "long", "short", "char", "float", "double", "void", "bool", "boolean", "byte", "unsigned", "signed",
-                "string", "String", "Int", "Double", "Float", "Bool", "Unit", "size_t", "uint8_t", "uint32_t", "int32_t",
-                "int64_t", "uint64_t", "vec2", "vec3", "vec4", "mat4", "int32", "int64", "uint32", "uint64",
+                "int", "long", "short", "char", "float", "double", "void", "bool", "boolean", "byte", "decimal", "unsigned",
+                "signed", "string", "String", "Int", "Long", "Double", "Float", "Bool", "Boolean", "Unit", "Any", "Void",
+                "Object", "List", "Map", "Set", "Array", "Future", "Stream", "Task", "Result", "Option", "Optional", "size_t",
+                "uint", "uint8", "uint16", "uint32", "uint64", "uint256", "int8", "int16", "int32", "int64", "int256", "bytes",
+                "bytes32", "address", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "mat2", "mat3", "mat4", "sampler2D",
             ],
-            defs: &["class", "struct", "interface", "enum", "fun", "func", "function", "message", "service", "contract"],
+            defs: &["class", "struct", "interface", "enum", "protocol", "trait", "fun", "func", "function", "message", "service", "contract", "record"],
             sigil_vars: if lang == "PHP" { "$" } else { "" },
+            caps_types: !matches!(lang, "OpenGL Shading Language" | "Solidity"),
+            directives: matches!(lang, "C#" | "OpenGL Shading Language"),
+            decorators: !matches!(lang, "C#" | "OpenGL Shading Language" | "ProtoBuf" | "Thrift"),
+            calls: true,
             ..Default::default()
         },
-        "Bash" | "Shell" | "PowerShell" | "Dockerfile" | "Makefile" | "CMake" | "Nginx" | "Apache" | "Perl" => Syntax {
+        "PowerShell" => Syntax {
+            line_comments: &["#"],
+            block_comment: Some(("<#", "#>")),
+            quotes: "\"'",
+            keywords: &[
+                "begin", "break", "catch", "class", "continue", "data", "define", "do", "dynamicparam", "else", "elseif", "end",
+                "enum", "exit", "filter", "finally", "for", "foreach", "from", "function", "hidden", "if", "in", "inlinescript",
+                "parallel", "param", "process", "return", "sequence", "static", "switch", "throw", "trap", "try", "until",
+                "using", "var", "while", "workflow",
+            ],
+            literals: &["$true", "$false", "$null", "true", "false", "null"],
+            builtins: &[
+                "write-host", "write-output", "write-error", "write-warning", "get-childitem", "get-content", "set-content",
+                "get-item", "set-item", "new-item", "remove-item", "copy-item", "move-item", "test-path", "set-location",
+                "get-location", "get-process", "stop-process", "get-service", "start-service", "stop-service", "where-object",
+                "foreach-object", "select-object", "sort-object", "format-table", "format-list", "invoke-webrequest",
+                "invoke-restmethod", "convertto-json", "convertfrom-json", "import-module", "get-help", "get-command",
+                "echo", "cd", "ls", "dir", "cat", "rm", "cp", "mv", "pwd", "cls", "clear",
+            ],
+            sigil_vars: "$",
+            case_insensitive: true,
+            calls: true,
+            ..Default::default()
+        },
+        "Dockerfile" => Syntax {
             line_comments: &["#"],
             quotes: "\"'",
             keywords: &[
-                "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function",
-                "return", "local", "export", "select", "FROM", "RUN", "CMD", "COPY", "ADD", "ENV", "ARG", "WORKDIR",
-                "EXPOSE", "ENTRYPOINT", "USER", "VOLUME", "LABEL", "sub", "my", "use",
+                "from", "run", "cmd", "label", "maintainer", "expose", "env", "add", "copy", "entrypoint", "volume", "user",
+                "workdir", "arg", "onbuild", "stopsignal", "healthcheck", "shell", "as",
             ],
-            literals: &["true", "false"],
+            literals: &["true", "false", "none"],
+            sigil_vars: "$",
+            case_insensitive: true,
+            ..Default::default()
+        },
+        "Makefile" => Syntax {
+            line_comments: &["#"],
+            quotes: "\"'",
+            keywords: &[
+                "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "include", "sinclude", "define", "endef", "undefine",
+                "export", "unexport", "override", "private", "vpath",
+            ],
             builtins: &[
-                "echo", "cd", "ls", "cat", "grep", "sed", "awk", "rm", "cp", "mv", "mkdir", "export", "source", "set", "unset",
-                "printf", "read", "exit", "sudo", "chmod", "chown", "git", "npm", "curl",
+                "subst", "patsubst", "strip", "findstring", "filter", "sort", "word", "wordlist", "words", "firstword",
+                "lastword", "dir", "notdir", "suffix", "basename", "addsuffix", "addprefix", "join", "wildcard", "realpath",
+                "abspath", "if", "or", "and", "foreach", "call", "value", "eval", "origin", "flavor", "shell", "error",
+                "warning", "info", "phony",
             ],
             sigil_vars: "$",
+            ..Default::default()
+        },
+        "CMake" => Syntax {
+            line_comments: &["#"],
+            block_comment: Some(("#[[", "]]")),
+            quotes: "\"",
+            keywords: &[
+                "if", "elseif", "else", "endif", "foreach", "endforeach", "while", "endwhile", "break", "continue", "function",
+                "endfunction", "macro", "endmacro", "return", "block", "endblock", "and", "or", "not", "in", "matches",
+                "exists", "defined", "target", "public", "private", "interface", "required", "quiet", "version", "languages",
+                "static", "shared", "module", "object", "imported", "alias", "cache", "force", "parent_scope",
+            ],
+            literals: &["on", "off", "true", "false", "yes", "no", "notfound"],
+            builtins: &[
+                "cmake_minimum_required", "project", "set", "unset", "option", "message", "include", "find_package",
+                "find_library", "find_path", "find_program", "add_executable", "add_library", "add_subdirectory",
+                "add_custom_command", "add_custom_target", "add_definitions", "add_compile_options", "target_link_libraries",
+                "target_include_directories", "target_compile_definitions", "target_compile_options",
+                "target_compile_features", "target_sources", "set_target_properties", "include_directories",
+                "link_directories", "install", "enable_testing", "add_test", "file", "string", "list", "math", "configure_file",
+            ],
+            sigil_vars: "$",
+            case_insensitive: true,
+            calls: true,
+            ..Default::default()
+        },
+        "Nginx" => Syntax {
+            line_comments: &["#"],
+            quotes: "\"'",
+            keywords: &[
+                "events", "http", "stream", "mail", "server", "location", "upstream", "types", "map", "geo", "limit_except",
+                "if", "set", "return", "rewrite", "break", "include", "listen", "server_name", "root", "index", "try_files",
+                "proxy_pass", "proxy_set_header", "proxy_redirect", "proxy_http_version", "proxy_buffering", "proxy_cache",
+                "proxy_read_timeout", "proxy_connect_timeout", "fastcgi_pass", "fastcgi_param", "uwsgi_pass", "add_header",
+                "expires", "error_page", "access_log", "error_log", "log_format", "worker_processes", "worker_connections",
+                "pid", "user", "sendfile", "tcp_nopush", "tcp_nodelay", "keepalive_timeout", "default_type", "gzip",
+                "gzip_types", "client_max_body_size", "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "ssl_ciphers",
+                "allow", "deny", "auth_basic", "resolver", "alias", "internal", "autoindex",
+            ],
+            literals: &["on", "off", "auto", "default_server", "permanent", "redirect", "last", "ssl", "http2"],
+            sigil_vars: "$",
+            ..Default::default()
+        },
+        "Apache" => Syntax {
+            line_comments: &["#"],
+            quotes: "\"'",
+            keywords: &[
+                "virtualhost", "directory", "directorymatch", "files", "filesmatch", "location", "locationmatch", "ifmodule",
+                "ifdefine", "if", "else", "elseif", "limit", "limitexcept", "proxy", "servername", "serveralias", "serveradmin",
+                "documentroot", "directoryindex", "options", "allowoverride", "require", "order", "allow", "deny", "satisfy",
+                "listen", "loadmodule", "include", "includeoptional", "errorlog", "customlog", "loglevel", "errordocument",
+                "redirect", "redirectmatch", "alias", "scriptalias", "proxypass", "proxypassreverse", "proxypreservehost",
+                "rewriteengine", "rewritebase", "rewritecond", "rewriterule", "header", "requestheader", "setenv", "setenvif",
+                "sslengine", "sslcertificatefile", "sslcertificatekeyfile", "sslprotocol", "addtype", "addhandler", "sethandler",
+            ],
+            literals: &["on", "off", "all", "none", "granted", "denied", "from"],
+            case_insensitive: true,
+            ..Default::default()
+        },
+        "Perl" => Syntax {
+            line_comments: &["#"],
+            quotes: "\"'`",
+            keywords: &[
+                "if", "elsif", "else", "unless", "while", "until", "for", "foreach", "do", "next", "last", "redo", "goto",
+                "sub", "return", "my", "our", "local", "state", "use", "no", "require", "package", "BEGIN", "END", "eval",
+                "die", "warn", "and", "or", "not", "xor", "eq", "ne", "lt", "gt", "le", "ge", "cmp", "defined", "undef",
+                "exists", "delete", "bless", "ref",
+            ],
+            literals: &["undef"],
+            builtins: &["print", "printf", "say", "chomp", "chop", "split", "join", "push", "pop", "shift", "unshift", "map", "grep", "sort", "keys", "values", "each", "length", "substr", "open", "close", "scalar"],
+            defs: &["sub", "package"],
+            sigil_vars: "$@%",
+            calls: true,
             ..Default::default()
         },
         "SQL" => Syntax {
@@ -196,63 +366,310 @@ fn syntax(lang: &str) -> Option<Syntax> {
             quotes: "'\"`",
             keywords: &[
                 "select", "from", "where", "and", "or", "not", "insert", "into", "values", "update", "set", "delete", "create",
-                "table", "drop", "alter", "add", "index", "join", "left", "right", "inner", "outer", "on", "group", "by", "order",
-                "having", "limit", "offset", "as", "distinct", "union", "all", "case", "when", "then", "else", "end", "in",
-                "is", "like", "between", "exists", "primary", "key", "foreign", "references", "default", "asc", "desc", "with",
+                "table", "database", "schema", "view", "trigger", "procedure", "function", "replace", "temp", "temporary",
+                "drop", "truncate", "alter", "add", "column", "rename", "index", "unique", "join", "left", "right", "inner",
+                "outer", "full", "cross", "natural", "using", "on", "group", "by", "order", "having", "limit", "offset", "fetch",
+                "first", "next", "rows", "only", "as", "distinct", "union", "intersect", "except", "all", "case", "when", "then",
+                "else", "end", "in", "is", "like", "ilike", "similar", "between", "exists", "any", "some", "primary", "key",
+                "foreign", "references", "constraint", "check", "default", "auto_increment", "serial", "asc", "desc", "nulls",
+                "with", "recursive", "over", "partition", "window", "begin", "commit", "rollback", "transaction", "grant",
+                "revoke", "explain", "analyze", "returning", "conflict", "nothing", "cascade", "restrict", "if",
             ],
-            literals: &["null", "true", "false"],
-            builtins: &["count", "sum", "avg", "min", "max", "coalesce", "now", "concat"],
-            types: &["int", "integer", "varchar", "text", "char", "date", "datetime", "timestamp", "boolean", "decimal", "float", "bigint"],
+            literals: &["null", "true", "false", "current_timestamp", "current_date", "current_time"],
+            builtins: &[
+                "count", "sum", "avg", "min", "max", "coalesce", "nullif", "now", "concat", "substring", "substr", "trim",
+                "lower", "upper", "length", "cast", "convert", "round", "floor", "ceil", "abs", "row_number", "rank",
+                "dense_rank", "lag", "lead", "json_extract", "jsonb_extract_path", "string_agg", "group_concat", "date_trunc",
+            ],
+            types: &[
+                "int", "integer", "smallint", "tinyint", "mediumint", "bigint", "varchar", "nvarchar", "text", "clob", "blob",
+                "char", "nchar", "date", "time", "datetime", "timestamp", "timestamptz", "interval", "bool", "boolean",
+                "decimal", "numeric", "float", "real", "double", "json", "jsonb", "uuid", "bytea", "enum",
+            ],
             case_insensitive: true,
+            calls: true,
             ..Default::default()
         },
         "Ruby" => Syntax {
             line_comments: &["#"],
-            quotes: "\"'",
+            quotes: "\"'`",
             keywords: &[
                 "alias", "and", "begin", "break", "case", "class", "def", "defined?", "do", "else", "elsif", "end", "ensure",
                 "for", "if", "in", "module", "next", "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then",
-                "undef", "unless", "until", "when", "while", "yield", "require", "attr_accessor",
+                "undef", "unless", "until", "when", "while", "yield", "require", "require_relative", "include", "extend",
+                "prepend", "attr_reader", "attr_writer", "attr_accessor", "private", "protected", "public", "raise", "lambda",
+                "proc",
             ],
             literals: &["true", "false", "nil"],
-            builtins: &["puts", "print", "p"],
+            builtins: &["puts", "print", "p", "pp", "gets", "loop", "each", "map", "select", "reject", "reduce", "inject"],
             defs: &["def", "class", "module"],
             sigil_vars: "@$",
             caps_types: true,
+            calls: true,
             ..Default::default()
         },
         "Lua" => Syntax {
             line_comments: &["--"],
+            block_comment: Some(("--[[", "]]")),
             quotes: "\"'",
             keywords: &[
                 "and", "break", "do", "else", "elseif", "end", "for", "function", "goto", "if", "in", "local", "not", "or",
                 "repeat", "return", "then", "until", "while",
             ],
             literals: &["true", "false", "nil"],
-            builtins: &["print", "pairs", "ipairs", "require", "table", "string", "math", "type", "tostring", "tonumber"],
+            builtins: &[
+                "print", "pairs", "ipairs", "next", "require", "table", "string", "math", "io", "os", "coroutine", "debug",
+                "type", "tostring", "tonumber", "pcall", "xpcall", "error", "assert", "select", "setmetatable", "getmetatable",
+                "rawget", "rawset",
+            ],
             defs: &["function"],
+            calls: true,
             ..Default::default()
         },
-        "YAML" | "TOML" | "Properties" => Syntax { line_comments: &["#"], quotes: "\"'", literals: &["true", "false", "null", "yes", "no", "~"], ..Default::default() },
-        "R" | "Julia" | "MATLAB" | "Haskell" | "Erlang" | "Elixir" | "Lisp" | "Scheme" | "Fortran" | "SAS" | "VBScript"
-        | "Visual Basic" | "Delphi" | "Ada" | "COBOL" | "Prolog" | "VHDL" | "Verilog" | "GraphQL" | "ABAP" => Syntax {
-            line_comments: match lang {
-                "MATLAB" | "Erlang" | "Prolog" => &["%"],
-                "Haskell" | "Ada" | "VHDL" => &["--"],
-                "Lisp" | "Scheme" => &[";"],
-                "Fortran" => &["!"],
-                "VBScript" | "Visual Basic" => &["'"],
-                "Verilog" | "Delphi" => &["//"],
-                _ => &["#"],
-            },
+        "GraphQL" => Syntax {
+            line_comments: &["#"],
             quotes: "\"",
             keywords: &[
-                "function", "end", "if", "else", "elseif", "for", "while", "return", "in", "do", "then", "module", "let", "where",
-                "case", "of", "import", "begin", "procedure", "program", "var", "const", "type", "begin", "query", "mutation",
-                "fragment", "Dim", "Sub", "Function", "End", "If", "Then", "Else", "For", "Next", "entity", "architecture",
-                "signal", "process", "always", "assign", "wire", "reg", "input", "output", "define", "lambda",
+                "query", "mutation", "subscription", "fragment", "on", "type", "interface", "union", "enum", "input", "scalar",
+                "schema", "extend", "implements", "directive", "repeatable",
             ],
-            literals: &["true", "false", "TRUE", "FALSE", "NULL", "nothing", "Nothing", "nil", "#t", "#f"],
+            literals: &["true", "false", "null"],
+            types: &["Int", "Float", "String", "Boolean", "ID"],
+            defs: &["query", "mutation", "subscription", "fragment", "type", "interface", "union", "enum", "input", "scalar"],
+            caps_types: true,
+            decorators: true,
+            ..Default::default()
+        },
+        "R" => Syntax {
+            line_comments: &["#"],
+            quotes: "\"'",
+            keywords: &["if", "else", "repeat", "while", "function", "for", "in", "next", "break", "return"],
+            literals: &["TRUE", "FALSE", "T", "F", "NULL", "NA", "NaN", "Inf"],
+            builtins: &["library", "require", "c", "list", "data.frame", "matrix", "vector", "factor", "print", "cat", "paste", "paste0", "sprintf", "length", "nrow", "ncol", "sum", "mean", "sd", "min", "max", "seq", "rep", "apply", "lapply", "sapply", "summary", "str", "head", "tail", "plot", "ggplot"],
+            calls: true,
+            ..Default::default()
+        },
+        "Julia" => Syntax {
+            line_comments: &["#"],
+            block_comment: Some(("#=", "=#")),
+            quotes: "\"'",
+            keywords: &[
+                "abstract", "baremodule", "begin", "break", "catch", "const", "continue", "do", "else", "elseif", "end",
+                "export", "finally", "for", "function", "global", "if", "import", "in", "isa", "let", "local", "macro", "module",
+                "mutable", "primitive", "quote", "return", "struct", "try", "type", "using", "where", "while",
+            ],
+            literals: &["true", "false", "nothing", "missing", "Inf", "NaN"],
+            builtins: &["println", "print", "push!", "pop!", "length", "size", "collect", "map", "filter", "sum", "zeros", "ones", "range"],
+            defs: &["function", "struct", "module", "macro"],
+            caps_types: true,
+            calls: true,
+            ..Default::default()
+        },
+        "MATLAB" => Syntax {
+            line_comments: &["%"],
+            block_comment: Some(("%{", "%}")),
+            quotes: "'\"",
+            keywords: &[
+                "break", "case", "catch", "classdef", "continue", "else", "elseif", "end", "for", "function", "global", "if",
+                "methods", "otherwise", "parfor", "persistent", "properties", "return", "spmd", "switch", "try", "while",
+            ],
+            literals: &["true", "false", "inf", "Inf", "nan", "NaN", "pi", "eps"],
+            builtins: &["disp", "fprintf", "sprintf", "plot", "figure", "zeros", "ones", "eye", "linspace", "length", "size", "sum", "mean", "max", "min", "abs", "sqrt", "sin", "cos", "exp", "log"],
+            defs: &["function", "classdef"],
+            calls: true,
+            ..Default::default()
+        },
+        "Haskell" => Syntax {
+            line_comments: &["--"],
+            block_comment: Some(("{-", "-}")),
+            quotes: "\"'",
+            keywords: &[
+                "case", "class", "data", "default", "deriving", "do", "else", "forall", "foreign", "hiding", "if", "import",
+                "in", "infix", "infixl", "infixr", "instance", "let", "module", "newtype", "of", "qualified", "then", "type",
+                "where",
+            ],
+            literals: &["True", "False", "Nothing", "Just", "Left", "Right"],
+            types: &["Int", "Integer", "Float", "Double", "Bool", "Char", "String", "IO", "Maybe", "Either", "Ordering", "Eq", "Ord", "Show", "Read", "Functor", "Applicative", "Monad"],
+            caps_types: true,
+            ..Default::default()
+        },
+        "Erlang" | "Elixir" => Syntax {
+            line_comments: if lang == "Erlang" { &["%"] } else { &["#"] },
+            quotes: "\"'",
+            keywords: &[
+                "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case", "catch", "cond", "div",
+                "end", "fun", "if", "let", "not", "of", "or", "orelse", "receive", "rem", "try", "when", "xor", "def", "defp",
+                "defmodule", "defstruct", "defprotocol", "defimpl", "defmacro", "do", "else", "fn", "for", "import", "in",
+                "alias", "require", "use", "with", "raise", "rescue", "unless", "quote", "unquote",
+            ],
+            literals: &["true", "false", "nil", "ok", "error"],
+            defs: &["def", "defp", "defmodule", "defmacro"],
+            caps_types: true,
+            calls: true,
+            ..Default::default()
+        },
+        "Lisp" | "Scheme" => Syntax {
+            line_comments: &[";"],
+            block_comment: Some(("#|", "|#")),
+            quotes: "\"",
+            keywords: &[
+                "define", "defun", "defmacro", "defvar", "defparameter", "defconstant", "defstruct", "defclass", "lambda", "fn",
+                "let", "let*", "letrec", "if", "cond", "case", "when", "unless", "begin", "progn", "do", "and", "or", "not",
+                "set!", "setq", "setf", "quote", "quasiquote", "unquote", "require", "import", "export", "library", "module",
+                "loop", "return", "values", "apply", "funcall", "eval", "defn", "ns",
+            ],
+            literals: &["true", "false", "nil", "t", "#t", "#f"],
+            builtins: &["car", "cdr", "cons", "list", "append", "map", "filter", "reduce", "length", "display", "newline", "print", "format", "eq?", "equal?", "null?", "pair?"],
+            defs: &["define", "defun", "defmacro", "defn"],
+            ..Default::default()
+        },
+        "Fortran" => Syntax {
+            line_comments: &["!"],
+            quotes: "\"'",
+            keywords: &[
+                "program", "end", "module", "use", "implicit", "none", "subroutine", "function", "call", "return", "contains",
+                "if", "then", "else", "elseif", "endif", "select", "case", "default", "do", "enddo", "while", "exit", "cycle",
+                "where", "elsewhere", "allocate", "deallocate", "intent", "in", "out", "inout", "parameter", "dimension",
+                "allocatable", "pointer", "target", "optional", "save", "public", "private", "interface", "type", "print",
+                "write", "read", "open", "close", "stop", "only", "result",
+            ],
+            literals: &[".true.", ".false.", "true", "false"],
+            types: &["integer", "real", "double", "precision", "complex", "logical", "character"],
+            defs: &["program", "module", "subroutine", "function", "type"],
+            case_insensitive: true,
+            calls: true,
+            ..Default::default()
+        },
+        "SAS" => Syntax {
+            line_comments: &[],
+            block_comment: Some(("/*", "*/")),
+            quotes: "\"'",
+            keywords: &[
+                "data", "proc", "run", "quit", "set", "merge", "by", "where", "if", "then", "else", "do", "end", "output",
+                "keep", "drop", "rename", "retain", "length", "format", "informat", "label", "array", "libname", "filename",
+                "title", "footnote", "options", "var", "class", "model", "tables", "input", "cards", "datalines", "and", "or",
+                "not", "in", "eq", "ne", "lt", "le", "gt", "ge", "sql", "select", "from", "create", "table", "as", "group",
+                "order", "join", "on", "macro", "mend",
+            ],
+            case_insensitive: true,
+            ..Default::default()
+        },
+        "VBScript" | "Visual Basic" => Syntax {
+            line_comments: &["'"],
+            quotes: "\"",
+            keywords: &[
+                "dim", "redim", "const", "as", "sub", "function", "property", "class", "module", "namespace", "imports", "end",
+                "if", "then", "else", "elseif", "select", "case", "for", "to", "step", "each", "in", "next", "do", "while",
+                "until", "loop", "wend", "with", "exit", "return", "call", "set", "let", "new", "public", "private", "protected",
+                "friend", "shared", "static", "readonly", "overrides", "overloads", "mustoverride", "byval", "byref", "optional",
+                "try", "catch", "finally", "throw", "on", "error", "resume", "goto", "and", "or", "not", "xor", "andalso",
+                "orelse", "mod", "is", "like", "me", "mybase", "option", "explicit", "strict",
+            ],
+            literals: &["true", "false", "nothing", "null", "empty"],
+            types: &["integer", "long", "short", "single", "double", "decimal", "boolean", "string", "char", "byte", "date", "object", "variant"],
+            defs: &["sub", "function", "class", "module", "property"],
+            case_insensitive: true,
+            calls: true,
+            ..Default::default()
+        },
+        "Delphi" => Syntax {
+            line_comments: &["//"],
+            block_comment: Some(("{", "}")),
+            quotes: "'",
+            keywords: &[
+                "program", "unit", "uses", "interface", "implementation", "initialization", "finalization", "begin", "end",
+                "var", "const", "type", "record", "class", "object", "array", "of", "set", "file", "procedure", "function",
+                "constructor", "destructor", "property", "read", "write", "public", "private", "protected", "published", "if",
+                "then", "else", "case", "for", "to", "downto", "do", "while", "repeat", "until", "with", "try", "except",
+                "finally", "raise", "and", "or", "not", "xor", "div", "mod", "in", "is", "as", "inherited", "override",
+                "virtual", "abstract", "nil", "out", "self", "result",
+            ],
+            literals: &["true", "false", "nil"],
+            types: &["integer", "cardinal", "int64", "byte", "word", "boolean", "char", "string", "ansistring", "single", "double", "extended", "pointer", "variant"],
+            defs: &["program", "unit", "procedure", "function", "constructor", "destructor"],
+            case_insensitive: true,
+            calls: true,
+            ..Default::default()
+        },
+        "Ada" => Syntax {
+            line_comments: &["--"],
+            quotes: "\"",
+            keywords: &[
+                "abort", "abs", "abstract", "accept", "access", "aliased", "all", "and", "array", "at", "begin", "body", "case",
+                "constant", "declare", "delay", "delta", "digits", "do", "else", "elsif", "end", "entry", "exception", "exit",
+                "for", "function", "generic", "goto", "if", "in", "interface", "is", "limited", "loop", "mod", "new", "not",
+                "null", "of", "or", "others", "out", "overriding", "package", "pragma", "private", "procedure", "protected",
+                "raise", "range", "record", "rem", "renames", "requeue", "return", "reverse", "select", "separate", "some",
+                "subtype", "synchronized", "tagged", "task", "terminate", "then", "type", "until", "use", "when", "while",
+                "with", "xor",
+            ],
+            literals: &["true", "false", "null"],
+            types: &["integer", "natural", "positive", "float", "boolean", "character", "string"],
+            defs: &["procedure", "function", "package", "type", "subtype"],
+            case_insensitive: true,
+            ..Default::default()
+        },
+        "COBOL" => Syntax {
+            line_comments: &["*>"],
+            quotes: "\"'",
+            keywords: &[
+                "identification", "environment", "data", "procedure", "division", "section", "working-storage", "linkage",
+                "file", "program-id", "author", "select", "assign", "to", "fd", "pic", "picture", "value", "occurs", "times",
+                "redefines", "comp", "display", "accept", "move", "add", "subtract", "multiply", "divide", "compute", "giving",
+                "if", "then", "else", "end-if", "evaluate", "when", "other", "end-evaluate", "perform", "until", "varying",
+                "from", "by", "end-perform", "call", "using", "returning", "open", "close", "read", "write", "rewrite", "delete",
+                "start", "at", "end", "not", "and", "or", "stop", "run", "goback", "exit", "paragraph", "initialize", "string",
+                "unstring", "inspect", "search",
+            ],
+            literals: &["zeros", "zeroes", "zero", "spaces", "space", "high-values", "low-values", "true", "false"],
+            case_insensitive: true,
+            ..Default::default()
+        },
+        "Prolog" => Syntax {
+            line_comments: &["%"],
+            block_comment: Some(("/*", "*/")),
+            quotes: "\"'",
+            keywords: &["is", "mod", "rem", "div", "not", "true", "fail", "false", "repeat", "cut", "dynamic", "module", "use_module"],
+            builtins: &["write", "writeln", "nl", "read", "assert", "asserta", "assertz", "retract", "findall", "bagof", "setof", "member", "append", "length", "sort", "atom", "number", "var", "nonvar", "functor", "arg", "halt"],
+            caps_types: true,
+            calls: true,
+            ..Default::default()
+        },
+        "VHDL" | "Verilog" => Syntax {
+            line_comments: if lang == "VHDL" { &["--"] } else { &["//"] },
+            block_comment: if lang == "Verilog" { Some(("/*", "*/")) } else { None },
+            quotes: "\"",
+            keywords: &[
+                "library", "use", "entity", "is", "port", "generic", "in", "out", "inout", "buffer", "end", "architecture",
+                "of", "begin", "signal", "variable", "constant", "type", "subtype", "component", "process", "if", "then",
+                "elsif", "else", "case", "when", "others", "for", "loop", "while", "generate", "wait", "until", "map", "and",
+                "or", "not", "xor", "nand", "nor", "downto", "to", "module", "endmodule", "input", "output", "wire", "reg",
+                "logic", "bit", "byte", "int", "integer", "parameter", "localparam", "assign", "always", "always_ff",
+                "always_comb", "initial", "posedge", "negedge", "function", "endfunction", "task", "endtask", "default",
+                "endcase", "begin", "typedef", "enum", "struct", "package", "endpackage", "import",
+            ],
+            types: &["std_logic", "std_logic_vector", "unsigned", "signed", "boolean", "natural", "positive"],
+            defs: &["entity", "architecture", "module", "function", "task", "package"],
+            case_insensitive: lang == "VHDL",
+            ..Default::default()
+        },
+        "ABAP" => Syntax {
+            line_comments: &["\""],
+            quotes: "'`",
+            keywords: &[
+                "report", "program", "include", "data", "types", "constants", "field-symbols", "tables", "parameters",
+                "select-options", "type", "like", "table", "of", "standard", "sorted", "hashed", "with", "key", "value",
+                "begin", "end", "select", "single", "from", "into", "corresponding", "fields", "where", "order", "group", "by",
+                "up", "to", "rows", "endselect", "loop", "at", "assigning", "endloop", "if", "elseif", "else", "endif", "case",
+                "when", "others", "endcase", "do", "times", "enddo", "while", "endwhile", "check", "exit", "continue", "return",
+                "form", "using", "changing", "endform", "perform", "call", "function", "method", "class", "definition",
+                "implementation", "public", "protected", "private", "section", "methods", "class-methods", "endmethod",
+                "endclass", "interface", "endinterface", "try", "catch", "cleanup", "endtry", "raise", "write", "append",
+                "insert", "modify", "delete", "read", "clear", "refresh", "free", "move", "and", "or", "not", "eq", "ne", "lt",
+                "le", "gt", "ge", "is", "initial", "bound", "abap_true", "abap_false",
+            ],
+            literals: &["abap_true", "abap_false", "space"],
+            case_insensitive: true,
             ..Default::default()
         },
         _ => return None,
@@ -269,14 +686,28 @@ fn is_ident(ch: char) -> bool {
 }
 
 pub fn spans(lang: &str, text: &str) -> Vec<Span> {
-    if text.is_empty() || lang.is_empty() || lang == "Plain Text" {
+    let lang = lang.trim();
+    if text.is_empty() || lang.is_empty() {
+        return vec![];
+    }
+    let lang = fdl_core::lang::exact(lang).unwrap_or(lang);
+    if lang.eq_ignore_ascii_case(fdl_core::lang::PLAIN) {
         return vec![];
     }
     match lang {
-        "HTML" | "XML" | "HTMLBars" | "Django" => markup(text),
+        "HTML" | "XML" | "HTMLBars" | "Django" => markup(text, matches!(lang, "HTMLBars" | "Django")),
         "CSS" | "SCSS" => css(text),
         "Diff" => diff(text),
         "Markdown" => markdown(text),
+        "JSON" => json(text),
+        "YAML" => yaml(text),
+        "TOML" | "Properties" => kv_config(text, lang == "Properties"),
+        "Bash" | "Shell" => shell(text),
+        "HTTP" => http(text),
+        "LaTeX" => latex(text),
+        "Assembly language" => assembly(text),
+        "Gherkin" => gherkin(text),
+        "Mermaid" => mermaid(text),
         _ => match syntax(lang) {
             Some(s) => code(&s, text),
             None => vec![],
@@ -341,6 +772,20 @@ fn code(s: &Syntax, text: &str) -> Vec<Span> {
             i = end;
             continue;
         }
+        if s.rust_attrs && (rest.starts_with("#[") || rest.starts_with("#![")) {
+            let open = if rest.starts_with("#![") { 3 } else { 2 };
+            let mut depth = 1usize;
+            let mut j = i + open;
+            while j < text.len() && depth > 0 {
+                let c2 = text[j..].chars().next().unwrap();
+                if c2 == '[' { depth += 1; } else if c2 == ']' { depth -= 1; } else if c2 == '\n' { break; }
+                j += c2.len_utf8();
+            }
+            push(&mut out, i..j, Tok::Attr);
+            i = j;
+            prev_word = None;
+            continue;
+        }
         if s.directives && (ch == '@' || ch == '#') {
             if ch == '@' && rest[1..].starts_with('"') {
                 let end = string_end(text, i + 1, '"');
@@ -368,6 +813,16 @@ fn code(s: &Syntax, text: &str) -> Vec<Span> {
                 continue;
             }
         }
+        if s.decorators && ch == '@' && rest[1..].chars().next().is_some_and(is_ident_start) {
+            let mut j = i + 1;
+            while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c) || *c == '.') {
+                j += c2.len_utf8();
+            }
+            push(&mut out, i..j, Tok::Attr);
+            i = j;
+            prev_word = None;
+            continue;
+        }
         if s.py_strings && s.quotes.contains(ch) {
             let triple = if ch == '"' { "\"\"\"" } else { "'''" };
             if rest.starts_with(triple) {
@@ -379,8 +834,24 @@ fn code(s: &Syntax, text: &str) -> Vec<Span> {
             }
         }
         if s.quotes.contains(ch) {
-            let lifetime = ch == '\'' && s.bang_macros && !rest[1..].chars().nth(1).is_some_and(|c| c == '\'') && !rest[1..].starts_with('\\');
-            if !lifetime {
+            let lifetime = ch == '\'' && s.bang_macros && {
+                let mut after = rest[1..].chars();
+                let first = after.next();
+                let second = after.next();
+                !(first == Some('\\') || second == Some('\''))
+            };
+            if lifetime {
+                let mut j = i + 1;
+                while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c)) {
+                    j += c2.len_utf8();
+                }
+                if j > i + 1 {
+                    push(&mut out, i..j, Tok::Type);
+                    i = j;
+                    prev_word = None;
+                    continue;
+                }
+            } else {
                 let end = string_end(text, i, ch);
                 push(&mut out, i..end, Tok::String);
                 i = end;
@@ -390,15 +861,18 @@ fn code(s: &Syntax, text: &str) -> Vec<Span> {
         }
         if !s.sigil_vars.is_empty() && s.sigil_vars.contains(ch) {
             let mut j = i + ch.len_utf8();
-            if text[j..].starts_with('{') {
-                j = text[j..].find('}').map_or(text.len(), |k| j + k + 1);
+            if text[j..].starts_with('{') || text[j..].starts_with('(') {
+                let close = if text[j..].starts_with('{') { '}' } else { ')' };
+                j = text[j..].find([close, '\n']).map_or(text.len(), |k| if text[j + k..].starts_with(close) { j + k + 1 } else { j + k });
             } else {
-                while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c)) {
+                while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c) || *c == ':') {
                     j += c2.len_utf8();
                 }
             }
             if j > i + 1 {
-                push(&mut out, i..j, Tok::Type);
+                let w = &text[i..j];
+                let tok = if has(s.literals, w) { Tok::Literal } else { Tok::Type };
+                push(&mut out, i..j, tok);
                 i = j;
                 continue;
             }
@@ -412,7 +886,8 @@ fn code(s: &Syntax, text: &str) -> Vec<Span> {
         }
         if is_ident_start(ch) {
             let mut j = i;
-            while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c)) {
+            let hyphen = s.case_insensitive && (has(s.builtins, "write-host") || has(s.keywords, "working-storage") || has(s.keywords, "field-symbols"));
+            while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c) || (hyphen && *c == '-')) {
                 j += c2.len_utf8();
             }
             let w = &text[i..j];
@@ -422,7 +897,12 @@ fn code(s: &Syntax, text: &str) -> Vec<Span> {
                 && w.chars().all(|c| "fFrRbBuU".contains(c))
                 && let Some(q) = next.filter(|q| s.quotes.contains(*q))
             {
-                let end = string_end(text, j, q);
+                let triple = if q == '"' { "\"\"\"" } else { "'''" };
+                let end = if text[j..].starts_with(triple) {
+                    text[j + 3..].find(triple).map_or(text.len(), |k| j + 3 + k + 3)
+                } else {
+                    string_end(text, j, q)
+                };
                 push(&mut out, i..end, Tok::String);
                 i = end;
                 prev_word = None;
@@ -441,7 +921,9 @@ fn code(s: &Syntax, text: &str) -> Vec<Span> {
                 Some(Tok::Type)
             } else if has(s.builtins, w) {
                 Some(Tok::BuiltIn)
-            } else if s.caps_types && w.chars().next().is_some_and(|c| c.is_uppercase()) {
+            } else if s.calls && next == Some('(') && w.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_') {
+                Some(Tok::Title)
+            } else if s.caps_types && w.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && w.chars().any(|c| c.is_ascii_lowercase()) {
                 Some(Tok::Type)
             } else {
                 None
@@ -461,7 +943,630 @@ fn code(s: &Syntax, text: &str) -> Vec<Span> {
     out
 }
 
-fn markup(text: &str) -> Vec<Span> {
+fn json(text: &str) -> Vec<Span> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if rest.starts_with("//") {
+            let end = rest.find('\n').map_or(text.len(), |k| i + k);
+            push(&mut out, i..end, Tok::Comment);
+            i = end;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("/*") {
+            let end = after.find("*/").map_or(text.len(), |k| i + 2 + k + 2);
+            push(&mut out, i..end, Tok::Comment);
+            i = end;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let end = string_end(text, i, ch);
+            let is_key = text[end..].trim_start_matches([' ', '\t']).starts_with(':');
+            push(&mut out, i..end, if is_key { Tok::Attr } else { Tok::String });
+            i = end;
+            continue;
+        }
+        if ch.is_ascii_digit() || (ch == '-' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit)) {
+            let mut j = i + if ch == '-' { 1 } else { 0 };
+            j = number_end(text, j);
+            if matches!(text.as_bytes().get(j), Some(b'e' | b'E')) {
+                j += 1;
+                if matches!(text.as_bytes().get(j), Some(b'+' | b'-')) { j += 1; }
+                while j < text.len() && text.as_bytes()[j].is_ascii_digit() { j += 1; }
+            }
+            push(&mut out, i..j, Tok::Number);
+            i = j;
+            continue;
+        }
+        if is_ident_start(ch) {
+            let mut j = i;
+            while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c)) { j += c2.len_utf8(); }
+            let w = &text[i..j];
+            if matches!(w, "true" | "false" | "null" | "NaN" | "Infinity") {
+                push(&mut out, i..j, Tok::Literal);
+            } else if text[j..].trim_start_matches([' ', '\t']).starts_with(':') {
+                push(&mut out, i..j, Tok::Attr);
+            }
+            i = j;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn yaml_scalar(text: &str, base: usize, out: &mut Vec<Span>) {
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '#' && (i == 0 || text[..i].ends_with([' ', '\t'])) {
+            push(out, base + i..base + text.len(), Tok::Comment);
+            return;
+        }
+        if ch == '"' || ch == '\'' {
+            let end = string_end(text, i, ch);
+            push(out, base + i..base + end, Tok::String);
+            i = end;
+            continue;
+        }
+        if matches!(ch, '&' | '*' | '!') && rest[1..].chars().next().is_some_and(|c| !c.is_whitespace()) {
+            let mut j = i + 1;
+            while let Some(c2) = text[j..].chars().next().filter(|c| !c.is_whitespace() && !matches!(c, ',' | ']' | '}')) {
+                j += c2.len_utf8();
+            }
+            push(out, base + i..base + j, Tok::Type);
+            i = j;
+            continue;
+        }
+        let boundary = i == 0 || text[..i].ends_with([' ', '\t', '[', '{', ',']);
+        if boundary && (ch.is_ascii_digit() || (ch == '-' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit))) {
+            let end = number_end(text, i + if ch == '-' { 1 } else { 0 });
+            let ok = text[end..].is_empty() || text[end..].starts_with([' ', '\t', ',', ']', '}', '#']);
+            if ok {
+                push(out, base + i..base + end, Tok::Number);
+                i = end;
+                continue;
+            }
+        }
+        if boundary && (is_ident_start(ch) || ch == '~') {
+            let mut j = i;
+            while let Some(c2) = text[j..].chars().next().filter(|c| !c.is_whitespace() && !matches!(c, ',' | ']' | '}' | ':')) {
+                j += c2.len_utf8();
+            }
+            let w = &text[i..j];
+            if text[j..].starts_with(':') && (text[j + 1..].is_empty() || text[j + 1..].starts_with([' ', '\t'])) {
+                push(out, base + i..base + j, Tok::Attr);
+                i = j + 1;
+                continue;
+            }
+            if matches!(w.to_ascii_lowercase().as_str(), "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~")
+                && (text[j..].is_empty() || text[j..].starts_with([' ', '\t', ',', ']', '}', '#']))
+            {
+                push(out, base + i..base + j, Tok::Literal);
+            }
+            i = j;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+}
+
+fn yaml(text: &str) -> Vec<Span> {
+    let mut out = vec![];
+    let mut at = 0;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let lead = line.len() - trimmed.len();
+        if trimmed.starts_with('#') {
+            push(&mut out, at + lead..at + line.len(), Tok::Comment);
+        } else if matches!(trimmed.trim_end(), "---" | "...") {
+            push(&mut out, at + lead..at + lead + 3, Tok::Keyword);
+        } else {
+            let mut off = lead;
+            if let Some(after) = line[off..].strip_prefix("- ") {
+                let _ = after;
+                push(&mut out, at + off..at + off + 1, Tok::Keyword);
+                off += 2;
+                let sp = line[off..].len() - line[off..].trim_start_matches([' ', '\t']).len();
+                off += sp;
+            }
+            let body = &line[off..];
+            if let Some(colon) = find_yaml_colon(body) {
+                let key_end = body[..colon].trim_end_matches([' ', '\t']).len();
+                if key_end > 0 {
+                    push(&mut out, at + off..at + off + key_end, Tok::Attr);
+                }
+                yaml_scalar(&body[colon + 1..], at + off + colon + 1, &mut out);
+            } else {
+                yaml_scalar(body, at + off, &mut out);
+            }
+        }
+        at += line.len() + 1;
+    }
+    out
+}
+
+fn find_yaml_colon(s: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut esc = false;
+    for (i, ch) in s.char_indices() {
+        if let Some(q) = quote {
+            if esc { esc = false; }
+            else if ch == '\\' && q == '"' { esc = true; }
+            else if ch == q { quote = None; }
+            continue;
+        }
+        match ch {
+            '"' | '\'' if i == 0 => quote = Some(ch),
+            '#' if i == 0 || s[..i].ends_with([' ', '\t']) => return None,
+            ':' if s[i + 1..].is_empty() || s[i + 1..].starts_with([' ', '\t']) => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn kv_config(text: &str, properties: bool) -> Vec<Span> {
+    let mut out = vec![];
+    let mut at = 0;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let lead = line.len() - trimmed.len();
+        if trimmed.starts_with('#') || trimmed.starts_with(';') || (properties && trimmed.starts_with('!')) {
+            push(&mut out, at + lead..at + line.len(), Tok::Comment);
+        } else if trimmed.starts_with('[') && let Some(close) = trimmed.rfind(']') {
+            push(&mut out, at + lead..at + lead + close + 1, Tok::Tag);
+            let tail = &trimmed[close + 1..];
+            if let Some(c) = tail.find('#') {
+                push(&mut out, at + lead + close + 1 + c..at + line.len(), Tok::Comment);
+            }
+        } else {
+            let sep = if properties {
+                trimmed.find(['=', ':'])
+            } else {
+                trimmed.find('=')
+            };
+            if let Some(k) = sep {
+                let key_end = trimmed[..k].trim_end_matches([' ', '\t']).len();
+                if key_end > 0 {
+                    push(&mut out, at + lead..at + lead + key_end, Tok::Attr);
+                }
+                yaml_scalar(&trimmed[k + 1..], at + lead + k + 1, &mut out);
+            } else {
+                yaml_scalar(trimmed, at + lead, &mut out);
+            }
+        }
+        at += line.len() + 1;
+    }
+    out
+}
+
+fn shell(text: &str) -> Vec<Span> {
+    const KW: &[&str] = &[
+        "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function",
+        "return", "local", "export", "select", "readonly", "declare", "typeset", "unset", "shift", "break", "continue",
+        "trap", "eval", "exec", "source", "time", "set", "alias", "unalias",
+    ];
+    const PREFIX_CMDS: &[&str] = &["sudo", "env", "nohup", "time", "xargs", "command", "builtin", "exec"];
+    let mut out = vec![];
+    let mut i = 0;
+    let mut cmd_pos = true;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '\n' {
+            cmd_pos = true;
+            i += 1;
+            continue;
+        }
+        if ch == ' ' || ch == '\t' {
+            i += 1;
+            continue;
+        }
+        if ch == '#' && (i == 0 || text[..i].ends_with([' ', '\t', '\n', ';', '(', '{'])) {
+            let end = rest.find('\n').map_or(text.len(), |k| i + k);
+            push(&mut out, i..end, Tok::Comment);
+            i = end;
+            continue;
+        }
+        if matches!(ch, '"' | '\'' | '`') {
+            let end = string_end(text, i, ch);
+            push(&mut out, i..end, Tok::String);
+            i = end;
+            cmd_pos = false;
+            continue;
+        }
+        if ch == '$' {
+            let mut j = i + 1;
+            if text[j..].starts_with('{') {
+                j = text[j..].find(['}', '\n']).map_or(text.len(), |k| if text[j + k..].starts_with('}') { j + k + 1 } else { j + k });
+            } else if text[j..].starts_with('(') {
+                cmd_pos = true;
+                i += 2;
+                continue;
+            } else if text[j..].chars().next().is_some_and(|c| is_ident(c) || matches!(c, '@' | '*' | '#' | '?' | '-' | '$' | '!')) {
+                let first = text[j..].chars().next().unwrap();
+                if is_ident_start(first) {
+                    while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c)) { j += c2.len_utf8(); }
+                } else {
+                    j += first.len_utf8();
+                }
+            }
+            if j > i + 1 {
+                push(&mut out, i..j, Tok::Type);
+                i = j;
+                cmd_pos = false;
+                continue;
+            }
+        }
+        if rest.starts_with("&&") || rest.starts_with("||") {
+            cmd_pos = true;
+            i += 2;
+            continue;
+        }
+        if matches!(ch, '|' | ';' | '(' | '{') {
+            cmd_pos = true;
+            i += 1;
+            continue;
+        }
+        if ch == '-' && !cmd_pos && rest[1..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '-') {
+            let mut j = i + 1;
+            while let Some(c2) = text[j..].chars().next().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+                j += c2.len_utf8();
+            }
+            push(&mut out, i..j, Tok::Attr);
+            i = j;
+            continue;
+        }
+        if ch.is_ascii_digit() && !cmd_pos && (i == 0 || text[..i].ends_with([' ', '\t', '=', ':', ','])) {
+            let end = number_end(text, i);
+            if text[end..].is_empty() || text[end..].starts_with([' ', '\t', '\n', ';', '|', '&', ')', '}']) {
+                push(&mut out, i..end, Tok::Number);
+                i = end;
+                continue;
+            }
+        }
+        if is_ident_start(ch) || (cmd_pos && ch == '.') {
+            let mut j = i;
+            while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c) || matches!(c, '-' | '.' | '/')) {
+                j += c2.len_utf8();
+            }
+            let w = &text[i..j];
+            if text[j..].starts_with('=') && !w.contains(['-', '/', '.']) {
+                push(&mut out, i..j, Tok::Attr);
+                i = j + 1;
+                continue;
+            }
+            if KW.contains(&w) {
+                push(&mut out, i..j, Tok::Keyword);
+                cmd_pos = matches!(w, "if" | "then" | "else" | "elif" | "do" | "time" | "exec");
+            } else if matches!(w, "true" | "false") {
+                push(&mut out, i..j, Tok::Literal);
+                cmd_pos = false;
+            } else if cmd_pos {
+                push(&mut out, i..j, Tok::BuiltIn);
+                cmd_pos = PREFIX_CMDS.contains(&w);
+            }
+            i = j;
+            continue;
+        }
+        if !matches!(ch, '&' | '>' | '<' | ')') {
+            cmd_pos = false;
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn http(text: &str) -> Vec<Span> {
+    const METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT", "TRACE"];
+    let mut out = vec![];
+    let mut at = 0;
+    let mut in_body = false;
+    for (idx, line) in text.split('\n').enumerate() {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        if in_body {
+            let body = &text[at..];
+            let trimmed = body.trim_start();
+            let sub = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                json(body)
+            } else if trimmed.starts_with('<') {
+                markup(body, false)
+            } else {
+                vec![]
+            };
+            for (r, c, it) in sub {
+                out.push((at + r.start..at + r.end, c, it));
+            }
+            break;
+        }
+        if clean.is_empty() {
+            in_body = idx > 0;
+            at += line.len() + 1;
+            continue;
+        }
+        if idx == 0 {
+            if clean.starts_with("HTTP/") {
+                let mut parts = clean.splitn(3, ' ');
+                if let Some(proto) = parts.next() {
+                    push(&mut out, at..at + proto.len(), Tok::Type);
+                    let mut p = at + proto.len() + 1;
+                    if let Some(code_s) = parts.next() {
+                        push(&mut out, p..p + code_s.len(), Tok::Number);
+                        p += code_s.len() + 1;
+                        if let Some(reason) = parts.next() {
+                            push(&mut out, p..p + reason.len(), Tok::Title);
+                        }
+                    }
+                }
+            } else if let Some((m, rest)) = clean.split_once(' ') && METHODS.contains(&m) {
+                push(&mut out, at..at + m.len(), Tok::Keyword);
+                let u_start = at + m.len() + 1;
+                if let Some((uri, proto)) = rest.rsplit_once(' ') && proto.starts_with("HTTP/") {
+                    push(&mut out, u_start..u_start + uri.len(), Tok::String);
+                    push(&mut out, u_start + uri.len() + 1..at + clean.len(), Tok::Type);
+                } else {
+                    push(&mut out, u_start..at + clean.len(), Tok::String);
+                }
+            }
+        } else if let Some(colon) = clean.find(':') {
+            push(&mut out, at..at + colon, Tok::Attr);
+            let val = &clean[colon + 1..];
+            let lead = val.len() - val.trim_start().len();
+            if lead < val.len() {
+                push(&mut out, at + colon + 1 + lead..at + clean.len(), Tok::String);
+            }
+        }
+        at += line.len() + 1;
+    }
+    out
+}
+
+fn latex(text: &str) -> Vec<Span> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '%' {
+            let end = rest.find('\n').map_or(text.len(), |k| i + k);
+            push(&mut out, i..end, Tok::Comment);
+            i = end;
+            continue;
+        }
+        if ch == '\\' {
+            let mut j = i + 1;
+            if let Some(next) = text[j..].chars().next() {
+                if next.is_ascii_alphabetic() {
+                    while let Some(c2) = text[j..].chars().next().filter(|c| c.is_ascii_alphabetic() || *c == '*') {
+                        j += c2.len_utf8();
+                    }
+                } else {
+                    j += next.len_utf8();
+                }
+            }
+            let cmd = &text[i..j];
+            push(&mut out, i..j, if matches!(cmd, "\\[" | "\\]" | "\\(" | "\\)") { Tok::Tag } else { Tok::Keyword });
+            i = j;
+            if matches!(cmd, "\\begin" | "\\end") && text[i..].starts_with('{') && let Some(k) = text[i + 1..].find(['}', '\n']).filter(|k| text[i + 1 + k..].starts_with('}')) {
+                push(&mut out, i + 1..i + 1 + k, Tok::Type);
+                i += k + 2;
+            }
+            continue;
+        }
+        if ch == '$' {
+            let len = if rest.starts_with("$$") { 2 } else { 1 };
+            push(&mut out, i..i + len, Tok::Tag);
+            i += len;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let end = number_end(text, i);
+            push(&mut out, i..end, Tok::Number);
+            i = end;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn assembly(text: &str) -> Vec<Span> {
+    const OPS: &[&str] = &[
+        "mov", "movb", "movw", "movl", "movq", "movzx", "movsx", "lea", "leaq", "add", "addl", "addq", "sub", "subl",
+        "subq", "mul", "imul", "div", "idiv", "inc", "dec", "neg", "and", "or", "xor", "not", "shl", "shr", "sal", "sar",
+        "rol", "ror", "cmp", "cmpl", "cmpq", "test", "jmp", "je", "jne", "jz", "jnz", "jg", "jge", "jl", "jle", "ja",
+        "jae", "jb", "jbe", "call", "callq", "ret", "retq", "push", "pushq", "pop", "popq", "nop", "hlt", "syscall",
+        "int", "leave", "enter", "ldr", "str", "ldp", "stp", "adr", "adrp", "b", "bl", "br", "blr", "cbz", "cbnz", "svc",
+        "li", "la", "lw", "sw", "ld", "sd", "addi", "beq", "bne", "jal", "jalr", "ecall", "section", "global", "extern",
+        "db", "dw", "dd", "dq", "equ",
+    ];
+    const REGS: &[&str] = &[
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp",
+        "esp", "ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "al", "ah", "bl", "bh", "cl", "ch", "dl", "dh", "r8", "r9",
+        "r10", "r11", "r12", "r13", "r14", "r15", "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+        "x29", "x30", "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "lr", "pc", "xzr", "wzr", "a0", "a1", "a2", "a3",
+        "t0", "t1", "t2", "s0", "s1", "ra", "zero",
+    ];
+    let mut out = vec![];
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == ';' || rest.starts_with("//") || (ch == '#' && (i == 0 || text[..i].ends_with('\n'))) {
+            let end = rest.find('\n').map_or(text.len(), |k| i + k);
+            push(&mut out, i..end, Tok::Comment);
+            i = end;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("/*") {
+            let end = after.find("*/").map_or(text.len(), |k| i + 2 + k + 2);
+            push(&mut out, i..end, Tok::Comment);
+            i = end;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let end = string_end(text, i, ch);
+            push(&mut out, i..end, Tok::String);
+            i = end;
+            continue;
+        }
+        if ch == '%' && rest[1..].chars().next().is_some_and(is_ident_start) {
+            let mut j = i + 1;
+            while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c)) { j += c2.len_utf8(); }
+            push(&mut out, i..j, Tok::Type);
+            i = j;
+            continue;
+        }
+        if (ch == '#' || ch == '$')
+            && (rest[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+                || (rest[1..].starts_with('-') && rest[2..].chars().next().is_some_and(|c| c.is_ascii_digit())))
+        {
+            let end = number_end(text, i + 1 + usize::from(rest[1..].starts_with('-')));
+            push(&mut out, i..end, Tok::Number);
+            i = end;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let end = number_end(text, i);
+            push(&mut out, i..end, Tok::Number);
+            i = end;
+            continue;
+        }
+        if is_ident_start(ch) || ch == '.' {
+            let mut j = i + ch.len_utf8();
+            while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c) || *c == '.') { j += c2.len_utf8(); }
+            let w = &text[i..j];
+            if text[j..].starts_with(':') {
+                push(&mut out, i..j + 1, Tok::Title);
+                i = j + 1;
+                continue;
+            }
+            if (ch == '.' && j > i + 1) || OPS.iter().any(|o| o.eq_ignore_ascii_case(w)) {
+                push(&mut out, i..j, Tok::Keyword);
+            } else if REGS.iter().any(|r| r.eq_ignore_ascii_case(w)) {
+                push(&mut out, i..j, Tok::Type);
+            }
+            i = j;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn gherkin(text: &str) -> Vec<Span> {
+    const HEADS: &[&str] = &["Feature:", "Rule:", "Background:", "Scenario Outline:", "Scenario Template:", "Scenario:", "Examples:", "Scenarios:"];
+    const STEPS: &[&str] = &["Given ", "When ", "Then ", "And ", "But ", "* "];
+    let mut out = vec![];
+    let mut at = 0;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let lead = line.len() - trimmed.len();
+        if trimmed.starts_with('#') {
+            push(&mut out, at + lead..at + line.len(), Tok::Comment);
+        } else if trimmed.starts_with('@') {
+            let mut i = lead;
+            while i < line.len() {
+                if line[i..].starts_with('@') {
+                    let mut j = i + 1;
+                    while let Some(c2) = line[j..].chars().next().filter(|c| !c.is_whitespace()) { j += c2.len_utf8(); }
+                    push(&mut out, at + i..at + j, Tok::Attr);
+                    i = j;
+                } else {
+                    i += line[i..].chars().next().unwrap().len_utf8();
+                }
+            }
+        } else {
+            let mut pos = lead;
+            if let Some(h) = HEADS.iter().find(|h| trimmed.starts_with(**h)) {
+                push(&mut out, at + lead..at + lead + h.len(), Tok::Keyword);
+                pos = lead + h.len();
+            } else if let Some(st) = STEPS.iter().find(|st| trimmed.starts_with(**st)) {
+                push(&mut out, at + lead..at + lead + st.len() - 1, Tok::Keyword);
+                pos = lead + st.len();
+            }
+            let mut i = pos;
+            while i < line.len() {
+                let rest = &line[i..];
+                let ch = rest.chars().next().unwrap();
+                if ch == '"' || ch == '\'' {
+                    let end = string_end(line, i, ch);
+                    push(&mut out, at + i..at + end, Tok::String);
+                    i = end;
+                } else if ch == '<' && let Some(k) = rest[1..].find('>') {
+                    push(&mut out, at + i..at + i + k + 2, Tok::Type);
+                    i += k + 2;
+                } else if ch.is_ascii_digit() {
+                    let end = number_end(line, i);
+                    push(&mut out, at + i..at + end, Tok::Number);
+                    i = end;
+                } else {
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        at += line.len() + 1;
+    }
+    out
+}
+
+fn mermaid(text: &str) -> Vec<Span> {
+    const KW: &[&str] = &[
+        "graph", "flowchart", "sequenceDiagram", "classDiagram", "stateDiagram", "stateDiagram-v2", "erDiagram", "gantt",
+        "pie", "journey", "gitGraph", "mindmap", "timeline", "quadrantChart", "xychart-beta", "subgraph", "end",
+        "participant", "actor", "activate", "deactivate", "note", "Note", "over", "left", "right", "of", "loop", "alt",
+        "else", "opt", "par", "and", "rect", "class", "state", "direction", "style", "classDef", "linkStyle", "click",
+        "title", "section", "TD", "TB", "BT", "RL", "LR", "commit", "branch", "checkout", "merge", "dateFormat",
+    ];
+    const ARROWS: &[&str] = &["<-->", "-.->", "-->>", "->>", "-->", "==>", "---", "--x", "-x", "--o", "-o", "===", "-.-"];
+    let mut out = vec![];
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if rest.starts_with("%%") {
+            let end = rest.find('\n').map_or(text.len(), |k| i + k);
+            push(&mut out, i..end, Tok::Comment);
+            i = end;
+            continue;
+        }
+        if ch == '"' {
+            let end = string_end(text, i, ch);
+            push(&mut out, i..end, Tok::String);
+            i = end;
+            continue;
+        }
+        if let Some(arr) = ARROWS.iter().find(|a| rest.starts_with(**a)) {
+            push(&mut out, i..i + arr.len(), Tok::Tag);
+            i += arr.len();
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let end = number_end(text, i);
+            push(&mut out, i..end, Tok::Number);
+            i = end;
+            continue;
+        }
+        if is_ident_start(ch) {
+            let mut j = i;
+            while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c) || *c == '-') { j += c2.len_utf8(); }
+            let w = &text[i..j];
+            if KW.contains(&w) {
+                push(&mut out, i..j, Tok::Keyword);
+            }
+            i = j;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn markup(text: &str, templates: bool) -> Vec<Span> {
     let mut out = vec![];
     let mut i = 0;
     while i < text.len() {
@@ -472,7 +1577,14 @@ fn markup(text: &str) -> Vec<Span> {
             i = end;
             continue;
         }
-        if rest.starts_with('<') {
+        if templates && (rest.starts_with("{{") || rest.starts_with("{%")) {
+            let close = if rest.starts_with("{{") { "}}" } else { "%}" };
+            let end = rest[2..].find(close).map_or(text.len(), |k| i + 2 + k + 2);
+            push(&mut out, i..end, Tok::Keyword);
+            i = end;
+            continue;
+        }
+        if rest.starts_with('<') && rest[1..].chars().next().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')) {
             let mut j = i + 1;
             if text[j..].starts_with('/') || text[j..].starts_with('!') || text[j..].starts_with('?') {
                 j += 1;
@@ -527,7 +1639,7 @@ fn css(text: &str) -> Vec<Span> {
         }
         match ch {
             '{' => depth += 1,
-            '}' => depth -= 1,
+            '}' => depth = (depth - 1).max(0),
             '"' | '\'' => {
                 let end = string_end(text, i, ch);
                 push(&mut out, i..end, Tok::String);
@@ -556,7 +1668,7 @@ fn css(text: &str) -> Vec<Span> {
             } else if ch == '$' {
                 Tok::Type
             } else if depth > 0 && matches!(after, Some(':' | '(')) {
-                Tok::Attr
+                Tok::BuiltIn
             } else if depth == 0 {
                 match ch {
                     '.' => Tok::Type,
@@ -567,7 +1679,6 @@ fn css(text: &str) -> Vec<Span> {
                 i = j;
                 continue;
             };
-            let tok = if tok == Tok::Attr { Tok::BuiltIn } else { tok };
             push(&mut out, i..j, tok);
             i = j;
             continue;
@@ -597,14 +1708,40 @@ fn diff(text: &str) -> Vec<Span> {
 fn markdown(text: &str) -> Vec<Span> {
     let mut out = vec![];
     let mut at = 0;
+    let mut in_fence = false;
     for line in text.split('\n') {
         let r = at..at + line.len();
         let t = line.trim_start();
-        if t.starts_with('#') {
+        let lead = line.len() - t.len();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            push(&mut out, r, Tok::Comment);
+        } else if in_fence {
+            push(&mut out, r, Tok::String);
+        } else if t.starts_with('#') {
             push(&mut out, r, Tok::Tag);
-        } else if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("> ") {
-            let lead = line.len() - t.len();
-            push(&mut out, at + lead..at + lead + 1, Tok::Title);
+        } else {
+            let mut i = lead;
+            if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") || t.starts_with("> ") {
+                push(&mut out, at + lead..at + lead + 1, Tok::Title);
+                i = lead + 2;
+            }
+            while i < line.len() {
+                let rest = &line[i..];
+                if rest.starts_with('`') && let Some(k) = rest[1..].find('`') {
+                    push(&mut out, at + i..at + i + k + 2, Tok::String);
+                    i += k + 2;
+                } else if rest.starts_with("**") && let Some(k) = rest[2..].find("**") {
+                    push(&mut out, at + i..at + i + k + 4, Tok::Keyword);
+                    i += k + 4;
+                } else if rest.starts_with('[') && let Some(mid) = rest[1..].find("](") && let Some(end) = rest[mid + 3..].find(')') {
+                    push(&mut out, at + i..at + i + mid + 2, Tok::Attr);
+                    push(&mut out, at + i + mid + 2..at + i + mid + 3 + end + 1, Tok::String);
+                    i += mid + 3 + end + 1;
+                } else {
+                    i += rest.chars().next().unwrap().len_utf8();
+                }
+            }
         }
         at += line.len() + 1;
     }
@@ -677,5 +1814,118 @@ mod tests {
     #[test]
     fn plain_is_uncoloured() {
         assert!(spans("Plain Text", "fn main() {}").is_empty());
+        assert!(spans("plain text", "fn main() {}").is_empty());
+        assert!(spans("plaintext", "fn main() {}").is_empty());
+    }
+
+    #[test]
+    fn aliases_and_case_normalize() {
+        let rs_canon = kinds("Rust", "fn main() { let x = 1; }");
+        assert_eq!(kinds("rust", "fn main() { let x = 1; }"), rs_canon);
+        assert_eq!(kinds("rs", "fn main() { let x = 1; }"), rs_canon);
+        assert!(!spans("py", "def f(x):\n    return x + 1").is_empty());
+        assert!(!spans("python3", "def f(x):\n    return x + 1").is_empty());
+        assert!(!spans("js", "const x = 42;").is_empty());
+        assert!(!spans("ts", "interface User { id: number }").is_empty());
+        assert!(!spans("cpp", "#include <vector>\nint main() { return 0; }").is_empty());
+        assert!(!spans("sh", "echo \"$HOME\"").is_empty());
+        assert!(!spans("yml", "name: app\nenabled: true").is_empty());
+        assert!(!spans("jsonc", "{\"key\": \"val\", \"n\": 1}").is_empty());
+        assert!(!spans("mysql", "SELECT id FROM users WHERE active = 1;").is_empty());
+    }
+
+    #[test]
+    fn missing_and_upgraded_languages_highlight() {
+        let j: std::collections::HashMap<String, u32> = kinds("JSON", "{\"name\": \"alice\", \"ok\": true, \"n\": 42}").into_iter().collect();
+        assert_eq!(j.get("\"name\""), Some(&0x3878b1));
+        assert_eq!(j.get("\"alice\""), Some(&0x89713a));
+        assert_eq!(j.get("true"), Some(&0x9759b3));
+        assert_eq!(j.get("42"), Some(&0x9759b3));
+
+        let y: std::collections::HashMap<String, u32> = kinds("YAML", "# cfg\nname: \"demo\"\ncount: 3\ndebug: true\n").into_iter().collect();
+        assert_eq!(y.get("# cfg"), Some(&0x8d9096));
+        assert_eq!(y.get("name"), Some(&0x3878b1));
+        assert_eq!(y.get("\"demo\""), Some(&0x89713a));
+        assert_eq!(y.get("3"), Some(&0x9759b3));
+        assert_eq!(y.get("true"), Some(&0x9759b3));
+
+        let t: std::collections::HashMap<String, u32> = kinds("TOML", "[package]\nname = \"omn\"\nport = 8080 # hi\n").into_iter().collect();
+        assert_eq!(t.get("[package]"), Some(&0xb2565c));
+        assert_eq!(t.get("name"), Some(&0x3878b1));
+        assert_eq!(t.get("\"omn\""), Some(&0x89713a));
+        assert_eq!(t.get("8080"), Some(&0x9759b3));
+        assert_eq!(t.get("# hi"), Some(&0x8d9096));
+
+        let sh: std::collections::HashMap<String, u32> = kinds("Bash", "#!/bin/bash\nif [ -f \"$FILE\" ]; then\n  echo --color $USER\nfi\n").into_iter().collect();
+        assert_eq!(sh.get("#!/bin/bash"), Some(&0x8d9096));
+        assert_eq!(sh.get("if"), Some(&0xb2565c));
+        assert_eq!(sh.get("echo"), Some(&0x5f7e43));
+        assert_eq!(sh.get("--color"), Some(&0x3878b1));
+        assert_eq!(sh.get("$USER"), Some(&0x3878b1));
+
+        assert!(!spans("HTTP", "POST /api/v1 HTTP/1.1\nContent-Type: application/json\n\n{\"ok\": true}").is_empty());
+        assert!(!spans("LaTeX", "% note\n\\documentclass{article}\n\\begin{document}$x^2$\\end{document}").is_empty());
+        assert!(!spans("Assembly language", ".section .text\nmain:\n  mov %rax, 0x10 ; load\n  ret\n").is_empty());
+        assert!(!spans("Gherkin", "@smoke\nFeature: Login\n  Scenario: Valid user\n    Given user \"alice\"\n    Then status is 200\n").is_empty());
+        assert!(!spans("Mermaid", "%% diagram\nflowchart TD\n  A[\"Start\"] --> B[\"End\"]\n").is_empty());
+
+        let c: std::collections::HashMap<String, u32> = kinds("C", "#include <stdio.h>\nint main() { printf(\"ok\"); return 0; }").into_iter().collect();
+        assert_eq!(c.get("#include"), Some(&0xb2565c));
+        assert_eq!(c.get("<stdio.h>"), Some(&0x89713a));
+        let html = kinds("HTML", "1 < 2 && <div class=\"a\">ok</div>");
+        assert!(html.iter().any(|(w, _)| w == "div"), "standalone `<` must not break later HTML tags: {html:?}");
+    }
+
+    #[test]
+    fn all_registered_languages_produce_valid_sorted_non_overlapping_spans() {
+        let sample = |name: &str| match name {
+            "HTML" | "XML" | "HTMLBars" | "Django" => "<div class=\"box\">{{ title }}</div>",
+            "CSS" | "SCSS" => ".card { color: #336df4; margin: 12px; /* note */ }",
+            "Diff" => "@@ -1,2 +1,2 @@\n-old\n+new\n",
+            "Markdown" => "# Title\nSee `code` and **bold** [link](https://example.com)\n",
+            "JSON" => "{\"id\": 1, \"ok\": true, \"name\": \"test\"}",
+            "YAML" => "name: demo\nport: 8080\nenabled: true\n",
+            "TOML" | "Properties" => "[app]\nname = \"demo\"\nport = 8080\n",
+            "Bash" | "Shell" => "echo \"hi $USER\" # comment\n",
+            "HTTP" => "GET /index.html HTTP/1.1\nHost: example.com\n",
+            "LaTeX" => "\\section{Intro} $E = mc^2$ % comment",
+            "Assembly language" => "main:\n  mov eax, 1 ; comment\n  ret\n",
+            "Gherkin" => "Feature: Demo\n  Scenario: Run\n    Given \"input\" 1\n",
+            "Mermaid" => "flowchart LR\n  A[\"One\"] --> B[\"Two\"]\n",
+            "Nginx" => "server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } }",
+            "Apache" => "<VirtualHost *:80>\nServerName example.com\n</VirtualHost>",
+            "Dockerfile" => "FROM rust:1.80\nRUN cargo build --release\n",
+            "Makefile" => "all:\n\techo \"build\"\n",
+            "CMake" => "cmake_minimum_required(VERSION 3.20)\nproject(Demo)\n",
+            "GraphQL" => "query GetUser($id: ID!) { user(id: $id) { name } }",
+            "SQL" => "SELECT id, name FROM users WHERE active = true;",
+            "COBOL" => "IDENTIFICATION DIVISION.\nPROGRAM-ID. HELLO.\nDISPLAY \"HI\".\nSTOP RUN.",
+            "ABAP" => "REPORT zdemo.\nDATA lv_x TYPE i VALUE 1.\nWRITE 'hi'.",
+            "Prolog" => "parent(tom, bob). % fact\nmain :- write('hi'), true.",
+            "Lisp" | "Scheme" => "(define (square x) (* x x)) ; sq",
+            "Fortran" => "program demo\n  integer :: n = 1\n  print *, 'hi'\nend program demo",
+            "SAS" => "data work.out; set work.in; if x > 1 then y = 'ok'; run;",
+            "VBScript" | "Visual Basic" => "Function Add(x)\n  If x > 0 Then Add = x + 1\nEnd Function",
+            "Delphi" => "program Demo; begin writeln('hi'); end.",
+            "Ada" => "procedure Main is begin null; end Main;",
+            "VHDL" => "entity Demo is end entity; -- vhdl",
+            "Verilog" => "module demo(input wire clk); assign y = 1; endmodule",
+            _ => "function demo(x) { return \"hi\" + 42; } // comment\n# note\nlet y = true;",
+        };
+        for &(name, _, _) in fdl_core::lang::LANGS {
+            if name == fdl_core::lang::PLAIN {
+                continue;
+            }
+            let text = sample(name);
+            let out = spans(name, text);
+            assert!(!out.is_empty(), "language {name:?} produced zero highlight spans");
+            let mut prev_end = 0usize;
+            for (r, _, _) in &out {
+                assert!(r.start < r.end && r.end <= text.len(), "{name}: invalid range {r:?}");
+                assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end), "{name}: non-UTF8 boundary {r:?}");
+                assert!(r.start >= prev_end, "{name}: overlapping or unsorted spans (prev_end={prev_end}, cur={r:?})");
+                prev_end = r.end;
+            }
+        }
     }
 }

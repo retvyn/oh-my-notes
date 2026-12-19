@@ -209,26 +209,264 @@ fn code_pre(pre: &Handle) -> bool {
     code_lang(pre).is_some() || all_in_code(pre) || mono(&style(pre)) || find(pre, "code").is_some_and(|c| code_lang(&c).is_some())
 }
 
+fn contains_node(root: &Handle, target: &Handle) -> bool {
+    if std::rc::Rc::ptr_eq(root, target) {
+        return true;
+    }
+    root.children.borrow().iter().any(|c| contains_node(c, target))
+}
+
+fn is_code_gutter(n: &Handle) -> bool {
+    let class = attr(n, "class").unwrap_or_default().to_ascii_lowercase();
+    class.split_whitespace().any(|c| {
+        c.contains("gutter")
+            || c.contains("lineno")
+            || c.contains("line-num")
+            || c.contains("line_num")
+            || c.contains("linenum")
+            || c.contains("hljs-ln")
+            || c == "ln"
+    }) || attr(n, "data-line-number").is_some()
+}
+
+fn is_code_chrome_phrase(s: &str) -> bool {
+    let t = s.trim().trim_matches(|c: char| matches!(c, '|' | '·' | '•' | '/' | '-' | ':' | '：' | '｜'));
+    if t.is_empty() {
+        return true;
+    }
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "copy" | "copied" | "copied!" | "copy code" | "copy snippet" | "copy raw"
+            | "raw" | "plain" | "plain text" | "plaintext" | "text" | "code" | "code block"
+            | "wrap" | "unwrap" | "word wrap" | "line wrap" | "toggle wrap"
+            | "collapse" | "expand" | "fold" | "unfold"
+            | "run" | "execute" | "download" | "preview" | "source" | "diagram"
+            | "terminal" | "shell" | "console" | "output" | "edit" | "share"
+            | "zoom" | "fullscreen" | "line numbers"
+            | "复制" | "已复制" | "复制代码" | "拷贝" | "拷贝代码"
+            | "代码" | "代码块" | "纯文本"
+            | "自动换行" | "取消换行" | "换行"
+            | "折叠" | "展开" | "收起"
+            | "运行" | "执行" | "下载" | "预览" | "源码"
+            | "显示图表" | "隐藏图表" | "行号" | "显示行号" | "隐藏行号" | "全屏"
+    )
+}
+
 fn code_box(n: &Handle) -> Option<(Handle, Option<String>)> {
     let pre = find(n, "pre").filter(code_pre)?;
-    fn outside(n: &Handle, pre: &Handle, words: &mut String, blocks: &mut bool) {
+    let pre_lang = code_lang(&pre)
+        .or_else(|| find(&pre, "code").and_then(|c| code_lang(&c)))
+        .map(|l| crate::lang::resolve(&l));
+
+    struct Outside {
+        rejected: bool,
+        has_chrome_ui: bool,
+        has_inner_box_chrome: bool,
+        has_outer_text_beside_inner: bool,
+        segments: Vec<(String, bool)>,
+        button_words: Vec<String>,
+    }
+
+    fn has_direct_non_gutter_chrome(n: &Handle, pre: &Handle, in_gutter: bool) -> bool {
         for c in n.children.borrow().iter() {
-            if std::rc::Rc::ptr_eq(c, pre) { continue; }
+            if std::rc::Rc::ptr_eq(c, pre) {
+                continue;
+            }
             match &c.data {
-                NodeData::Text { contents } => { words.push(' '); words.push_str(&contents.borrow()); }
-                NodeData::Element { .. } => match tag(c).as_deref() {
-                    Some(t) if SKIP.contains(&t) && t != "button" => {}
-                    Some("p" | "pre" | "table" | "ul" | "ol" | "li" | "img" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote") => *blocks = true,
-                    _ => outside(c, pre, words, blocks),
-                },
+                NodeData::Text { contents } if !in_gutter => {
+                    let t = contents.borrow();
+                    let t = t.trim();
+                    if !t.is_empty() && !t.split_whitespace().all(|w| w.chars().all(|ch| ch.is_ascii_digit())) {
+                        return true;
+                    }
+                }
+                NodeData::Element { .. } => {
+                    let t = tag(c).unwrap_or_default();
+                    let st = style(c);
+                    if hidden(&st) || (SKIP.contains(&t.as_str()) && t != "button") {
+                        continue;
+                    }
+                    if t == "button" || attr(c, "role").is_some_and(|r| r.eq_ignore_ascii_case("button")) {
+                        return true;
+                    }
+                    if has_direct_non_gutter_chrome(c, pre, in_gutter || is_code_gutter(c)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn walk(n: &Handle, root: &Handle, pre: &Handle, in_button: bool, in_gutter: bool, in_inner: bool, out: &mut Outside) {
+        for c in n.children.borrow().iter() {
+            if out.rejected || std::rc::Rc::ptr_eq(c, pre) {
+                continue;
+            }
+            match &c.data {
+                NodeData::Text { contents } => {
+                    let s = contents.borrow();
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if !in_inner {
+                        out.has_outer_text_beside_inner = true;
+                    }
+                    if in_button {
+                        out.button_words.push(trimmed.to_string());
+                    } else {
+                        out.segments.push((trimmed.to_string(), in_gutter));
+                    }
+                }
+                NodeData::Element { .. } => {
+                    let t = tag(c).unwrap_or_default();
+                    let st = style(c);
+                    if hidden(&st) {
+                        continue;
+                    }
+                    let is_btn = t == "button" || attr(c, "role").is_some_and(|r| r.eq_ignore_ascii_case("button"));
+                    if is_btn {
+                        out.has_chrome_ui = true;
+                        walk(c, root, pre, true, in_gutter, in_inner, out);
+                        continue;
+                    }
+                    if SKIP.contains(&t.as_str()) {
+                        continue;
+                    }
+                    if !in_button
+                        && matches!(
+                            t.as_str(),
+                            "p" | "pre" | "table" | "ul" | "ol" | "li" | "img" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                                | "blockquote" | "hr" | "article" | "main" | "form" | "a" | "b" | "strong" | "i" | "em"
+                                | "u" | "s" | "del" | "ins" | "mark" | "code" | "kbd" | "q" | "sub" | "sup"
+                        )
+                    {
+                        out.rejected = true;
+                        return;
+                    }
+                    let is_inner_box = !in_inner
+                        && !std::rc::Rc::ptr_eq(c, root)
+                        && matches!(t.as_str(), "div" | "section" | "figure")
+                        && contains_node(c, pre)
+                        && has_direct_non_gutter_chrome(c, pre, is_code_gutter(c));
+                    if is_inner_box {
+                        out.has_inner_box_chrome = true;
+                    }
+                    walk(c, root, pre, in_button, in_gutter || is_code_gutter(c), in_inner || is_inner_box, out);
+                }
                 _ => {}
             }
         }
     }
-    let (mut words, mut blocks) = (String::new(), false);
-    outside(n, &pre, &mut words, &mut blocks);
-    if blocks || words.chars().count() > 40 { return None; }
-    let lang = words.split_whitespace().find_map(crate::lang::exact).map(str::to_string);
+
+    let mut out = Outside {
+        rejected: false,
+        has_chrome_ui: false,
+        has_inner_box_chrome: false,
+        has_outer_text_beside_inner: false,
+        segments: vec![],
+        button_words: vec![],
+    };
+    walk(n, n, &pre, false, is_code_gutter(n), false, &mut out);
+    if out.rejected || (out.has_inner_box_chrome && out.has_outer_text_beside_inner) {
+        return None;
+    }
+
+    let mut lang: Option<String> = None;
+    let mut single_char_langs: Vec<(String, &'static str)> = vec![];
+    let mut nums: Vec<u32> = vec![];
+    let mut num_in_gutter = false;
+
+    let accept_lang = |raw: &str, resolved: &'static str, lang: &mut Option<String>, single_char_langs: &mut Vec<(String, &'static str)>| -> bool {
+        if let Some(pl) = pre_lang && crate::lang::resolve(resolved) != pl {
+            return false;
+        }
+        if let Some(prev) = lang.as_deref() && crate::lang::resolve(prev) != crate::lang::resolve(resolved) {
+            return false;
+        }
+        if raw.chars().count() == 1 {
+            single_char_langs.push((raw.to_string(), resolved));
+        }
+        *lang = Some(resolved.to_string());
+        true
+    };
+
+    for (seg, in_gutter) in &out.segments {
+        if is_code_chrome_phrase(seg) {
+            out.has_chrome_ui = true;
+            continue;
+        }
+        let tokens: Vec<&str> = seg.split(|c: char| c.is_whitespace() || matches!(c, '|' | '·' | '•' | '｜')).filter(|s| !s.is_empty()).collect();
+        if !tokens.is_empty() && tokens.iter().all(|t| t.chars().all(|c| c.is_ascii_digit())) {
+            for t in tokens {
+                let Ok(v) = t.parse::<u32>() else { return None };
+                nums.push(v);
+            }
+            num_in_gutter |= *in_gutter;
+            continue;
+        }
+        if let Some(l) = crate::lang::exact(seg) {
+            if !accept_lang(seg, l, &mut lang, &mut single_char_langs) {
+                return None;
+            }
+            continue;
+        }
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut i = 0;
+        while i < tokens.len() {
+            if i + 1 < tokens.len() {
+                let pair = format!("{} {}", tokens[i], tokens[i + 1]);
+                if is_code_chrome_phrase(&pair) {
+                    out.has_chrome_ui = true;
+                    i += 2;
+                    continue;
+                }
+                if let Some(l) = crate::lang::exact(&pair) {
+                    if !accept_lang(&pair, l, &mut lang, &mut single_char_langs) {
+                        return None;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            let tok = tokens[i];
+            if is_code_chrome_phrase(tok) {
+                out.has_chrome_ui = true;
+            } else {
+                let l = crate::lang::exact(tok)?;
+                if !accept_lang(tok, l, &mut lang, &mut single_char_langs) {
+                    return None;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    if !nums.is_empty() {
+        let sequential = nums.len() >= 2 && nums[0] == 1 && nums.windows(2).all(|w| w[1] == w[0] + 1);
+        if !num_in_gutter && !sequential {
+            return None;
+        }
+    }
+    for (raw, resolved) in &single_char_langs {
+        let canonical_upper = matches!(raw.as_str(), "C" | "R" | "D");
+        let matches_pre = pre_lang.is_some_and(|pl| pl == crate::lang::resolve(resolved));
+        if !canonical_upper && !matches_pre && !out.has_chrome_ui {
+            return None;
+        }
+    }
+    if lang.is_none() {
+        lang = out
+            .button_words
+            .iter()
+            .flat_map(|s| s.split_whitespace())
+            .find_map(crate::lang::exact)
+            .map(str::to_string);
+    }
     Some((pre, lang))
 }
 
@@ -3510,5 +3748,83 @@ mod code_paste_tests {
         let blocks2 = super::markdown_to_blocks("$$\\\\frac{a}{b}$$", Default::default());
         assert_eq!(blocks2.len(), 1);
         assert_eq!(blocks2[0].text.spans().next().unwrap().1.inline.as_ref().unwrap().equation(), Some("\\frac{a}{b}"));
+    }
+
+    #[test]
+    fn text_and_code_block_html_never_drops_text() {
+        let cases = [
+            (
+                "<div><div>短文本</div><pre><code class=\"language-rust\">fn main() {}</code></pre></div>",
+                "短文本",
+                "Rust",
+                "fn main() {}",
+            ),
+            (
+                "<div class=\"markdown\"><span>看下面代码：</span><div class=\"code-card\"><div class=\"hdr\"><span>python</span><button>Copy</button></div><pre><code>print(1)</code></pre></div></div>",
+                "看下面代码：",
+                "Python",
+                "print(1)",
+            ),
+            (
+                "<div class=\"lark-doc\"><div>第一行说明</div><div class=\"code-wrap\"><div><span>Go</span><span>自动换行</span><span>复制</span></div><pre data-lark-language=\"go\"><code>package main</code></pre></div></div>",
+                "第一行说明",
+                "Go",
+                "package main",
+            ),
+            (
+                "<div>这里是一段短文字<pre><code>let x = 1;</code></pre></div>",
+                "这里是一段短文字",
+                "Plain Text",
+                "let x = 1;",
+            ),
+            (
+                "<div><div>Python</div><div class=\"code-card\"><div><span>Python</span><button>Copy</button></div><pre><code>print(2)</code></pre></div></div>",
+                "Python",
+                "Python",
+                "print(2)",
+            ),
+            (
+                "<div><div>Python</div><pre><code class=\"language-rust\">let a = 1;</code></pre></div>",
+                "Python",
+                "Rust",
+                "let a = 1;",
+            ),
+            (
+                "<div><div>42</div><pre><code>let x = 42;</code></pre></div>",
+                "42",
+                "Plain Text",
+                "let x = 42;",
+            ),
+            (
+                "<div><span>s</span><pre><code>let x = 1;</code></pre></div>",
+                "s",
+                "Plain Text",
+                "let x = 1;",
+            ),
+        ];
+        for (html, want_text, want_lang, want_code) in cases {
+            let b = super::html_to_blocks(html);
+            assert_eq!(kinds(&b), [false, true], "html={html} got={b:?}");
+            assert_eq!(b[0].text.text, want_text, "html={html}");
+            match &b[1].kind {
+                BlockKind::Code { lang, .. } => assert_eq!(lang, want_lang, "html={html}"),
+                other => panic!("expected code block for {html}, got {other:?}"),
+            }
+            assert_eq!(b[1].text.text, want_code, "html={html}");
+        }
+
+        let card = super::html_to_blocks(
+            "<div class=\"code-card\"><div class=\"header\"><span>TypeScript</span><button>Copy code</button></div><div class=\"body\"><div class=\"gutter\"><span>1</span><span>2</span></div><pre><code>const a = 1;\nconst b = 2;</code></pre></div></div>",
+        );
+        assert_eq!(kinds(&card), [true], "{card:?}");
+        assert!(matches!(&card[0].kind, BlockKind::Code { lang, .. } if lang == "TypeScript"), "{card:?}");
+        assert_eq!(card[0].text.text, "const a = 1;\nconst b = 2;");
+
+        let feishu_card = super::html_to_blocks(
+            "<div class=\"code-block\"><div><span>Rust</span><span>自动换行</span><span>复制</span></div><pre><code>fn hi() {}</code></pre></div>",
+        );
+        assert_eq!(kinds(&feishu_card), [true], "{feishu_card:?}");
+        assert!(matches!(&feishu_card[0].kind, BlockKind::Code { lang, .. } if lang == "Rust"), "{feishu_card:?}");
+        assert_eq!(feishu_card[0].text.text, "fn hi() {}");
     }
 }

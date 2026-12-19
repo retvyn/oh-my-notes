@@ -137,7 +137,7 @@ pub(super) fn hash_block(b: &Block, orders: &rustc_hash::FxHashMap<BlockId, Stri
     b.folded.hash(h);
     match &b.kind {
         BlockKind::Heading { level, .. } => (level, orders.get(&b.id)).hash(h),
-        BlockKind::Code { wrap, show_code, lines, .. } => (wrap, show_code, lines).hash(h),
+        BlockKind::Code { lang, caption, wrap, show_code, lines, .. } => (lang, caption.as_deref(), wrap, show_code, lines).hash(h),
         BlockKind::Image { src, width, height, caption, crop, .. } => {
             (src, width.map(f32::to_bits), height.map(f32::to_bits), caption.as_ref().map(String::len), crop.map(|c| c.map(f32::to_bits))).hash(h)
         }
@@ -862,7 +862,7 @@ impl R<'_> {
         };
         let text = b.text.text.clone();
         let mut el = self.text_el(id, &b.text, spec, Align::Left, None);
-        if lang != "Plain Text" {
+        if !lang.trim().is_empty() && !lang.eq_ignore_ascii_case(fdl_core::lang::PLAIN) {
             el.highlight = Some(SharedString::from(lang.to_string()));
         }
         let editing = self.focused && self.ed.core.sel.head.block == id;
@@ -929,26 +929,52 @@ impl R<'_> {
                 .into_any_element()
         };
         let caption_ml = if feishu { 28. } else if gutter_w > 0. { gutter_w + 10. } else { 34. };
-        let caption = self.ed.caption_field(id).map(|f| {
-            div()
-                .id(("code-caption", id.0))
-                .flex_1()
-                .min_w(px(50.))
-                .ml(px(caption_ml))
-                .mr(px(16.))
-                .h(px(if feishu { 30. } else { 28. }))
-                .flex()
-                .child(f)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|e, _, _, cx| {
-                        cx.stop_propagation();
-                        e.core.clear_block_sel();
-                        e.menu = None;
-                        cx.notify();
-                    }),
-                )
-        });
+        let caption_h = if feishu { 30. } else { 28. };
+        let caption = if self.ed.read_only {
+            let text = match &b.kind {
+                BlockKind::Code { caption, .. } => super::caption::code_name(caption.as_deref(), lang),
+                _ => crate::settings::text(super::caption::CODE_CAPTION).into(),
+            };
+            Some(
+                div()
+                    .id(("code-caption", id.0))
+                    .flex_1()
+                    .min_w(px(50.))
+                    .ml(px(caption_ml))
+                    .mr(px(16.))
+                    .h(px(caption_h))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(13.))
+                    .line_height(px(30.))
+                    .text_color(Theme::caption())
+                    .child(text),
+            )
+        } else {
+            self.ed.caption_field(id).map(|f| {
+                div()
+                    .id(("code-caption", id.0))
+                    .flex_1()
+                    .min_w(px(50.))
+                    .ml(px(caption_ml))
+                    .mr(px(16.))
+                    .h(px(caption_h))
+                    .flex()
+                    .child(f)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|e, _, _, cx| {
+                            cx.stop_propagation();
+                            e.core.clear_block_sel();
+                            e.menu = None;
+                            cx.notify();
+                        }),
+                    )
+            })
+        };
         let fold_btn = div()
             .id(("code-fold", id.0))
             .absolute()
@@ -1746,15 +1772,19 @@ impl Editor {
         window.request_animation_frame();
     }
 
-    pub(super) fn zoom_gesture(&mut self, amount: f32, window: &mut Window, cx: &mut App) {
-        if amount == 0. { return }
-        if amount.signum() != self.zoom_acc.signum() { self.zoom_acc = 0. }
-        self.zoom_acc += amount;
-        while self.zoom_acc.abs() >= 1. {
-            let up = self.zoom_acc > 0.;
-            self.zoom_acc -= self.zoom_acc.signum();
-            if up { window.dispatch_action(Box::new(crate::zoom::ZoomInText), cx) } else { window.dispatch_action(Box::new(crate::zoom::ZoomOutText), cx) }
+    pub(super) fn take_zoom_steps(&mut self, amount: f32) -> Vec<bool> {
+        if self.has_lightbox() || self.board_open() || self.cropping() || amount == 0. {
+            self.zoom_acc = 0.;
+            return vec![];
         }
+        if amount.signum() != self.zoom_acc.signum() { self.zoom_acc = 0.; }
+        self.zoom_acc += amount;
+        let mut out = vec![];
+        while self.zoom_acc.abs() >= 1. {
+            out.push(self.zoom_acc > 0.);
+            self.zoom_acc -= self.zoom_acc.signum();
+        }
+        out
     }
 
     pub fn show_zoom_badge(&mut self, pct: u32, cx: &mut Context<Self>) {
@@ -2071,13 +2101,6 @@ impl Editor {
                     window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                 }
                 window.set_ime_active(!(ime_off && window.is_window_active()));
-                const PINCH_STEP: f32 = 0.08;
-                let e = entity.clone();
-                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture || !bounds.contains(&ev.position) { return }
-                    cx.stop_propagation();
-                    e.update(cx, |ed, cx| ed.zoom_gesture(ev.delta / PINCH_STEP, window, cx));
-                });
                 for h in &link_hitboxes {
                     window.set_cursor_style(CursorStyle::PointingHand, h);
                 }
@@ -2251,10 +2274,12 @@ impl Editor {
                     ed.end_drag(Some(ev.position), cx);
                 }),
             );
+        let ed_pinch = cx.entity().downgrade();
         self.register_actions(root, cx)
             .child(
                 div()
                     .id("editor-page")
+                    .relative()
                     .size_full()
                     .font_family(theme::DOC_UI_FONT)
                     .cursor(CursorStyle::IBeam)
@@ -2263,7 +2288,20 @@ impl Editor {
                     .on_hover(cx.listener(|ed, on: &bool, window, cx| if !*on { ed.hover_left(window.mouse_position(), cx) }))
                     .on_drag_move(cx.listener(Self::file_drag_move))
                     .on_drop(cx.listener(Self::drop_files))
-                    .child(list(self.list.clone(), cx.processor(Self::render_item)).size_full()),
+                    .child(list(self.list.clone(), cx.processor(Self::render_item)).size_full())
+                    .child(crate::zoom::pinch_area(move |ev, window, cx| {
+                        const PINCH_STEP: f32 = 0.08;
+                        let steps = ed_pinch.update(cx, |ed, _| ed.take_zoom_steps(ev.delta / PINCH_STEP)).unwrap_or_default();
+                        if steps.is_empty() { return }
+                        if let Some(ws) = window.root::<crate::app::Workspace>().flatten() {
+                            ws.update(cx, |w, cx| for up in steps { w.zoom_doc(Some(up), cx); });
+                        } else {
+                            for up in steps {
+                                if up { window.dispatch_action(Box::new(crate::zoom::ZoomInText), cx) }
+                                else { window.dispatch_action(Box::new(crate::zoom::ZoomOutText), cx) }
+                            }
+                        }
+                    })),
             )
             .children(comments)
             .child(self.page_scrollbar())
@@ -2678,5 +2716,31 @@ mod rtl_tests {
         core.sel = super::core::Selection::caret(super::core::Pos::new(p_id, 0));
         core.enter();
         check_against_full(&core, &mut items, &mut item_keys, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "structural_split");
+    }
+
+    #[test]
+    fn code_block_hash_changes_on_lang_and_caption_change() {
+        let orders = rustc_hash::FxHashMap::default();
+        let hash_of = |b: &Block| {
+            let mut h = rustc_hash::FxHasher::default();
+            super::hash_block(b, &orders, &mut h);
+            std::hash::Hasher::finish(&h)
+        };
+        let mut block = Block::new(
+            BlockKind::Code { lang: "Plain Text".into(), caption: None, wrap: false, show_code: false, raw: false, lines: true },
+            RichText::plain("fn main() {}"),
+        );
+        let h_plain = hash_of(&block);
+        if let BlockKind::Code { lang, .. } = &mut block.kind {
+            *lang = "Rust".into();
+        }
+        let h_rust = hash_of(&block);
+        assert_ne!(h_plain, h_rust, "changing language must invalidate code block render hash");
+
+        if let BlockKind::Code { caption, .. } = &mut block.kind {
+            *caption = Some("main.rs".into());
+        }
+        let h_named = hash_of(&block);
+        assert_ne!(h_rust, h_named, "changing code block caption must invalidate code block render hash");
     }
 }

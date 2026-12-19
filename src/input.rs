@@ -78,6 +78,7 @@ pub struct TextField {
     reversed: bool,
     marked: Option<Range<usize>>,
     placeholder: SharedString,
+    pub blur_placeholder: Option<SharedString>,
     cache: LayoutCache,
     id: BlockId,
     pub size: f32,
@@ -152,6 +153,7 @@ impl TextField {
             reversed: false,
             marked: None,
             placeholder: placeholder.into(),
+            blur_placeholder: None,
             cache: Default::default(),
             id: BlockId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
             size: 0.,
@@ -650,12 +652,16 @@ impl Render for TextField {
         spec.metrics = self.metrics;
         spec.breaks = self.breaks.clone();
         spec.shift = self.shift;
+        let (placeholder, placeholder_color) = match (&self.blur_placeholder, focused) {
+            (Some(ph), false) => (crate::settings::label(ph.clone()).into(), color),
+            _ => (crate::settings::label(self.placeholder.clone()).into(), placeholder_color),
+        };
         let el = RichTextElement {
             id: self.id,
             text: RichText::plain(if self.masked { "•".repeat(self.text.len()) } else { self.text.clone() }),
             spec,
             align: self.align,
-            placeholder: Some(crate::settings::label(self.placeholder.clone()).into()),
+            placeholder: Some(placeholder),
             placeholder_color: Some(placeholder_color),
             placeholder_dx: 0.,
             selection: (focused && !self.sel.is_empty()).then(|| self.shown(self.sel.start)..self.shown(self.sel.end)),
@@ -757,6 +763,7 @@ fn resolve_color(c: Hsla, init_dark: bool) -> Hsla {
     if crate::theme::dark() != init_dark {
         if c == crate::theme::with_dark(init_dark, Theme::text) { return Theme::text(); }
         if c == crate::theme::with_dark(init_dark, crate::design::color::foreground) { return crate::design::color::foreground(); }
+        if c == crate::theme::with_dark(init_dark, crate::editor_theme::Theme::caption) { return crate::editor_theme::Theme::caption(); }
     }
     c
 }

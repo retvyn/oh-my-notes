@@ -426,11 +426,22 @@ pub fn filter_languages(q: &str) -> Vec<&'static str> {
     if q.is_empty() {
         return LANGS.iter().map(|l| l.0).collect();
     }
-    let names = || LANGS.iter().map(|l| l.0);
-    let mut prefix: Vec<&str> = names().filter(|l| l.to_lowercase().starts_with(&q)).collect();
-    let rest = names().filter(|l| !l.to_lowercase().starts_with(&q) && l.to_lowercase().contains(&q));
-    prefix.extend(rest);
-    prefix
+    let mut exact = vec![];
+    let mut prefix = vec![];
+    let mut rest = vec![];
+    for &(name, token, aliases) in LANGS {
+        let low = name.to_lowercase();
+        if low == q || token == q || aliases.contains(&q.as_str()) {
+            exact.push(name);
+        } else if low.starts_with(&q) || token.starts_with(&q) || aliases.iter().any(|a| a.starts_with(&q)) {
+            prefix.push(name);
+        } else if low.contains(&q) || token.contains(&q) || aliases.iter().any(|a| a.contains(&q)) {
+            rest.push(name);
+        }
+    }
+    exact.extend(prefix);
+    exact.extend(rest);
+    exact
 }
 
 #[cfg(test)]
@@ -497,5 +508,26 @@ mod tests {
         assert!(justify_offered(&c, find("引用里的段落")));
         assert!(justify_offered(&c, find("高亮块里的段落")));
         assert!(justify_offered(&c, find("正文")));
+    }
+
+    #[test]
+    fn filter_languages_matches_aliases_and_ranks_exact_first() {
+        for (q, want) in [
+            ("js", "JavaScript"),
+            ("ts", "TypeScript"),
+            ("py", "Python"),
+            ("cpp", "C++"),
+            ("yml", "YAML"),
+            ("md", "Markdown"),
+            ("cs", "C#"),
+            ("objc", "Objective-C"),
+            ("sh", "Bash"),
+            ("shell", "Shell"),
+            ("asm", "Assembly language"),
+            ("tex", "LaTeX"),
+        ] {
+            let matches = filter_languages(q);
+            assert_eq!(matches.first().copied(), Some(want), "query {q:?} got {matches:?}");
+        }
     }
 }

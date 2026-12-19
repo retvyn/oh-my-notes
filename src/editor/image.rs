@@ -101,9 +101,9 @@ fn ease_out(k: f32) -> f32 {
 
 actions!(image_viewer, [LbClose, LbPrev, LbNext, LbZoomIn, LbZoomOut, LbToggle, LbFit, LbRotate]);
 
-pub fn bind_keys(cx: &mut App) {
+pub(crate) fn key_bindings() -> Vec<KeyBinding> {
     let c = Some("Lightbox");
-    cx.bind_keys([
+    vec![
         KeyBinding::new("escape", LbClose, c),
         KeyBinding::new("left", LbPrev, c),
         KeyBinding::new("right", LbNext, c),
@@ -116,7 +116,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-1", LbToggle, c),
         KeyBinding::new("space", LbFit, c),
         KeyBinding::new("r", LbRotate, c),
-    ]);
+    ]
+}
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(key_bindings());
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1911,8 +1915,20 @@ impl Editor {
         self.lb_clamp();
     }
 
+    pub fn has_lightbox(&self) -> bool {
+        self.img.lightbox.is_some()
+    }
+
+    pub(crate) fn zoom_lightbox(&mut self, up: Option<bool>, cx: &mut Context<Self>) {
+        match up {
+            Some(true) => self.lb_zoom(1.15, cx),
+            Some(false) => self.lb_zoom(1. / 1.15, cx),
+            None => self.lb_toggle(cx),
+        }
+    }
+
     fn lb_pinch(&mut self, ev: &PinchEvent, cx: &mut Context<Self>) {
-        self.lb_zoom(1. + ev.delta, cx);
+        self.lb_zoom((1. + ev.delta).max(0.2), cx);
         if matches!(ev.phase, TouchPhase::Ended | TouchPhase::Cancelled) && let Some(lb) = &mut self.img.lightbox && lb.fit > 0. && lb.scale < lb.fit {
             (lb.scale, lb.tx, lb.ty) = (lb.fit, 0., 0.);
             cx.notify();
@@ -2272,13 +2288,15 @@ impl Editor {
             .h(px(vh))
             .bg(theme::rgbaf(0, 0, 0, backdrop))
             .opacity(fade)
-            .on_pinch(cx.listener(|e, ev: &PinchEvent, _, cx| e.lb_pinch(ev, cx)))
             .on_action(cx.listener(|e, _: &LbClose, window, cx| e.close_lightbox(window, cx)))
             .on_action(cx.listener(|e, _: &LbPrev, _, cx| e.lb_go(-1, cx)))
             .on_action(cx.listener(|e, _: &LbNext, _, cx| e.lb_go(1, cx)))
             .on_action(cx.listener(|e, _: &LbZoomIn, _, cx| e.lb_zoom(1.15, cx)))
             .on_action(cx.listener(|e, _: &LbZoomOut, _, cx| e.lb_zoom(1. / 1.15, cx)))
             .on_action(cx.listener(|e, _: &LbToggle, _, cx| e.lb_toggle(cx)))
+            .on_action(cx.listener(|e, _: &crate::zoom::ZoomInText, _, cx| e.lb_zoom(1.15, cx)))
+            .on_action(cx.listener(|e, _: &crate::zoom::ZoomOutText, _, cx| e.lb_zoom(1. / 1.15, cx)))
+            .on_action(cx.listener(|e, _: &crate::zoom::ResetTextZoom, _, cx| e.lb_toggle(cx)))
             .on_action(cx.listener(|e, _: &LbFit, _, cx| {
                 e.lb_fit();
                 if let Some(lb) = &mut e.img.lightbox {
@@ -2329,6 +2347,7 @@ impl Editor {
                 }),
             )
             .on_scroll(cx.listener(|e, ev: &ScrollEvent, window, cx| {
+                cx.stop_propagation();
                 let (dx, dy, lines) = match ev.delta {
                     ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y), false),
                     ScrollDelta::Lines(l) => (l.x, l.y, true),
@@ -2349,7 +2368,8 @@ impl Editor {
             }))
             .child(pic)
             .child(close)
-            .child(pill);
+            .child(pill)
+            .child(crate::zoom::pinch_area(cx.listener(|e, ev: &PinchEvent, _, cx| e.lb_pinch(ev, cx))));
         let _ = window;
         Some(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(layer)).with_priority(10).into_any_element())
     }

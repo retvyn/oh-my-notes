@@ -189,6 +189,22 @@ impl Editor {
     }
 
     pub fn link_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.core.in_block_mode() {
+            fn first_linkable(b: &Block) -> Option<BlockId> {
+                if b.kind.has_text() && !matches!(b.kind, BlockKind::Code { .. }) {
+                    return Some(b.id);
+                }
+                b.children.iter().find_map(first_linkable)
+            }
+            let target = self.core.selected_blocks().into_iter().find_map(|id| self.core.block(id).and_then(first_linkable));
+            let Some(block) = target else { return };
+            let len = self.core.len_of(block);
+            self.core.clear_block_sel();
+            if len == 0 {
+                return self.open_link_panel(block, 0..0, false, window, cx);
+            }
+            return self.open_link_panel(block, 0..len, true, window, cx);
+        }
         let (s, e) = self.core.ordered();
         if s.block == TITLE || self.core.is_code(s.block) {
             return;
@@ -616,15 +632,23 @@ impl Editor {
         if on { self.link_ui.tb_over.push(i); }
     }
 
+    fn query_from_selection(&self) -> String {
+        if self.core.in_block_mode() {
+            self.core.copied().map(|(t, _)| t).unwrap_or_default()
+        } else {
+            self.core.selected_text()
+        }
+    }
+
     pub(super) fn search_selection(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
-        let q = self.core.selected_text();
+        let q = self.query_from_selection();
         cx.emit(super::view::EditorEvent::Search(q));
     }
 
     pub(super) fn web_search_selection(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
-        let q = self.core.selected_text();
+        let q = self.query_from_selection();
         open(cx, &web_search_url(&q));
         cx.notify();
     }

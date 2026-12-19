@@ -222,8 +222,8 @@ pub(crate) fn init_app(cx: &mut App) {
     editor::image::init_pictures(cx);
     input::bind_keys(cx);
     editor::keymap::bind_keys(cx);
-    editor::image::bind_keys(cx);
     app::bind_keys(cx);
+    editor::image::bind_keys(cx);
     board::bind_keys(cx);
     board::bind_late_keys(cx);
     regions::bind_keys(cx);

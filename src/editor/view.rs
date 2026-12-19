@@ -724,7 +724,10 @@ impl Editor {
         self.core = next;
         self.core.fix_selection();
         let at = self.core.sel.head.block;
-        if self.core.block(at).is_some_and(|b| b.folded && matches!(b.kind, crate::model::BlockKind::Code { .. })) { self.core.select_block(at); }
+        if self.core.block(at).is_some_and(|b| b.folded && matches!(b.kind, crate::model::BlockKind::Code { .. })) {
+            self.core.select_block(at);
+            self.toolbar_hidden = true;
+        }
         self.core.break_coalescing();
         self.sync_marked();
         self.menu = None;
@@ -1325,7 +1328,19 @@ impl Editor {
     }
 
     pub(super) fn selection_to_equation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.core.clear_block_sel();
+        if self.core.in_block_mode() {
+            let ids = self.core.selected_blocks();
+            if ids.len() == 1
+                && self.core.block(ids[0]).is_some_and(|b| b.kind.has_text() && !matches!(b.kind, BlockKind::Code { .. }) && !b.text.is_empty())
+            {
+                let id = ids[0];
+                let len = self.core.len_of(id);
+                self.core.clear_block_sel();
+                self.core.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, len) };
+            } else {
+                return self.toast_kind(crate::editor_ui::ToastKind::Info, crate::settings::text("只有同一段里的文字能转为公式"), cx);
+            }
+        }
         let Some(p) = self.core.selection_to_equation() else {
             return self.toast_kind(crate::editor_ui::ToastKind::Info, crate::settings::text("只有同一段里的文字能转为公式"), cx);
         };
@@ -1571,10 +1586,10 @@ impl Editor {
         let us = self.core.units();
         let whole: Option<HashSet<BlockId>> = self.whole_blocks().map(|v| v.into_iter().collect());
         let mut any = false;
-        for u in us.iter().filter(|u| u.text && u.id != TITLE) {
+        for u in us.iter().filter(|u| u.text && u.id != TITLE && !self.core.is_code(u.id)) {
             let Some(t) = self.core.text_of(u.id) else { continue };
             let r = if let Some(whole) = &whole {
-                if !whole.contains(&u.id) {
+                if !whole.contains(&u.id) || t.is_empty() {
                     continue;
                 }
                 0..t.len()
@@ -1796,6 +1811,9 @@ impl Editor {
             self.goal_x = None;
             self.move_h(false, false, false);
         }
+        if self.core.in_block_mode() {
+            self.toolbar_hidden = true;
+        }
         self.changed(window, cx);
     }
 
@@ -1809,6 +1827,9 @@ impl Editor {
             self.goal_x = None;
             self.move_h(true, false, false);
         }
+        if self.core.in_block_mode() {
+            self.toolbar_hidden = true;
+        }
         self.changed(window, cx);
     }
 
@@ -1821,6 +1842,9 @@ impl Editor {
         } else {
             self.move_v(false, false);
         }
+        if self.core.in_block_mode() {
+            self.toolbar_hidden = true;
+        }
         self.changed(window, cx);
     }
 
@@ -1832,6 +1856,9 @@ impl Editor {
             self.core.block_sel_move(true, false);
         } else {
             self.move_v(true, false);
+        }
+        if self.core.in_block_mode() {
+            self.toolbar_hidden = true;
         }
         self.changed(window, cx);
     }
@@ -1867,6 +1894,7 @@ impl Editor {
         self.list_menu_key(ListKey::CloseAndPass, window, cx);
         if self.core.in_block_mode() {
             self.core.block_sel_move(false, true);
+            self.toolbar_hidden = false;
         } else {
             self.move_v(false, true);
         }
@@ -1880,6 +1908,7 @@ impl Editor {
         self.list_menu_key(ListKey::CloseAndPass, window, cx);
         if self.core.in_block_mode() {
             self.core.block_sel_move(true, true);
+            self.toolbar_hidden = false;
         } else {
             self.move_v(true, true);
         }
@@ -2044,6 +2073,7 @@ impl Editor {
         }
         self.list_menu_key(ListKey::CloseAndPass, window, cx);
         self.core.block_sel_to_edge(false);
+        self.toolbar_hidden = false;
         self.changed(window, cx);
     }
 
@@ -2053,6 +2083,7 @@ impl Editor {
         }
         self.list_menu_key(ListKey::CloseAndPass, window, cx);
         self.core.block_sel_to_edge(true);
+        self.toolbar_hidden = false;
         self.changed(window, cx);
     }
 
@@ -2460,8 +2491,8 @@ impl Editor {
             self.core.begin_group();
             self.core.paste_over_block_sel();
         }
-        let head = self.core.sel.head.block;
-        let rich_target = head != TITLE && !self.core.is_code(head);
+        let target = self.core.paste_target_block();
+        let rich_target = target != TITLE && !self.core.is_code(target);
         let md = self.markdown;
         let keep = |b: Vec<Block>| if md { crate::markdown::keepable(b) } else { b };
         let internal = meta.and_then(|xml| docxml::parse(&xml).ok()).map(|d| keep(d.blocks)).filter(|b| !b.is_empty());
@@ -3123,12 +3154,16 @@ impl Editor {
                 self.drag_to(p, cx);
                 self.link_release(cx);
             }
+            let was_marquee = self.marquee.as_ref().is_some_and(|m| m.on);
             self.link_ui.click = None;
             self.dragging = false;
             self.marquee = None;
             self.drag_at = None;
             self.drag_scrolled = None;
             self.drag_active = None;
+            if was_marquee && self.core.in_block_mode() {
+                self.toolbar_hidden = false;
+            }
             self.vim_after_pointer();
             if p.is_some()
                 && !clicked_link
@@ -3271,6 +3306,7 @@ impl Editor {
             self.slash_scroll.set_offset(Point::default());
         } else {
             self.core.menu_targets(block);
+            self.toolbar_hidden = true;
             self.menu = Some(Menu::Block { block, sub: None });
         }
         cx.notify();

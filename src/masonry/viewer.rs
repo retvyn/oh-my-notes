@@ -105,6 +105,18 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn has_masonry_viewer(&self) -> bool {
+        self.folder_page.masonry.viewer.borrow().is_some()
+    }
+
+    pub(crate) fn zoom_masonry_viewer(&mut self, up: Option<bool>, window: &Window, cx: &mut Context<Self>) {
+        match up {
+            Some(true) => self.picture_zoom(1.25, cx),
+            Some(false) => self.picture_zoom(1. / 1.25, cx),
+            None => self.picture_toggle(window, cx),
+        }
+    }
+
     fn picture_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
         let mut v = self.folder_page.masonry.viewer.borrow_mut();
         let Some(v) = v.as_mut() else { return };
@@ -237,6 +249,9 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &LbZoomIn, _, cx| w.picture_zoom(1.25, cx)))
             .on_action(cx.listener(|w, _: &LbZoomOut, _, cx| w.picture_zoom(1. / 1.25, cx)))
             .on_action(cx.listener(|w, _: &LbToggle, window, cx| w.picture_toggle(window, cx)))
+            .on_action(cx.listener(|w, _: &crate::zoom::ZoomInText, _, cx| w.picture_zoom(1.25, cx)))
+            .on_action(cx.listener(|w, _: &crate::zoom::ZoomOutText, _, cx| w.picture_zoom(1. / 1.25, cx)))
+            .on_action(cx.listener(|w, _: &crate::zoom::ResetTextZoom, window, cx| w.picture_toggle(window, cx)))
             .on_action(cx.listener(|w, _: &LbFit, _, cx| { if let Some(v) = w.folder_page.masonry.viewer.borrow_mut().as_mut() { v.zoom = 1.; v.pan = (0., 0.); } cx.notify(); }))
             .on_mouse_down(MouseButton::Left, cx.listener(|w, ev: &MouseDownEvent, _, _| {
                 if let Some(v) = w.folder_page.masonry.viewer.borrow_mut().as_mut() { v.press = Some((ev.position, v.pan)); v.moved = false; }
@@ -255,6 +270,7 @@ impl Workspace {
                 if click { w.close_picture(window, cx); }
             }))
             .on_scroll(cx.listener(|w, ev: &ScrollEvent, window, cx| {
+                cx.stop_propagation();
                 let (dx, dy) = match ev.delta { ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)), ScrollDelta::Lines(l) => (l.x * 40., l.y * 40.) };
                 if ev.modifiers.control || ev.modifiers.platform {
                     let f = 1. + dy.abs() / if ev.modifiers.control { 100. } else { 400. };
@@ -269,7 +285,8 @@ impl Workspace {
                 };
                 if let Some(d) = turn { w.picture_go(d, window, cx); }
             }))
-            .child(pics).child(title).child(close).child(pill);
+            .child(pics).child(title).child(close).child(pill)
+            .child(crate::zoom::pinch_area(cx.listener(|w, ev: &PinchEvent, _, cx| w.picture_zoom((1. + ev.delta).max(0.2), cx))));
         Some(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(left), px(0.))).child(layer)).with_priority(10).into_any_element())
     }
 }

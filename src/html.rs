@@ -508,7 +508,7 @@ fn data_uri(src: &str) -> Option<String> {
 }
 
 fn code(lang: &str, text: &str) -> String {
-    if lang == "Plain Text" {
+    if lang.trim().is_empty() || lang.eq_ignore_ascii_case(fdl_core::lang::PLAIN) {
         return esc(text);
     }
     let mut out = String::new();

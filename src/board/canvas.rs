@@ -157,12 +157,12 @@ pub fn capture_layer(me: &BoardView, cx: &mut Context<BoardView>) -> Option<Div>
             if phase == DispatchPhase::Bubble { let _ = v2.update(cx, |me, _| tools::freedraw::pressure(me, ev)); }
         });
     }).absolute().size_full();
-    Some(div().absolute().inset_0().occlude().cursor(cursor(me)).on_scroll(cx.listener(wheel)).on_pinch(cx.listener(pinch)).child(listen))
+    Some(div().absolute().inset_0().occlude().cursor(cursor(me)).on_scroll(cx.listener(wheel)).child(crate::zoom::pinch_area(cx.listener(pinch))).child(listen))
 }
 
 pub fn listeners(d: Stateful<Div>, cx: &mut Context<BoardView>) -> Stateful<Div> {
     d.on_scroll(cx.listener(wheel))
-        .on_pinch(cx.listener(pinch))
+        .child(crate::zoom::pinch_area(cx.listener(pinch)))
         .on_mouse_down(MouseButton::Left, cx.listener(down))
         .on_mouse_down(MouseButton::Middle, cx.listener(down))
         .on_mouse_down(MouseButton::Right, cx.listener(right_down))
@@ -195,6 +195,7 @@ pub fn listeners(d: Stateful<Div>, cx: &mut Context<BoardView>) -> Stateful<Div>
 }
 
 fn wheel(me: &mut BoardView, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<BoardView>) {
+    cx.stop_propagation();
     let (dx, dy) = match ev.delta {
         ScrollDelta::Pixels(p) => (-f32::from(p.x) as f64, -f32::from(p.y) as f64),
         ScrollDelta::Lines(l) => (-l.x as f64 * 40., -l.y as f64 * 40.),
@@ -210,6 +211,7 @@ fn wheel(me: &mut BoardView, ev: &ScrollEvent, window: &mut Window, cx: &mut Con
 }
 
 fn pinch(me: &mut BoardView, ev: &PinchEvent, _: &mut Window, cx: &mut Context<BoardView>) {
+    cx.stop_propagation();
     let next = zoom_by_pinch(f32::from(ev.position.x) as f64, f32::from(ev.position.y) as f64, ev.delta as f64, me.viewport(), me.canvas());
     me.set_viewport(next, cx);
 }

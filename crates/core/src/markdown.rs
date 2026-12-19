@@ -681,14 +681,14 @@ fn set_wraps(blocks: &mut [Block], keys: &[String], on: bool) {
 
 pub fn code_captions(blocks: &[Block]) -> Vec<(String, String)> {
     let mut out = vec![];
-    fold_keys(blocks, &mut std::collections::HashMap::new(), &mut |b, key| if let BlockKind::Code { caption: Some(c), .. } = &b.kind { out.push((key, c.clone())) });
+    fold_keys(blocks, &mut std::collections::HashMap::new(), &mut |b, key| if let BlockKind::Code { caption: Some(c), .. } = &b.kind && !c.trim().is_empty() { out.push((key, c.clone())) });
     out
 }
 
 pub fn apply_code_captions(blocks: &mut [Block], captions: &[(String, String)]) {
     fn walk(blocks: &mut [Block], seen: &mut std::collections::HashMap<String, usize>, names: &std::collections::HashMap<&str, &str>) {
         for b in blocks {
-            if let Some(key) = fold_key(b, seen) && let Some(name) = names.get(key.as_str()) && let BlockKind::Code { caption, .. } = &mut b.kind { *caption = Some(name.to_string()); }
+            if let Some(key) = fold_key(b, seen) && let Some(name) = names.get(key.as_str()).filter(|n| !n.trim().is_empty()) && let BlockKind::Code { caption, .. } = &mut b.kind { *caption = Some(name.to_string()); }
             walk(&mut b.children, seen, names);
         }
     }

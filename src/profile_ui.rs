@@ -91,6 +91,17 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn zoom_avatar_crop(&mut self, up: Option<bool>, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.avatar_crop.as_mut() else { return false };
+        match up {
+            Some(true) => c.set_zoom(c.zoom * 1.15),
+            Some(false) => c.set_zoom(c.zoom / 1.15),
+            None => c.set_zoom(1.),
+        }
+        cx.notify();
+        true
+    }
+
     pub(crate) fn render_avatar_crop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = self.avatar_crop.as_ref()?;
         let s = c.scale();
@@ -128,9 +139,13 @@ impl Workspace {
                 if let Some(c) = w.avatar_crop.as_mut() { c.drag = Some((ev.position, c.cx, c.cy)) }
             }))
             .on_scroll(cx.listener(|w, ev: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
                 let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
                 if let Some(c) = w.avatar_crop.as_mut() { c.set_zoom(c.zoom * (1. + dy * 0.004)); cx.notify() }
-            }));
+            }))
+            .child(crate::zoom::pinch_area(cx.listener(|w, ev: &PinchEvent, _, cx| {
+                if let Some(c) = w.avatar_crop.as_mut() { c.set_zoom(c.zoom * (1. + ev.delta).max(0.2)); cx.notify() }
+            })));
         let bounds = c.slider.clone();
         let t = (c.zoom - 1.) / (ZOOM_MAX - 1.);
         let slider = div().id("avatar-zoom").relative().w(px(VIEW)).py(px(2.))

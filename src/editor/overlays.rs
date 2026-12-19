@@ -1419,30 +1419,104 @@ impl Editor {
             _ => return None,
         };
         let sel = self.core.sel;
-        if self.core.cell_sel.is_some() || self.toolbar_hidden || matches!(self.menu, Some(Menu::Equation { .. })) || self.dragging || sel.is_collapsed() || self.core.in_block_mode() || self.slash.is_some() {
+        let block_mode = self.core.in_block_mode();
+        if self.core.cell_sel.is_some() || self.toolbar_hidden || matches!(self.menu, Some(Menu::Equation { .. })) || self.dragging || (!block_mode && sel.is_collapsed()) || self.slash.is_some() {
             return None;
         }
         if !self.toolbar_focused(window, cx) {
             return None;
         }
-        let (s, e) = self.core.ordered();
-        if s.block == TITLE {
-            return None;
-        }
-        let (sp, _) = self.point_of(s)?;
-        let (ep, elh) = self.point_of(e)?;
-        let (hp, _) = self.point_of(sel.head)?;
         let viewport = self.list.viewport_bounds();
-        let view_top = viewport.top();
+        let (head_block, anchor_x, top, bottom) = if block_mode {
+            let ids = self.core.selected_blocks();
+            if ids.is_empty() || !ids.iter().filter_map(|id| self.core.block(*id)).any(block_has_editable_text) {
+                return None;
+            }
+            let first_id = ids[0];
+            let last_id = *ids.last().unwrap();
+            let first_rect = self.block_rect(first_id);
+            let last_rect = if last_id == first_id { first_rect } else { self.block_rect(last_id) };
+            let (vis_x, any_visible, sample_id) = {
+                let bb = self.block_bounds.borrow();
+                let mut vis: Option<(Pixels, Pixels)> = None;
+                let mut laid: Option<(Pixels, Pixels)> = None;
+                let mut sample = None;
+                for &id in &ids {
+                    let Some(r) = bb.get(&id).copied() else { continue };
+                    laid = Some(match laid {
+                        Some((l, ri)) => (l.min(r.left()), ri.max(r.right())),
+                        None => (r.left(), r.right()),
+                    });
+                    if r.intersects(&viewport) {
+                        if sample.is_none() {
+                            sample = Some(id);
+                        }
+                        vis = Some(match vis {
+                            Some((l, ri)) => (l.min(r.left()), ri.max(r.right())),
+                            None => (r.left(), r.right()),
+                        });
+                    }
+                }
+                (vis.or(laid), vis.is_some(), sample)
+            };
+            if let Some(id) = sample_id && id != first_id && id != last_id {
+                let _ = self.block_rect(id);
+            }
+            if !any_visible {
+                return None;
+            }
+            let top = first_rect.map_or(viewport.top(), |r| r.top());
+            let bottom = last_rect.map_or(viewport.bottom(), |r| r.bottom());
+            let anchor_x = vis_x.map_or(viewport.center().x, |(l, r)| (l + r) / 2.);
+            (first_id, anchor_x, top, bottom)
+        } else {
+            let (s, e) = self.core.ordered();
+            if s.block == TITLE {
+                return None;
+            }
+            let sp = self.point_of(s);
+            let ep = self.point_of(e);
+            let hp = self.point_of(sel.head);
+            if sp.is_none() && ep.is_none() {
+                let ids = self.core.selected_blocks();
+                let (vis_x, sample_id) = {
+                    let bb = self.block_bounds.borrow();
+                    let mut vis: Option<(Pixels, Pixels)> = None;
+                    let mut sample = None;
+                    for &id in &ids {
+                        let Some(r) = bb.get(&id).copied() else { continue };
+                        if r.intersects(&viewport) {
+                            if sample.is_none() {
+                                sample = Some(id);
+                            }
+                            vis = Some(match vis {
+                                Some((l, ri)) => (l.min(r.left()), ri.max(r.right())),
+                                None => (r.left(), r.right()),
+                            });
+                        }
+                    }
+                    (vis, sample)
+                };
+                if let Some(id) = sample_id {
+                    let _ = self.block_rect(id);
+                }
+                let (l, r) = vis_x?;
+                (s.block, (l + r) / 2., viewport.top(), viewport.bottom())
+            } else {
+                let top = sp.map_or(viewport.top(), |(p, _)| p.y);
+                let bottom = ep.map_or(viewport.bottom(), |(p, lh)| p.y + lh);
+                let anchor_x = hp.or(sp).or(ep).map_or(viewport.center().x, |(p, _)| p.x);
+                (s.block, anchor_x, top, bottom)
+            }
+        };
         let (items, folded) = toolbar_items(self.markdown, f32::from(viewport.size.width) - 16.);
         let (at_x, tw) = toolbar_layout(&items.iter().map(|i| i.1).collect::<Vec<_>>());
         let on = |t: Tool| items.iter().any(|i| i.0 == BarItem::Tool(t));
         let x_of = |b: BarItem| items.iter().position(|i| i.0 == b).map_or(0., |i| at_x[i]);
-        let x = bar_left(hp.x, px(tw), viewport, px(8.));
-        let above = sp.y - px(45.) >= view_top;
-        let pos = if above { point(x, sp.y - px(45.)) } else { point(x, ep.y + elh + px(5.)) };
+        let x = bar_left(anchor_x, px(tw), viewport, px(8.));
+        let pos = point(x, toolbar_y(top, bottom, viewport));
 
-        let head_kind = self.core.kind_of(s.block).cloned().unwrap_or(BlockKind::Text);
+        let head_kind = self.core.kind_of(head_block).cloned().unwrap_or(BlockKind::Text);
         let align = self.current_align();
         let mark_btn = |id: &'static str, ic: &'static str, tip: &'static str, keys: &'static str, md: Option<&'static str>, mark: Mark, get: fn(&Marks) -> bool| {
             let active = self.mark_active(get);
@@ -1469,7 +1543,7 @@ impl Editor {
         let turn_above = (pos.y - px(8.)).max(px(0.));
         let turn_up = turn_below < px(338.) && turn_above > turn_below;
         let turn_height = if turn_up { turn_above } else { turn_below }.min(px(338.));
-        let more_rows = folded.iter().map(|t| if *t == Tool::Align { self.align_rows(s.block).len() } else { 1 }).sum::<usize>();
+        let more_rows = folded.iter().map(|t| if *t == Tool::Align { self.align_rows(head_block).len() } else { 1 }).sum::<usize>();
         let more_sep = folded.iter().any(|t| !matches!(t, Tool::Search | Tool::WebSearch)) && folded.iter().any(|t| matches!(t, Tool::Search | Tool::WebSearch));
         let more_height = px(2. * PAD + more_rows as f32 * ROW_H + if more_sep { SEP_H } else { 0. });
         let more_above = (pos.y - px(10.)).max(px(0.));
@@ -1619,12 +1693,12 @@ impl Editor {
                 Some(drop(Menu::TurnInto, x_turn).child(list).into_any_element())
             }
             Some(Menu::Align) => {
-                let list = Popover::new("tb-align-menu").menu().w(px(MENU_W)).children(self.align_rows(s.block).into_iter().map(|a| self.align_row(a, cx)));
+                let list = Popover::new("tb-align-menu").menu().w(px(MENU_W)).children(self.align_rows(head_block).into_iter().map(|a| self.align_row(a, cx)));
                 Some(drop(Menu::Align, x_align).child(list).into_any_element())
             }
             Some(Menu::Color) => Some(drop(Menu::Color, x_color).child(self.color_panel(None, cx)).into_any_element()),
             Some(Menu::Annotate) => Some(drop(Menu::Annotate, x_annotate).child(self.annotation_panel(None, cx)).into_any_element()),
-            Some(Menu::TbMore) if !folded.is_empty() => Some(div().absolute().when(more_up, |d| d.bottom(px(TOOLBAR_H + 4.))).when(!more_up, |d| d.top(px(TOOLBAR_H + 4.))).right_0().child(self.tb_more_menu(&folded, s.block, f32::from(if more_up { more_above } else { more_below }), cx)).into_any_element()),
+            Some(Menu::TbMore) if !folded.is_empty() => Some(div().absolute().when(more_up, |d| d.bottom(px(TOOLBAR_H + 4.))).when(!more_up, |d| d.top(px(TOOLBAR_H + 4.))).right_0().child(self.tb_more_menu(&folded, head_block, f32::from(if more_up { more_above } else { more_below }), cx)).into_any_element()),
             _ => None,
         };
         Some(at(self.rel(pos), Anchor::TopLeft, bar.overlays(drop_el)))
@@ -2311,6 +2385,23 @@ fn toolbar_may_show(editor_focused: bool, color_field_focused: bool, custom_pick
     editor_focused || (custom_pick_open && color_field_focused)
 }
 
+fn block_has_editable_text(b: &Block) -> bool {
+    b.kind.has_text() || b.children.iter().any(block_has_editable_text)
+}
+
+fn toolbar_y(top: Pixels, bottom: Pixels, viewport: Bounds<Pixels>) -> Pixels {
+    let view_top = viewport.top();
+    let above = top - px(45.);
+    if above >= view_top {
+        return above;
+    }
+    let below = bottom + px(5.);
+    if below + px(TOOLBAR_H) <= viewport.bottom() {
+        return below;
+    }
+    (view_top + px(8.)).min((viewport.bottom() - px(TOOLBAR_H) - px(8.)).max(view_top))
+}
+
 fn bar_left(at: Pixels, w: Pixels, pane: Bounds<Pixels>, margin: Pixels) -> Pixels {
     let left = pane.left() + margin;
     (at - w / 2.).max(left).min((pane.right() - margin - w).max(left))
@@ -2434,5 +2525,27 @@ mod tests {
         assert_eq!(core.annotation_at_selection(), Some(circle));
         assert!(core.undo());
         assert_eq!(core.annotation_at_selection(), None);
+    }
+
+    #[test]
+    fn toolbar_y_and_block_editable_handle_select_all_and_long_docs() {
+        use super::{block_has_editable_text, toolbar_y};
+        use crate::model::{Block, BlockKind, RichText};
+
+        assert!(block_has_editable_text(&Block::text("hi")));
+        assert!(block_has_editable_text(&Block::new(BlockKind::code("Rust"), RichText::plain("fn main() {}"))));
+        assert!(block_has_editable_text(&Block::new(BlockKind::Quote, RichText::default()).with_children(vec![Block::text("q")])));
+        assert!(!block_has_editable_text(&Block::new(BlockKind::Divider, RichText::default())));
+        assert!(!block_has_editable_text(&Block::new(
+            BlockKind::Image { src_kind: "src".into(), src: "a.png".into(), width: None, height: None, caption: None, crop: None, share: None },
+            RichText::default(),
+        )));
+
+        let vp = Bounds::new(point(px(0.), px(60.)), size(px(900.), px(700.)));
+        assert_eq!(f32::from(toolbar_y(px(200.), px(320.), vp)), 155.);
+        assert_eq!(f32::from(toolbar_y(px(80.), px(200.), vp)), 205.);
+        let pinned = f32::from(toolbar_y(px(60.), px(760.), vp));
+        assert_eq!(pinned, 68.);
+        assert!(pinned >= f32::from(vp.top()) && pinned + super::TOOLBAR_H <= f32::from(vp.bottom()));
     }
 }

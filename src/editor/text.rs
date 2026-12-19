@@ -1006,11 +1006,12 @@ pub fn build_runs(
             let mut color = span_color(spec, m);
             if !m.code && m.link.is_none() && tags.iter().any(|t| t.start <= a && b <= t.end) { color = Theme::link(); }
             let mut hl_italic = false;
-            if let Some(h) = highlight
-                && let Some((_, hc, it)) = h.iter().find(|(r, _, _)| r.start <= a && b <= r.end)
-            {
-                color = *hc;
-                hl_italic = *it;
+            if let Some(h) = highlight {
+                let i = h.partition_point(|(r, _, _)| r.end <= a);
+                if let Some((_, hc, it)) = h.get(i).filter(|(r, _, _)| r.start <= a && b <= r.end) {
+                    color = *hc;
+                    hl_italic = *it;
+                }
             }
             let in_marked = marked.is_some_and(|mr| mr.start <= a && b <= mr.end && mr.start < mr.end);
             let link_line = m.link.is_some() && !m.underline && !in_marked && theme::style().flag("a.underline");
