@@ -2420,8 +2420,10 @@ impl Editor {
     pub fn drop_file_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let drop = self.img.file_drop.take();
         let side = drop.and_then(|d| d.3);
-        let target = drop.map(|(t, p, _, _)| (t, p)).or_else(|| self.caret_drop());
-        self.insert_files(paths, target, side, window, cx);
+        match drop.map(|(t, p, _, _)| (t, p)) {
+            Some(target) => self.insert_files(paths, Some(target), side, window, cx),
+            None => self.paste_files(paths, window, cx),
+        }
     }
 
     pub(super) fn size_new_image(&self, b: &mut Block) {
@@ -2464,6 +2466,51 @@ impl Editor {
         }
     }
 
+    pub(super) fn paste_files(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let target_block = self.core.paste_target_block();
+        if target_block == TITLE || self.core.is_code(target_block) {
+            return self.insert_files(paths, self.caret_drop(), None, window, cx);
+        }
+        let (pics, others): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|p| {
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+            takes(&ext)
+        });
+        let mut blocks = vec![];
+        let mut err = None;
+        for p in pics {
+            match image_block_from_file(p) {
+                Ok(b) => blocks.push(b),
+                Err(e) => err = Some(e),
+            }
+        }
+        if let Some(e) = err {
+            self.toast(e, cx);
+        }
+        for b in &mut blocks { self.size_new_image(b) }
+        if blocks.is_empty() {
+            if !others.is_empty() {
+                let target = super::file::FileInsert::Paste { sel: self.core.sel, fallback: self.caret_drop() };
+                self.import_files(others.into_iter().cloned().collect(), target, window, cx);
+            }
+            return cx.notify();
+        }
+        let blocks = self.gallery(blocks, Some(target_block));
+        let wrapped = blocks.last().is_some_and(|b| matches!(b.kind, BlockKind::Grid));
+        self.core.paste_blocks(blocks);
+        if !others.is_empty() {
+            let mut after = self.core.sel.head.block;
+            if wrapped
+                && let Some(col) = self.core.parent_of(after).filter(|b| matches!(b.kind, BlockKind::Column { .. })).map(|b| b.id)
+                && let Some(grid) = self.core.parent_of(col).filter(|b| matches!(b.kind, BlockKind::Grid)).map(|b| b.id)
+            {
+                after = grid;
+            }
+            self.import_files(others.into_iter().cloned().collect(), super::file::FileInsert::At(after, DropPlace::After), window, cx);
+        }
+        window.focus(&self.focus, cx);
+        self.changed(window, cx);
+    }
+
     pub(super) fn insert_files(&mut self, paths: &[PathBuf], target: Option<(BlockId, DropPlace)>, side: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
         let (pics, others): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|p| {
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -2480,17 +2527,22 @@ impl Editor {
         if let Some(e) = err {
             self.toast(e, cx);
         }
-        if !others.is_empty() {
-            let after = blocks.last().map(|b| (b.id, DropPlace::After)).or(target);
-            self.import_files(others.into_iter().cloned().collect(), after, window, cx);
-        }
         for b in &mut blocks { self.size_new_image(b) }
-        let Some(last) = blocks.last().map(|b| b.id) else { return cx.notify() };
+        let Some(last) = blocks.last().map(|b| b.id) else {
+            if !others.is_empty() {
+                let after = target.map(|(t, p)| super::file::FileInsert::At(t, p)).unwrap_or(super::file::FileInsert::Menu);
+                self.import_files(others.into_iter().cloned().collect(), after, window, cx);
+            }
+            return cx.notify();
+        };
         let beside = match (target, side) {
             (Some((t, _)), Some(before)) if self.core.takes_images_beside(t) => Some((t, before)),
             _ => None,
         };
         if beside.is_none() { blocks = self.gallery(blocks, target.map(|(t, _)| t)) }
+        let after = blocks.last().map(|b| super::file::FileInsert::At(b.id, DropPlace::After))
+            .or_else(|| target.map(|(t, p)| super::file::FileInsert::At(t, p)))
+            .unwrap_or(super::file::FileInsert::Menu);
         match target {
             _ if let Some((t, before)) = beside && self.core.insert_images_beside(blocks.clone(), t, before) => {}
             Some((t, place)) => self.core.insert_blocks_at(blocks, t, place),
@@ -2498,6 +2550,9 @@ impl Editor {
                 self.core.checkpoint(EditKind::Other);
                 self.core.doc.blocks.extend(blocks);
             }
+        }
+        if !others.is_empty() {
+            self.import_files(others.into_iter().cloned().collect(), after, window, cx);
         }
         self.core.clear_block_sel();
         self.core.cell_sel = None;

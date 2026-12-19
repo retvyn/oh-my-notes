@@ -2350,6 +2350,10 @@ impl Core {
             return;
         }
         if self.is_code(prev.id) {
+            if self.len_of(id) == 0 && self.block(id).is_some_and(|b| b.children.is_empty() && matches!(b.kind, BlockKind::Text)) {
+                self.remove_subtree(id);
+                self.normalize();
+            }
             self.sel = Selection::caret(Pos::new(prev.id, self.len_of(prev.id)));
             return;
         }
@@ -2422,16 +2426,38 @@ impl Core {
         if self.path(next.id).is_some_and(|q| matches!(q.last(), Some(Seg::Cell(_, _, 0)))) {
             return;
         }
-        self.checkpoint(EditKind::Other);
         if !next.text {
-            self.remove_subtree(next.id);
-            self.normalize();
-            self.sel = Selection::caret(p);
+            self.checkpoint(EditKind::Other);
+            if p.block != TITLE
+                && len == 0
+                && self.block(p.block).is_some_and(|b| b.children.is_empty() && matches!(b.kind, BlockKind::Text))
+            {
+                self.remove_subtree(p.block);
+                self.normalize();
+                self.sel = Selection::caret(Pos::new(next.id, 0));
+            } else {
+                self.remove_subtree(next.id);
+                self.normalize();
+                self.sel = Selection::caret(p);
+            }
             return;
         }
-        if self.is_code(next.id) || self.is_code(p.block) {
+        if self.is_code(next.id) {
+            if p.block != TITLE
+                && len == 0
+                && self.block(p.block).is_some_and(|b| b.children.is_empty() && matches!(b.kind, BlockKind::Text))
+            {
+                self.checkpoint(EditKind::Other);
+                self.remove_subtree(p.block);
+                self.normalize();
+                self.sel = Selection::caret(Pos::new(next.id, 0));
+            }
             return;
         }
+        if self.is_code(p.block) {
+            return;
+        }
+        self.checkpoint(EditKind::Other);
         self.merge_into_previous(next.id);
         self.sel = Selection::caret(p);
     }
@@ -3281,6 +3307,22 @@ impl Core {
         self.normalize();
     }
 
+    pub fn replace_empty_or_insert_at(&mut self, mut blocks: Vec<Block>, target: BlockId, place: DropPlace) {
+        if blocks.is_empty() || self.path(target).is_none() {
+            return;
+        }
+        let empty = place == DropPlace::After
+            && self.block(target).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty());
+        if !empty {
+            return self.insert_blocks_at(blocks, target, place);
+        }
+        self.pasted_comments(&mut blocks);
+        self.checkpoint(EditKind::Other);
+        self.insert_all_after(target, blocks);
+        self.remove_subtree(target);
+        self.normalize();
+    }
+
     pub fn column_ratios(&self, grid: BlockId) -> Vec<f32> {
         self.block(grid)
             .map(|g| g.children.iter().map(|c| if let BlockKind::Column { ratio } = c.kind { ratio } else { 0. }).collect())
@@ -3349,7 +3391,72 @@ impl Core {
         self.sel = Selection::caret(Pos::new(id, 0));
     }
 
+    pub fn text_blocks_in(&self, ids: &[BlockId]) -> Vec<BlockId> {
+        let mut out = vec![];
+        let mut seen = HashSet::default();
+        for &id in ids {
+            if let Some(b) = self.block(id) {
+                let mut sub = vec![];
+                super::table_ops::text_blocks(std::slice::from_ref(b), &mut sub);
+                for tid in sub {
+                    if tid != TITLE && seen.insert(tid) {
+                        out.push(tid);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn mark_active(&self, get: fn(&Marks) -> bool) -> bool {
+        if self.cell_sel.is_some() || self.in_block_mode() {
+            let ids = if self.cell_sel.is_some() { self.cell_text_blocks() } else { self.text_blocks_in(&self.block_sel_ids()) };
+            let mut any = false;
+            for id in ids {
+                if id == TITLE || self.is_code(id) {
+                    continue;
+                }
+                let Some(t) = self.text_of(id).filter(|t| !t.is_empty()) else { continue };
+                any = true;
+                if !t.all_marks(0..t.len(), get) {
+                    return false;
+                }
+            }
+            return any;
+        }
+        let us = self.units();
+        let mut any = false;
+        for u in us.iter().filter(|u| u.text && u.id != TITLE && !self.is_code(u.id)) {
+            let Some(t) = self.text_of(u.id) else { continue };
+            let Some(r) = self.range_in(u.id, &us).filter(|r| !r.is_empty()) else { continue };
+            any = true;
+            if !t.all_marks(r, get) {
+                return false;
+            }
+        }
+        any
+    }
+
     pub fn toggle_mark(&mut self, get: fn(&Marks) -> bool, set: fn(&mut Marks, bool)) {
+        if self.cell_sel.is_some() || self.in_block_mode() {
+            let ids = if self.cell_sel.is_some() { self.cell_text_blocks() } else { self.text_blocks_in(&self.block_sel_ids()) };
+            let targets: Vec<BlockId> = ids
+                .into_iter()
+                .filter(|&id| id != TITLE && !self.is_code(id) && self.text_of(id).is_some_and(|t| !t.is_empty()))
+                .collect();
+            if targets.is_empty() {
+                return;
+            }
+            let all = targets.iter().all(|&id| self.text_of(id).is_some_and(|t| t.all_marks(0..t.len(), get)));
+            self.checkpoint(EditKind::Other);
+            for id in targets {
+                if let Some(t) = self.text_mut(id) {
+                    let len = t.len();
+                    t.update_marks(0..len, |m| set(m, !all));
+                }
+            }
+            return;
+        }
         if self.sel.is_collapsed() {
             let p = self.sel.head;
             let mut m = self.pending_marks.clone().unwrap_or_else(|| self.text_of(p.block).map(|t| t.marks_at(p.offset)).unwrap_or_default());
@@ -3393,9 +3500,17 @@ impl Core {
     }
 
     pub fn apply_marks_to_blocks(&mut self, ids: &[BlockId], f: impl Fn(&mut Marks) + Copy) {
+        let targets: Vec<BlockId> = self
+            .text_blocks_in(ids)
+            .into_iter()
+            .filter(|&id| !self.is_code(id) && self.text_of(id).is_some_and(|t| !t.is_empty()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
         self.checkpoint(EditKind::Other);
-        for &id in ids {
-            if !self.is_code(id) && let Some(t) = self.text_mut(id) {
+        for id in targets {
+            if let Some(t) = self.text_mut(id) {
                 let len = t.len();
                 t.update_marks(0..len, f);
             }
@@ -3431,7 +3546,7 @@ impl Core {
 
     pub fn annotation_at_selection(&self) -> Option<Annotation> {
         if self.cell_sel.is_some() || self.in_block_mode() {
-            let ids = if self.cell_sel.is_some() { self.cell_text_blocks() } else { self.block_sel_ids() };
+            let ids = if self.cell_sel.is_some() { self.cell_text_blocks() } else { self.text_blocks_in(&self.block_sel_ids()) };
             let mut found: Option<Annotation> = None;
             for id in ids {
                 if id == TITLE || self.is_code(id) { continue }
@@ -3473,7 +3588,7 @@ impl Core {
 
     pub fn set_annotation(&mut self, ann: Option<Annotation>) {
         if self.cell_sel.is_some() || self.in_block_mode() {
-            let ids = if self.cell_sel.is_some() { self.cell_text_blocks() } else { self.block_sel_ids() };
+            let ids = if self.cell_sel.is_some() { self.cell_text_blocks() } else { self.text_blocks_in(&self.block_sel_ids()) };
             let targets: Vec<BlockId> = ids
                 .into_iter()
                 .filter(|&id| id != TITLE && !self.is_code(id) && self.text_of(id).is_some_and(|t| !t.is_empty()))
@@ -4703,21 +4818,32 @@ impl Core {
             caret = Pos::new(p.block, t.len());
         }
         let mut prev = p.block;
+        let mut first_inserted = None;
         let mut last_inserted = None;
         let head_empty = self.len_of(p.block) == 0;
         for b in blocks {
             let id = b.id;
             self.insert_after(prev, b);
             prev = id;
+            first_inserted.get_or_insert(id);
             last_inserted = Some(id);
         }
         if let Some(last) = last_inserted {
-            let last_is_text = self.block(last).is_some_and(|b| b.kind.has_text() && !matches!(b.kind, BlockKind::Code { .. }));
+            let replace_head = head_empty
+                && cur.children.is_empty()
+                && (matches!(cur.kind, BlockKind::Text)
+                    || (matches!(cur.kind, BlockKind::Heading { .. })
+                        && first_inserted.is_some_and(|id| matches!(self.kind_of(id), Some(BlockKind::Heading { .. })))));
+            let last_is_text = self.block(last).is_some_and(|b| {
+                b.kind.has_text()
+                    && !matches!(b.kind, BlockKind::Code { .. })
+                    && (!matches!(b.kind, BlockKind::Heading { .. }) || matches!(cur.kind, BlockKind::Heading { .. }))
+            });
             if last_is_text {
                 let len = self.len_of(last);
                 self.text_mut(last).unwrap().append(&tail);
                 caret = Pos::new(last, len);
-                if head_empty && matches!(cur.kind, BlockKind::Text) && cur.children.is_empty() {
+                if replace_head {
                     self.remove_subtree(p.block);
                 }
             } else {
@@ -4725,7 +4851,7 @@ impl Core {
                     let nb = Block::new(cur.kind.clone().reset_for_split(), tail);
                     self.insert_after(last, nb);
                 }
-                if head_empty && matches!(cur.kind, BlockKind::Text) && cur.children.is_empty() {
+                if replace_head {
                     self.remove_subtree(p.block);
                 }
                 self.normalize();
@@ -4758,7 +4884,7 @@ impl Core {
     }
 
     pub fn paste_text(&mut self, s: &str) {
-        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        let s = crate::paste::normalize_paste_newlines(s);
         if !s.contains('\n') || self.is_code(self.paste_target_block()) {
             self.break_coalescing();
             self.insert_text(&s);
@@ -4770,7 +4896,7 @@ impl Core {
     }
 
     pub fn paste_markdown(&mut self, s: &str) {
-        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        let s = crate::paste::normalize_paste_newlines(s);
         let s = crate::paste::terminal_text(&s).unwrap_or(s);
         let id = self.paste_target_block();
         if id == TITLE || self.is_code(id) {
@@ -7312,5 +7438,192 @@ mod tests {
         assert!(matches!(&c3.doc.blocks[1].kind, BlockKind::Code { lang, .. } if lang == "Python"));
         assert_eq!(c3.doc.blocks[1].text.text, "print(42)");
         c3.check_invariants();
+    }
+
+    #[test]
+    fn paste_heading_does_not_turn_following_text_into_heading() {
+        let mut c = doc("<title>T</title><p>已有正文</p>");
+        let p = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(p, 0));
+        c.paste_blocks(vec![Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("二级标题"))]);
+        assert_eq!(xml(&c), "<title>T</title>\n<h2>二级标题</h2>\n<p>已有正文</p>\n");
+        c.check_invariants();
+
+        let mut c2 = doc("<title>T</title><p>前后</p>");
+        let p2 = id(&c2, 1);
+        c2.sel = Selection::caret(Pos::new(p2, "前".len()));
+        c2.paste_blocks(vec![Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("标题"))]);
+        assert_eq!(xml(&c2), "<title>T</title>\n<p>前</p>\n<h2>标题</h2>\n<p>后</p>\n");
+        c2.check_invariants();
+
+        let mut c3 = doc("<title>T</title><p></p>");
+        c3.sel = Selection::caret(Pos::new(id(&c3, 1), 0));
+        c3.paste_markdown("## 二级标题\n第一段\n第二段\n──────────");
+        assert!(matches!(c3.doc.blocks[0].kind, BlockKind::Heading { level: 2, .. }) && c3.doc.blocks[0].text.text == "二级标题", "{:?}", c3.doc.blocks);
+        assert!(c3.doc.blocks[1..].iter().all(|b| matches!(b.kind, BlockKind::Text)), "{:?}", c3.doc.blocks);
+        c3.check_invariants();
+
+        let mut c4 = doc("<title>T</title><p></p>");
+        c4.sel = Selection::caret(Pos::new(id(&c4, 1), 0));
+        c4.paste_markdown("### 三级标题\u{2028}第一段\u{2028}第二段");
+        assert_eq!(xml(&c4), "<title>T</title>\n<h3>三级标题</h3>\n<p>第一段</p>\n<p>第二段</p>\n");
+        c4.check_invariants();
+
+        let mut c5 = doc("<title>T</title><h2>旧标题</h2><p>旧正文</p>");
+        let h5 = id(&c5, 1);
+        let p5 = id(&c5, 2);
+        c5.sel = Selection { anchor: Pos::new(h5, 0), head: Pos::new(p5, c5.len_of(p5)) };
+        c5.paste_blocks(vec![
+            Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("新标题")),
+            Block::text("新正文"),
+        ]);
+        assert_eq!(xml(&c5), "<title>T</title>\n<h2>新标题</h2>\n<p>新正文</p>\n");
+        c5.check_invariants();
+    }
+
+    #[test]
+    fn paste_attachment_replaces_empty_line_without_blank_line() {
+        let make_file = |name: &str| {
+            Block::new(
+                BlockKind::File(FileBlock { src_kind: "path".into(), src: format!(".assets/files/{name}"), name: name.into(), view: FileView::Card }),
+                RichText::default(),
+            )
+        };
+        let mut c = doc("<title>T</title><pre lang=\"rust\"><code>fn main() {}</code></pre><p></p>");
+        let empty = id(&c, 2);
+        c.sel = Selection::caret(Pos::new(empty, 0));
+        c.paste_blocks(vec![make_file("report.pdf")]);
+        assert_eq!(c.doc.blocks.len(), 2, "{:?}", c.doc.blocks);
+        assert!(matches!(c.doc.blocks[0].kind, BlockKind::Code { .. }));
+        assert!(matches!(&c.doc.blocks[1].kind, BlockKind::File(f) if f.name == "report.pdf"));
+        assert_eq!(c.sel.head, Pos::new(c.doc.blocks[1].id, 0));
+        c.check_invariants();
+
+        c.paste_blocks(vec![make_file("second.zip")]);
+        assert_eq!(c.doc.blocks.len(), 3, "{:?}", c.doc.blocks);
+        assert!(matches!(&c.doc.blocks[2].kind, BlockKind::File(f) if f.name == "second.zip"));
+        c.check_invariants();
+
+        let mut c2 = doc("<title>T</title><pre lang=\"rust\"><code>fn main() {}</code></pre><p></p>");
+        let empty2 = id(&c2, 2);
+        c2.replace_empty_or_insert_at(vec![make_file("fallback.pdf")], empty2, DropPlace::After);
+        assert_eq!(c2.doc.blocks.len(), 2, "{:?}", c2.doc.blocks);
+        assert!(matches!(c2.doc.blocks[0].kind, BlockKind::Code { .. }));
+        assert!(matches!(&c2.doc.blocks[1].kind, BlockKind::File(f) if f.name == "fallback.pdf"));
+        c2.check_invariants();
+    }
+
+    #[test]
+    fn delete_empty_line_below_code_block_and_before_attachment() {
+        let src = "<title>T</title><pre lang=\"rust\"><code>let x = 1;</code></pre><p></p><source href=\"a.pdf\" name=\"a.pdf\"/>";
+        let mut c = doc(src);
+        let code_id = id(&c, 1);
+        let empty_id = id(&c, 2);
+        let file_id = id(&c, 3);
+        c.sel = Selection::caret(Pos::new(empty_id, 0));
+        c.backspace();
+        assert_eq!(c.doc.blocks.len(), 2, "{}", xml(&c));
+        assert_eq!(c.doc.blocks[0].id, code_id);
+        assert_eq!(c.doc.blocks[1].id, file_id);
+        assert_eq!(c.sel.head, Pos::new(code_id, c.len_of(code_id)));
+        c.check_invariants();
+        assert!(c.undo());
+        assert_eq!(c.doc.blocks.len(), 3, "{}", xml(&c));
+        assert_eq!(c.sel.head, Pos::new(empty_id, 0));
+
+        c.delete_forward();
+        assert_eq!(c.doc.blocks.len(), 2, "{}", xml(&c));
+        assert_eq!(c.doc.blocks[0].id, code_id);
+        assert_eq!(c.doc.blocks[1].id, file_id);
+        assert_eq!(c.sel.head, Pos::new(file_id, 0));
+        c.check_invariants();
+        assert!(c.undo());
+        assert_eq!(c.doc.blocks.len(), 3, "{}", xml(&c));
+
+        let mut c2 = doc("<title>T</title><pre lang=\"rust\"><code>let x = 1;</code></pre><p></p>");
+        let code2 = id(&c2, 1);
+        let empty2 = id(&c2, 2);
+        c2.sel = Selection::caret(Pos::new(empty2, 0));
+        c2.backspace();
+        assert_eq!(c2.doc.blocks.len(), 1, "{}", xml(&c2));
+        assert_eq!(c2.sel.head, Pos::new(code2, c2.len_of(code2)));
+        c2.check_invariants();
+
+        let mut c3 = doc("<title>T</title><pre lang=\"rust\"><code>let x = 1;</code></pre><p>keep</p>");
+        let code3 = id(&c3, 1);
+        let keep3 = id(&c3, 2);
+        c3.sel = Selection::caret(Pos::new(keep3, 0));
+        c3.backspace();
+        assert_eq!(c3.doc.blocks.len(), 2, "{}", xml(&c3));
+        assert_eq!(c3.doc.blocks[1].text.text, "keep");
+        assert_eq!(c3.sel.head, Pos::new(code3, c3.len_of(code3)));
+        c3.check_invariants();
+
+        let mut c4 = doc("<title>T</title><p></p><pre lang=\"rust\"><code>let x = 1;</code></pre>");
+        let empty4 = id(&c4, 1);
+        let code4 = id(&c4, 2);
+        c4.sel = Selection::caret(Pos::new(empty4, 0));
+        c4.delete_forward();
+        assert_eq!(c4.doc.blocks.len(), 1, "{}", xml(&c4));
+        assert_eq!(c4.sel.head, Pos::new(code4, 0));
+        c4.check_invariants();
+    }
+
+    #[test]
+    fn toggle_mark_on_select_all_and_tables_with_empty_cells_can_turn_off() {
+        use super::super::table_ops::{CellSel, CellSelKind};
+        let mut c = doc(
+            "<title>T</title><p>第一段</p><p></p><blockquote><p>引用内</p></blockquote><ul><li>父项<ul><li>子项</li></ul></li></ul><pre lang=\"php\"><code>&lt;?php $a = 1;</code></pre><table><tbody><tr><td><p>表1</p></td><td><p></p></td></tr><tr><td><p></p></td><td><p>表2</p></td></tr></tbody></table>",
+        );
+        c.sel = Selection::caret(Pos::new(id(&c, 1), 0));
+        c.select_all();
+        c.select_all();
+        assert!(c.in_block_mode());
+
+        assert!(!c.mark_active(|m| m.bold));
+        c.toggle_mark(|m| m.bold, |m, v| m.bold = v);
+        assert!(c.mark_active(|m| m.bold), "{}", xml(&c));
+        let bold_xml = xml(&c);
+        assert!(bold_xml.contains("<p><b>第一段</b></p>"), "{bold_xml}");
+        assert!(bold_xml.contains("<p><b>引用内</b></p>"), "{bold_xml}");
+        assert!(bold_xml.contains("<li><b>子项</b></li>"), "{bold_xml}");
+        assert!(bold_xml.contains("<td><p><b>表1</b></p></td>"), "{bold_xml}");
+        assert!(bold_xml.contains("<td><p><b>表2</b></p></td>"), "{bold_xml}");
+        assert!(bold_xml.contains("<code>&lt;?php $a = 1;</code>"), "{bold_xml}");
+
+        c.toggle_mark(|m| m.bold, |m, v| m.bold = v);
+        assert!(!c.mark_active(|m| m.bold), "{}", xml(&c));
+        let plain_xml = xml(&c);
+        assert!(!plain_xml.contains("<b>"), "{plain_xml}");
+        c.check_invariants();
+
+        c.toggle_mark(|m| m.strike, |m, v| m.strike = v);
+        assert!(c.mark_active(|m| m.strike), "{}", xml(&c));
+        assert!(xml(&c).contains("<del>第一段</del>") && xml(&c).contains("<del>表2</del>"), "{}", xml(&c));
+        c.toggle_mark(|m| m.strike, |m, v| m.strike = v);
+        assert!(!c.mark_active(|m| m.strike), "{}", xml(&c));
+        assert!(!xml(&c).contains("<del>"), "{}", xml(&c));
+        c.check_invariants();
+
+        let table_id = c.doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Table(_))).unwrap().id;
+        c.select_cells(CellSel { table: table_id, anchor: (0, 0), head: (1, 1), kind: CellSelKind::Range });
+        assert!(!c.mark_active(|m| m.bold));
+        c.toggle_mark(|m| m.bold, |m, v| m.bold = v);
+        assert!(c.mark_active(|m| m.bold), "{}", xml(&c));
+        c.toggle_mark(|m| m.bold, |m, v| m.bold = v);
+        assert!(!c.mark_active(|m| m.bold), "{}", xml(&c));
+        assert!(!xml(&c).contains("<b>"), "{}", xml(&c));
+
+        c.toggle_mark(|m| m.strike, |m, v| m.strike = v);
+        assert!(c.mark_active(|m| m.strike), "{}", xml(&c));
+        c.toggle_mark(|m| m.strike, |m, v| m.strike = v);
+        assert!(!c.mark_active(|m| m.strike), "{}", xml(&c));
+        assert!(!xml(&c).contains("<del>"), "{}", xml(&c));
+
+        c.select_cells(CellSel { table: table_id, anchor: (0, 1), head: (0, 1), kind: CellSelKind::Range });
+        assert!(!c.mark_active(|m| m.bold));
+        c.toggle_mark(|m| m.bold, |m, v| m.bold = v);
+        assert!(!c.mark_active(|m| m.bold));
+        c.check_invariants();
     }
 }

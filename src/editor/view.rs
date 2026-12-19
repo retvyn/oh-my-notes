@@ -9,7 +9,7 @@ use crate::store::PageWidth;
 use fdl_core::editor::json::{JsonFormat, JsonFormatError};
 use gpui::*;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -1518,7 +1518,7 @@ impl Editor {
         if self.core.cell_sel.is_some() {
             Some(self.core.cell_text_blocks())
         } else if self.core.in_block_mode() {
-            Some(self.core.block_sel_ids())
+            Some(self.core.text_blocks_in(&self.core.block_sel_ids()))
         } else {
             None
         }
@@ -1526,7 +1526,9 @@ impl Editor {
 
     pub fn current_colors(&self) -> (Option<ColorName>, Option<ColorName>) {
         let p = if let Some(ids) = self.whole_blocks() {
-            ids.first().map(|id| Pos::new(*id, 0))
+            ids.into_iter()
+                .find(|&id| id != TITLE && !self.core.is_code(id) && self.core.text_of(id).is_some_and(|t| !t.is_empty()))
+                .map(|id| Pos::new(id, 0))
         } else {
             Some(self.core.ordered().0)
         };
@@ -1567,14 +1569,7 @@ impl Editor {
             Mark::Strike => (|m| m.strike, |m, v| m.strike = v),
             Mark::Code => (|m| m.code, |m, v| m.code = v),
         };
-        if let Some(ids) = self.whole_blocks() {
-            let all = ids.iter().filter(|id| !self.core.is_code(**id)).all(|id| self.core.text_of(*id).is_none_or(|t| t.all_marks(0..t.len(), get)));
-            if all {
-                self.core.apply_marks_to_blocks(&ids, move |m| set(m, false));
-            } else {
-                self.core.apply_marks_to_blocks(&ids, move |m| set(m, true));
-            }
-        } else if self.vim_enabled() {
+        if self.whole_blocks().is_none() && self.vim_enabled() {
             self.vim.format(&mut self.core, |core| core.toggle_mark(get, set));
         } else {
             self.core.toggle_mark(get, set);
@@ -1583,28 +1578,7 @@ impl Editor {
     }
 
     pub fn mark_active(&self, get: fn(&Marks) -> bool) -> bool {
-        let us = self.core.units();
-        let whole: Option<HashSet<BlockId>> = self.whole_blocks().map(|v| v.into_iter().collect());
-        let mut any = false;
-        for u in us.iter().filter(|u| u.text && u.id != TITLE && !self.core.is_code(u.id)) {
-            let Some(t) = self.core.text_of(u.id) else { continue };
-            let r = if let Some(whole) = &whole {
-                if !whole.contains(&u.id) || t.is_empty() {
-                    continue;
-                }
-                0..t.len()
-            } else {
-                match self.core.range_in(u.id, &us) {
-                    Some(r) if !r.is_empty() => r,
-                    _ => continue,
-                }
-            };
-            any = true;
-            if !t.all_marks(r, get) {
-                return false;
-            }
-        }
-        any
+        self.core.mark_active(get)
     }
 
     pub fn turn(&mut self, kind: BlockKind, toggle: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2535,10 +2509,10 @@ impl Editor {
                 Err(msg) => self.toast(msg, cx),
             }
         } else if let Some(files) = file_refs.filter(|f| rich_target && !f.is_empty() && !f.iter().all(|p| super::image::is_local_image_file(p))) {
-            let (files, target) = (files.to_vec(), self.caret_drop());
+            let files = files.to_vec();
             self.slash = None;
             if over_blocks { self.core.end_group(); }
-            return self.insert_files(&files, target, None, window, cx);
+            return self.paste_files(&files, window, cx);
         } else if let Some(b) = html.filter(|b| !restates(b)) {
             let remote = super::image::pasted_remote(&b);
             if fake.is_none() { super::image::note_pasted_page(&remote, crate::clipboard::clipboard_source_url(item.as_ref())); }

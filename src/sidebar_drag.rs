@@ -194,10 +194,12 @@ pub(crate) struct SidebarDrag {
     pub(crate) space_switcher: Option<Bounds<Pixels>>,
     pub(crate) space_editor: Option<crate::sidebar::space_editor::SpaceEditorState>,
     pub(crate) space_pill_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    pub(crate) reveal_seq: u64,
 }
 
 impl SidebarDrag {
     pub(crate) fn is_empty_shown(&self) -> bool { self.shown.is_empty() }
+    pub(crate) fn has_opening_drawers(&self) -> bool { self.drawers.iter().any(|d| d.opening) }
     pub(crate) fn reveal(&self, id: &str) -> f32 { self.fx.get(id).map_or(0., |f| f.hover.unit()) }
     pub(crate) fn pop(&self, id: &str) -> f32 { self.fx.get(id).map_or(1., |f| f.pop.p.max(0.5)) }
     pub(crate) fn open_icon(&self, id: &str, open: bool) -> f32 { self.icon_open.get(id).map_or(if open { 1. } else { 0. }, Fade::unit) }
@@ -224,6 +226,22 @@ pub(crate) fn faded(shadows: Vec<BoxShadow>, a: f32) -> Vec<BoxShadow> {
     shadows.into_iter().map(|mut s| { s.color = s.color.opacity(a); s }).collect()
 }
 
+fn reveal_scroll_y(row_top: f32, row_bottom: f32, view_top: f32, view_bottom: f32, offset_y: f32) -> Option<f32> {
+    let view_h = view_bottom - view_top;
+    if view_h <= 0. {
+        return None;
+    }
+    let row_h = (row_bottom - row_top).max(0.);
+    let pad = ((view_h - row_h) * 0.5).clamp(0., 8.);
+    if row_top < view_top {
+        Some((offset_y + (view_top + pad - row_top)).min(0.))
+    } else if row_bottom > view_bottom {
+        Some(offset_y - (row_bottom + pad - view_bottom))
+    } else {
+        None
+    }
+}
+
 impl Workspace {
     pub(crate) fn tree_rows(&self) -> Vec<(String, usize)> { self.drag_rows().iter().map(|r| (r.entry.id.clone(), r.depth)).collect() }
     pub(crate) fn tree_opens(&self, id: &str) -> bool {
@@ -239,7 +257,8 @@ impl Workspace {
     pub(crate) fn tree_reveal(&mut self, i: usize) {
         let (Some(r), sb) = (self.tree_row_box(i), self.list_scroll.bounds()) else { return };
         let mut o = self.list_scroll.offset();
-        if r.top() < sb.top() { o.y += sb.top() - r.top(); } else if r.bottom() > sb.bottom() { o.y -= r.bottom() - sb.bottom(); } else { return }
+        let Some(y) = reveal_scroll_y(f32::from(r.top()), f32::from(r.bottom()), f32::from(sb.top()), f32::from(sb.bottom()), f32::from(o.y)) else { return };
+        o.y = px(y);
         self.list_scroll.set_offset(o);
     }
 
@@ -1045,5 +1064,16 @@ mod tests {
         assert_eq!(slot_depth_in(Some(&kid), None, 1, 1), 1);
         assert_eq!(slot_depth_in(Some(&kid), None, 2, 1), 2);
         assert_eq!(slot_depth_in(Some(&doc), None, 1, 1), 1);
+    }
+
+    #[test]
+    fn reveal_scroll_y_scrolls_to_offscreen_rows_and_preserves_visible_ones() {
+        use super::reveal_scroll_y;
+        assert_eq!(reveal_scroll_y(120., 148., 100., 500., -200.), None);
+        assert_eq!(reveal_scroll_y(900., 928., 0., 0., 0.), None);
+        assert_eq!(reveal_scroll_y(-300., -272., 100., 500., -400.), Some(0.));
+        assert_eq!(reveal_scroll_y(-150., -122., 100., 500., -400.), Some(-142.));
+        assert_eq!(reveal_scroll_y(900., 928., 100., 500., 0.), Some(-436.));
+        assert_eq!(reveal_scroll_y(60., 88., 100., 130., -100.), Some(-59.));
     }
 }

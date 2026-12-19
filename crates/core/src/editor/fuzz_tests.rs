@@ -612,6 +612,11 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
             if rng.chance(50) {
                 let (t, place) = (any(rng), *rng.pick(&[DropPlace::Before, DropPlace::After, DropPlace::FirstChild]));
                 if t == TITLE { return "insert_blocks_at(title)".into() }
+                if rng.chance(50) {
+                    c.replace_empty_or_insert_at(blocks, t, place);
+                    c.sel = Selection::caret(Pos::new(last, 0));
+                    return format!("replace_empty_or_insert_at({t:?}, {place:?})");
+                }
                 c.insert_blocks_at(blocks, t, place);
                 c.sel = Selection::caret(Pos::new(last, 0));
                 return format!("insert_blocks_at({t:?}, {place:?})");

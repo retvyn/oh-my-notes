@@ -52,6 +52,7 @@ pub mod shown;
 pub mod siyuan;
 pub(crate) mod spacing;
 pub mod spell;
+pub mod spreadsheet;
 pub mod store;
 pub(crate) mod sync_base;
 pub mod table;

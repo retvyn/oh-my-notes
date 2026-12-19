@@ -2386,7 +2386,9 @@ fn toolbar_may_show(editor_focused: bool, color_field_focused: bool, custom_pick
 }
 
 fn block_has_editable_text(b: &Block) -> bool {
-    b.kind.has_text() || b.children.iter().any(block_has_editable_text)
+    b.kind.has_text()
+        || b.children.iter().any(block_has_editable_text)
+        || matches!(&b.kind, BlockKind::Table(t) if t.cells().any(|(_, _, c)| c.blocks.iter().any(block_has_editable_text)))
 }
 
 fn toolbar_y(top: Pixels, bottom: Pixels, viewport: Bounds<Pixels>) -> Pixels {
@@ -2535,6 +2537,17 @@ mod tests {
         assert!(block_has_editable_text(&Block::text("hi")));
         assert!(block_has_editable_text(&Block::new(BlockKind::code("Rust"), RichText::plain("fn main() {}"))));
         assert!(block_has_editable_text(&Block::new(BlockKind::Quote, RichText::default()).with_children(vec![Block::text("q")])));
+        assert!(block_has_editable_text(&Block::new(
+            BlockKind::Table(crate::model::Table {
+                col_widths: vec![crate::model::Table::DEFAULT_WIDTH],
+                header_rows: 0,
+                header_col: false,
+                caption: None,
+                rows: vec![vec![crate::model::TableCell::empty()]],
+                nowrap: vec![],
+            }),
+            RichText::default(),
+        )));
         assert!(!block_has_editable_text(&Block::new(BlockKind::Divider, RichText::default())));
         assert!(!block_has_editable_text(&Block::new(
             BlockKind::Image { src_kind: "src".into(), src: "a.png".into(), width: None, height: None, caption: None, crop: None, share: None },

@@ -8,9 +8,12 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
     };
     let root = find(&dom.document, "body").unwrap_or_else(|| dom.document.clone());
     let mut out = vec![];
-    let mut sizes = Sizes::default();
-    sized_text(&root, None, &mut sizes);
-    BODY.with(|b| b.set((sizes.most(), sizes.chars())));
+    let mut all_sizes = Sizes::default();
+    sized_text(&root, None, &mut all_sizes, false);
+    let mut prose_sizes = Sizes::default();
+    sized_text(&root, None, &mut prose_sizes, true);
+    let body = if prose_sizes.chars() > 0 { prose_sizes.most() } else { all_sizes.most() };
+    BODY.with(|b| b.set((body, all_sizes.chars())));
     container(&root, &Ctx::default(), &mut out);
     join_split_tables(&mut out);
     if !has_class(&dom.document, "lark-doc") {
@@ -114,6 +117,7 @@ struct Ctx {
     marks: Marks,
     align: Option<Align>,
     font: Option<f32>,
+    in_table: bool,
 }
 
 const DEFAULT_PX: f32 = 16.;
@@ -123,29 +127,43 @@ thread_local! {
 }
 
 #[derive(Default)]
-struct Sizes(std::collections::HashMap<u32, usize>);
+struct Sizes(std::collections::HashMap<u32, (usize, usize)>);
 
 impl Sizes {
     fn add(&mut self, px: Option<f32>, chars: usize) {
-        if chars > 0 { *self.0.entry((px.unwrap_or(DEFAULT_PX) * 4.).round() as u32).or_default() += chars; }
+        if chars == 0 { return; }
+        let entry = self.0.entry((px.unwrap_or(DEFAULT_PX) * 4.).round() as u32).or_default();
+        entry.0 += chars;
+        if px.is_some() {
+            entry.1 += chars;
+        }
+    }
+    fn most_entry(&self) -> Option<(f32, usize, usize)> {
+        self.0
+            .iter()
+            .max_by_key(|(k, (total, _))| (*total, std::cmp::Reverse(**k)))
+            .map(|(k, &(total, explicit))| (*k as f32 / 4., total, explicit))
     }
     fn most(&self) -> f32 {
-        self.0.iter().max_by_key(|(k, n)| (**n, std::cmp::Reverse(**k))).map_or(DEFAULT_PX, |(k, _)| *k as f32 / 4.)
+        self.most_entry().map_or(DEFAULT_PX, |(px, _, _)| px)
     }
-    fn chars(&self) -> usize { self.0.values().sum() }
+    fn chars(&self) -> usize { self.0.values().map(|(total, _)| *total).sum() }
 }
 
-fn sized_text(n: &Handle, font: Option<f32>, out: &mut Sizes) {
+fn sized_text(n: &Handle, font: Option<f32>, out: &mut Sizes, prose_only: bool) {
     match &n.data {
         NodeData::Text { contents } => out.add(font, contents.borrow().chars().filter(|c| !c.is_whitespace()).count()),
         NodeData::Element { .. } => {
             let t = tag(n).unwrap_or_default();
             let st = style(n);
             if SKIP.contains(&t.as_str()) || hidden(&st) { return; }
+            if prose_only && matches!(t.as_str(), "pre" | "code" | "small" | "sup" | "sub" | "table" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                return;
+            }
             let font = font_size(&st, font).or(font).or_else(|| tag_size(&t));
-            for c in n.children.borrow().iter() { sized_text(c, font, out); }
+            for c in n.children.borrow().iter() { sized_text(c, font, out, prose_only); }
         }
-        _ => n.children.borrow().iter().for_each(|c| sized_text(c, font, out)),
+        _ => n.children.borrow().iter().for_each(|c| sized_text(c, font, out, prose_only)),
     }
 }
 
@@ -155,10 +173,12 @@ fn tag_size(t: &str) -> Option<f32> {
 
 fn heading_for_size(n: &Handle, font: Option<f32>) -> Option<u8> {
     let mut s = Sizes::default();
-    sized_text(n, font, &mut s);
+    sized_text(n, font, &mut s, false);
     if s.chars() == 0 || s.chars() > 120 { return None; }
+    let (px, _, explicit) = s.most_entry()?;
+    if explicit == 0 { return None; }
     let (body, all) = BODY.with(|b| b.get());
-    let r = s.most() / if s.chars() >= all { DEFAULT_PX } else { body };
+    let r = px / if s.chars() >= all { DEFAULT_PX } else { body };
     if r >= 1.75 { Some(1) } else if r >= 1.4 { Some(2) } else if r >= 1.2 { Some(3) } else { None }
 }
 
@@ -206,7 +226,29 @@ fn mono(st: &[(String, String)]) -> bool {
 }
 
 fn code_pre(pre: &Handle) -> bool {
-    code_lang(pre).is_some() || all_in_code(pre) || mono(&style(pre)) || find(pre, "code").is_some_and(|c| code_lang(&c).is_some())
+    code_lang(pre).is_some()
+        || all_in_code(pre)
+        || mono(&style(pre))
+        || find(pre, "code").is_some_and(|c| code_lang(&c).is_some())
+        || has_code_class(pre)
+}
+
+fn has_code_class(pre: &Handle) -> bool {
+    let check = |n: &Handle| {
+        attr(n, "class").is_some_and(|cls| {
+            cls.split_whitespace().any(|c| {
+                matches!(c, "hljs" | "shiki" | "prism-code" | "prismjs" | "code-block" | "prettyprint")
+                    || c.starts_with("brush:")
+            })
+        })
+    };
+    if check(pre) {
+        return true;
+    }
+    let parent = pre.parent.take();
+    let hit = parent.as_ref().and_then(|w| w.upgrade()).is_some_and(|p| check(&p));
+    pre.parent.set(parent);
+    hit
 }
 
 fn contains_node(root: &Handle, target: &Handle) -> bool {
@@ -253,7 +295,8 @@ fn is_code_chrome_phrase(s: &str) -> bool {
 }
 
 fn code_box(n: &Handle) -> Option<(Handle, Option<String>)> {
-    let pre = find(n, "pre").filter(code_pre)?;
+    let pre = find(n, "pre")?;
+    let pre_is_code = code_pre(&pre);
     let pre_lang = code_lang(&pre)
         .or_else(|| find(&pre, "code").and_then(|c| code_lang(&c)))
         .map(|l| crate::lang::resolve(&l));
@@ -466,6 +509,9 @@ fn code_box(n: &Handle) -> Option<(Handle, Option<String>)> {
             .flat_map(|s| s.split_whitespace())
             .find_map(crate::lang::exact)
             .map(str::to_string);
+    }
+    if !pre_is_code && !out.has_chrome_ui {
+        return None;
     }
     Some((pre, lang))
 }
@@ -757,21 +803,25 @@ fn node(n: &Handle, ctx: &Ctx, out: &mut Vec<Block>, para: &mut RichText) {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     flush(para, ctx, out);
                     let level = t[1..].parse().unwrap_or(1);
+                    let inner_ctx = Ctx { font: None, ..bctx.clone() };
                     let mut kids = vec![];
-                    container(n, &bctx, &mut kids);
-                    let mut text = RichText::default();
-                    for (i, k) in kids.iter().filter(|k| k.kind.has_text()).enumerate() {
-                        if i > 0 {
-                            text.push("\n", Marks::default());
+                    container(n, &inner_ctx, &mut kids);
+                    let mut headed = false;
+                    for mut k in kids {
+                        if !headed && matches!(k.kind, BlockKind::Text | BlockKind::Heading { .. }) {
+                            if k.text.is_empty() && k.children.is_empty() {
+                                continue;
+                            }
+                            k.kind = BlockKind::Heading { level, seq_auto: false };
+                            if k.align == Align::Left {
+                                k.align = bctx.align.unwrap_or_default();
+                            }
+                            out.push(k);
+                            headed = true;
+                            continue;
                         }
-                        text.append(&k.text);
+                        out.push(k);
                     }
-                    if !text.is_empty() {
-                        let mut b = Block::new(BlockKind::Heading { level, seq_auto: false }, text);
-                        b.align = bctx.align.unwrap_or_default();
-                        out.push(b);
-                    }
-                    out.extend(kids.into_iter().filter(|k| !k.kind.has_text()));
                 }
                 "ul" | "ol" | "menu" => {
                     flush(para, ctx, out);
@@ -847,8 +897,11 @@ fn node(n: &Handle, ctx: &Ctx, out: &mut Vec<Block>, para: &mut RichText) {
                 _ if BLOCK.contains(&t.as_str()) && !st.iter().any(|(k, v)| k == "display" && v.starts_with("inline")) => {
                     flush(para, ctx, out);
                     let before = out.len();
+                    if matches!(t.as_str(), "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" | "caption") {
+                        bctx.in_table = true;
+                    }
                     container(n, &bctx, out);
-                    if out.len() == before + 1 && let Some(level) = heading_for_size(n, ctx.font) {
+                    if !bctx.in_table && out.len() == before + 1 && let Some(level) = heading_for_size(n, ctx.font) {
                         for b in &mut out[before..] {
                             if matches!(b.kind, BlockKind::Text) && b.children.is_empty() {
                                 b.kind = BlockKind::Heading { level, seq_auto: false };
@@ -1145,6 +1198,14 @@ fn raw_text(n: &Handle, out: &mut String) {
             }
             None => {}
         },
+        NodeData::Comment { contents } => {
+            let trimmed = contents.trim_start();
+            if trimmed.starts_with("?php") || trimmed.starts_with("?=") {
+                out.push('<');
+                out.push_str(contents);
+                out.push('>');
+            }
+        }
         _ => {
             for c in n.children.borrow().iter() {
                 raw_text(c, out);
@@ -1201,8 +1262,17 @@ fn code_lang(pre: &Handle) -> Option<String> {
         {
             return Some(l.to_string());
         }
-        for c in classes {
-            for p in ["language-", "lang-", "highlight-source-", "data-lark-language-"] {
+        for (i, c) in classes.iter().enumerate() {
+            if let Some(l) = c.strip_prefix("brush:") {
+                let l = l.trim_end_matches(';');
+                if !l.is_empty() {
+                    return Some(l.to_string());
+                }
+                if let Some(next) = classes.get(i + 1).map(|s| s.trim_end_matches(';')).filter(|s| !s.is_empty()) {
+                    return Some(next.to_string());
+                }
+            }
+            for p in ["language-", "lang-", "highlight-source-", "highlight-text-html-", "highlight-text-", "data-lark-language-"] {
                 if let Some(l) = c.strip_prefix(p).filter(|l| !l.is_empty()) {
                     return Some(l.to_string());
                 }
@@ -1399,8 +1469,15 @@ fn table(n: &Handle, ctx: &Ctx) -> Option<Block> {
                     taken[rr][cc] = true;
                 }
             }
+            let td_st = style(td);
+            let cell_ctx = Ctx {
+                align: align_of(td, &td_st).or(ctx.align),
+                font: font_size(&td_st, ctx.font).or(ctx.font),
+                in_table: true,
+                ..Ctx::default()
+            };
             let mut blocks = vec![];
-            container(td, &Ctx { align: align_of(td, &style(td)).or(ctx.align), ..Ctx::default() }, &mut blocks);
+            container(td, &cell_ctx, &mut blocks);
             blocks.retain(|b| !matches!(b.kind, BlockKind::Table(_)));
             if blocks.is_empty() {
                 blocks.push(Block::text(""));
@@ -1533,30 +1610,55 @@ fn drawn_table(group: &[String]) -> Option<Vec<String>> {
 }
 
 fn looks_code(group: &[String]) -> bool {
-    const LEADS: &[&str] = &["fn ", "pub ", "let ", "use ", "impl ", "struct ", "enum ", "match ", "if ", "} else", "for ", "while ", "return", "def ", "class ", "import ", "from ", "const ", "var ", "function ", "async ", "await ", "export ", "#include", "int ", "void ", "package ", "func ", "$ ", ">>> ", "//", "# ", "SELECT ", "try", "except", "catch"];
+    const LEADS: &[&str] = &["fn ", "pub ", "let ", "use ", "impl ", "struct ", "enum ", "match ", "if ", "} else", "for ", "while ", "return", "def ", "class ", "import ", "from ", "const ", "var ", "function ", "async ", "await ", "export ", "#include", "int ", "void ", "package ", "func ", "$ ", ">>> ", "//", "# ", "SELECT ", "try", "except", "catch", "<?php", "<?=", "?>", "echo ", "namespace "];
     if group.len() < 2 || md_block_start(group[0].trim_start()) { return false; }
     let code = group.iter().filter(|l| {
         let t = l.trim();
-        t.ends_with(['{', '}', ';', '[', ']']) || t.starts_with(['}', ')', ']', '@']) || LEADS.iter().any(|k| t.starts_with(k)) || t.contains(" = ") || t.contains("=>") || t.contains("::") || t.contains("();")
+        t.ends_with(['{', '}', ';', '[', ']']) || t.starts_with(['}', ')', ']', '@']) || LEADS.iter().any(|k| t.starts_with(k)) || t.contains(" = ") || t.contains("=>") || t.contains("->") || t.contains("::") || t.contains("();")
     }).count();
     code * 5 >= group.len() * 3
 }
 
+fn heading_line(t: &str) -> bool {
+    let hashes = t.chars().take_while(|&c| c == '#' || c == '＃').count();
+    let hlen: usize = t.chars().take(hashes).map(char::len_utf8).sum();
+    (1..=9).contains(&hashes) && (t[hlen..].starts_with([' ', '\t']) || (t.len() == hashes && !t.contains('＃')))
+}
+
 fn md_block_start(t: &str) -> bool {
     let digits = t.chars().take_while(char::is_ascii_digit).count();
-    t.starts_with(['-', '*', '+']) && t[1..].starts_with(' ') || t.starts_with('#') || t.starts_with('>') || t.starts_with('|') || t.starts_with("```")
+    t.starts_with(['-', '*', '+']) && t[1..].starts_with(' ')
+        || t.starts_with(['#', '＃'])
+        || t.starts_with('>')
+        || t.starts_with('|')
+        || t.starts_with("```")
+        || divider(t)
+        || box_rule(t).is_some()
         || digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
 }
 
 fn unwrap_lines(group: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for l in group {
+        let cur = l.trim_start();
         match out.last_mut() {
-            Some(last) if !md_block_start(l.trim_start()) => { let joined = join_wrapped(last, l.trim_start()); *last = joined; }
+            Some(last)
+                if !md_block_start(cur)
+                    && !heading_line(last.trim_start())
+                    && !divider(last.trim())
+                    && box_rule(last).is_none() =>
+            {
+                let joined = join_wrapped(last, cur);
+                *last = joined;
+            }
             _ => out.push(l.clone()),
         }
     }
     out
+}
+
+pub fn normalize_paste_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace(['\r', '\u{000b}', '\u{0085}', '\u{2028}', '\u{2029}'], "\n")
 }
 
 fn join_wrapped(a: &str, b: &str) -> String {
@@ -1570,7 +1672,7 @@ fn join_wrapped(a: &str, b: &str) -> String {
 }
 
 pub fn markdown_to_blocks(text: &str, off: Off) -> Vec<Block> {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = if off.file { text.replace("\r\n", "\n").replace('\r', "\n") } else { normalize_paste_newlines(text) };
     let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
     let _file = FileRules::set(off.file);
     let _refs = Refs::set(defs_with_outer(&lines));
@@ -1706,7 +1808,7 @@ pub fn markdown_to_blocks_with_lines(text: &str, off: Off) -> (Vec<Block>, Vec<(
 }
 
 pub fn markdown_inline_lines(text: &str) -> Vec<Block> {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = normalize_paste_newlines(text);
     let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
     let mut out = vec![];
     let mut i = 0;
@@ -1728,7 +1830,7 @@ pub fn markdown_inline_lines(text: &str) -> Vec<Block> {
 }
 
 pub fn has_math(text: &str) -> bool {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = normalize_paste_newlines(text);
     let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
     let mut in_fence = None;
     for (i, line) in lines.iter().enumerate() {
@@ -2074,7 +2176,23 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             let t = body[hlen..].trim();
             let words = t.trim_end_matches(['#', '＃']);
             let t = if words.len() < t.len() && (words.is_empty() || words.ends_with([' ', '\t'])) { words.trim_end() } else { t };
-            out.push(Block::new(BlockKind::Heading { level: hashes as u8, seq_auto: false }, md_inline(t)));
+            let rt = md_inline(t);
+            if !off.file && rt.text.contains('\n') {
+                let mut at = 0;
+                let mut headed = false;
+                for part in rt.text.split('\n') {
+                    let slice = rt.slice(at..at + part.len());
+                    at += part.len() + 1;
+                    if !headed {
+                        out.push(Block::new(BlockKind::Heading { level: hashes as u8, seq_auto: false }, slice));
+                        headed = true;
+                    } else if !slice.text.trim().is_empty() {
+                        out.push(Block::new(BlockKind::Text, slice));
+                    }
+                }
+            } else {
+                out.push(Block::new(BlockKind::Heading { level: hashes as u8, seq_auto: false }, rt));
+            }
             i += 1;
             continue;
         }
@@ -2444,12 +2562,97 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
 
 pub fn rich_paste(html: Option<Vec<Block>>, text: Option<&str>, has_image: bool) -> Option<Vec<Block>> {
     let pictures = |b: &[Block]| b.iter().all(|b| matches!(b.kind, BlockKind::Image { .. }));
-    let lost_math = |b: &[Block]| text.is_some_and(|t| has_math(t) && tsv_table(t).is_none()) && !has_equation(b);
+    let lost_math = |b: &[Block]| text.is_some_and(|t| tsv_table(t).is_none() && has_math_outside_code(t, b)) && !has_equation(b);
     match html {
         Some(b) if !b.is_empty() && !(has_image && pictures(&b)) && !lost_math(&b) => Some(b),
         _ if has_image => text.and_then(tsv_table).map(|t| vec![t]),
         _ => None,
     }
+}
+
+fn norm_code_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn collect_html_code(blocks: &[Block], code_lines: &mut std::collections::HashSet<String>, inline_codes: &mut Vec<String>) {
+    for b in blocks {
+        if matches!(b.kind, BlockKind::Code { .. }) {
+            for line in normalize_paste_newlines(&b.text.text).split('\n') {
+                let norm = norm_code_line(line);
+                if !norm.is_empty() {
+                    code_lines.insert(norm);
+                }
+            }
+        } else if b.kind.has_text() {
+            for (r, m) in b.text.spans() {
+                if m.code {
+                    let s = &b.text.text[r];
+                    if s.contains('$') {
+                        inline_codes.push(s.to_string());
+                    }
+                }
+            }
+        }
+        collect_html_code(&b.children, code_lines, inline_codes);
+        if let BlockKind::Table(t) = &b.kind {
+            for cell in t.rows.iter().flatten() {
+                collect_html_code(&cell.blocks, code_lines, inline_codes);
+            }
+        }
+    }
+}
+
+fn has_math_outside_code(text: &str, blocks: &[Block]) -> bool {
+    let mut code_lines = std::collections::HashSet::new();
+    let mut inline_codes = vec![];
+    collect_html_code(blocks, &mut code_lines, &mut inline_codes);
+    if code_lines.is_empty() && inline_codes.is_empty() {
+        return has_math(text);
+    }
+    let mut dollar_code_lines: Vec<&str> = code_lines.iter().map(String::as_str).filter(|l| l.len() >= 2 && l.contains('$')).collect();
+    dollar_code_lines.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    inline_codes.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    inline_codes.dedup();
+    let text = normalize_paste_newlines(text);
+    let mut filtered = Vec::new();
+    for line in text.split('\n') {
+        let norm = norm_code_line(line);
+        let is_code_line = !norm.is_empty() && {
+            code_lines.contains(&norm)
+                || norm
+                    .split_once(' ')
+                    .is_some_and(|(num, rest)| num.bytes().all(|b| b.is_ascii_digit()) && code_lines.contains(rest))
+        };
+        if is_code_line {
+            filtered.push(String::new());
+            continue;
+        }
+        if !line.contains('$') || (inline_codes.is_empty() && dollar_code_lines.is_empty()) {
+            filtered.push(line.to_string());
+            continue;
+        }
+        let mut s = line.to_string();
+        for code in &inline_codes {
+            if s.contains(code.as_str()) {
+                s = s.replace(code.as_str(), " ");
+            }
+        }
+        if s.contains('$') && !dollar_code_lines.is_empty() {
+            let mut ns = norm_code_line(&s);
+            let mut stripped = false;
+            for cl in &dollar_code_lines {
+                if ns.contains(*cl) {
+                    ns = ns.replace(*cl, " ");
+                    stripped = true;
+                }
+            }
+            if stripped {
+                s = ns;
+            }
+        }
+        filtered.push(s);
+    }
+    has_math(&filtered.join("\n"))
 }
 
 fn has_equation(blocks: &[Block]) -> bool {
@@ -2542,7 +2745,13 @@ pub(crate) fn math_at(prev: Option<char>, rest: &str) -> Option<(usize, usize)> 
         let inner = &body[..end];
         let after = body[end + delim.len()..].chars().next();
         let digit = delim == "$" && is_money(inner);
-        if digit || inner.trim().is_empty() || inner.starts_with(' ') || !math_boundary(after) || after == Some('$') {
+        let trailing_space = delim == "$" && inner.ends_with(char::is_whitespace);
+        let after_ident_underscore = after == Some('_')
+            && body[end + delim.len() + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if digit || trailing_space || after_ident_underscore || inner.trim().is_empty() || inner.starts_with(char::is_whitespace) || !math_boundary(after) || after == Some('$') {
             continue;
         }
         return Some((delim.len(), end));
@@ -3826,5 +4035,145 @@ mod code_paste_tests {
         assert_eq!(kinds(&feishu_card), [true], "{feishu_card:?}");
         assert!(matches!(&feishu_card[0].kind, BlockKind::Code { lang, .. } if lang == "Rust"), "{feishu_card:?}");
         assert_eq!(feishu_card[0].text.text, "fn hi() {}");
+    }
+
+    #[test]
+    fn pasted_heading_html_does_not_promote_following_blocks() {
+        let cases = [
+            "<h2>二级标题<p>第一段</p><p>第二段</p>",
+            "<h2 style=\"font-size:28px\">二级标题<p>第一段</p><p>第二段</p></h2>",
+            "<h2>二级标题<div>第一段</div><div>第二段</div></h2>",
+            "<h2>二级标题<br>第一段<br>第二段</h2>",
+        ];
+        for html in cases {
+            let b = super::html_to_blocks(html);
+            assert_eq!(b.len(), 3, "html={html} got={b:?}");
+            assert!(matches!(b[0].kind, BlockKind::Heading { level: 2, .. }) && b[0].text.text == "二级标题", "html={html} got={b:?}");
+            assert!(matches!(b[1].kind, BlockKind::Text) && b[1].text.text == "第一段", "html={html} got={b:?}");
+            assert!(matches!(b[2].kind, BlockKind::Text) && b[2].text.text == "第二段", "html={html} got={b:?}");
+        }
+
+        let mixed = super::html_to_blocks("<h3>标题<ul><li>项一</li></ul><pre><code>fn x() {}</code></pre></h3>");
+        assert_eq!(mixed.len(), 3, "{mixed:?}");
+        assert!(matches!(mixed[0].kind, BlockKind::Heading { level: 3, .. }) && mixed[0].text.text == "标题");
+        assert!(matches!(mixed[1].kind, BlockKind::Bullet) && mixed[1].text.text == "项一");
+        assert!(matches!(mixed[2].kind, BlockKind::Code { .. }) && mixed[2].text.text == "fn x() {}");
+
+        let long_cell = "表格内容文字".repeat(30);
+        let feishu_table = super::html_to_blocks(&format!(
+            "<h2>标题</h2><div>第一段正文</div><div>第二段正文</div><table><tr><td style=\"font-size:10pt\">{long_cell}</td></tr></table>"
+        ));
+        assert!(matches!(feishu_table[0].kind, BlockKind::Heading { level: 2, .. }), "{feishu_table:?}");
+        assert!(matches!(feishu_table[1].kind, BlockKind::Text), "{feishu_table:?}");
+        assert!(matches!(feishu_table[2].kind, BlockKind::Text), "{feishu_table:?}");
+
+        let large_wrapper = super::html_to_blocks("<div style=\"font-size:20px\"><h2>二级标题</h2><p>正文内容</p></div>");
+        assert_eq!(large_wrapper.len(), 2, "{large_wrapper:?}");
+        assert!(matches!(large_wrapper[0].kind, BlockKind::Heading { level: 2, .. }), "{large_wrapper:?}");
+        assert!(matches!(large_wrapper[1].kind, BlockKind::Text), "{large_wrapper:?}");
+
+        let code_body = "let x = 1;\n".repeat(40);
+        let small_code = super::html_to_blocks(&format!(
+            "<p style=\"font-size:16px\">正文一</p><p style=\"font-size:16px\">正文二</p><pre style=\"font-size:12px\"><code>{code_body}</code></pre>"
+        ));
+        assert!(matches!(small_code[0].kind, BlockKind::Text), "{small_code:?}");
+        assert!(matches!(small_code[1].kind, BlockKind::Text), "{small_code:?}");
+        assert!(matches!(small_code[2].kind, BlockKind::Code { .. }), "{small_code:?}");
+    }
+
+    #[test]
+    fn pasted_markdown_heading_does_not_swallow_body_lines() {
+        let with_rule = "## 标题\n第一行正文\n第二行正文\n──────────\n第三行正文";
+        let cleaned = super::terminal_text(with_rule).unwrap_or_else(|| with_rule.to_string());
+        let b = super::markdown_to_blocks(&cleaned, Default::default());
+        assert!(matches!(b[0].kind, BlockKind::Heading { level: 2, .. }) && b[0].text.text == "标题", "{b:?}");
+        assert!(b[1..].iter().all(|blk| matches!(blk.kind, BlockKind::Text)), "{b:?}");
+
+        let tui = "⏺ ## 标题\n  第一行正文\n  第二行正文";
+        let cleaned = super::terminal_text(tui).unwrap_or_else(|| tui.to_string());
+        let b = super::markdown_to_blocks(&cleaned, Default::default());
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert!(matches!(b[0].kind, BlockKind::Heading { level: 2, .. }) && b[0].text.text == "标题", "{b:?}");
+        assert!(matches!(b[1].kind, BlockKind::Text) && b[1].text.text == "第一行正文第二行正文", "{b:?}");
+
+        for sep in ['\u{2028}', '\u{2029}', '\u{000b}', '\u{0085}'] {
+            let src = format!("## 标题{sep}第一段{sep}第二段");
+            let b = super::markdown_to_blocks(&src, Default::default());
+            assert_eq!(b.len(), 3, "sep={sep:?} got={b:?}");
+            assert!(matches!(b[0].kind, BlockKind::Heading { level: 2, .. }) && b[0].text.text == "标题");
+            assert!(matches!(b[1].kind, BlockKind::Text) && b[1].text.text == "第一段");
+            assert!(matches!(b[2].kind, BlockKind::Text) && b[2].text.text == "第二段");
+        }
+
+        let br = super::markdown_to_blocks("## 标题<br>第一段<br>第二段", Default::default());
+        assert_eq!(br.len(), 3, "{br:?}");
+        assert!(matches!(br[0].kind, BlockKind::Heading { level: 2, .. }) && br[0].text.text == "标题");
+        assert!(matches!(br[1].kind, BlockKind::Text) && br[1].text.text == "第一段");
+        assert!(matches!(br[2].kind, BlockKind::Text) && br[2].text.text == "第二段");
+    }
+
+    #[test]
+    fn php_code_block_rich_paste_preserves_code_block() {
+        let html = "<p>PHP 示例：</p><pre><code class=\"language-php\">&lt;?php\n$id = $_GET['id'];\n$url = \"https://example.com/${id}\";\n$ok = preg_match('/^[a-z]+$/', $id);\n$pos = strpos($url, '$');\necho $ok ? $url : '';\n?&gt;</code></pre>";
+        let text = "PHP 示例：\n<?php\n$id = $_GET['id'];\n$url = \"https://example.com/${id}\";\n$ok = preg_match('/^[a-z]+$/', $id);\n$pos = strpos($url, '$');\necho $ok ? $url : '';\n?>";
+        let parsed = super::html_to_blocks(html);
+        let pasted = super::rich_paste(Some(parsed), Some(text), false).expect("HTML with PHP code block must not be discarded as lost math");
+        assert_eq!(kinds(&pasted), [false, true], "{pasted:?}");
+        assert!(matches!(&pasted[1].kind, BlockKind::Code { lang, .. } if lang == "PHP"), "{pasted:?}");
+        assert!(pasted[1].text.text.contains("<?php") && pasted[1].text.text.contains("$_GET['id']"));
+
+        let inline_html = "<p>使用 <code>$_GET['id']</code> 和 <code>$_POST['name']</code> 获取参数</p><pre><code class=\"language-php\">&lt;?php\n$a = $b;\n?&gt;</code></pre>";
+        let inline_text = "使用 $_GET['id'] 和 $_POST['name'] 获取参数\n<?php\n$a = $b;\n?>";
+        let pasted2 = super::rich_paste(Some(super::html_to_blocks(inline_html)), Some(inline_text), false).expect("inline PHP code must not trigger lost math");
+        assert_eq!(kinds(&pasted2), [false, true], "{pasted2:?}");
+
+        let gh = "<div class=\"highlight highlight-text-html-php\"><pre><span class=\"pl-pse\">&lt;?php</span>\n<span class=\"pl-s1\">$x = $_POST['a'];</span></pre></div>";
+        let gh_blocks = super::html_to_blocks(gh);
+        assert_eq!(kinds(&gh_blocks), [true], "{gh_blocks:?}");
+        assert!(matches!(&gh_blocks[0].kind, BlockKind::Code { lang, .. } if lang == "PHP"), "{gh_blocks:?}");
+
+        let brush = "<pre class=\"brush: php;\">&lt;?php\necho 'hi';\n?&gt;</pre>";
+        let brush_blocks = super::html_to_blocks(brush);
+        assert_eq!(kinds(&brush_blocks), [true], "{brush_blocks:?}");
+        assert!(matches!(&brush_blocks[0].kind, BlockKind::Code { lang, .. } if lang == "PHP"), "{brush_blocks:?}");
+
+        let card = "<div class=\"code-card\"><div><span>php</span><button>Copy</button></div><pre><span>&lt;?php\n$a = $_GET['x'];\n?&gt;</span></pre></div>";
+        let card_blocks = super::html_to_blocks(card);
+        assert_eq!(kinds(&card_blocks), [true], "{card_blocks:?}");
+        assert!(matches!(&card_blocks[0].kind, BlockKind::Code { lang, .. } if lang == "PHP"), "{card_blocks:?}");
+
+        let raw_php = super::html_to_blocks("<pre><code class=\"language-php\"><?php echo 1; ?></code></pre>");
+        assert_eq!(kinds(&raw_php), [true], "{raw_php:?}");
+        assert_eq!(raw_php[0].text.text, "<?php echo 1; ?>");
+
+        assert!(!super::has_math("$a = $_GET['x'];"));
+        assert!(!super::has_math("$a.$_POST['b'];"));
+    }
+
+    #[test]
+    fn pasted_table_with_headings_keeps_table_cells_as_body_text() {
+        let cases = [
+            "<h2>接口说明</h2><table><tr><td style=\"font-size:10pt\"><p style=\"font-size:16px\">字段</p></td><td style=\"font-size:10pt\"><p style=\"font-size:16px\">说明</p></td></tr><tr><td style=\"font-size:10pt\"><div>大量表格正文内容大量表格正文内容</div></td><td style=\"font-size:10pt\"><div>大量表格正文内容大量表格正文内容</div></td></tr></table>",
+            "<h2>参数表</h2><p style=\"font-size:12px\">注：默认配置</p><table><tr><th><p style=\"font-size:15px\">名称</p></th><th><p style=\"font-size:15px\">值</p></th></tr><tr><td><p style=\"font-size:15px\">timeout</p></td><td><p style=\"font-size:15px\">30s</p></td></tr></table>",
+            "<h3>配置项</h3><p style=\"font-size:13px\">正文说明文字</p><table><tr><td style=\"font-size:13px\"><p style=\"font-size:1em\">单元格正文</p></td><td style=\"font-size:13px\"><div style=\"font-size:100%\">另一列</div></td></tr></table>",
+            "<div style=\"font-size:24px\"><h2>大标题</h2><table><tr><td><p>单元格内容</p></td></tr></table></div>",
+        ];
+        for html in cases {
+            let blocks = super::html_to_blocks(html);
+            let table = blocks.iter().find_map(|b| match &b.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            }).unwrap_or_else(|| panic!("expected table for {html}, got {blocks:?}"));
+            for (r, c, cell) in table.cells() {
+                for blk in &cell.blocks {
+                    assert!(
+                        matches!(blk.kind, BlockKind::Text),
+                        "html={html} cell ({r},{c}) erroneously became {:?}: {:?}",
+                        blk.kind,
+                        blk.text.text
+                    );
+                }
+            }
+        }
     }
 }

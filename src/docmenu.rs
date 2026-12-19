@@ -244,7 +244,7 @@ impl Workspace {
                     w.status = crate::app::SaveStatus::Failed(msg);
                 }
                 drop(task_guard);
-                if open && let [new] = &made[..] { w.reveal_in_tree(new); w.open_beside(new, keys, window, cx); }
+                if open && let [new] = &made[..] { w.reveal_and_scroll_in_tree(new, window, cx); w.open_beside(new, keys, window, cx); }
                 cx.notify();
             });
         }).detach();

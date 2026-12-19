@@ -55,7 +55,7 @@ impl Workspace {
                 self.entries.set(self.store.list());
                 self.sort();
                 if let Some(p) = &parent { self.expanded.insert(p.clone()); }
-                self.reveal_in_tree(&new);
+                self.reveal_and_scroll_in_tree(&new, window, cx);
                 let folder = self.entries.iter().any(|e| e.id == new && e.meta.folder.is_some() && e.note.is_none());
                 if folder { self.open_folder(&new, window, cx); } else {
                     self.open(&new, window, cx);
@@ -78,7 +78,7 @@ impl Workspace {
             Ok(Some(t)) => {
                 self.entries.set(self.store.list());
                 self.sort();
-                self.reveal_in_tree(&t);
+                self.reveal_and_scroll_in_tree(&t, window, cx);
                 self.open_folder(&t, window, cx);
             }
             Ok(None) => {}

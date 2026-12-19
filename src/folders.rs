@@ -53,7 +53,7 @@ impl Workspace {
                 self.doc_info = None;
                 self.entries.set(self.store.list());
                 self.sort();
-                self.reveal_in_tree(&id);
+                self.reveal_and_scroll_in_tree(&id, window, cx);
                 self.search.update(cx, |s, cx| s.set_text("", cx));
                 self.open(&id, window, cx);
                 if let Some(ed) = &self.editor { { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); } }
@@ -76,7 +76,7 @@ impl Workspace {
                 self.doc_info = None;
                 self.entries.set(self.store.list());
                 self.sort();
-                self.reveal_in_tree(&id);
+                self.reveal_and_scroll_in_tree(&id, window, cx);
                 self.search.update(cx, |s, cx| s.set_text("", cx));
                 self.open(&id, window, cx);
             }
@@ -97,7 +97,7 @@ impl Workspace {
                 self.doc_info = None;
                 self.entries.set(self.store.list());
                 self.sort();
-                self.reveal_in_tree(&id);
+                self.reveal_and_scroll_in_tree(&id, window, cx);
                 self.search.update(cx, |s, cx| s.set_text("", cx));
                 self.open(&id, window, cx);
             }
@@ -154,6 +154,7 @@ impl Workspace {
             Ok(id) => {
                 self.entries.set(self.store.list()); self.sort();
                 if let Some(p) = parent { self.expanded.insert(p); }
+                self.reveal_and_scroll_in_tree(&id, window, cx);
                 if self.open_folder(&id, window, cx) {
                     self.start_rename(&id, window, cx);
                 }

@@ -538,7 +538,7 @@ impl Workspace {
                 let made: Vec<String> = b.made.iter().map(|(id, _)| id.clone()).collect();
                 if let Some(then) = then { then(w, &made); }
                 for (id, _) in b.made.iter().filter(|(_, folder)| *folder) { w.reveal_in_tree(id); }
-                if let Some(id) = b.last.clone().or_else(|| made.last().cloned()).filter(|_| open) { w.reveal_in_tree(&id); w.open(&id, window, cx); }
+                if let Some(id) = b.last.clone().or_else(|| made.last().cloned()).filter(|_| open) { w.reveal_and_scroll_in_tree(&id, window, cx); w.open(&id, window, cx); }
                 if let Some(files) = b.too_many {
                     w.show_toast_kind(ToastKind::Error, &crate::localized_format!("共有 {} 个文件，一次最多导入 {} 个", "There are {} files; up to {} can be imported at once", files, IMPORT_FOLDER_LIMIT), cx);
                 } else if b.bad { w.show_toast_kind(ToastKind::Error, crate::settings::text("导入失败，请检查文件格式"), cx); }
@@ -800,7 +800,7 @@ impl Workspace {
                 w.remember_file_changes(changes, crate::settings::tr("导入思源笔记", "Import from SiYuan"));
                 match done {
                     Ok((top, report)) => {
-                        if let Some(id) = &top { w.reveal_in_tree(id); w.open(id, window, cx); }
+                        if let Some(id) = &top { w.reveal_and_scroll_in_tree(id, window, cx); w.open(id, window, cx); }
                 let (error, text) = crate::siyuan::summary(&report);
                         w.show_toast_kind(if error { ToastKind::Error } else { ToastKind::Info }, &text, cx);
                     }
@@ -837,7 +837,7 @@ impl Workspace {
                         w.remember_file_changes(changes, crate::settings::tr("导入开始指南", "Import the guide"));
                         let first = w.level_entries(Some(&folder)).iter().find(|e| e.meta.folder.is_none()).map(|e| e.id.clone());
                         w.reveal_in_tree(&folder);
-                        if let Some(id) = &first { w.reveal_in_tree(id); w.open(id, window, cx); }
+                        if let Some(id) = &first { w.reveal_and_scroll_in_tree(id, window, cx); w.open(id, window, cx); } else { w.scroll_in_tree(&folder, window, cx); }
                         let title = w.entries.iter().find(|e| e.id == folder).map(|e| crate::settings::display_title(&e.title)).unwrap_or_else(|| name.to_string());
                         w.show_toast_with(crate::design::Toast::new(ToastKind::Success, crate::localized_format!("已导入「{}」到「{}」", "Imported “{}” into “{}”", title, w.place_name(row.as_deref())))
                             .description(crate::settings::tr("已有的指南和文档保持原样", "Your existing guides and documents stay as they were")), cx);

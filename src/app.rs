@@ -1458,7 +1458,7 @@ impl Workspace {
         ];
         self.rename = Some(Rename { id: id.to_string(), field, _subs: subs });
         self.sidebar_open = true;
-        self.reveal_in_tree(id);
+        self.reveal_and_scroll_in_tree(id, window, cx);
         self.row_menu = None;
         cx.notify();
     }

@@ -177,6 +177,35 @@ pub struct MoveDialog {
     _subs: Vec<Subscription>,
 }
 
+fn step_tree_scroll(
+    this: WeakEntity<Workspace>,
+    row: String,
+    seq: u64,
+    remaining: u8,
+    saw_opening_drawer: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut keep_going = false;
+    let mut now_opening = false;
+    let _ = this.update(cx, |w, cx| {
+        if w.folder_drag.reveal_seq != seq || !w.sidebar_open {
+            return;
+        }
+        if let Some(i) = w.tree_rows().iter().position(|(r, _)| *r == row) {
+            w.tree_reveal(i);
+            cx.notify();
+        }
+        now_opening = w.folder_drag.has_opening_drawers();
+        keep_going = remaining > 0 && (now_opening || saw_opening_drawer);
+    });
+    if keep_going {
+        window.on_next_frame(move |window, cx| {
+            step_tree_scroll(this, row, seq, remaining - 1, now_opening, window, cx);
+        });
+    }
+}
+
 impl Workspace {
     pub(crate) fn ancestors(&self, id: &str) -> Vec<&Entry> {
         let mut out: Vec<&Entry> = vec![];
@@ -223,6 +252,23 @@ impl Workspace {
         self.expanded.extend(ids);
     }
 
+    pub(crate) fn scroll_in_tree(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar_open { return; }
+        let row = self.row_of(id);
+        self.folder_drag.reveal_seq = self.folder_drag.reveal_seq.wrapping_add(1);
+        let seq = self.folder_drag.reveal_seq;
+        let this = cx.entity().downgrade();
+        window.on_next_frame(move |window, _| window.on_next_frame(move |window, cx| {
+            step_tree_scroll(this, row, seq, 45, false, window, cx);
+        }));
+    }
+
+    pub(crate) fn reveal_and_scroll_in_tree(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.row_of(id);
+        self.reveal_in_tree(&row);
+        self.scroll_in_tree(&row, window, cx);
+    }
+
     pub(crate) fn here_row(&self) -> Option<String> {
         let id = match self.view {
             crate::app::View::Doc => self.row_of(self.current.as_deref()?),
@@ -249,13 +295,7 @@ impl Workspace {
         let Some(id) = id else { return };
         if self.focus_mode.on() { self.leave_focus(window, cx); }
         self.set_sidebar(true, cx);
-        self.reveal_in_tree(&id);
-        let this = cx.entity().downgrade();
-        window.on_next_frame(move |window, _| window.on_next_frame(move |_, cx| {
-            let _ = this.update(cx, |w, cx| {
-                if let Some(i) = w.tree_rows().iter().position(|(r, _)| *r == id) { w.tree_reveal(i); cx.notify(); }
-            });
-        }));
+        self.reveal_and_scroll_in_tree(&id, window, cx);
         cx.notify();
     }
 
@@ -287,9 +327,9 @@ impl Workspace {
                 self.entries.set(self.store.list());
                 self.sort();
                 if let Some(folder) = self.entries.iter().find(|e| e.id == id).and_then(|e| e.meta.parent.clone()) {
-                    self.expanded.insert(folder.clone());
-                    self.reveal_in_tree(&folder);
+                    self.expanded.insert(folder);
                 }
+                self.reveal_and_scroll_in_tree(&id, window, cx);
                 self.open(&id, window, cx);
                 if let Some(ed) = &self.editor { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
             }

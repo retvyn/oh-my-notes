@@ -47,7 +47,7 @@ pub fn kind_of(name: &str) -> Kind {
     match ext_of(name).as_str() {
         "pdf" => Kind::Pdf,
         "doc" | "docx" | "rtf" | "pages" | "odt" | "wps" => Kind::Word,
-        "xls" | "xlsx" | "csv" | "numbers" | "ods" | "et" => Kind::Excel,
+        "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "xltx" | "xltm" | "csv" | "tsv" | "numbers" | "ods" | "et" => Kind::Excel,
         "ppt" | "pptx" | "key" | "odp" | "dps" => Kind::Ppt,
         "mp4" | "mov" | "m4v" | "avi" | "mkv" | "webm" | "wmv" | "flv" | "3gp" | "mpg" | "mpeg" => Kind::Video,
         "mp3" | "m4a" | "wav" | "aac" | "flac" | "aiff" | "aif" | "caf" | "ogg" | "opus" | "wma" | "amr" => Kind::Audio,
@@ -224,6 +224,7 @@ impl FileUi {
 
 fn thumb_dir(p: &Path) -> PathBuf {
     let mut h = rustc_hash::FxHasher::default();
+    "v2".hash(&mut h);
     p.hash(&mut h);
     if let Ok(m) = fdl_core::vfs::metadata(p) {
         m.len().hash(&mut h);
@@ -245,17 +246,374 @@ fn make_thumb(p: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "windows"))]
+const EXCEL_PARSE_MAX: u64 = 64 << 20;
+
+#[cfg(not(target_os = "windows"))]
+fn run_with_timeout(cmd: &mut std::process::Command, timeout: Duration) -> bool {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn remove_pngs(dir: &Path) {
+    if let Ok(entries) = fdl_core::vfs::read_dir(dir) {
+        for p in entries.flatten().map(|e| e.path()) {
+            if p.extension().is_some_and(|e| e == "png") {
+                let _ = fdl_core::vfs::remove_file(&p);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_blank_png(path: &Path) -> bool {
+    let Ok(img) = image::open(path) else { return true };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return true;
+    }
+    let sx = (w / 160).max(1);
+    let sy = (h / 160).max(1);
+    let mut non_blank = 0u64;
+    let mut total = 0u64;
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            total += 1;
+            if a >= 16 && (r < 245 || g < 245 || b < 245) {
+                non_blank += 1;
+            }
+            x += sx;
+        }
+        y += sy;
+    }
+    total == 0 || (non_blank < 24 && non_blank * 5000 < total)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_white_bottom(path: &Path) {
+    let Ok(img) = image::open(path) else { return };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h <= 260 {
+        return;
+    }
+    let sx = (w / 240).max(1);
+    let mut last_y = None;
+    for y in (0..h).rev() {
+        let mut x = 0;
+        let mut hit = false;
+        while x < w {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            if a >= 16 && (r < 246 || g < 246 || b < 246) {
+                hit = true;
+                break;
+            }
+            x += sx;
+        }
+        if hit {
+            last_y = Some(y);
+            break;
+        }
+    }
+    let Some(last_y) = last_y else { return };
+    let keep_h = (last_y + 32).clamp(240.min(h), h);
+    if keep_h + 48 >= h {
+        return;
+    }
+    let cropped = image::imageops::crop_imm(&rgba, 0, 0, w, keep_h).to_image();
+    let tmp = path.with_extension("tmp");
+    if cropped.save_with_format(&tmp, image::ImageFormat::Png).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn decode_legacy_text(bytes: &[u8]) -> Option<String> {
+    use core_foundation::base::{CFAllocatorRef, CFIndex, TCFType};
+    use core_foundation::string::{CFString, CFStringEncoding, CFStringRef};
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+    }
+    const K_CF_STRING_ENCODING_GB_18030_2000: CFStringEncoding = 0x0632;
+    const K_CF_STRING_ENCODING_BIG5: CFStringEncoding = 0x0A03;
+    for enc in [K_CF_STRING_ENCODING_GB_18030_2000, K_CF_STRING_ENCODING_BIG5] {
+        let cf = unsafe { CFStringCreateWithBytes(std::ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex, enc, 0) };
+        if !cf.is_null() {
+            let s = unsafe { CFString::wrap_under_create_rule(cf) }.to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn decode_legacy_text(_bytes: &[u8]) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn excel_html_path(p: &Path, dir: &Path) -> PathBuf {
+    let raw = p.file_stem().and_then(|s| s.to_str()).unwrap_or("spreadsheet");
+    let stem: String = raw
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | '\0' | ':') { '_' } else { c })
+        .collect();
+    let stem = stem.trim();
+    let stem = if stem.is_empty() || stem == "." || stem == ".." { "spreadsheet" } else { stem };
+    dir.join(format!("{stem}.html"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_excel_bytes(p: &Path) -> Option<Vec<u8>> {
+    let meta = fdl_core::vfs::metadata(p).ok()?;
+    if !meta.fs_is_file() || meta.len() > EXCEL_PARSE_MAX {
+        return None;
+    }
+    fdl_core::vfs::read(p).ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_excel_html(name: &str, bytes: &[u8], p: &Path, dir: &Path) -> Option<PathBuf> {
+    let wb = fdl_core::spreadsheet::parse_bytes_with_decode(name, bytes, decode_legacy_text)?;
+    let html = fdl_core::spreadsheet::to_html(&wb, name);
+    let _ = fdl_core::vfs::create_dir_all(dir);
+    let out = excel_html_path(p, dir);
+    let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    if std::fs::write(&tmp, html.as_bytes()).is_ok() && std::fs::rename(&tmp, &out).is_ok() {
+        return Some(out);
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&out, html.as_bytes()).ok()?;
+    Some(out)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn strip_tag_block(lower: &str, src: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < src.len() {
+        if let Some(rel) = lower[i..].find(&open) {
+            let after = i + rel + open.len();
+            let boundary = lower.as_bytes().get(after).is_none_or(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
+            if !boundary {
+                out.push_str(&src[i..after]);
+                i = after;
+                continue;
+            }
+            out.push_str(&src[i..i + rel]);
+            if let Some(end) = lower[after..].find(&close) {
+                i = after + end + close.len();
+            } else {
+                break;
+            }
+        } else {
+            out.push_str(&src[i..]);
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn html_preview_has_content(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let body = if let Some(b) = lower.find("<body") {
+        let start = lower[b..].find('>').map_or(b, |k| b + k + 1);
+        &html[start..]
+    } else {
+        html
+    };
+    let body_lower = body.to_ascii_lowercase();
+    if ["<img", "<svg", "<canvas", "<iframe", "<object", "<embed"]
+        .iter()
+        .any(|tag| body_lower.contains(tag))
+    {
+        return true;
+    }
+    let no_head = strip_tag_block(&body_lower, body, "head");
+    let no_style = strip_tag_block(&no_head.to_ascii_lowercase(), &no_head, "style");
+    let no_script = strip_tag_block(&no_style.to_ascii_lowercase(), &no_style, "script");
+    let mut text = String::new();
+    let mut in_tag = false;
+    for ch in no_script.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    let cleaned = text.replace("&nbsp;", " ").replace("&#160;", " ").replace('\u{a0}', " ");
+    cleaned.chars().any(|c| !c.is_whitespace())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn qlpreview_has_content(probe_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(probe_dir) else { return false };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let Ok(inner) = std::fs::read_dir(&path) else { continue };
+            for child in inner.flatten() {
+                let cp = child.path();
+                if !cp.is_file() {
+                    continue;
+                }
+                let fname = cp.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                let lower = fname.to_ascii_lowercase();
+                if lower == "previewproperties.plist" || lower == ".ds_store" || lower.ends_with(".css") || lower.ends_with(".js") {
+                    continue;
+                }
+                if lower == "preview.html" || lower == "preview.htm" {
+                    if std::fs::read_to_string(&cp).is_ok_and(|s| html_preview_has_content(&s)) {
+                        return true;
+                    }
+                    continue;
+                }
+                if cp.metadata().is_ok_and(|m| m.len() > 0) {
+                    return true;
+                }
+            }
+        } else if path.is_file() && path.metadata().is_ok_and(|m| m.len() > 0) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_excel_quicklook_target(p: &Path) -> PathBuf {
+    let dir = thumb_dir(p);
+    let cached = excel_html_path(p, &dir);
+    if cached.is_file() && cached.metadata().is_ok_and(|m| m.len() > 0) {
+        return cached;
+    }
+    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    let bytes = read_excel_bytes(p);
+    if let Some(b) = bytes.as_deref()
+        && fdl_core::spreadsheet::prefers_local_html_preview(name, b)
+        && let Some(html) = write_excel_html(name, b, p, &dir)
+    {
+        return html;
+    }
+    let probe_dir = std::env::temp_dir().join(format!("omn-qlprobe-{}", uuid::Uuid::new_v4()));
+    let native_ok = if std::fs::create_dir_all(&probe_dir).is_ok() {
+        let mut cmd = std::process::Command::new("qlmanage");
+        cmd.args(["-x", "-p", "-o"]).arg(&probe_dir).arg(p);
+        let ran = run_with_timeout(&mut cmd, Duration::from_secs(4));
+        let has = ran && qlpreview_has_content(&probe_dir);
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        has
+    } else {
+        false
+    };
+    if native_ok {
+        return p.to_path_buf();
+    }
+    if let Some(b) = bytes.as_deref()
+        && let Some(html) = write_excel_html(name, b, p, &dir)
+    {
+        return html;
+    }
+    p.to_path_buf()
+}
+
+#[cfg(not(target_os = "windows"))]
 fn make_thumb(p: &Path) -> Option<PathBuf> {
     let dir = thumb_dir(p);
     let _ = fdl_core::vfs::create_dir_all(&dir);
-    let _ = std::process::Command::new("qlmanage")
-        .args(["-t", "-s", "1200", "-o"])
-        .arg(&dir)
-        .arg(p)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    if kind_of(name) == Kind::Excel {
+        let bytes = read_excel_bytes(p);
+        let prefer_html = bytes
+            .as_deref()
+            .is_some_and(|b| fdl_core::spreadsheet::prefers_local_html_preview(name, b));
+        if !prefer_html {
+            let mut cmd = std::process::Command::new("qlmanage");
+            cmd.args(["-x", "-t", "-s", "1200", "-o"]).arg(&dir).arg(p);
+            run_with_timeout(&mut cmd, Duration::from_secs(6));
+            if let Some(png) = first_png(&dir) {
+                if !is_blank_png(&png) {
+                    return Some(png);
+                }
+                remove_pngs(&dir);
+            }
+        }
+        let html = {
+            let cached = excel_html_path(p, &dir);
+            if cached.is_file() && cached.metadata().is_ok_and(|m| m.len() > 0) {
+                Some(cached)
+            } else {
+                bytes.as_deref().and_then(|b| write_excel_html(name, b, p, &dir))
+            }
+        };
+        if let Some(html) = html {
+            remove_pngs(&dir);
+            let mut cmd = std::process::Command::new("qlmanage");
+            cmd.args(["-x", "-t", "-s", "1200", "-o"]).arg(&dir).arg(&html);
+            run_with_timeout(&mut cmd, Duration::from_secs(6));
+            if first_png(&dir).is_none() {
+                let mut cmd = std::process::Command::new("qlmanage");
+                cmd.args(["-t", "-s", "1200", "-o"]).arg(&dir).arg(&html);
+                run_with_timeout(&mut cmd, Duration::from_secs(6));
+            }
+            if let Some(png) = first_png(&dir) {
+                if !is_blank_png(&png) {
+                    trim_white_bottom(&png);
+                    return Some(png);
+                }
+                remove_pngs(&dir);
+            }
+        }
+        return None;
+    }
+    let mut cmd = std::process::Command::new("qlmanage");
+    cmd.args(["-x", "-t", "-s", "1200", "-o"]).arg(&dir).arg(p);
+    run_with_timeout(&mut cmd, Duration::from_secs(8));
+    if let Some(png) = first_png(&dir) {
+        return Some(png);
+    }
+    let mut cmd = std::process::Command::new("qlmanage");
+    cmd.args(["-t", "-s", "1200", "-o"]).arg(&dir).arg(p);
+    run_with_timeout(&mut cmd, Duration::from_secs(8));
     first_png(&dir)
 }
 
@@ -309,10 +667,23 @@ pub fn quick_look(p: &Path) {
         eprintln!("quicklook {}", p.display());
         return;
     }
-    let mut cmd = std::process::Command::new("qlmanage");
-    cmd.arg("-p").arg(p).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let path = p.to_path_buf();
     std::thread::spawn(move || {
-        let _ = cmd.status();
+        #[cfg(not(target_os = "windows"))]
+        let target = if path.file_name().and_then(|s| s.to_str()).is_some_and(|n| kind_of(n) == Kind::Excel) {
+            resolve_excel_quicklook_target(&path)
+        } else {
+            path
+        };
+        #[cfg(target_os = "windows")]
+        let target = path;
+        let _ = std::process::Command::new("qlmanage")
+            .arg("-p")
+            .arg(&target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     });
 }
 
@@ -933,7 +1304,15 @@ impl Editor {
             });
         Some(at(self.rel(point(r.center().x - px(w / 2.), r.top() - px(4.))), Anchor::BottomLeft, el))
     }
+}
 
+pub(super) enum FileInsert {
+    Menu,
+    At(BlockId, DropPlace),
+    Paste { sel: Selection, fallback: Option<(BlockId, DropPlace)> },
+}
+
+impl Editor {
     pub(super) fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = crate::devtools::take_pick();
         let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(crate::settings::text("插入视频或文件").into()), extensions: None }));
@@ -943,12 +1322,12 @@ impl Editor {
                 None => picked,
             };
             let Some(paths) = paths.filter(|p| !p.is_empty()) else { return };
-            let _ = this.update_in(cx, |e, window, cx| e.import_files(paths, None, window, cx));
+            let _ = this.update_in(cx, |e, window, cx| e.import_files(paths, FileInsert::Menu, window, cx));
         })
         .detach();
     }
 
-    pub(super) fn import_files(&mut self, paths: Vec<PathBuf>, target: Option<(BlockId, DropPlace)>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn import_files(&mut self, paths: Vec<PathBuf>, target: FileInsert, window: &mut Window, cx: &mut Context<Self>) {
         if self.markdown { return; }
         let task = cx.background_executor().spawn(async move { paths.iter().map(|p| file_block_from_path(p)).collect::<Vec<_>>() });
         cx.spawn_in(window, async move |this, cx| {
@@ -962,12 +1341,26 @@ impl Editor {
                 let Some(last) = blocks.last().map(|b| b.id) else { return };
                 e.core.clear_block_sel();
                 e.core.cell_sel = None;
-                match target.filter(|(t, _)| e.core.block(*t).is_some()) {
-                    Some((t, place)) => {
+                match target {
+                    FileInsert::At(t, place) if e.core.block(t).is_some() => {
                         e.core.insert_blocks_at(blocks, t, place);
                         e.core.sel = Selection::caret(Pos::new(last, 0));
                     }
-                    None => {
+                    FileInsert::Paste { sel, fallback } => {
+                        let paste_target = e.core.paste_target_block();
+                        if e.core.sel == sel && paste_target != TITLE && !e.core.is_code(paste_target) {
+                            e.core.paste_blocks(blocks);
+                        } else if let Some((t, place)) = fallback.filter(|(t, _)| e.core.block(*t).is_some()) {
+                            e.core.replace_empty_or_insert_at(blocks, t, place);
+                            e.core.sel = Selection::caret(Pos::new(last, 0));
+                        } else if paste_target != TITLE && !e.core.is_code(paste_target) {
+                            e.core.paste_blocks(blocks);
+                        } else if let Some(first) = e.core.doc.blocks.first().map(|b| b.id) {
+                            e.core.insert_blocks_at(blocks, first, DropPlace::Before);
+                            e.core.sel = Selection::caret(Pos::new(last, 0));
+                        }
+                    }
+                    FileInsert::Menu | FileInsert::At(..) => {
                         if e.core.sel.head.block == TITLE
                             && let Some(first) = e.core.doc.blocks.first().map(|b| b.id)
                         {
@@ -1120,5 +1513,157 @@ mod tests {
         use super::preview_of;
         for n in ["a.mp4", "A.MOV", "录屏 2026.m4v", "a.b.mp4"] { assert!(preview_of(n) == Some(Kind::Video), "{n}") }
         for n in ["a.mkv", "a.avi", "a.webm", "mp4", "a.mp4.zip", "a.mp3", "a.pdf", "", "a."] { assert!(preview_of(n) != Some(Kind::Video), "{n}") }
+    }
+
+    #[test]
+    fn excel_variants_are_previewable() {
+        for n in ["a.xls", "a.xlsx", "a.xlsm", "a.xlsb", "a.xlt", "a.xltx", "a.xltm", "a.csv", "a.tsv", "a.ods", "a.et", "a.numbers"] {
+            assert_eq!(kind_of(n), Kind::Excel, "{n}");
+            assert!(previewable(n), "{n}");
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn blank_png_and_qlpreview_content_detection() {
+        use super::{html_preview_has_content, is_blank_png, qlpreview_has_content};
+        let dir = std::env::temp_dir().join(format!("omn-file-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let blank_path = dir.join("blank.png");
+        let blank_img = image::RgbaImage::from_pixel(320, 320, image::Rgba([255, 255, 255, 255]));
+        blank_img.save(&blank_path).unwrap();
+        assert!(is_blank_png(&blank_path));
+
+        let table_path = dir.join("table.png");
+        let mut table_img = image::RgbaImage::from_pixel(320, 320, image::Rgba([255, 255, 255, 255]));
+        for y in 16..48 {
+            for x in 16..280 {
+                table_img.put_pixel(x, y, image::Rgba([240, 242, 245, 255]));
+            }
+        }
+        table_img.save(&table_path).unwrap();
+        assert!(!is_blank_png(&table_path));
+
+        assert!(!html_preview_has_content("<html><head><title>a.xlsx</title><style>td{color:red}</style></head><body>   &nbsp; </body></html>"));
+        assert!(html_preview_has_content("<html><body><header>Title</header></body></html>"));
+        assert!(html_preview_has_content("<html><body><table><tr><td>Hello</td></tr></table></body></html>"));
+
+        let empty_probe = dir.join("probe_empty");
+        std::fs::create_dir_all(empty_probe.join("strict.xlsx.qlpreview")).unwrap();
+        std::fs::write(empty_probe.join("strict.xlsx.qlpreview/PreviewProperties.plist"), b"<plist/>").unwrap();
+        assert!(!qlpreview_has_content(&empty_probe));
+
+        let valid_probe = dir.join("probe_valid");
+        std::fs::create_dir_all(valid_probe.join("good.xlsx.qlpreview")).unwrap();
+        std::fs::write(valid_probe.join("good.xlsx.qlpreview/PreviewProperties.plist"), b"<plist/>").unwrap();
+        std::fs::write(valid_probe.join("good.xlsx.qlpreview/Preview.html"), b"<html><body><table><tr><td>123</td></tr></table></body></html>").unwrap();
+        assert!(qlpreview_has_content(&valid_probe));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn excel_thumb_and_quicklook_fallback_handle_broken_and_strict_workbooks() {
+        use super::{is_blank_png, make_thumb, resolve_excel_quicklook_target};
+        fn pack_store_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for (name, data) in files {
+                let nb = name.as_bytes();
+                let off = out.len() as u32;
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(nb);
+                out.extend_from_slice(data);
+
+                cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&off.to_le_bytes());
+                cd.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        let dir = std::env::temp_dir().join(format!("omn-excel-ql-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let strict = dir.join("财务报表.xlsx");
+        let strict_bytes = pack_store_zip(&[
+            ("_rels/.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+            ("xl/workbook.xml", r#"<?xml version="1.0"?><workbook xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main" xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships"><sheets><sheet name="汇总" sheetId="1" r:id="rId1"/></sheets></workbook>"#.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#),
+            ("xl/worksheets/sheet1.xml", r#"<?xml version="1.0"?><worksheet xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>预算</t></is></c><c r="B1"><v>9800</v></c></row></sheetData></worksheet>"#.as_bytes()),
+        ]);
+        std::fs::write(&strict, &strict_bytes).unwrap();
+        let strict_thumb = make_thumb(&strict).expect("strict xlsx should render a thumbnail");
+        assert!(!is_blank_png(&strict_thumb), "strict xlsx thumb must not be blank");
+        let strict_ql = resolve_excel_quicklook_target(&strict);
+        assert_eq!(strict_ql.extension().and_then(|s| s.to_str()), Some("html"));
+        let strict_html = std::fs::read_to_string(&strict_ql).unwrap();
+        assert!(strict_html.contains("预算") && strict_html.contains("9800"));
+
+        let html_xls = dir.join("export.xls");
+        std::fs::write(&html_xls, "<table><tr><th>Item</th><th>Qty</th></tr><tr><td>Apples</td><td>42</td></tr></table>").unwrap();
+        let html_ql = resolve_excel_quicklook_target(&html_xls);
+        assert_eq!(html_ql.extension().and_then(|s| s.to_str()), Some("html"));
+        let html_thumb = make_thumb(&html_xls).expect("html-as-xls should render a thumbnail");
+        assert!(!is_blank_png(&html_thumb), "html-as-xls thumb must not be blank");
+
+        let gbk_csv = dir.join("gbk.csv");
+        let gbk_bytes: &[u8] = &[0xD0, 0xD5, 0xC3, 0xFB, b',', 0xB7, 0xD6, 0xCA, 0xFD, b'\n', 0xD5, 0xC5, 0xC8, 0xFD, b',', b'1', b'0', b'0', b'\n'];
+        std::fs::write(&gbk_csv, gbk_bytes).unwrap();
+        let gbk_ql = resolve_excel_quicklook_target(&gbk_csv);
+        assert_eq!(gbk_ql.extension().and_then(|s| s.to_str()), Some("html"));
+        let gbk_html = std::fs::read_to_string(&gbk_ql).unwrap();
+        assert!(gbk_html.contains("姓名") && gbk_html.contains("张三"));
+
+        let good = dir.join("good.xlsx");
+        let good_bytes = pack_store_zip(&[
+            ("[Content_Types].xml", br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#),
+            ("_rels/.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+            ("xl/workbook.xml", br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+            ("xl/worksheets/sheet1.xml", br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Hello</t></is></c><c r="B1"><v>123</v></c></row></sheetData></worksheet>"#),
+        ]);
+        std::fs::write(&good, &good_bytes).unwrap();
+        let good_ql = resolve_excel_quicklook_target(&good);
+        assert_eq!(good_ql, good);
+
+        for p in [&strict, &html_xls, &gbk_csv, &good] {
+            let _ = std::fs::remove_dir_all(super::thumb_dir(p));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -445,6 +445,7 @@ impl Workspace {
                     Ok(new) => {
                         self.entries.set(self.store.list());
                         self.sort();
+                        self.reveal_and_scroll_in_tree(&new, window, cx);
                         self.close_history(cx);
                         self.open(&new, window, cx);
                     }
