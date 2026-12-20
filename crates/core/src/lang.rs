@@ -123,17 +123,18 @@ const DETECT_MAX_BYTES: usize = 8192;
 const DETECT_MAX_LINES: usize = 120;
 
 const SHELL_TIER1: &[&str] = &[
-    "git", "docker", "docker-compose", "podman", "kubectl", "helm", "curl", "wget", "sudo", "apt", "apt-get",
-    "yum", "dnf", "pacman", "brew", "npm", "npx", "pnpm", "yarn", "bun", "cargo", "rustup", "rustc", "pip",
-    "pip3", "uv", "poetry", "conda", "python3", "pytest", "mypy", "ruff", "node", "deno", "cmake", "meson",
-    "ninja", "gcc", "clang", "ssh", "scp", "sftp", "rsync", "tar", "unzip", "zip", "gzip", "gunzip", "mkdir",
-    "rmdir", "rm", "cp", "mv", "ln", "ls", "ll", "cd", "pwd", "chmod", "chown", "chgrp", "grep", "egrep",
-    "fgrep", "rg", "sed", "awk", "xargs", "wc", "uniq", "sysctl", "systemctl", "journalctl", "launchctl",
-    "nginx", "openssl", "jq", "yq", "fzf", "tmux", "nvim", "vim", "gh", "aws", "gcloud", "az", "terraform",
-    "ansible", "ffmpeg", "sqlite3", "psql", "mysql", "redis-cli", "mongosh", "nix", "mise", "asdf", "nvm",
-    "pyenv", "rbenv", "shopt", "nohup", "pkill", "htop", "ifconfig", "netstat", "lsof", "dig", "nslookup",
-    "ping", "traceroute", "xcode-select", "xcodebuild", "gradle", "mvn", "dotnet", "bazel", "wrangler",
-    "vercel", "supabase", "prisma", "uvicorn", "gunicorn", "pm2", "crontab", "certbot", "tailscale",
+    "git", "docker", "docker-compose", "podman", "kubectl", "curl", "wget", "sudo", "apt-get",
+    "yum", "dnf", "pacman", "npm", "npx", "pnpm", "yarn", "rustup", "rustc", "pip", "pip3",
+    "conda", "python3", "pytest", "mypy", "ruff", "deno", "cmake", "meson", "gcc", "clang",
+    "ssh", "scp", "sftp", "rsync", "unzip", "gzip", "gunzip", "mkdir", "rmdir", "rm", "cp",
+    "mv", "ln", "ls", "ll", "cd", "pwd", "chmod", "chown", "chgrp", "grep", "egrep", "fgrep",
+    "rg", "sed", "awk", "xargs", "wc", "uniq", "sysctl", "systemctl", "journalctl", "launchctl",
+    "nginx", "openssl", "jq", "yq", "fzf", "tmux", "nvim", "vim", "gh", "aws", "gcloud",
+    "terraform", "ansible", "ffmpeg", "sqlite3", "psql", "mysql", "redis-cli", "mongosh", "nix",
+    "mise", "asdf", "nvm", "pyenv", "rbenv", "shopt", "nohup", "pkill", "htop", "ifconfig",
+    "netstat", "lsof", "nslookup", "traceroute", "xcode-select", "xcodebuild", "gradle", "mvn",
+    "dotnet", "bazel", "wrangler", "vercel", "supabase", "prisma", "uvicorn", "gunicorn", "pm2",
+    "crontab", "certbot", "tailscale",
 ];
 
 const SHELL_TIER2: &[&str] = &[
@@ -141,7 +142,8 @@ const SHELL_TIER2: &[&str] = &[
     "tail", "less", "touch", "find", "sort", "cut", "tee", "tr", "diff", "patch", "ps", "kill", "df", "du",
     "free", "uname", "uptime", "make", "go", "python", "ruby", "perl", "php", "java", "bash", "sh", "zsh",
     "set", "eval", "exec", "sleep", "date", "read", "trap", "exit", "local", "declare", "readonly", "shift",
-    "open", "pbcopy", "pbpaste",
+    "open", "pbcopy", "pbpaste", "ping", "zip", "dig", "tar", "cargo", "node", "helm", "bun", "uv", "brew",
+    "apt", "poetry", "ninja", "az",
 ];
 
 const JS_EXPORT_NEXT: &[&str] = &[
@@ -319,6 +321,33 @@ fn looks_like_prose_sentence(rest: &str) -> bool {
     words.len() >= 3 && words.iter().filter(|w| STOP.contains(&w.to_ascii_lowercase().as_str())).count() >= 2
 }
 
+fn has_known_cli_subcommand(cmd: &str, rest: &str) -> bool {
+    let sub = rest.split_whitespace().next().unwrap_or("");
+    match cmd {
+        "cargo" => matches!(sub, "build" | "test" | "run" | "check" | "clippy" | "fmt" | "add" | "remove" | "install" | "update" | "doc" | "bench" | "clean" | "new" | "init" | "publish" | "tree" | "nextest"),
+        "brew" => matches!(sub, "install" | "uninstall" | "upgrade" | "update" | "list" | "info" | "search" | "tap" | "untap" | "services" | "doctor" | "cleanup"),
+        "apt" => matches!(sub, "update" | "upgrade" | "install" | "remove" | "purge" | "autoremove" | "search" | "show" | "list"),
+        "helm" => matches!(sub, "install" | "upgrade" | "uninstall" | "rollback" | "repo" | "template" | "lint" | "list" | "status" | "search"),
+        "bun" => matches!(sub, "run" | "install" | "add" | "remove" | "test" | "build" | "create" | "init" | "x" | "upgrade"),
+        "uv" => matches!(sub, "pip" | "venv" | "run" | "sync" | "add" | "remove" | "lock" | "init" | "tool" | "python"),
+        "poetry" => matches!(sub, "install" | "add" | "remove" | "run" | "update" | "lock" | "build" | "publish" | "shell" | "env"),
+        "node" => sub.ends_with(".js") || sub.ends_with(".mjs") || sub.ends_with(".cjs") || sub.ends_with(".ts"),
+        "go" => matches!(sub, "build" | "test" | "run" | "get" | "mod" | "install" | "vet" | "fmt" | "generate" | "env"),
+        "make" => matches!(sub, "all" | "build" | "test" | "clean" | "install" | "check" | "release" | "dev" | "lint"),
+        _ => false,
+    }
+}
+
+fn has_strong_shell_flag(rest: &str) -> bool {
+    rest.starts_with('-')
+        || rest.contains(" -")
+        || rest.contains(" > ")
+        || rest.contains(" >> ")
+        || rest.contains(" 2>")
+        || rest.contains(" &> ")
+        || rest.contains('$')
+}
+
 fn score_shell_segment(seg: &str, prompted: bool) -> u32 {
     let mut s = seg.trim();
     if s.is_empty() || s.starts_with('#') {
@@ -376,7 +405,9 @@ fn score_shell_segment(seg: &str, prompted: bool) -> u32 {
         if looks_like_prose_sentence(rest) {
             return 0;
         }
-        if prompted || saw_assign || has_shell_arg_signal(rest) {
+        if has_known_cli_subcommand(cmd, rest) || prompted || saw_assign || has_strong_shell_flag(rest) {
+            score += 5;
+        } else if has_shell_arg_signal(rest) {
             score += 4;
         } else if matches!(cmd, "echo" | "cd" | "source" | "alias" | "unset" | "which" | "whoami") && !rest.is_empty() {
             score += 3;
@@ -423,6 +454,9 @@ fn score_bash(lines: &[&str]) -> u32 {
             score += line_score;
             if body.contains(" && ") || body.contains(" || ") || body.contains(" | ") {
                 score += 3;
+            }
+            if body.contains(" > ") || body.contains(" >> ") || body.contains(" 2>") || body.contains(" &> ") {
+                score += 2;
             }
         }
         if body.contains("2>&1") || body.contains(">/dev/null") || body.contains("> /dev/null") || body.contains("$(") || body.contains("${") || body.contains("<<EOF") || body.contains("<<'EOF'") {
@@ -819,6 +853,13 @@ mod tests {
         assert_eq!(detect("git status"), Some("Bash"));
         assert_eq!(detect("chmod +x scripts/release.sh"), Some("Bash"));
         assert_eq!(detect("ls -la /tmp | grep foo > out.txt 2>&1"), Some("Bash"));
+        assert_eq!(detect("echo \"hello\" > out.txt"), Some("Bash"));
+        assert_eq!(detect("echo \"append\" >> app.log"), Some("Bash"));
+        assert_eq!(detect("cargo test"), Some("Bash"));
+        assert_eq!(detect("brew install ripgrep"), Some("Bash"));
+        assert_eq!(detect("tar -xzf archive.tar.gz"), Some("Bash"));
+        assert_eq!(detect("ping -c 4 1.1.1.1"), Some("Bash"));
+        assert_eq!(detect("node server.js"), Some("Bash"));
     }
 
     #[test]
@@ -856,5 +897,13 @@ mod tests {
         assert_eq!(detect("git is a distributed version control system for tracking changes."), None);
         assert_eq!(detect("Note: remember to call Alice at 3pm."), None);
         assert_eq!(detect("make sure the coffee is hot before serving."), None);
+        assert_eq!(detect("ping me later"), None);
+        assert_eq!(detect("zip code 94107"), None);
+        assert_eq!(detect("cargo ship"), None);
+        assert_eq!(detect("dig deeper"), None);
+        assert_eq!(detect("node module"), None);
+        assert_eq!(detect("brew coffee"), None);
+        assert_eq!(detect("poetry collection"), None);
+        assert_eq!(detect("helm of the ship"), None);
     }
 }

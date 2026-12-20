@@ -1183,7 +1183,7 @@ impl Editor {
             SlashKind::Ordered => Some(BlockKind::Ordered { seq: None }),
             SlashKind::Bullet => Some(BlockKind::Bullet),
             SlashKind::Todo => Some(BlockKind::Todo { done: false }),
-            SlashKind::Code => Some(menus::code_block(&self.last_lang)),
+            SlashKind::Code => Some(BlockKind::new_code(None)),
             SlashKind::Quote => Some(BlockKind::Quote),
             SlashKind::Callout => Some(self.new_callout_kind()),
             _ => None,
@@ -1586,7 +1586,7 @@ impl Editor {
     pub fn turn(&mut self, kind: BlockKind, toggle: bool, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.core.selected_blocks();
         let kind = match kind {
-            BlockKind::Code { .. } => menus::code_block(&self.last_lang),
+            BlockKind::Code { .. } => BlockKind::new_code(None),
             BlockKind::Callout { .. } => self.new_callout_kind(),
             k => k,
         };
@@ -3364,7 +3364,7 @@ impl Editor {
             }
             BlockAct::Turn(kind) => {
                 let kind = match kind {
-                    BlockKind::Code { .. } => menus::code_block(&self.last_lang),
+                    BlockKind::Code { .. } => BlockKind::new_code(None),
                     BlockKind::Callout { .. } => self.new_callout_kind(),
                     k => k,
                 };
@@ -3968,6 +3968,12 @@ mod marquee_tests {
             crate::editor::menus::code_block(&last_lang),
             crate::model::BlockKind::Code { lang, wrap: true, .. } if lang == "Bash"
         ));
+
+        crate::settings::remember_code_lang("Rust");
+        assert!(matches!(
+            crate::model::BlockKind::new_code(None),
+            crate::model::BlockKind::Code { lang, wrap: true, .. } if lang == "Rust"
+        ), "parked editors reading BlockKind::new_code(None) must see cross-tab language updates");
 
         crate::settings::remember_code_lang("");
         fdl_core::model::set_last_code_wrap(None);

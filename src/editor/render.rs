@@ -1051,6 +1051,50 @@ impl R<'_> {
             .when(!folded && !menu_on && !selected, |d| {
                 d.hover(|s| s.border_color(if feishu { Theme::primary_500() } else { theme::c(craft::N400) }))
             })
+            .when(folded, |d| d.child(div().h(px(if feishu { 38. } else { 36. }))))
+            .when(!folded && (diagram.is_none() || reveal || code_too), |d| {
+                let body_pl = if feishu {
+                    if code_lines(b) { 20. } else { 28. }
+                } else if code_lines(b) {
+                    16.
+                } else {
+                    34.
+                };
+                d.child(
+                    div()
+                        .relative()
+                        .pt(px(if feishu { 40. } else { 36. }))
+                        .pb(px(if feishu { 26. } else { 12. }))
+                        .pr(px(if feishu { 20. } else { 16. }))
+                        .flex()
+                        .when(!menu_on && gutter_w > 0. && diagram.is_some(), |d| {
+                            d.child(div().absolute().top_0().bottom_0().left_0().w(px(gutter_w)).rounded_tl(px(radius)).bg(Theme::code_gutter()).border_r_1().border_color(Theme::code_gutter_line()))
+                        })
+                        .when(!show_numbers, |d| d.pl(px(body_pl)))
+                        .when(show_numbers, |d| d.child(
+                            div()
+                                .flex_none()
+                                .w(px(if feishu { 35. } else { gutter_w }))
+                                .when(!feishu, |d| d.pr(px(9.)))
+                                .mr(px(if feishu { 24. } else { 10. }))
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .font_family(if feishu { theme::mono_font() } else { theme::MONO_FONT })
+                                .text_size(px(if feishu { 14. } else { 12. }))
+                                .line_height(px(code_line))
+                                .text_color(if feishu { st.color("pre.number-color").unwrap_or_else(Theme::text_caption) } else { Theme::code_line_number() })
+                                .children(
+                                    rows_per_line
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, n)| div().h(px(code_line * *n as f32)).child(format!("{}", i + 1))),
+                                ),
+                        ))
+                        .child(self.code_column(id, wrap, el, if feishu { 14. } else { 12. })),
+                )
+            })
+            .children(diagram)
             .child(
                 div()
                     .absolute()
@@ -1132,50 +1176,6 @@ impl R<'_> {
                     ),
             )
             .child(fold_btn)
-            .when(folded, |d| d.child(div().h(px(if feishu { 38. } else { 36. }))))
-            .when(!folded && (diagram.is_none() || reveal || code_too), |d| {
-                let body_pl = if feishu {
-                    if code_lines(b) { 20. } else { 28. }
-                } else if code_lines(b) {
-                    16.
-                } else {
-                    34.
-                };
-                d.child(
-                    div()
-                        .relative()
-                        .pt(px(if feishu { 40. } else { 36. }))
-                        .pb(px(if feishu { 26. } else { 12. }))
-                        .pr(px(if feishu { 20. } else { 16. }))
-                        .flex()
-                        .when(!menu_on && gutter_w > 0. && diagram.is_some(), |d| {
-                            d.child(div().absolute().top_0().bottom_0().left_0().w(px(gutter_w)).rounded_tl(px(radius)).bg(Theme::code_gutter()).border_r_1().border_color(Theme::code_gutter_line()))
-                        })
-                        .when(!show_numbers, |d| d.pl(px(body_pl)))
-                        .when(show_numbers, |d| d.child(
-                            div()
-                                .flex_none()
-                                .w(px(if feishu { 35. } else { gutter_w }))
-                                .when(!feishu, |d| d.pr(px(9.)))
-                                .mr(px(if feishu { 24. } else { 10. }))
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .font_family(if feishu { theme::mono_font() } else { theme::MONO_FONT })
-                                .text_size(px(if feishu { 14. } else { 12. }))
-                                .line_height(px(code_line))
-                                .text_color(if feishu { st.color("pre.number-color").unwrap_or_else(Theme::text_caption) } else { Theme::code_line_number() })
-                                .children(
-                                    rows_per_line
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, n)| div().h(px(code_line * *n as f32)).child(format!("{}", i + 1))),
-                                ),
-                        ))
-                        .child(self.code_column(id, wrap, el, if feishu { 14. } else { 12. })),
-                )
-            })
-            .children(diagram)
             .into_any_element()
     }
 }
@@ -1196,11 +1196,9 @@ impl R<'_> {
             return None;
         }
         let id = b.id;
-        let el = div()
-            .id(("code-markdown", id.0))
-            .relative()
-            .when(below, |d| d.mt(px(-4.)).pt(px(12.)).border_t_1().border_color(Theme::line_divider()))
-            .when(!below, |d| d.pt(px(top)))
+        let body = div()
+            .w_full()
+            .when(below, |d| d.pt(px(12.)).border_t_1().border_color(Theme::line_divider()))
             .pb(px(16.))
             .px(px(side))
             .child(super::md_preview::render_preview(&b.text.text))
@@ -1216,7 +1214,13 @@ impl R<'_> {
                         cx.notify();
                     }),
                 )
-            })
+            });
+        let el = div()
+            .id(("code-markdown", id.0))
+            .relative()
+            .when(below, |d| d.mt(px(-4.)))
+            .when(!below, |d| d.pt(px(top)))
+            .child(body)
             .into_any_element();
         Some((el, false))
     }
@@ -1267,36 +1271,40 @@ impl R<'_> {
             let k = (avail / d.size.0).min(1.);
             div().w(px(d.size.0 * k)).h(px(d.size.1 * k)).max_w_full().child(img(d.source()).size_full().object_fit(ObjectFit::Contain))
         });
+        let body = div()
+            .w_full()
+            .when(below, |d| d.pt(px(12.)).border_t_1().border_color(Theme::line_divider()))
+            .pb(px(12.))
+            .px(px(side))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .children(pic)
+            .children(note.map(|n| {
+                div().w_full().font_family(theme::MONO_FONT).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).child(n)
+            }))
+            .when(!below && !self.ed.read_only, |d| {
+                d.cursor_text().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        e.core.clear_block_sel();
+                        e.menu = None;
+                        e.core.caret_to_end_of(id);
+                        window.focus(&e.focus, cx);
+                        cx.notify();
+                    }),
+                )
+            });
         Some((
             div()
                 .id(("code-diagram", id.0))
                 .relative()
-                .when(below, |d| d.mt(px(-4.)).pt(px(12.)).border_t_1().border_color(Theme::line_divider()))
+                .when(below, |d| d.mt(px(-4.)))
                 .when(!below, |d| d.pt(px(top)))
-                .pb(px(12.))
-                .px(px(side))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(8.))
-                .children(pic)
+                .child(body)
                 .children(expand)
-                .children(note.map(|n| {
-                    div().w_full().font_family(theme::MONO_FONT).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).child(n)
-                }))
-                .when(!below && !self.ed.read_only, |d| {
-                    d.cursor_text().on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |e, _, window, cx| {
-                            cx.stop_propagation();
-                            e.core.clear_block_sel();
-                            e.menu = None;
-                            e.core.caret_to_end_of(id);
-                            window.focus(&e.focus, cx);
-                            cx.notify();
-                        }),
-                    )
-                })
                 .into_any_element(),
             code_too,
         ))
