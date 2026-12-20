@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "fdl_core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5000,7 +5000,7 @@ dependencies = [
 
 [[package]]
 name = "oh_my_notes"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "async-lock",
@@ -5050,7 +5050,7 @@ dependencies = [
 
 [[package]]
 name = "oh_my_notes_cli"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "brotli-decompressor",

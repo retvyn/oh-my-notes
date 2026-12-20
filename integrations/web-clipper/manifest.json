@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Oh My Notes Web Clipper",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "description": "Clip articles, selections, and bookmarks into Oh My Notes.",
   "permissions": [
     "activeTab",

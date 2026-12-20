@@ -1,5 +1,5 @@
 {
   "name": "oh-my-notes",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "description": "Oh My Notes, your notes app, as an MCP App: the editable notes panel (omn mcp --app), plus the omn and omn_run tools."
 }
