@@ -8,6 +8,8 @@ pub mod dialog;
 pub mod field;
 pub mod focus;
 pub mod menu;
+pub mod morph;
+pub mod motion;
 pub mod scroll;
 pub mod status;
 pub mod toast;
@@ -22,6 +24,7 @@ pub use toast::{Toast, ToastTone};
 pub use control::{Checkbox, Radio, Segment, Segmented, Slider, Swatch, Switch};
 pub use dialog::{Dialog, DialogFocus, scrim, set_keyboard};
 pub use field::{Field, FieldSize, Label, Textarea};
+pub use morph::IconMorph;
 pub use scroll::ScrollBar;
 pub use status::{Avatar, Notice, Progress, Spinner, StatusDot};
 pub use menu::{Align, MenuItem, MenuLabel, MenuSeparator, Popover, beside, menu_has_focus, beside_in, hang, room, sub_hover, sub_move, submenu_area};
@@ -45,6 +48,7 @@ pub mod neutral {
     pub const N400: u32 = 0xa1a1a1;
     pub const N500: u32 = 0x737373;
     pub const N700: u32 = 0x404040;
+    pub const N750: u32 = 0x2c2c2e;
     pub const N800: u32 = 0x262626;
     pub const N900: u32 = 0x171717;
     pub const N950: u32 = 0x0a0a0a;
@@ -61,8 +65,8 @@ pub mod color {
 
     pub fn foreground() -> Hsla { pick(N950, N50) }
     pub fn background() -> Hsla { crate::theme::Theme::bg_body() }
-    pub fn popover() -> Hsla { pick(N0, N800) }
-    pub fn card() -> Hsla { popover() }
+    pub fn popover() -> Hsla { pick(N0, N750) }
+    pub fn card() -> Hsla { pick(N0, N800) }
     pub fn primary() -> Hsla { pick(N900, N200) }
     pub fn primary_foreground() -> Hsla { pick(N50, N900) }
     pub fn secondary() -> Hsla { pick(N100, N800) }
@@ -81,8 +85,8 @@ pub mod color {
     pub fn warning_soft() -> Hsla { alpha(warning(), if dark() { 0.15 } else { 0.1 }) }
     pub fn success() -> Hsla { pick(0x00a63e, 0x00c950) }
     pub fn success_foreground() -> Hsla { hex(N0) }
-    pub fn border() -> Hsla { if dark() { alpha(hex(N0), 0.10) } else { hex(N200) } }
-    pub fn input() -> Hsla { if dark() { alpha(hex(N0), 0.15) } else { hex(N200) } }
+    pub fn border() -> Hsla { if dark() { alpha(hex(N0), 0.10) } else { alpha(hex(N950), 0.09) } }
+    pub fn input() -> Hsla { if dark() { alpha(hex(N0), 0.15) } else { alpha(hex(N950), 0.13) } }
     pub fn ring() -> Hsla { pick(N400, N500) }
 
     pub fn field() -> Hsla { if dark() { alpha(input(), 0.30) } else { hex(N0) } }
@@ -211,6 +215,24 @@ pub mod menu_w {
     pub const LG: f32 = 288.;
 }
 
+#[allow(dead_code)]
+pub mod space {
+    pub const S1: f32 = 4.;
+    pub const S2: f32 = 8.;
+    pub const S3: f32 = 12.;
+    pub const S4: f32 = 16.;
+    pub const S5: f32 = 20.;
+    pub const S6: f32 = 24.;
+    pub const S8: f32 = 32.;
+    pub const S10: f32 = 40.;
+    pub const S12: f32 = 48.;
+}
+
+pub const fn concentric(outer: f32, pad: f32) -> f32 {
+    let r = outer - pad;
+    if r > 0. { r } else { 0. }
+}
+
 pub mod radius {
     pub const PILL: f32 = 999.;
 }
@@ -223,6 +245,11 @@ pub mod text {
     pub fn primary_line() -> f32 { (super::ui_font() * 1.46).round() }
     pub fn secondary_line() -> f32 { (super::ui_font() - 1.).max(11.) + 6. }
     pub fn xs_line() -> f32 { (super::ui_font() - 1.).max(11.) + 4. }
+    pub fn tabular_nums() -> gpui::FontFeatures {
+        static TNUM: std::sync::LazyLock<gpui::FontFeatures> =
+            std::sync::LazyLock::new(|| gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
+        TNUM.clone()
+    }
 }
 
 static UI_FONT_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(13.0f32.to_bits());
@@ -304,18 +331,18 @@ pub const R: f32 = 12.;
 
 pub const G: Geo = Geo {
     text: text::SM, text_xs: text::XS,
-    button_h: 36., button_r: R - 2., button_px: 10., button_sm_h: 32.,
-    field_h: 36., field_r: R - 2., field_sm_h: 32., field_sm_r: R - 2., field_px: 10.,
-    area_r: R - 2., area_pad: 10.,
-    menu_r: R - 2., menu_pad: 4., menu_row_h: 32., menu_row_r: R - 4., menu_row_px: 8., menu_gap: 8., rule_inset: 12., sidebar_gap: 1.,
-    popover_pad: 16., popover_gap: 16., panel_gap: 8., label_gap: 8., section_gap: 32.,
-    dialog_r: R + 4., dialog_pad: 24., dialog_gap: 24.,
-    badge_h: 20., badge_r: radius::PILL, badge_px: 8.,
+    button_h: 36., button_r: R - 2., button_px: space::S3, button_sm_h: 32.,
+    field_h: 36., field_r: R - 2., field_sm_h: 32., field_sm_r: R - 2., field_px: space::S3,
+    area_r: R - 2., area_pad: space::S3,
+    menu_r: R - 2., menu_pad: space::S1, menu_row_h: 32., menu_row_r: R - 6., menu_row_px: space::S2, menu_gap: space::S2, rule_inset: space::S3, sidebar_gap: 1.,
+    popover_pad: space::S4, popover_gap: space::S4, panel_gap: space::S2, label_gap: space::S2, section_gap: space::S8,
+    dialog_r: R + 4., dialog_pad: space::S6, dialog_gap: space::S6,
+    badge_h: 20., badge_r: radius::PILL, badge_px: space::S2,
     checkbox: 16., checkbox_r: 4., switch_w: 32., switch_h: 18.4, thumb: 16.,
     tool_h: 28., tool_r: R - 2.,
-    seg_h: 36., seg_pad: 3., seg_r: R,
-    table_head: 40., row_short: 36., row_medium: 44., cell_px: 8., frame_r: R + 4., card_r: R + 4., item_px: 16., item_py: 14.,
-    toast_r: R + 8., toast_px: 16., toast_py: 16., tip_r: R - 2., tip_px: 12., tip_py: 6.,
+    seg_h: 36., seg_pad: space::S1, seg_r: R,
+    table_head: 40., row_short: 36., row_medium: 44., cell_px: space::S2, frame_r: R + 4., card_r: R + 4., item_px: space::S4, item_py: space::S3,
+    toast_r: R + 8., toast_px: space::S4, toast_py: space::S4, tip_r: R - 2., tip_px: space::S3, tip_py: space::S1,
     add_row_h: 36., footer_h: 40., group_h: 36.,
 };
 
@@ -355,7 +382,8 @@ pub mod shadow {
     }
     fn s(c: Hsla, y: f32, blur: f32, spread: f32) -> BoxShadow { BoxShadow { color: c, offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(spread), inset: false } }
     pub fn ring(c: Hsla, w: f32) -> BoxShadow { s(c, 0., 0., w) }
-    pub fn xs() -> Vec<BoxShadow> { if dark() { vec![] } else { rest() } }
+    pub fn top_highlight(a: f32) -> BoxShadow { BoxShadow::new(px(0.), px(1.), rgbaf(255, 255, 255, a)).inset() }
+    pub fn xs() -> Vec<BoxShadow> { if dark() { vec![top_highlight(0.05)] } else { rest() } }
     pub fn rest() -> Vec<BoxShadow> { vec![drop(0.05, 1., 2., 0.)] }
     pub fn sheet() -> Vec<BoxShadow> { vec![drop(0.035, 8., 22., -2.)] }
     pub fn plane() -> Vec<BoxShadow> {
@@ -363,21 +391,21 @@ pub mod shadow {
         v[1].offset.x = px(-1.);
         v
     }
-    pub fn sm() -> Vec<BoxShadow> { if dark() { vec![] } else { vec![drop(0.1, 1., 3., 0.), drop(0.1, 1., 2., -1.)] } }
+    pub fn sm() -> Vec<BoxShadow> { if dark() { vec![top_highlight(0.06)] } else { vec![drop(0.1, 1., 3., 0.), drop(0.1, 1., 2., -1.)] } }
     pub fn frame() -> Vec<BoxShadow> {
-        if dark() { return vec![ring(rgbaf(255, 255, 255, 0.12), 0.5), s(rgbaf(0, 0, 0, 0.4), 1., 2., 0.)]; }
+        if dark() { return vec![ring(rgbaf(255, 255, 255, 0.12), 0.5), top_highlight(0.06), s(rgbaf(0, 0, 0, 0.4), 1., 2., 0.)]; }
         vec![ring(rgbaf(0, 0, 0, 0.10), 0.5), s(rgbaf(0, 0, 0, 0.1), 1., 1., -1.), s(rgbaf(0, 0, 0, 0.05), 1., 2., 0.)]
     }
     pub fn picked() -> Vec<BoxShadow> {
-        if dark() { return vec![ring(rgbaf(255, 255, 255, 0.14), 0.5), s(rgbaf(0, 0, 0, 0.45), 2., 6., -1.), s(rgbaf(0, 0, 0, 0.3), 1., 2., 0.)]; }
+        if dark() { return vec![ring(rgbaf(255, 255, 255, 0.14), 0.5), top_highlight(0.07), s(rgbaf(0, 0, 0, 0.45), 2., 6., -1.), s(rgbaf(0, 0, 0, 0.3), 1., 2., 0.)]; }
         vec![ring(rgbaf(0, 0, 0, 0.10), 0.5), s(rgbaf(0, 0, 0, 0.08), 2., 6., -1.), s(rgbaf(0, 0, 0, 0.05), 1., 2., 0.)]
     }
     pub fn toast() -> Vec<BoxShadow> {
-        if dark() { return vec![ring(rgbaf(255, 255, 255, 0.14), 0.5), s(rgbaf(0, 0, 0, 0.42), 4., 12., -2.), s(rgbaf(0, 0, 0, 0.25), 1., 3., 0.)]; }
+        if dark() { return vec![ring(rgbaf(255, 255, 255, 0.14), 0.5), top_highlight(0.07), s(rgbaf(0, 0, 0, 0.42), 4., 12., -2.), s(rgbaf(0, 0, 0, 0.25), 1., 3., 0.)]; }
         vec![ring(rgbaf(0, 0, 0, 0.08), 0.5), s(rgbaf(0, 0, 0, 0.10), 4., 12., -2.), s(rgbaf(0, 0, 0, 0.06), 1., 3., 0.)]
     }
     pub fn popover() -> Vec<BoxShadow> {
-        if dark() { return vec![ring(rgbaf(255, 255, 255, 0.14), 0.5), s(rgbaf(0, 0, 0, 0.6), 12., 32., -8.)]; }
+        if dark() { return vec![ring(rgbaf(255, 255, 255, 0.14), 0.5), top_highlight(0.07), s(rgbaf(0, 0, 0, 0.6), 12., 32., -8.)]; }
         vec![ring(rgbaf(0, 0, 0, 0.08), 0.5), s(rgbaf(0, 0, 0, 0.14), 8., 24., -6.), s(rgbaf(0, 0, 0, 0.06), 2., 6., -2.)]
     }
     pub fn sticky() -> Vec<BoxShadow> {
@@ -385,7 +413,7 @@ pub mod shadow {
         vec![side(0.1, 1., 3., 0.), side(0.1, 1., 2., -1.)]
     }
     pub fn dialog() -> Vec<BoxShadow> {
-        if dark() { return vec![ring(rgbaf(255, 255, 255, 0.14), 0.5), s(rgbaf(0, 0, 0, 0.6), 24., 48., -12.)]; }
+        if dark() { return vec![ring(rgbaf(255, 255, 255, 0.14), 0.5), top_highlight(0.08), s(rgbaf(0, 0, 0, 0.6), 24., 48., -12.)]; }
         vec![ring(rgbaf(0, 0, 0, 0.08), 0.5), s(rgbaf(0, 0, 0, 0.18), 24., 48., -12.), s(rgbaf(0, 0, 0, 0.06), 4., 12., -4.)]
     }
 }
@@ -407,7 +435,8 @@ mod tests {
 
     #[test]
     fn geometry_radii_derive_from_r() {
-        assert_eq!(G.menu_row_r, R - 4.);
+        assert_eq!(G.menu_row_r, R - 6.);
+        assert_eq!(G.menu_row_r, concentric(G.menu_r, G.menu_pad));
         assert_eq!(G.button_r, R - 2.);
         assert_eq!(G.field_r, R - 2.);
         assert_eq!(G.field_sm_r, R - 2.);
@@ -422,6 +451,12 @@ mod tests {
         assert_eq!(G.toast_r, R + 8.);
         assert_eq!(G.checkbox_r, 4.);
         assert_eq!(G.badge_r, radius::PILL);
+        assert_eq!(concentric(12., 4.), 8.);
+        assert_eq!(concentric(8., 12.), 0.);
+        assert_eq!(text::tabular_nums().tag_value_list(), &[("tnum".to_string(), 1)]);
+        for v in [space::S1, space::S2, space::S3, space::S4, space::S5, space::S6, space::S8, space::S10, space::S12] {
+            assert_eq!(v % 4., 0.);
+        }
     }
 
     #[test]
@@ -430,6 +465,7 @@ mod tests {
             crate::theme::with_dark(dark, || {
                 for (name, bg, fg) in [
                     ("primary", color::primary(), color::primary_foreground()),
+                    ("card", color::card(), color::foreground()),
                     ("popover", color::popover(), color::foreground()),
                     ("accent", color::accent(), color::accent_foreground()),
                 ] {
@@ -438,5 +474,13 @@ mod tests {
                 }
             });
         }
+        crate::theme::with_dark(true, || {
+            assert_ne!(color::card(), color::popover());
+            assert!(shadow::popover().iter().any(|s| s.inset));
+            assert!(shadow::dialog().iter().any(|s| s.inset));
+            assert!(shadow::frame().iter().any(|s| s.inset));
+            assert!(shadow::toast().iter().any(|s| s.inset));
+            assert!(shadow::xs().iter().any(|s| s.inset));
+        });
     }
 }

@@ -16,6 +16,7 @@ pub fn run() {
     let app = crate::platform_application().with_assets(crate::assets::Assets);
     app.run(|cx: &mut App| {
         cx.set_cursor_hide_mode(CursorHideMode::Never);
+        cx.set_reduce_motion(crate::reduce_motion::on());
         crate::input::bind_keys(cx);
         crate::settings::show_lang(crate::settings::Lang::Zh);
         crate::themes::load(&crate::settings::prefs().theme_id(), false, || cx.text_system().all_font_names());
@@ -134,7 +135,7 @@ pub(crate) fn item(caption: &str, el: impl IntoElement) -> Div {
 }
 pub(crate) fn row() -> Div { div().flex().flex_wrap().items_start().gap(px(24.)) }
 pub(crate) fn group(name: &str, body: Div) -> Div {
-    div().flex().flex_col().gap(px(14.)).child(div().text_size(px(12.)).text_color(color::muted_foreground()).child(name.to_string())).child(body)
+    div().flex().flex_col().gap(px(crate::design::space::S3)).child(div().text_size(px(12.)).text_color(color::muted_foreground()).child(name.to_string())).child(body)
 }
 
 thread_local! {
@@ -190,9 +191,9 @@ impl Render for Gallery {
         let look = if self.pair { 2 } else if dark { 1 } else { 0 };
         let seg = |id: &'static str, s: &'static str, i: usize| Segment::new(id, s).selected(look == i);
         let bar = div().flex_none().h(px(52.)).pl(px(84.)).pr(px(16.)).flex().items_center().justify_between().border_b_1().border_color(color::border())
-            .child(div().flex().items_baseline().gap(px(10.))
+            .child(div().flex().items_baseline().gap(px(crate::design::space::S3))
                 .child(div().text_size(px(15.)).text_color(color::foreground()).child("组件库"))
-                .child(div().text_size(px(12.)).text_color(color::muted_foreground()).child(format!("点了 {} 次", self.clicks))))
+                .child(div().text_size(px(12.)).font_features(crate::design::text::tabular_nums()).text_color(color::muted_foreground()).child(format!("点了 {} 次", self.clicks))))
             .child(Segmented::new()
                 .child(seg("light", "浅色", 0).on_click(cx.listener(|g, _, window, cx| { g.pair = false; crate::theme::set_dark(false); refresh(window, cx); })))
                 .child(seg("dark", "深色", 1).on_click(cx.listener(|g, _, window, cx| { g.pair = false; crate::theme::set_dark(true); refresh(window, cx); })))
@@ -202,7 +203,7 @@ impl Render for Gallery {
             nav = nav.child(Button::ghost(("page", i)).sized(ButtonSize::Sm).w_full().justify_start().label(*name).selected(i == self.page)
                 .on_click(cx.listener(move |g, _, _, cx| { g.page = i; g.open = None; cx.notify(); })));
         }
-        let (name, note, page) = PAGES[self.page];
+        let (name, _, page) = PAGES[self.page];
         let body = if self.pair {
             let col = |g: &mut Gallery, dark: bool, window: &mut Window, cx: &mut Context<Gallery>| {
                 MIRROR.with(|m| m.set(dark));
@@ -217,9 +218,8 @@ impl Render for Gallery {
             div().flex().child(light).child(dark)
         } else { div().px(px(32.)).flex().child(page(self, window, cx).flex_1().min_w_0()) };
         let content = div().id("content").flex_1().min_w_0().h_full().overflow_y_scroll().child(div().pt(px(24.)).pb(px(80.)).flex().flex_col().gap(px(24.))
-            .child(div().px(px(32.)).flex().flex_col().gap(px(4.))
-                .child(div().text_size(px(20.)).text_color(color::foreground()).child(name))
-                .child(div().text_size(px(13.)).text_color(color::muted_foreground()).child(note)))
+            .child(div().px(px(32.)).h(px(44.)).flex().items_center()
+                .child(div().text_size(px(20.)).text_color(color::foreground()).child(crate::ui::ui_text(name).optical())))
             .child(body));
         let toast = self.toast.as_ref().map(|(s, _)| div().absolute().bottom(px(24.)).left_0().right_0().flex().justify_center().child(Toast::new(ToastTone::Success, s.clone())));
         crate::design::focus::root(div().track_focus(&self.focus).key_context("Gallery")).relative().size_full().flex().flex_col().bg(color::background()).font_family(crate::theme::ui_family()).text_color(color::foreground())

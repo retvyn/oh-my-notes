@@ -1,5 +1,5 @@
 use super::base::{element, icon, label, under};
-use super::{Pointer, color, geo, shadow};
+use super::{Pointer, color, concentric, geo, motion, shadow, space};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -16,10 +16,10 @@ impl RenderOnce for Checkbox {
         let g = geo();
         let mut d = self.base;
         let caller = std::mem::take(d.style());
-        let d = d.size(px(g.checkbox)).flex_none().flex().items_center().justify_center().rounded(px(g.checkbox_r)).when(self.disabled, |d| d.opacity(0.5));
-        let mut d = if self.on { d.bg(color::primary()).child(icon("todo-check", 14., color::primary_foreground())) }
-            else if self.partial { d.bg(color::primary()).child(div().w(px(8.)).h(px(2.)).rounded(px(1.)).bg(color::primary_foreground())) }
-            else { d.border_1().border_color(color::input()).bg(color::field()).shadow(shadow::xs()) };
+        let d = d.size(px(g.checkbox)).flex_none().flex().items_center().justify_center().rounded(px(g.checkbox_r)).border_1().when(self.disabled, |d| d.opacity(0.5));
+        let mut d = if self.on { d.border_color(gpui::transparent_black()).bg(color::primary()).child(icon("todo-check", 14., color::primary_foreground())) }
+            else if self.partial { d.border_color(gpui::transparent_black()).bg(color::primary()).child(div().w(px(8.)).h(px(2.)).rounded(px(1.)).bg(color::primary_foreground())) }
+            else { d.border_color(color::input()).bg(color::field()).shadow(shadow::xs()) };
         d.style().refine(&caller);
         d
     }
@@ -34,7 +34,7 @@ impl Switch {
     pub fn keyed(mut self, key: impl Into<ElementId>) -> Self { self.key = Some(key.into()); self }
 }
 
-const SLIDE: std::time::Duration = std::time::Duration::from_millis(150);
+const SLIDE: std::time::Duration = motion::FAST;
 
 fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
     let (a, b): (Rgba, Rgba) = (a.into(), b.into());
@@ -46,13 +46,14 @@ impl RenderOnce for Switch {
         let thumb_of = |on: bool| if !dark { color::popover() } else if on { color::primary_foreground() } else { color::foreground() };
         let track_of = |on: bool| if on { color::primary() } else { color::switch_off() };
         let t = match self.key {
+            Some(_) if motion::reduced(cx) => if on { 1. } else { 0. },
             Some(key) => {
                 let st = window.use_keyed_state((key, "switch"), cx, |_, _| (on, None::<web_time::Instant>));
                 let (was, at) = *st.read(cx);
                 let at = if was != on { let now = web_time::Instant::now(); st.update(cx, |s, _| *s = (on, Some(now))); Some(now) } else { at };
                 let k = at.map_or(1., |at| (at.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.));
                 if k < 1. { window.request_animation_frame(); }
-                let e = 1. - (1. - k) * (1. - k);
+                let e = motion::fast_out(k);
                 if on { e } else { 1. - e }
             }
             None => if on { 1. } else { 0. },
@@ -114,14 +115,15 @@ impl RenderOnce for Segment {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (g, on, t, ic, off, dark) = (geo(), self.selected, self.label, self.icon, self.disabled, crate::theme::dark());
         let fg = if on { color::foreground() } else if dark { color::muted_foreground() } else { super::alpha(color::foreground(), 0.6) };
+        let r = concentric(g.seg_r, g.seg_pad);
         let pick = self.pick;
         under(self.base, |d| {
-            let d = super::focus::member(d, g.button_r, on, off, pick, window, cx);
-            let d = d.flex_1().h(px(g.seg_h - 2. * g.seg_pad - 1.)).px(px(8.)).flex().items_center().justify_center().gap(px(6.)).rounded(px(g.button_r)).border_1().border_color(gpui::transparent_black())
+            let d = super::focus::member(d, r, on, off, pick, window, cx);
+            let d = d.flex_1().h(px(g.seg_h - 2. * g.seg_pad)).px(px(space::S2)).flex().items_center().justify_center().gap(px(space::S1)).rounded(px(r)).border_1().border_color(gpui::transparent_black())
                 .whitespace_nowrap().text_size(px(g.text)).text_color(fg).when(off, |d| d.opacity(0.5)).when(!off, |d| d.cursor_control())
-                .when_some(ic, |d, n| d.child(icon(&n, 16., fg))).when(!t.is_empty(), |d| d.child(label(t)));
+                .when_some(ic, |d, n| d.child(icon(&n, 16., fg))).when(!t.is_empty(), |d| d.child(label(t).optical()));
             if !on { return d.when(!off, |d| d.hover(|s| s.text_color(color::foreground()))) }
-            if dark { d.bg(super::alpha(color::input(), 0.3)).border_color(color::input()) } else { d.bg(color::background()).shadow(shadow::sm()) }
+            if dark { d.bg(super::alpha(color::input(), 0.3)).border_color(color::input()).shadow(shadow::sm()) } else { d.bg(color::background()).shadow(shadow::sm()) }
         })
     }
 }
@@ -147,26 +149,35 @@ impl RenderOnce for Radio {
 }
 
 #[derive(IntoElement)]
-pub struct Swatch { base: Stateful<Div>, fill: Hsla, size: f32, picked: bool, focus: Option<(FocusHandle, bool)> }
-element!(Swatch, parent);
+pub struct Swatch { base: Stateful<Div>, fill: Hsla, size: f32, picked: bool, focus: Option<(FocusHandle, bool)>, children: Vec<AnyElement> }
+element!(Swatch);
+impl ParentElement for Swatch {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) { self.children.extend(elements) }
+}
 impl Swatch {
-    pub fn new(id: impl Into<ElementId>, fill: Hsla) -> Self { Swatch { base: div().id(id), fill, size: 22., picked: false, focus: None } }
+    pub fn new(id: impl Into<ElementId>, fill: Hsla) -> Self { Swatch { base: div().id(id), fill, size: 22., picked: false, focus: None, children: vec![] } }
     pub fn sized(mut self, s: f32) -> Self { self.size = s; self }
     pub fn selected(mut self, on: bool) -> Self { self.picked = on; self }
     pub fn focus(mut self, handle: &FocusHandle, tab_stop: bool) -> Self { self.focus = Some((handle.clone(), tab_stop)); self }
 }
 impl RenderOnce for Swatch {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (fill, size, picked, focus) = (self.fill, self.size, self.picked, self.focus);
+        let (fill, size, picked, focus, children) = (self.fill, self.size, self.picked, self.focus, self.children);
         let r = geo().menu_row_r;
+        let pad = ((32. - size) / 2.).max(0.);
         under(self.base, |d| {
-            let edge = div().absolute().inset_0().rounded(px(r))
-                .when(picked, |d| d.border_2().border_color(color::ring())).when(!picked, |d| d.border_1().border_color(color::border()));
-            let d = d.flex_none().relative().size(px(size)).rounded(px(r)).bg(fill).cursor_control().child(edge);
-            match focus {
-                Some((h, stop)) => super::focus::control_with(d, h.tab_stop(stop), r, false, false, window),
-                None => super::focus::control(d, r, false, false, window, cx),
-            }
+            let (d, focused) = match focus {
+                Some((h, stop)) => super::focus::control_with_state(d, h.tab_stop(stop), r, false, false, false, window),
+                None => super::focus::control_state(d, r, false, false, false, window, cx),
+            };
+            let chip = div().relative().size(px(size)).flex().items_center().justify_center().rounded(px(r)).bg(fill)
+                .border_1().border_color(color::border())
+                .when(picked, |d| d.shadow(vec![shadow::ring(color::ring(), 2.)]))
+                .children(children)
+                .when(focused, |d| d.child(super::focus::ring(r)));
+            d.flex_none().flex().items_center().justify_center().cursor_control()
+                .when(pad > 0., |d| d.p(px(pad)).m(px(-pad)))
+                .child(chip)
         })
     }
 }
@@ -331,11 +342,11 @@ impl RenderOnce for Slider {
                 .shadow(std::mem::take(&mut thumb_sh)).when(!off, |d| d.group_hover(group.clone(), move |s| s.shadow(hover_sh.clone())))
                 .when(ringed, |d| d.child(super::focus::ring(t / 2.))));
         let tick_row = (!ticks.is_empty()).then(|| {
-            let mut row = div().relative().w_full().h(px(6.)).mt(px(2.)).px(px(t / 2.));
+            let mut row = div().relative().w_full().h(px(space::S2)).mt(px(space::S1)).px(px(t / 2.));
             let mut inner = div().relative().w_full().h_full();
             for tick in ticks {
                 let lit = !mixed && tick <= v + 0.005;
-                inner = inner.child(div().absolute().top(px(1.5)).left(relative(tick)).ml(px(-1.5)).size(px(3.)).rounded_full()
+                inner = inner.child(div().absolute().top(px(2.)).left(relative(tick)).ml(px(-2.)).size(px(space::S1)).rounded_full()
                     .bg(if lit { color::primary() } else { super::alpha(color::muted_foreground(), 0.45) }));
             }
             row = row.child(inner);

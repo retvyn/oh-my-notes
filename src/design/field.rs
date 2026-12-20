@@ -1,5 +1,5 @@
 use super::base::{element, icon, label, under};
-use super::{Pointer, color, geo, shadow};
+use super::{Pointer, color, geo, shadow, space};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -36,7 +36,7 @@ impl RenderOnce for Field {
         let r = match self.size { FieldSize::Default => g.field_r, FieldSize::Sm => g.field_sm_r };
         let (focused, select, off, bad, children) = (self.focused, self.select, self.disabled, self.invalid, self.children);
         under(self.base, |d| {
-            let d = d.flex_none().h(px(h)).pl(px(g.field_px)).pr(px(if select { 8. } else { g.field_px })).flex().items_center().gap(px(6.)).rounded(px(r)).border_1()
+            let d = d.flex_none().h(px(h)).pl(px(g.field_px)).pr(px(if select { space::S2 } else { g.field_px })).flex().items_center().gap(px(space::S2)).rounded(px(r)).border_1()
                 .text_size(px(g.text)).text_color(color::foreground()).bg(color::field()).when(off, |d| d.opacity(0.5));
             let d = edge(d, focused, bad);
             let d = d.when(select && !off, |d| d.cursor_control().hover(|s| s.bg(color::field_hover())));
@@ -87,6 +87,6 @@ impl RenderOnce for Label {
         let g = geo();
         div().flex_none().whitespace_nowrap().text_size(px(g.text))
             .when(!self.muted, |d| d.line_height(px(g.text)).text_color(color::foreground()))
-            .when(self.muted, |d| d.line_height(px(super::text::primary_line())).text_color(color::muted_foreground())).child(label(self.text))
+            .when(self.muted, |d| d.line_height(px(super::text::primary_line())).text_color(color::muted_foreground())).child(label(self.text).optical())
     }
 }

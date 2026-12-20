@@ -59,29 +59,30 @@ impl Workspace {
         let (lh, sec_lh) = (crate::design::text::primary_line(), crate::design::text::secondary_line());
         let grow = (g.text - 13.).max(0.) * 2.;
         let section = |title: &'static str| {
-            div().text_size(px(g.text)).line_height(px(lh)).font_weight(FontWeight::MEDIUM).text_color(crate::design::color::foreground()).child(title)
+            div().text_size(px(g.text)).line_height(px(lh)).font_weight(FontWeight::MEDIUM).text_color(crate::design::color::foreground()).child(crate::ui::ui_text(title).optical())
         };
         let tile = |label: &'static str, value: String, big: bool| {
             div()
                 .w(px(278.))
                 .h(px(if big { 44. + grow } else { 40. + grow }))
-                .pl(px(16.))
+                .pl(px(crate::design::space::S4))
                 .flex()
                 .items_center()
-                .gap(px(16.))
+                .gap(px(crate::design::space::S4))
                 .rounded(px(crate::design::R))
                 .bg(crate::design::color::muted())
-                .child(div().text_size(px(g.text)).line_height(px(lh)).text_color(crate::design::color::muted_foreground()).child(label))
+                .child(div().text_size(px(g.text)).line_height(px(lh)).text_color(crate::design::color::muted_foreground()).child(crate::ui::ui_text(label).optical()))
                 .child(
                     div()
                         .text_size(px(if big { g.text + 6. } else { g.text }))
                         .line_height(px(if big { g.text + 13. } else { lh }))
                         .when(big, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .font_features(crate::design::text::tabular_nums())
                         .text_color(crate::design::color::foreground())
-                        .child(value),
+                        .child(crate::ui::ui_text(value).optical()),
                 )
         };
-        let grid = |tiles: Vec<Div>| div().mt(px(12.)).flex().flex_wrap().gap_x(px(12.)).gap_y(px(8.)).children(tiles);
+        let grid = |tiles: Vec<Div>| div().mt(px(crate::design::space::S3)).flex().flex_wrap().gap_x(px(crate::design::space::S3)).gap_y(px(crate::design::space::S2)).children(tiles);
         let close = cx.listener(|w, _, _, cx| {
             w.doc_info = None;
             cx.notify();
@@ -104,7 +105,7 @@ impl Workspace {
                     .justify_between()
                     .border_b_1()
                     .border_color(crate::design::color::border())
-                    .child(div().text_size(px(g.text + 3.)).line_height(px(g.text + 9.)).child(crate::settings::tr("文档信息", "Document information"))),
+                    .child(div().text_size(px(g.text + 3.)).line_height(px(g.text + 9.)).child(crate::ui::ui_text(crate::settings::tr("文档信息", "Document information")).optical())),
             )
             .child(
                 div()
@@ -136,7 +137,7 @@ impl Workspace {
                                 tile(crate::settings::text("大小"), format_size(info.size), true),
                             ]))
                             .child(div().mt(px(24.)).child(section(crate::settings::tr("存储位置", "Location"))))
-                            .when_some(info.path.clone(), |d, path| d.child(div().mt(px(12.)).w(px(568.)).px(px(16.)).py(px(10.)).rounded(px(crate::design::R)).bg(crate::design::color::muted())
+                            .when_some(info.path.clone(), |d, path| d.child(div().mt(px(crate::design::space::S3)).w(px(568.)).px(px(crate::design::space::S4)).py(px(crate::design::space::S3)).rounded(px(crate::design::R)).bg(crate::design::color::muted())
                                 .flex().items_center().gap(px(12.))
                                 .child(div().flex_1().min_w_0().flex().flex_col()
                                     .child(div().text_size(px(g.text)).line_height(px(lh)).text_color(crate::design::color::foreground()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::ui::tilde(&path)))

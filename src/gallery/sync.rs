@@ -1,7 +1,7 @@
 use super::*;
 use crate::cloud::Cloud;
 use crate::cloud::ui::{Act, OnAct, conflict, e2ee, page, sidebar};
-use crate::design::{Avatar, Card, Notice, Progress, Separator, Spinner, StatusDot};
+use crate::design::{Avatar, Card, IconMorph, Notice, Progress, Separator, Spinner, StatusDot};
 use fdl_core::remote::cloud::status::*;
 
 type Cx<'a> = Context<'a, Gallery>;
@@ -145,23 +145,26 @@ pub fn sync(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         .child(item("Avatar 32 / 40 / 无名字", div().flex().items_center().gap(px(12.)).child(Avatar::new("Han Meimei")).child(Avatar::new("韩梅梅").sized(40.)).child(Avatar::new(""))))
         .child(item("Avatar tinted（评论）", div().flex().items_center().gap(px(12.)).children(["韩梅梅", "李雷", "Claude", "Codex"].map(|n| Avatar::new(n).tinted(n).sized(28.)))))
         .child(item("Spinner 12 / 16 / 22", div().flex().items_center().gap(px(16.)).child(Spinner::new(12.).id("g-sp1")).child(Spinner::new(16.).id("g-sp2")).child(Spinner::new(22.).id("g-sp3").color(color::foreground()))))
+        .child(item("IconMorph", crate::design::Button::outline("g-sync-morph").sized(crate::design::ButtonSize::Sm)
+            .child(IconMorph::new("g-sync-morph-ic", if g.is(("sync-morph", 0)) { "check" } else { "copy" }, 16., color::foreground()))
+            .on_click(tap(cx, |g, _, _| g.flip(("sync-morph", 0))))))
         .child(item("StatusDot", div().flex().items_center().gap(px(12.)).child(StatusDot::new()).child(StatusDot::new().size(px(7.))).child(StatusDot::new().color(color::destructive()))))
         .child(item("Notice", Notice::new("Cloud storage is full (2 GB). New changes are kept on this computer only.").title("Work").w(px(360.))
             .action(crate::design::Button::primary("g-notice").sized(crate::design::ButtonSize::Sm).label("Manage storage…").on_click(says(cx, "Manage storage…")))));
 
     div().flex().flex_col().gap(px(32.))
-        .child(group("可操作：设置 › 同步（切换状态）", live))
-        .child(group("状态对照：文件夹的各种同步状态", div().child(rows(states, "g-sync-states"))))
-        .child(group("状态对照：需要处理的每种原因（页顶的提示，一句话加按钮）", div().w(px(640.)).flex().flex_col().gap(px(12.)).children(page::alerts(&CloudStatus { folders: attention, usage: Some(fdl_core::remote::cloud::api::Usage { current: 1 << 30, history: 0, quota, pending: 0 }), ..Default::default() }, &on))))
-        .child(group("状态对照：端到端加密的提示（页顶，只在需要时）", e2ee_alerts))
-        .child(group("端到端加密：没有文件夹时页面中间的提示（网页等待允许 / 显示四位数 / 先开应用）", div().w(px(440.)).flex().flex_col().gap(px(12.))
+        .child(group("设置 › 同步", live))
+        .child(group("文件夹状态", div().child(rows(states, "g-sync-states"))))
+        .child(group("异常原因", div().w(px(640.)).flex().flex_col().gap(px(12.)).children(page::alerts(&CloudStatus { folders: attention, usage: Some(fdl_core::remote::cloud::api::Usage { current: 1 << 30, history: 0, quota, pending: 0 }), ..Default::default() }, &on))))
+        .child(group("端到端加密提示", e2ee_alerts))
+        .child(group("端到端加密等待", div().w(px(440.)).flex().flex_col().gap(px(12.))
             .children(["e2ee-browser", "e2ee-asking", "e2ee-first"].into_iter().filter_map(|st| e2ee::waiting_note(&Cloud::sample(st).e2ee)))))
-        .child(group("端到端加密：文件夹页和手机首页顶上的提示（等待加入、3 个加密文件夹打不开 / 一台新设备请求加入）", div().w(px(640.)).flex().flex_col().gap(px(12.))
+        .child(group("首页加密提示", div().w(px(640.)).flex().flex_col().gap(px(12.))
             .children(e2ee::home_alerts(&Cloud::sample("e2ee-waiting").e2ee, 3, &on))
             .children(e2ee::home_alerts(&Cloud::sample("e2ee").e2ee, 0, &on))))
-        .child(group("端到端加密：给手机扫的二维码", div().child(e2ee::qr("ohmynotes://pair?p=demo&k=0123456789abcdef"))))
-        .child(group("状态对照：侧栏标记", marks))
-        .child(group("状态对照：点黄点打开的说明", div().child(pop)))
-        .child(group("状态对照：冲突提示条", bars))
+        .child(group("配对二维码", div().child(e2ee::qr("ohmynotes://pair?p=demo&k=0123456789abcdef"))))
+        .child(group("侧栏标记", marks))
+        .child(group("状态说明", div().child(pop)))
+        .child(group("冲突提示条", bars))
         .child(group("状态组件", comps))
 }

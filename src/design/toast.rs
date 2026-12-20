@@ -1,5 +1,5 @@
 use super::base::icon;
-use super::{Button, ButtonSize, Pointer, color, geo, shadow};
+use super::{Button, ButtonSize, Pointer, color, geo, motion, shadow, space};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ use web_time::Instant;
 pub enum ToastTone { Success, Error, Info }
 
 const WIDTH: f32 = 356.;
-const GAP: f32 = 14.;
+const GAP: f32 = space::S3;
 const SHOWN: usize = 3;
 const PEEK: f32 = 10.;
 const NARROW: f32 = 9.;
@@ -19,8 +19,8 @@ const LINES: usize = 3;
 const LIFE: f32 = 4.;
 const LIFE_ACTION: f32 = 6.;
 const LIFE_LASTING: f32 = 3600.;
-const FADE: f32 = 0.3;
-const BOTTOM: f32 = 24.;
+const FADE: f32 = 0.18;
+const BOTTOM: f32 = space::S6;
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -42,13 +42,13 @@ impl Toast {
         let mark = match self.tone { ToastTone::Success => "circle-check", ToastTone::Error => "octagon-x", ToastTone::Info => "info" };
         let button_w = |b: &Option<(SharedString, Run)>| b.as_ref().map_or(0., |(name, _)| line_w(&crate::settings::label(name), g.text_xs, window) + 16. + 6.);
         let action_w = button_w(&self.action) + button_w(&self.cancel);
-        let width = WIDTH - 2. * g.toast_px - 16. - 6. - action_w;
+        let width = WIDTH - 2. * g.toast_px - 16. - space::S2 - action_w;
         let text = |s: &SharedString| div().min_w_0().child(clamped(&crate::settings::label(s), g.text, width, window));
-        div().id(("toast", id as usize)).relative().w(px(WIDTH)).flex().items_center().gap(px(6.)).px(px(g.toast_px)).py(px(g.toast_py)).rounded(px(g.toast_r))
+        div().id(("toast", id as usize)).relative().w(px(WIDTH)).flex().items_center().gap(px(space::S2)).px(px(g.toast_px)).py(px(g.toast_py)).rounded(px(g.toast_r))
             .bg(color::popover()).shadow(shadow::toast())
             .font_family(crate::theme::ui_family()).text_size(px(g.text)).line_height(px(super::text::primary_line())).text_color(color::foreground())
             .child(icon(mark, 16., color::foreground()).flex_none())
-            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(space::S1))
                 .child(text(&self.title))
                 .when_some(self.description.as_ref(), |d, s| d.child(text(s).text_color(color::muted_foreground()))))
             .when_some(self.cancel.clone(), |d, (name, run)| {
@@ -63,9 +63,13 @@ impl Toast {
             })
             .when(self.close, |d| {
                 let close = close.clone();
-                d.child(div().id(("toast-close", id as usize)).absolute().top(px(-6.)).left(px(-6.)).size(px(20.)).rounded_full().flex().items_center().justify_center()
-                    .bg(color::popover()).border_1().border_color(color::border()).cursor_control().hover(|d| d.bg(color::muted()))
-                    .child(icon("x", 12., color::foreground()))
+                let group = SharedString::new_static("design-toast-close");
+                d.child(div().id(("toast-close", id as usize)).absolute().top(px(-12.)).left(px(-12.)).size(px(32.)).flex().items_center().justify_center()
+                    .cursor_control().group(group.clone())
+                    .child(div().size(px(20.)).rounded_full().flex().items_center().justify_center()
+                        .bg(color::popover()).border_1().border_color(color::border())
+                        .group_hover(group, |s| s.bg(color::muted()))
+                        .child(icon("x", 12., color::foreground())))
                     .on_click(move |_, window, cx| { cx.stop_propagation(); if let Some(c) = &close { c(window, cx) } }))
             })
     }
@@ -107,9 +111,13 @@ struct Clock { life: f32, ran: Duration, since: Option<Instant>, closing: bool }
 
 impl Clock {
     fn elapsed(&self) -> f32 { (self.ran + self.since.map_or(Duration::ZERO, |t| t.elapsed())).as_secs_f32() }
-    fn over(&self) -> bool { self.elapsed() >= self.life }
-    fn opacity(&self) -> f32 { ((self.life - self.elapsed()) / FADE).clamp(0., 1.) }
-    fn fading(&self) -> bool { self.since.is_some() && self.elapsed() > self.life - FADE }
+    fn over(&self, reduced: bool) -> bool { self.elapsed() >= if reduced { (self.life - FADE).max(0.) } else { self.life } }
+    fn opacity(&self, reduced: bool) -> f32 {
+        if reduced { return if self.over(true) { 0. } else { 1. }; }
+        let rem = ((self.life - self.elapsed()) / FADE).clamp(0., 1.);
+        1. - motion::fast_out(1. - rem)
+    }
+    fn fading(&self, reduced: bool) -> bool { !reduced && self.since.is_some() && self.elapsed() > self.life - FADE }
     fn until_fade(&self) -> Option<Duration> { self.since.map(|_| Duration::from_secs_f32((self.life - FADE - self.elapsed()).max(0.))) }
     fn stop(&mut self) { if let Some(t) = self.since.take() { self.ran += t.elapsed(); } }
     fn go(&mut self) { if self.since.is_none() { self.since = Some(Instant::now()); } }
@@ -122,8 +130,8 @@ struct Live { id: u64, toast: Toast, clock: Clock }
 struct Stack { live: Vec<Live>, over: bool, focus: Option<FocusHandle>, prev: Option<FocusHandle> }
 
 impl Stack {
-    fn release(&mut self, window: &Window) -> Option<Option<FocusHandle>> {
-        if self.live.iter().any(|l| !l.clock.closing && !l.clock.over()) { return None }
+    fn release(&mut self, window: &Window, reduced: bool) -> Option<Option<FocusHandle>> {
+        if self.live.iter().any(|l| !l.clock.closing && !l.clock.over(reduced)) { return None }
         if !self.focus.as_ref()?.is_focused(window) { return None }
         Some(self.prev.take())
     }
@@ -140,10 +148,11 @@ impl Global for Toaster {}
 const KEPT: usize = 10;
 
 pub fn show(window: AnyWindowHandle, t: Toast, cx: &mut App) {
+    let reduced = motion::reduced(cx);
     let toaster = cx.default_global::<Toaster>();
     toaster.next += 1;
     let id = toaster.next;
-    toaster.stacks.retain(|_, s| s.live.iter().any(|l| !l.clock.over()));
+    toaster.stacks.retain(|_, s| s.live.iter().any(|l| !l.clock.over(reduced)));
     let s = toaster.stacks.entry(window.window_id()).or_default();
     let mut clock = Clock { life: t.life(), ran: Duration::ZERO, since: Some(Instant::now()), closing: false };
     if s.over { clock.stop(); }
@@ -155,11 +164,12 @@ pub fn show(window: AnyWindowHandle, t: Toast, cx: &mut App) {
 }
 
 fn dismiss_front(window: &mut Window, cx: &mut App) -> bool {
+    let reduced = motion::reduced(cx);
     let handle = window.window_handle();
     let Some(s) = cx.default_global::<Toaster>().stacks.get_mut(&handle.window_id()) else { return false };
-    let Some(l) = s.live.iter_mut().find(|l| !l.clock.closing && !l.clock.over()) else { return false };
+    let Some(l) = s.live.iter_mut().find(|l| !l.clock.closing && !l.clock.over(reduced)) else { return false };
     l.clock.close();
-    let to = s.release(window);
+    let to = s.release(window, reduced);
     give_back(to, window, cx);
     window.refresh();
     true
@@ -181,10 +191,11 @@ pub fn dismiss_where(window: AnyWindowHandle, pick: impl Fn(ToastTone, &str) -> 
 }
 
 fn close(window: &mut Window, id: u64, cx: &mut App) {
+    let reduced = motion::reduced(cx);
     let handle = window.window_handle();
     if let Some(s) = cx.default_global::<Toaster>().stacks.get_mut(&handle.window_id()) {
         if let Some(l) = s.live.iter_mut().find(|l| l.id == id) { l.clock.close(); }
-        let to = s.release(window);
+        let to = s.release(window, reduced);
         give_back(to, window, cx);
     }
     wake(handle, cx);
@@ -209,21 +220,22 @@ fn wake(window: AnyWindowHandle, cx: &mut App) {
 }
 
 pub fn toaster(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let reduced = motion::reduced(cx);
     let handle = window.window_handle();
     let id = handle.window_id();
     let s = cx.default_global::<Toaster>().stacks.get_mut(&id)?;
-    s.live.retain(|l| !l.clock.over());
+    s.live.retain(|l| !l.clock.over(reduced));
     if s.live.is_empty() {
         let mut s = cx.default_global::<Toaster>().stacks.remove(&id)?;
-        let to = s.release(window);
+        let to = s.release(window, reduced);
         window.defer(cx, move |window, cx| give_back(to, window, cx));
         return None;
     }
     if s.focus.is_none() { let f = cx.focus_handle(); cx.default_global::<Toaster>().stacks.get_mut(&id)?.focus = Some(f); }
     let s = cx.default_global::<Toaster>().stacks.get_mut(&id)?;
     let (over, focus) = (s.over, s.focus.clone()?);
-    if s.live.iter().any(|l| l.clock.fading()) { window.request_animation_frame(); }
-    let shown: Vec<_> = s.live.iter().take(SHOWN).map(|l| (l.id, l.toast.clone(), l.clock.opacity())).collect();
+    if s.live.iter().any(|l| l.clock.fading(reduced)) { window.request_animation_frame(); }
+    let shown: Vec<_> = s.live.iter().take(SHOWN).map(|l| (l.id, l.toast.clone(), l.clock.opacity(reduced))).collect();
     let closer = |id: u64| -> Run { Rc::new(move |window, cx| close(window, id, cx)) };
     let stack_el = if over {
         div().flex().flex_col_reverse().gap(px(GAP))

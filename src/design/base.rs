@@ -7,6 +7,39 @@ pub(crate) fn under(mut d: Stateful<Div>, own: impl FnOnce(Stateful<Div>) -> Sta
     d
 }
 
+pub(crate) fn split_visual(caller: &mut StyleRefinement) -> StyleRefinement {
+    let mut v = StyleRefinement::default();
+    v.background = caller.background.take();
+    v.border_color = caller.border_color.take();
+    v.border_widths = std::mem::take(&mut caller.border_widths);
+    v.border_style = caller.border_style.take();
+    v.corner_radii = std::mem::take(&mut caller.corner_radii);
+    v.box_shadow = caller.box_shadow.take();
+    v.padding = std::mem::take(&mut caller.padding);
+    v.gap = std::mem::take(&mut caller.gap);
+    v.align_items = caller.align_items.take();
+    v.justify_content = caller.justify_content.take();
+    v.text = std::mem::take(&mut caller.text);
+    v.flex_direction = caller.flex_direction.take();
+    v.overflow = std::mem::take(&mut caller.overflow);
+    v
+}
+
+pub(crate) fn shift_margin(margin: &mut EdgesRefinement<Length>, x: f32, y: f32) {
+    let shift = |edge: &mut Option<Length>, d: f32| {
+        if d == 0. { return; }
+        match edge {
+            Some(Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(p)))) => *p = px(f32::from(*p) - d),
+            None => *edge = Some(px(-d).into()),
+            Some(_) => {}
+        }
+    };
+    shift(&mut margin.left, x);
+    shift(&mut margin.right, x);
+    shift(&mut margin.top, y);
+    shift(&mut margin.bottom, y);
+}
+
 pub(crate) fn label(s: SharedString) -> crate::ui::UiText { crate::ui::ui_text(s) }
 
 macro_rules! element {

@@ -1,4 +1,4 @@
-use super::color;
+use super::{color, motion};
 use gpui::*;
 use std::cell::Cell;
 use std::time::Duration;
@@ -9,7 +9,7 @@ pub const PAD: f32 = 1.;
 pub const BAR: f32 = 10.;
 pub const MIN: f32 = 24.;
 pub const HIDE: Duration = Duration::from_millis(600);
-pub const FADE: Duration = Duration::from_millis(150);
+pub const FADE: Duration = motion::FAST;
 
 pub fn ends_for(r: f32) -> f32 { if r > 0. { r + PAD } else { PAD } }
 
@@ -75,6 +75,10 @@ pub struct Tone { at: Cell<Option<(f32, Instant)>> }
 impl Tone {
     pub fn step(&self, target: f32, window: &mut Window, cx: &mut App) -> f32 {
         let now = Instant::now();
+        if motion::reduced(cx) {
+            self.at.set(Some((target, now)));
+            return target;
+        }
         let (v, t) = self.at.get().unwrap_or((target, now));
         let d = now.duration_since(t).as_secs_f32() / FADE.as_secs_f32();
         let v = if target > v { (v + d).min(target) } else if target < v { (v - d).max(target) } else { v };
@@ -104,8 +108,12 @@ impl Fade {
         let lingering = self.seen.get().is_some_and(|t| now.duration_since(t) < HIDE);
         let target = if active || scrolled || lingering { 1. } else { 0. };
         let (a, t) = self.at.get().unwrap_or((0., now));
-        let step = now.duration_since(t).as_secs_f32() / FADE.as_secs_f32();
-        let a = if target > a { (a + step).min(1.) } else if target < a { (a - step).max(0.) } else { a };
+        let a = if motion::reduced(cx) {
+            target
+        } else {
+            let step = now.duration_since(t).as_secs_f32() / FADE.as_secs_f32();
+            if target > a { (a + step).min(1.) } else if target < a { (a - step).max(0.) } else { a }
+        };
         self.at.set(Some((a, now)));
         let wait = if a != target { Some(Duration::from_millis(16)) }
             else if lingering && !active { self.seen.get().map(|t| HIDE.saturating_sub(now.duration_since(t)) + Duration::from_millis(1)) }

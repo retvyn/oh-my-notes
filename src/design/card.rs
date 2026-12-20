@@ -1,5 +1,5 @@
 use super::base::{element, label, under};
-use super::{color, geo, shadow};
+use super::{color, geo, shadow, space};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -50,11 +50,11 @@ impl RenderOnce for Item {
         let (title_px, title_lh, desc_px, desc_lh) = (g.text, super::text::primary_line(), g.text_xs, super::text::secondary_line());
         let Item { base: mut d, title, description, actions } = self;
         let caller = std::mem::take(d.style());
-        let mut d = d.w_full().px(px(g.item_px)).py(px(g.item_py)).flex().flex_wrap().items_center().justify_between().gap_x(px(14.)).gap_y(px(10.))
-            .child(div().flex_grow(1.).flex_shrink(1.).flex_basis(px(200.)).min_w_0().flex().flex_col().gap(px(3.))
-                .child(div().text_size(px(title_px)).line_height(px(title_lh)).font_weight(FontWeight::MEDIUM).text_color(color::foreground()).child(label(title)))
+        let mut d = d.w_full().px(px(g.item_px)).py(px(g.item_py)).flex().flex_wrap().items_center().justify_between().gap_x(px(space::S4)).gap_y(px(space::S2))
+            .child(div().flex_grow(1.).flex_shrink(1.).flex_basis(px(200.)).min_w_0().flex().flex_col().gap(px(space::S1))
+                .child(div().text_size(px(title_px)).line_height(px(title_lh)).font_weight(FontWeight::MEDIUM).text_color(color::foreground()).child(label(title).optical()))
                 .when_some(description, |d, s| d.child(div().text_size(px(desc_px)).line_height(px(desc_lh)).text_color(color::muted_foreground()).child(crate::ui::ui_para(s)))))
-            .child(div().flex_none().max_w_full().flex().items_center().gap(px(8.)).children(actions));
+            .child(div().flex_none().max_w_full().flex().items_center().gap(px(space::S2)).children(actions));
         d.style().refine(&caller);
         d
     }

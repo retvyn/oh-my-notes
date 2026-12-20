@@ -52,9 +52,9 @@ fn glass_slider(g: &Gallery, cx: &mut Cx) -> Div {
     });
     let tone = match pct { 0..=12 => "通透", 13..=37 => "轻透", 38..=62 => "磨砂", 63..=99 => "浓雾", _ => "纯色" };
     let preview = crate::theme::window_surface(v, crate::theme::dark(), true, crate::native_header::has_liquid_glass(), false, None);
-    div().w(px(240.)).flex().flex_col().gap(px(6.))
-        .child(div().flex().items_center().justify_between().text_size(px(12.)).text_color(color::muted_foreground())
-            .child(div().flex().items_center().gap(px(6.))
+    div().w(px(240.)).flex().flex_col().gap(px(crate::design::space::S2))
+        .child(div().flex().items_center().justify_between().text_size(px(12.)).font_features(crate::design::text::tabular_nums()).text_color(color::muted_foreground())
+            .child(div().flex().items_center().gap(px(crate::design::space::S2))
                 .child(div().size(px(12.)).rounded(px(3.)).border_1().border_color(color::border()).bg(preview))
                 .child(format!("{tone} · {pct}%")))
             .child("通透 → 纯色"))
@@ -121,7 +121,11 @@ pub fn buttons(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         .child(item("弹层上的文字按钮 · 悬停 / 在用（深色提一档）", Popover::new("bpop").padded().flex_row().child(Button::ghost("bp0").icon("view-settings").label("悬停")
             .bg(if crate::theme::dark() { color::accent_hover() } else { color::muted() })).child(Button::ghost("bp1").icon("view-settings").label("在用").selected(true))))
         .child(item("不可用", div().flex().gap(px(8.)).child(Button::primary("bx0").label("确定").disabled(true)).child(Button::outline("bx1").label("取消").disabled(true)).child(Button::ghost("bx2").icon("plus").label("添加").disabled(true))))
-        .child(item("工具按钮 · 在用", tool_btn("s-t", "sort-down", 2)));
+        .child(item("工具按钮 · 在用", tool_btn("s-t", "sort-down", 2)))
+        .child(item("IconMorph", Button::outline("g-morph-btn").sized(ButtonSize::Sm)
+            .child(crate::design::IconMorph::new("g-morph-ic", if g.is(("morph", 0)) { "check" } else { "copy" }, 16., color::foreground()))
+            .label(if g.is(("morph", 0)) { "已复制" } else { "复制" })
+            .on_click(tap(cx, |g, _, _| g.flip(("morph", 0))))));
     two(live, still)
 }
 

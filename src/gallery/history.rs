@@ -23,9 +23,9 @@ pub fn history(_g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         change_row("g-f3", "09:47".into(), crate::settings::tr("命令行 · Mac mini", "Command line · Mac mini").into(), crate::localized_format!("改了 {} 个文件", "Changed {} files", 12), false).on_click(says(cx, "选中这次改动")).into_any_element(),
     ]);
     div().flex().flex_col().gap(px(32.))
-        .child(group("文档的版本历史：云端的版本、Agent 的一轮（收起 / 展开、选中）、展开后的每次保存", row().child(doc)))
-        .child(group("文件夹的版本历史：选中的改动列出它的文件", row().child(folder)))
-        .child(group("设置 › 同步：文件夹的 Git 镜像（推送过、正在推送、还没推送、推送失败、文件太大）", mirrors(cx)))
+        .child(group("文档版本历史", row().child(doc)))
+        .child(group("文件夹版本历史", row().child(folder)))
+        .child(group("Git 镜像", mirrors(cx)))
 }
 
 fn mirrors(cx: &mut Cx) -> Div {

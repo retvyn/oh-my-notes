@@ -1,5 +1,5 @@
 use super::base::{icon, label};
-use super::{chip, color, geo};
+use super::{chip, color, geo, space};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -22,9 +22,9 @@ impl RenderOnce for Badge {
         let mut d = self.base;
         let caller = std::mem::take(d.style());
         let mut d = d.flex_none().h(px(g.badge_h)).max_w(px(180.)).px(px(g.badge_px)).rounded(px(g.badge_r)).bg(bg).border_1().border_color(if self.outline { color::border() } else { gpui::transparent_black() })
-            .flex().items_center().gap(px(4.)).text_size(px(g.text_xs)).text_color(fg).overflow_hidden().whitespace_nowrap().text_ellipsis()
-            .child(label(self.text))
-            .when(self.close, |d| d.pr(px(6.)).child(icon("x", 12., fg).flex_none()));
+            .flex().items_center().gap(px(space::S1)).text_size(px(g.text_xs)).text_color(fg).overflow_hidden().whitespace_nowrap().text_ellipsis()
+            .child(label(self.text).optical())
+            .when(self.close, |d| d.pr(px(space::S1)).child(icon("x", 12., fg).flex_none()));
         d.style().refine(&caller);
         d
     }
@@ -36,8 +36,8 @@ impl Kbd { pub fn new(key: impl Into<SharedString>) -> Self { Kbd { key: key.int
 impl RenderOnce for Kbd {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let g = geo();
-        div().flex_none().h(px(g.badge_h)).min_w(px(g.badge_h)).px(px(4.)).rounded(px(g.menu_row_r)).bg(color::muted()).flex().items_center().justify_center()
-            .text_size(px(g.text_xs)).text_color(color::muted_foreground()).child(self.key)
+        div().flex_none().h(px(g.badge_h)).min_w(px(g.badge_h)).px(px(space::S1)).rounded(px(g.menu_row_r)).bg(color::muted()).flex().items_center().justify_center()
+            .text_size(px(g.text_xs)).text_color(color::muted_foreground()).child(label(self.key).optical())
     }
 }
 
@@ -47,7 +47,7 @@ impl KbdGroup { pub fn new(strokes: Vec<Vec<String>>) -> Self { KbdGroup { strok
 impl RenderOnce for KbdGroup {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let g = geo();
-        div().flex_none().flex().items_center().gap(px(4.)).children(self.strokes.into_iter().enumerate().flat_map(|(i, keys)| {
+        div().flex_none().flex().items_center().gap(px(space::S1)).children(self.strokes.into_iter().enumerate().flat_map(|(i, keys)| {
             (i > 0).then(|| div().text_size(px(g.text_xs)).text_color(color::muted_foreground()).child("→").into_any_element()).into_iter()
                 .chain(keys.into_iter().map(|k| Kbd::new(k).into_any_element()))
         }))

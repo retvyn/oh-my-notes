@@ -37,15 +37,75 @@ pub fn spinner(t: f32, color: Hsla) -> Div {
 
 pub const ROW_RADIUS: f32 = 6.;
 
+const TIP_FIRST_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+const TIP_WARM_WINDOW: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[derive(Default)]
+struct TooltipWarmup {
+    active: usize,
+    warm_until: Option<web_time::Instant>,
+    touch_suppressed: bool,
+    reset_gen: u64,
+}
+
+impl TooltipWarmup {
+    fn is_warm(&self, now: web_time::Instant) -> bool {
+        !self.touch_suppressed && (self.active > 0 || self.warm_until.is_some_and(|until| now < until))
+    }
+    fn reveal(&mut self) {
+        self.active += 1;
+        self.warm_until = None;
+    }
+    fn hide(&mut self, now: web_time::Instant, was_revealed: bool, reset: bool) {
+        if !was_revealed { return; }
+        self.active = self.active.saturating_sub(1);
+        if reset {
+            self.warm_until = None;
+        } else if self.active == 0 {
+            self.warm_until = Some(now + TIP_WARM_WINDOW);
+        }
+    }
+    fn reset(&mut self) {
+        self.warm_until = None;
+        self.reset_gen = self.reset_gen.wrapping_add(1);
+    }
+}
+
 pub struct Tooltip {
     label: SharedString,
     anchor: Option<Bounds<Pixels>>,
     origin: Point<Pixels>,
     side: TipSide,
+    window_id: WindowId,
+    revealed: bool,
+    instant: bool,
+    suppressed: bool,
+    revealed_at: Option<web_time::Instant>,
+    reset_gen: u64,
+    _delay_task: Option<Task<()>>,
+}
+
+impl Drop for Tooltip {
+    fn drop(&mut self) {
+        if !self.revealed { return; }
+        let now = web_time::Instant::now();
+        let pressed = self.anchor.is_some() && TIP_PRESSED.get() == self.anchor;
+        TIP_WARMUP.with(|m| {
+            if let Some(w) = m.borrow_mut().get_mut(&self.window_id) {
+                let reset = pressed || w.reset_gen != self.reset_gen;
+                w.hide(now, true, reset);
+            }
+        });
+    }
 }
 
 thread_local! {
     static TIP_PRESSED: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
+    static TIP_WARMUP: RefCell<std::collections::HashMap<WindowId, TooltipWarmup>> = RefCell::new(std::collections::HashMap::new());
+}
+
+fn tip_reset(window_id: WindowId) {
+    TIP_WARMUP.with(|m| { m.borrow_mut().entry(window_id).or_default().reset(); });
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,9 +121,19 @@ const TIP_PAD: f32 = 2. * crate::design::G.tip_py;
 fn tip_bg() -> Hsla { crate::design::color::foreground() }
 
 impl Render for Tooltip {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if self.label.is_empty() || self.anchor.is_some() && TIP_PRESSED.get() == self.anchor { return div().into_any_element(); }
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.suppressed || !self.revealed || self.label.is_empty() || self.anchor.is_some() && TIP_PRESSED.get() == self.anchor {
+            return div().into_any_element();
+        }
+        let opacity = if self.instant || crate::design::motion::reduced(cx) {
+            1.
+        } else {
+            let raw = self.revealed_at.map_or(1., |t| (t.elapsed().as_secs_f32() / crate::design::motion::FAST.as_secs_f32()).clamp(0., 1.));
+            if raw < 1. { window.request_animation_frame(); }
+            crate::design::motion::fast_out(raw)
+        };
         let lines: Vec<SharedString> = self.label.split('\n').map(|l| SharedString::from(l.to_string())).collect();
+        let single_line = lines.len() == 1;
         let g = crate::design::geo();
         let tip_line = crate::design::text::xs_line();
         let bubble = div()
@@ -78,9 +148,12 @@ impl Render for Tooltip {
             .whitespace_nowrap()
             .flex()
             .flex_col()
-            .children(lines.iter().map(|l| ui_text(l.clone())));
+            .children(lines.iter().map(|l| {
+                let t = ui_text(l.clone());
+                if single_line { t.optical() } else { t }
+            }));
         let Some(anchor) = self.anchor else {
-            return div().pl(px(8.)).pt(px(10.)).child(bubble).into_any_element();
+            return div().pl(px(8.)).pt(px(10.)).opacity(opacity).child(bubble).into_any_element();
         };
         let mut style = window.text_style();
         style.font_family = theme::ui_family().into();
@@ -153,6 +226,7 @@ impl Render for Tooltip {
         .size(px(1.));
         div()
             .size(px(1.))
+            .opacity(opacity)
             .child(div().absolute().left(x - o.x).top(y - o.y).child(bubble))
             .child(arrow)
             .into_any_element()
@@ -271,13 +345,74 @@ fn tip_with(el: Stateful<Div>, side: TipSide, label: impl Fn(&mut Window) -> Opt
         el.child(canvas(move |b, window, _| {
             record.set(Some(b));
             if TIP_PRESSED.get() == Some(b) && !b.contains(&window.mouse_position()) { TIP_PRESSED.set(None); }
-        }, |_, _, _, _| {}).absolute().inset_0())
-            .capture_any_mouse_down(move |_, _, _| TIP_PRESSED.set(press.get()))
+            (b, window.window_handle().window_id())
+        }, move |_, (b, wid), window, _| {
+            window.on_mouse_event(move |ev: &LongPressEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture && b.contains(&ev.position) {
+                    TIP_WARMUP.with(|m| { m.borrow_mut().entry(wid).or_default().touch_suppressed = true; });
+                }
+            });
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture && b.contains(&ev.position) {
+                    TIP_WARMUP.with(|m| { m.borrow_mut().entry(wid).or_default().touch_suppressed = false; });
+                }
+            });
+            window.on_mouse_event(move |_: &ScrollEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture { tip_reset(wid); }
+            });
+        }).absolute().inset_0())
+            .capture_any_mouse_down(move |_, window, _| {
+                TIP_PRESSED.set(press.get());
+                tip_reset(window.window_handle().window_id());
+            })
             .tooltip_show_delay(std::time::Duration::ZERO).tooltip(move |window, cx| {
             let origin = window.mouse_position() + point(px(1.), px(1.));
             let anchor = bounds.get();
             let label = label(window).unwrap_or_default();
-            cx.new(|_| Tooltip { label, anchor, origin, side }).into()
+            let window_id = window.window_handle().window_id();
+            let now = web_time::Instant::now();
+            let (suppressed, warm, reset_gen) = TIP_WARMUP.with(|m| {
+                let mut map = m.borrow_mut();
+                let w = map.entry(window_id).or_default();
+                let warm = w.is_warm(now);
+                if warm { w.reveal(); }
+                (w.touch_suppressed, warm, w.reset_gen)
+            });
+            cx.new(|cx| {
+                let delay_task = (!suppressed && !warm && !label.is_empty()).then(|| {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(TIP_FIRST_DELAY).await;
+                        let _ = this.update(cx, |tip: &mut Tooltip, cx| {
+                            if tip.suppressed || tip.revealed { return; }
+                            let ok = TIP_WARMUP.with(|m| {
+                                let mut map = m.borrow_mut();
+                                let w = map.entry(tip.window_id).or_default();
+                                if w.touch_suppressed || w.reset_gen != tip.reset_gen { return false; }
+                                w.reveal();
+                                true
+                            });
+                            if ok {
+                                tip.revealed = true;
+                                tip.revealed_at = Some(web_time::Instant::now());
+                                cx.notify();
+                            }
+                        });
+                    })
+                });
+                Tooltip {
+                    label,
+                    anchor,
+                    origin,
+                    side,
+                    window_id,
+                    revealed: warm,
+                    instant: warm,
+                    suppressed,
+                    revealed_at: warm.then_some(now),
+                    reset_gen,
+                    _delay_task: delay_task,
+                }
+            }).into()
         })
     }
 }
@@ -720,6 +855,41 @@ pub fn header_icon(id: &'static str, name: &'static str) -> crate::design::Butto
 
 pub fn sidebar_opener(id: &'static str) -> crate::design::Button {
     if theme::traffic_lights() { crate::design::Button::ghost(id).icon("sidebar").no_drag() } else { header_icon(id, "sidebar") }
+}
+
+#[cfg(test)]
+mod tooltip_warmup_tests {
+    use super::{TIP_WARM_WINDOW, TooltipWarmup};
+    use std::time::Duration;
+    use web_time::Instant;
+
+    #[test]
+    fn sequential_warmup_opens_instantly_and_resets_after_leave() {
+        let t0 = Instant::now();
+        let mut w = TooltipWarmup::default();
+        assert!(!w.is_warm(t0));
+        w.hide(t0 + Duration::from_millis(100), false, false);
+        assert!(!w.is_warm(t0 + Duration::from_millis(120)));
+        w.reveal();
+        assert!(w.is_warm(t0 + Duration::from_millis(300)));
+        w.hide(t0 + Duration::from_millis(350), true, false);
+        assert!(w.is_warm(t0 + Duration::from_millis(500)));
+        assert!(!w.is_warm(t0 + Duration::from_millis(350) + TIP_WARM_WINDOW));
+    }
+
+    #[test]
+    fn click_reset_and_touch_suppression_disable_warmup() {
+        let t0 = Instant::now();
+        let mut w = TooltipWarmup::default();
+        w.reveal();
+        w.hide(t0, true, true);
+        assert!(!w.is_warm(t0 + Duration::from_millis(10)));
+        w.reveal();
+        w.touch_suppressed = true;
+        assert!(!w.is_warm(t0 + Duration::from_millis(20)));
+        w.touch_suppressed = false;
+        assert!(w.is_warm(t0 + Duration::from_millis(20)));
+    }
 }
 
 #[cfg(test)]

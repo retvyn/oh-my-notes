@@ -50,7 +50,7 @@ impl RenderOnce for Dialog {
         let close = close.filter(|_| !alert);
         let line = super::text::primary_line();
         let (title_size, title_line) = if alert { (g.text + 5., g.text + 13.) } else { (g.text + 3., g.text + 9.) };
-        let header = (title.is_some() || description.is_some()).then(|| div().flex().flex_col().gap(px(if alert { 6. } else { 8. }))
+        let header = (title.is_some() || description.is_some()).then(|| div().flex().flex_col().gap(px(super::space::S2))
             .when_some(title, |d, t| d.child(div().text_size(px(title_size)).line_height(px(title_line)).font_weight(FontWeight::SEMIBOLD).text_color(color::foreground()).child(crate::ui::ui_para(t))))
             .when_some(description, |d, t| d.child(div().text_size(px(g.text)).line_height(px(line)).text_color(color::muted_foreground()).child(crate::ui::ui_para(t)))));
         let d = under(base, |d| {

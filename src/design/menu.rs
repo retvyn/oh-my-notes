@@ -496,7 +496,7 @@ impl RenderOnce for MenuItem {
         let key = id.clone();
         let probe = lab.clone().and_then(crate::devtools::row_probe);
         under(base, |d| {
-            d.relative().children(probe).flex_none().when(!two_lines, |d| d.h(px(g.menu_row_h))).when(two_lines, |d| d.min_h(px(g.menu_row_h)).py(px(6.)))
+            d.relative().children(probe).flex_none().when(!two_lines, |d| d.h(px(g.menu_row_h))).when(two_lines, |d| d.min_h(px(g.menu_row_h)).py(px(super::space::S2)))
                 .mx(px(g.menu_pad)).px(px(g.menu_row_px)).flex().items_center().gap(px(g.menu_gap)).rounded(px(g.menu_row_r))
                 .text_size(px(g.text)).line_height(px(super::text::primary_line())).text_color(fg)
                 .when(off, |d| d.opacity(0.5)).when(!off, |d| d.cursor_default())
@@ -506,7 +506,8 @@ impl RenderOnce for MenuItem {
                 .when_some(leading, |d, el| d.child(el))
                 .when(inset, |d| d.child(div().flex_none().w(px(16.))))
                 .when_some(lab, |d, s| {
-                    let text = div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label(s));
+                    let single = description.is_none();
+                    let text = div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(if single { label(s).optical() } else { label(s) });
                     match description {
                         Some(desc) => d.child(div().flex_1().min_w_0().flex().flex_col().child(text)
                             .child(div().text_size(px(g.text_xs)).line_height(px(super::text::xs_line())).text_color(caption).line_clamp(2).child(desc))),
@@ -541,7 +542,7 @@ impl RenderOnce for MenuLabel {
         let t = self.text;
         let h = LABEL_H + (super::ui_font() - 13.).max(0.) * 2.;
         under(self.base, |d| d.flex_none().h(px(h)).px(px(g.menu_pad + g.menu_row_px)).flex().items_center()
-            .text_size(px(g.text_xs)).text_color(color::muted_foreground()).whitespace_nowrap().child(label(t)))
+            .text_size(px(g.text_xs)).text_color(color::muted_foreground()).whitespace_nowrap().child(label(t).optical()))
     }
 }
 

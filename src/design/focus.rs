@@ -28,20 +28,25 @@ pub fn handle(id: &ElementId, window: &mut Window, cx: &mut App) -> FocusHandle 
     window.use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone()
 }
 
-pub fn control(mut e: Stateful<Div>, r: f32, bordered: bool, autofocus: bool, window: &mut Window, cx: &mut App) -> Stateful<Div> {
-    let Some(id) = e.interactivity().element_id.clone() else { return e };
-    let h = handle(&id, window, cx);
-    control_with(e, h, r, bordered, autofocus, window)
+pub fn control(e: Stateful<Div>, r: f32, bordered: bool, autofocus: bool, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    control_state(e, r, bordered, autofocus, true, window, cx).0
 }
 
-pub fn control_with(e: Stateful<Div>, h: FocusHandle, r: f32, bordered: bool, autofocus: bool, window: &mut Window) -> Stateful<Div> {
+pub(crate) fn control_state(mut e: Stateful<Div>, r: f32, bordered: bool, autofocus: bool, draw_ring: bool, window: &mut Window, cx: &mut App) -> (Stateful<Div>, bool) {
+    let Some(id) = e.interactivity().element_id.clone() else { return (e, false) };
+    let h = handle(&id, window, cx);
+    control_with_state(e, h, r, bordered, autofocus, draw_ring, window)
+}
+
+pub(crate) fn control_with_state(e: Stateful<Div>, h: FocusHandle, r: f32, bordered: bool, autofocus: bool, draw_ring: bool, window: &mut Window) -> (Stateful<Div>, bool) {
     if autofocus { self::autofocus(&h); }
     let shown = visible() && h.is_focused(window);
     let mut e = e.track_focus(&h).key_context("Button")
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
-    if !shown { return e }
+    if !shown { return (e, false) }
     let positioned = e.style().position.is_some();
-    e.when(!positioned, |d| d.relative()).opacity(1.).when(bordered, |d| d.border_color(super::color::ring())).child(ring(r))
+    let e = e.when(!positioned, |d| d.relative()).opacity(1.).when(bordered && draw_ring, |d| d.border_color(super::color::ring())).when(draw_ring, |d| d.child(ring(r)));
+    (e, true)
 }
 
 pub fn showing(id: &ElementId, window: &mut Window, cx: &mut App) -> bool { visible() && handle(id, window, cx).is_focused(window) }
@@ -216,9 +221,13 @@ fn rove(key: &str) -> Option<i32> {
 
 pub fn in_group() -> bool { GROUP.with(|c| c.borrow().is_some()) }
 
-pub fn member(mut e: Stateful<Div>, r: f32, on: bool, off: bool, pick: Option<Pick>, window: &mut Window, cx: &mut App) -> Stateful<Div> {
-    let Some(group) = GROUP.with(|c| c.borrow().clone()) else { return if off { e } else { control(e, r, false, false, window, cx) } };
-    let Some(id) = e.interactivity().element_id.clone() else { return e };
+pub fn member(e: Stateful<Div>, r: f32, on: bool, off: bool, pick: Option<Pick>, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    member_state(e, r, on, off, pick, true, window, cx).0
+}
+
+pub(crate) fn member_state(mut e: Stateful<Div>, r: f32, on: bool, off: bool, pick: Option<Pick>, draw_ring: bool, window: &mut Window, cx: &mut App) -> (Stateful<Div>, bool) {
+    let Some(group) = GROUP.with(|c| c.borrow().clone()) else { return if off { (e, false) } else { control_state(e, r, false, false, draw_ring, window, cx) } };
+    let Some(id) = e.interactivity().element_id.clone() else { return (e, false) };
     let h = handle(&id, window, cx);
     let at = { let mut g = group.borrow_mut(); g.now.push(Member { handle: h.clone(), on, off, pick }); g.now.len() - 1 };
     let stop = !off && {
@@ -227,7 +236,7 @@ pub fn member(mut e: Stateful<Div>, r: f32, on: bool, off: bool, pick: Option<Pi
         if g.had_focus { focused } else { on || (at == 0 && !g.had_on) }
     };
     let h = h.tab_stop(stop);
-    if off { return e }
+    if off { return (e, false) }
     let shown = visible() && h.is_focused(window);
     let g2 = group.clone();
     let mut e = e.track_focus(&h).key_context("Button")
@@ -249,9 +258,9 @@ pub fn member(mut e: Stateful<Div>, r: f32, on: bool, off: bool, pick: Option<Pi
             }
             cx.stop_propagation();
         });
-    if !shown { return e }
+    if !shown { return (e, false) }
     let positioned = e.style().position.is_some();
-    e.when(!positioned, |d| d.relative()).child(ring(r))
+    (e.when(!positioned, |d| d.relative()).when(draw_ring, |d| d.child(ring(r))), true)
 }
 
 #[cfg(test)]

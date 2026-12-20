@@ -1,4 +1,4 @@
-use super::{R, alpha, color, geo, icon};
+use super::{R, alpha, color, geo, icon, motion, space};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -10,17 +10,19 @@ impl Progress {
     pub fn then(mut self, value: f32) -> Self { self.then = value; self }
     pub fn id(mut self, id: impl Into<ElementId>) -> Self { self.id = Some(id.into()); self }
 }
-const EASE: std::time::Duration = std::time::Duration::from_millis(400);
+const EASE: std::time::Duration = std::time::Duration::from_millis(200);
 impl RenderOnce for Progress {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let target = self.value.clamp(0., 1.);
+        let reduced = motion::reduced(cx);
         let a = match self.id {
             None => target,
+            Some(_) if reduced => target,
             Some(id) => {
                 let st = window.use_keyed_state((id, "progress"), cx, |_, _| (target, target, None::<web_time::Instant>));
                 let (from, to, at) = *st.read(cx);
                 let k = at.map_or(1., |at| (at.elapsed().as_secs_f32() / EASE.as_secs_f32()).min(1.));
-                let shown = from + (to - from) * (1. - (1. - k) * (1. - k));
+                let shown = from + (to - from) * motion::fast_out(k);
                 if target != to {
                     let from = if target < shown { target } else { shown };
                     st.update(cx, |s, _| *s = (from, target, Some(web_time::Instant::now())));
@@ -85,9 +87,11 @@ impl Spinner {
     pub fn id(mut self, id: impl Into<ElementId>) -> Self { self.id = id.into(); self }
 }
 impl RenderOnce for Spinner {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        icon("sync-ring", self.size, self.color.unwrap_or_else(color::muted_foreground))
-            .with_animation(self.id, Animation::new(std::time::Duration::from_secs(1)).repeat(), |svg, t| svg.with_transformation(Transformation::rotate(percentage(t))))
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let _ = self.id;
+        let glyph = icon("sync-ring", self.size, self.color.unwrap_or_else(color::muted_foreground));
+        if motion::reduced(cx) { return glyph; }
+        glyph.with_timed_transformation(TimedTransformation::rotation(std::time::Duration::from_secs(1), Transformation::default()))
     }
 }
 
@@ -123,13 +127,13 @@ impl RenderOnce for Notice {
         let g = geo();
         let mut d = self.base;
         let caller = std::mem::take(d.style());
-        let mut d = d.flex().items_start().gap(px(10.)).text_size(px(g.text)).text_color(color::foreground())
-            .when(!self.plain, |d| d.px(px(16.)).py(px(12.)).rounded(px(R)).border_1().border_color(color::border()).bg(color::card()))
+        let mut d = d.flex().items_start().gap(px(space::S3)).text_size(px(g.text)).text_color(color::foreground())
+            .when(!self.plain, |d| d.px(px(space::S4)).py(px(space::S3)).rounded(px(R)).border_1().border_color(color::border()).bg(color::card()))
             .child(div().h(px(g.text * 1.5)).flex().items_center().child(StatusDot::new()))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(space::S1))
                 .when_some(self.title, |d, t| d.child(div().font_weight(FontWeight::MEDIUM).line_height(px(g.text * 1.375)).child(crate::ui::ui_para(t))))
                 .child(div().line_height(px(g.text * 1.5)).text_color(color::muted_foreground()).child(crate::ui::ui_para(self.text)))
-                .when(!self.actions.is_empty(), |d| d.child(div().pt(px(6.)).flex().flex_wrap().gap(px(8.)).children(self.actions))));
+                .when(!self.actions.is_empty(), |d| d.child(div().pt(px(space::S2)).flex().flex_wrap().gap(px(space::S2)).children(self.actions))));
         d.style().refine(&caller);
         d
     }
