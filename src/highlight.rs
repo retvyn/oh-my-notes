@@ -4,6 +4,15 @@ use std::ops::Range;
 
 pub type Span = (Range<usize>, Hsla, bool);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpanStyle {
+    pub italic: bool,
+    pub bold: bool,
+    pub strike: bool,
+}
+
+pub type StyledSpan = (Range<usize>, Hsla, SpanStyle);
+
 #[derive(Clone, Copy, PartialEq)]
 enum Tok {
     Comment,
@@ -698,7 +707,7 @@ pub fn spans(lang: &str, text: &str) -> Vec<Span> {
         "HTML" | "XML" | "HTMLBars" | "Django" => markup(text, matches!(lang, "HTMLBars" | "Django")),
         "CSS" | "SCSS" => css(text),
         "Diff" => diff(text),
-        "Markdown" => markdown(text),
+        "Markdown" => markdown_styled(text).into_iter().map(|(r, c, st)| (r, c, st.italic)).collect(),
         "JSON" => json(text),
         "YAML" => yaml(text),
         "TOML" | "Properties" => kv_config(text, lang == "Properties"),
@@ -713,6 +722,24 @@ pub fn spans(lang: &str, text: &str) -> Vec<Span> {
             None => vec![],
         },
     }
+}
+
+pub fn styled_spans(lang: &str, text: &str) -> Vec<StyledSpan> {
+    let lang = lang.trim();
+    if text.is_empty() || lang.is_empty() {
+        return vec![];
+    }
+    let lang = fdl_core::lang::exact(lang).unwrap_or(lang);
+    if lang.eq_ignore_ascii_case(fdl_core::lang::PLAIN) {
+        return vec![];
+    }
+    if lang == "Markdown" {
+        return markdown_styled(text);
+    }
+    spans(lang, text)
+        .into_iter()
+        .map(|(r, c, italic)| (r, c, SpanStyle { italic, bold: false, strike: false }))
+        .collect()
 }
 
 fn push(out: &mut Vec<Span>, r: Range<usize>, t: Tok) {
@@ -1705,42 +1732,304 @@ fn diff(text: &str) -> Vec<Span> {
     out
 }
 
-fn markdown(text: &str) -> Vec<Span> {
+fn push_md(out: &mut Vec<StyledSpan>, r: Range<usize>, t: Tok, style: SpanStyle) {
+    if r.start < r.end {
+        out.push((r, color(t), style));
+    }
+}
+
+fn md_fence(t: &str) -> Option<(u8, usize, &str)> {
+    let b = *t.as_bytes().first()?;
+    if b != b'`' && b != b'~' {
+        return None;
+    }
+    let n = t.bytes().take_while(|&c| c == b).count();
+    (n >= 3).then(|| (b, n, &t[n..]))
+}
+
+fn md_hr(t: &str) -> bool {
+    let bytes: Vec<u8> = t.bytes().filter(|&b| b != b' ' && b != b'\t').collect();
+    bytes.len() >= 3 && matches!(bytes[0], b'-' | b'*' | b'_') && bytes.iter().all(|&b| b == bytes[0])
+}
+
+fn md_table_sep(t: &str) -> bool {
+    t.contains('|')
+        && t.contains('-')
+        && t.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+        && t.split('|').any(|cell| {
+            let c = cell.trim().trim_matches(':');
+            c.len() >= 2 && c.bytes().all(|b| b == b'-')
+        })
+}
+
+fn md_word_boundary(line: &str, pos: usize, before: bool) -> bool {
+    if before {
+        line[..pos].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    } else {
+        line[pos..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    }
+}
+
+fn md_find_delim(line: &str, from: usize, delim: &str, word_bound: bool) -> Option<usize> {
+    let start = from + delim.len();
+    if start >= line.len() {
+        return None;
+    }
+    let first = line[start..].chars().next()?;
+    if first.is_whitespace() || (delim.len() == 1 && first == delim.chars().next().unwrap()) {
+        return None;
+    }
+    let mut scan = start;
+    while let Some(rel) = line[scan..].find(delim) {
+        let close = scan + rel;
+        let prev = line[..close].chars().next_back();
+        let after = close + delim.len();
+        let doubled = delim.len() == 1 && line[after..].starts_with(delim);
+        if prev.is_some_and(|c| !c.is_whitespace() && c != '\\')
+            && !doubled
+            && (!word_bound || md_word_boundary(line, after, false))
+        {
+            return Some(after);
+        }
+        scan = close + 1;
+    }
+    None
+}
+
+fn md_inline_code_end(line: &str, i: usize) -> Option<usize> {
+    let ticks = line[i..].bytes().take_while(|&b| b == b'`').count();
+    if ticks == 0 {
+        return None;
+    }
+    let mut scan = i + ticks;
+    while let Some(rel) = line[scan..].find('`') {
+        let pos = scan + rel;
+        let run = line[pos..].bytes().take_while(|&b| b == b'`').count();
+        if run == ticks {
+            return Some(pos + run);
+        }
+        scan = pos + run;
+    }
+    None
+}
+
+fn md_math_end(line: &str, i: usize) -> Option<usize> {
+    let delim = if line[i..].starts_with("$$") { "$$" } else { "$" };
+    let start = i + delim.len();
+    if start >= line.len() || (delim == "$" && line[start..].starts_with([' ', '\t', '$'])) {
+        return None;
+    }
+    let mut scan = start;
+    while let Some(rel) = line[scan..].find(delim) {
+        let close = scan + rel;
+        let prev = line[..close].chars().next_back();
+        if prev != Some('\\') && (delim == "$$" || !matches!(prev, Some(' ' | '\t'))) {
+            return Some(close + delim.len());
+        }
+        scan = close + 1;
+    }
+    None
+}
+
+fn md_try_link_or_tag(line: &str, at: usize, i: usize, base_style: SpanStyle, out: &mut Vec<StyledSpan>) -> Option<usize> {
+    let rest = &line[i..];
+    let ch = rest.chars().next()?;
+    if (rest.starts_with("![") || ch == '[') && let Some(bracket) = rest.find(']') && bracket > usize::from(ch == '!') {
+        let tail = &rest[bracket + 1..];
+        let close = tail.strip_prefix('(').and_then(|t| t.find(')')).or_else(|| tail.strip_prefix('[').and_then(|t| t.find(']')));
+        if let Some(end) = close {
+            push_md(out, at + i..at + i + bracket + 1, Tok::Attr, base_style);
+            push_md(out, at + i + bracket + 1..at + i + bracket + 1 + end + 2, Tok::String, base_style);
+            return Some(i + bracket + 1 + end + 2);
+        }
+    }
+    if ch == '<' && let Some(end) = rest[1..].find('>') {
+        let inner = &rest[1..1 + end];
+        if inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:") || (inner.contains('@') && !inner.contains(' ')) {
+            push_md(out, at + i..at + i + end + 2, Tok::String, base_style);
+            return Some(i + end + 2);
+        }
+        if rest.starts_with("<!--") && let Some(ce) = rest[4..].find("-->") {
+            push_md(out, at + i..at + i + 4 + ce + 3, Tok::Comment, SpanStyle { italic: true, ..base_style });
+            return Some(i + 4 + ce + 3);
+        }
+        if inner.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '/') {
+            push_md(out, at + i..at + i + end + 2, Tok::Tag, base_style);
+            return Some(i + end + 2);
+        }
+    }
+    None
+}
+
+fn md_try_emphasis(line: &str, at: usize, i: usize, base_style: SpanStyle, out: &mut Vec<StyledSpan>) -> Option<usize> {
+    let rest = &line[i..];
+    if rest.starts_with("~~~") {
+        return None;
+    }
+    if rest.starts_with("~~") && let Some(end) = md_find_delim(line, i, "~~", false) {
+        push_md(out, at + i..at + end, Tok::Comment, SpanStyle { strike: true, ..base_style });
+        return Some(end);
+    }
+    for (delim, tok, style, wb) in [
+        ("***", Tok::Keyword, SpanStyle { bold: true, italic: true, ..base_style }, false),
+        ("___", Tok::Keyword, SpanStyle { bold: true, italic: true, ..base_style }, true),
+        ("**", Tok::Keyword, SpanStyle { bold: true, ..base_style }, false),
+        ("__", Tok::Keyword, SpanStyle { bold: true, ..base_style }, true),
+        ("*", Tok::Type, SpanStyle { italic: true, ..base_style }, false),
+        ("_", Tok::Type, SpanStyle { italic: true, ..base_style }, true),
+    ] {
+        if rest.starts_with(delim)
+            && (!wb || md_word_boundary(line, i, true))
+            && let Some(end) = md_find_delim(line, i, delim, wb)
+        {
+            push_md(out, at + i..at + end, tok, style);
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn md_try_inline(
+    line: &str,
+    at: usize,
+    i: usize,
+    table_row: bool,
+    base_style: SpanStyle,
+    out: &mut Vec<StyledSpan>,
+) -> Option<usize> {
+    let rest = &line[i..];
+    let ch = rest.chars().next()?;
+    if ch == '\\' && rest.len() > 1 && rest.as_bytes()[1].is_ascii_punctuation() {
+        push_md(out, at + i..at + i + 2, Tok::Comment, base_style);
+        return Some(i + 2);
+    }
+    if table_row && ch == '|' {
+        push_md(out, at + i..at + i + 1, Tok::Comment, base_style);
+        return Some(i + 1);
+    }
+    if ch == '`' && let Some(end) = md_inline_code_end(line, i) {
+        push_md(out, at + i..at + end, Tok::String, base_style);
+        return Some(end);
+    }
+    if ch == '$' && let Some(end) = md_math_end(line, i) {
+        push_md(out, at + i..at + end, Tok::Number, base_style);
+        return Some(end);
+    }
+    md_try_link_or_tag(line, at, i, base_style, out).or_else(|| md_try_emphasis(line, at, i, base_style, out))
+}
+
+fn md_inline(
+    line: &str,
+    at: usize,
+    start: usize,
+    table_row: bool,
+    base: Option<(Tok, SpanStyle)>,
+    out: &mut Vec<StyledSpan>,
+) {
+    let base_style = base.map_or_else(SpanStyle::default, |(_, s)| s);
+    let mut i = start;
+    let mut plain_start = start;
+    while i < line.len() {
+        let prev_len = out.len();
+        if let Some(next) = md_try_inline(line, at, i, table_row, base_style, out) {
+            if plain_start < i && let Some((tok, st)) = base {
+                let added = out.split_off(prev_len);
+                push_md(out, at + plain_start..at + i, tok, st);
+                out.extend(added);
+            }
+            i = next;
+            plain_start = i;
+        } else {
+            i += line[i..].chars().next().unwrap().len_utf8();
+        }
+    }
+    if let Some((tok, st)) = base {
+        push_md(out, at + plain_start..at + line.len(), tok, st);
+    }
+}
+
+fn md_list_prefix(line: &str, at: usize, start: usize, out: &mut Vec<StyledSpan>) -> usize {
+    let rest = &line[start..];
+    let mut i = start;
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        push_md(out, at + i..at + i + 1, Tok::Title, SpanStyle::default());
+        i += 2;
+    } else {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && matches!(rest.as_bytes().get(digits), Some(b'.' | b')'))
+            && rest.as_bytes().get(digits + 1) == Some(&b' ')
+        {
+            push_md(out, at + i..at + i + digits + 1, Tok::Number, SpanStyle::default());
+            i += digits + 2;
+        } else {
+            return i;
+        }
+    }
+    let after = &line[i..];
+    if (after.starts_with("[ ]") || after.starts_with("[x]") || after.starts_with("[X]"))
+        && after.as_bytes().get(3).is_none_or(|b| *b == b' ' || *b == b'\t')
+    {
+        let checked = !after.starts_with("[ ]");
+        push_md(out, at + i..at + i + 3, if checked { Tok::Literal } else { Tok::Attr }, SpanStyle::default());
+        i += 3;
+    }
+    i
+}
+
+fn markdown_styled(text: &str) -> Vec<StyledSpan> {
     let mut out = vec![];
     let mut at = 0;
-    let mut in_fence = false;
+    let mut fence: Option<(u8, usize)> = None;
     for line in text.split('\n') {
         let r = at..at + line.len();
         let t = line.trim_start();
         let lead = line.len() - t.len();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            in_fence = !in_fence;
-            push(&mut out, r, Tok::Comment);
-        } else if in_fence {
-            push(&mut out, r, Tok::String);
-        } else if t.starts_with('#') {
-            push(&mut out, r, Tok::Tag);
-        } else {
-            let mut i = lead;
-            if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") || t.starts_with("> ") {
-                push(&mut out, at + lead..at + lead + 1, Tok::Title);
-                i = lead + 2;
+        if let Some((fc, flen)) = fence {
+            if let Some((c2, n2, rest)) = md_fence(t) && c2 == fc && n2 >= flen && rest.trim().is_empty() {
+                fence = None;
+                push_md(&mut out, r, Tok::Comment, SpanStyle { italic: true, ..Default::default() });
+            } else {
+                push_md(&mut out, r, Tok::String, SpanStyle::default());
             }
-            while i < line.len() {
-                let rest = &line[i..];
-                if rest.starts_with('`') && let Some(k) = rest[1..].find('`') {
-                    push(&mut out, at + i..at + i + k + 2, Tok::String);
-                    i += k + 2;
-                } else if rest.starts_with("**") && let Some(k) = rest[2..].find("**") {
-                    push(&mut out, at + i..at + i + k + 4, Tok::Keyword);
-                    i += k + 4;
-                } else if rest.starts_with('[') && let Some(mid) = rest[1..].find("](") && let Some(end) = rest[mid + 3..].find(')') {
-                    push(&mut out, at + i..at + i + mid + 2, Tok::Attr);
-                    push(&mut out, at + i + mid + 2..at + i + mid + 3 + end + 1, Tok::String);
-                    i += mid + 3 + end + 1;
-                } else {
-                    i += rest.chars().next().unwrap().len_utf8();
+        } else if let Some((fc, flen, info)) = md_fence(t) {
+            fence = Some((fc, flen));
+            push_md(&mut out, at + lead..at + lead + flen, Tok::Comment, SpanStyle { italic: true, ..Default::default() });
+            let info_trim = info.trim();
+            if !info_trim.is_empty() {
+                let info_lead = info.len() - info.trim_start().len();
+                let start = at + lead + flen + info_lead;
+                push_md(&mut out, start..start + info_trim.len(), Tok::Type, SpanStyle::default());
+            }
+        } else if md_hr(t) {
+            push_md(&mut out, at + lead..at + line.len(), Tok::Comment, SpanStyle::default());
+        } else {
+            let hashes = t.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes) && t.as_bytes().get(hashes).is_none_or(|b| *b == b' ' || *b == b'\t') {
+                let bold = SpanStyle { bold: true, ..Default::default() };
+                push_md(&mut out, at + lead..at + lead + hashes, Tok::Keyword, bold);
+                let mut body = lead + hashes;
+                while line.as_bytes().get(body).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                    body += 1;
                 }
+                md_inline(line, at, body, false, Some((Tok::Tag, bold)), &mut out);
+            } else if t.starts_with('[') && let Some(mid) = t[1..].find("]:") && mid > 0 {
+                push_md(&mut out, at + lead..at + lead + mid + 2, Tok::Attr, SpanStyle::default());
+                push_md(&mut out, at + lead + mid + 2..at + line.len(), Tok::String, SpanStyle::default());
+            } else if md_table_sep(t) {
+                push_md(&mut out, at + lead..at + line.len(), Tok::Comment, SpanStyle::default());
+            } else {
+                let mut i = lead;
+                while line[i..].starts_with('>') {
+                    push_md(&mut out, at + i..at + i + 1, Tok::Title, SpanStyle::default());
+                    i += 1;
+                    while line.as_bytes().get(i).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                        i += 1;
+                    }
+                }
+                i = md_list_prefix(line, at, i, &mut out);
+                let table_row = t.starts_with('|') || line[i..].contains(" | ");
+                md_inline(line, at, i, table_row, None, &mut out);
             }
         }
         at += line.len() + 1;
@@ -1927,5 +2216,39 @@ mod tests {
                 prev_end = r.end;
             }
         }
+    }
+
+    #[test]
+    fn markdown_gfm_highlighting_and_styles() {
+        let src = "# Heading with `code`\n\n> - [x] **bold** *italic* ***both*** ~~strike~~ ![img](a.png) <https://example.com> $x^2$\n1. foo_bar_baz ``a ` b`` <span>hi</span>\n---\n| A | B |\n| --- | :---: |\n| 1 | 2 |\n```rust\nlet x = 1;\n```\n";
+        let out = styled_spans("Markdown", src);
+        let mut prev_end = 0usize;
+        for (r, _, _) in &out {
+            assert!(r.start < r.end && r.end <= src.len(), "invalid range {r:?}");
+            assert!(src.is_char_boundary(r.start) && src.is_char_boundary(r.end));
+            assert!(r.start >= prev_end, "overlap prev={prev_end} cur={r:?}");
+            prev_end = r.end;
+        }
+        let find = |needle: &str| {
+            out.iter().find(|(r, _, _)| &src[r.clone()] == needle).map(|(_, _, st)| *st)
+        };
+        assert!(find("#").is_some_and(|s| s.bold));
+        assert!(find("Heading with ").is_some_and(|s| s.bold));
+        assert!(find("`code`").is_some_and(|s| s.bold));
+        assert!(find("**bold**").is_some_and(|s| s.bold && !s.italic));
+        assert!(find("*italic*").is_some_and(|s| s.italic && !s.bold));
+        assert!(find("***both***").is_some_and(|s| s.bold && s.italic));
+        assert!(find("~~strike~~").is_some_and(|s| s.strike));
+        assert!(find("[x]").is_some());
+        assert!(find("1.").is_some());
+        assert!(find("``a ` b``").is_some());
+        assert!(find("![img]").is_some());
+        assert!(find("<https://example.com>").is_some());
+        assert!(find("$x^2$").is_some());
+        assert!(find("<span>").is_some());
+        assert!(find("---").is_some());
+        assert!(find("| --- | :---: |").is_some());
+        assert!(find("rust").is_some());
+        assert!(find("_bar_").is_none(), "snake_case underscores must not trigger italic");
     }
 }

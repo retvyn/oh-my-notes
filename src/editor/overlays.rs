@@ -151,7 +151,11 @@ pub fn kind_color(k: &BlockKind) -> Hsla {
 
 fn menu_line_numbers(kind: &BlockKind, markdown: bool) -> Option<bool> {
     match kind {
-        BlockKind::Code { lang, show_code, lines, .. } if !markdown && (lang != crate::mermaid::LANG || *show_code) => Some(*lines),
+        BlockKind::Code { lang, show_code, lines, .. }
+            if !markdown && ((lang != crate::mermaid::LANG && fdl_core::lang::exact(lang) != Some("Markdown")) || *show_code) =>
+        {
+            Some(*lines)
+        }
         _ => None,
     }
 }

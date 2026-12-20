@@ -967,7 +967,7 @@ pub fn build_runs(
     text: &RichText,
     spec: &TextSpec,
     marked: Option<&Range<usize>>,
-    highlight: Option<&Vec<crate::highlight::Span>>,
+    highlight: Option<&Vec<crate::highlight::StyledSpan>>,
 ) -> Vec<TextRun> {
     let mut runs = vec![];
     let ascii = text.text.is_ascii();
@@ -1005,12 +1005,12 @@ pub fn build_runs(
             }
             let mut color = span_color(spec, m);
             if !m.code && m.link.is_none() && tags.iter().any(|t| t.start <= a && b <= t.end) { color = Theme::link(); }
-            let mut hl_italic = false;
+            let mut hl_style = crate::highlight::SpanStyle::default();
             if let Some(h) = highlight {
                 let i = h.partition_point(|(r, _, _)| r.end <= a);
-                if let Some((_, hc, it)) = h.get(i).filter(|(r, _, _)| r.start <= a && b <= r.end) {
+                if let Some((_, hc, st)) = h.get(i).filter(|(r, _, _)| r.start <= a && b <= r.end) {
                     color = *hc;
-                    hl_italic = *it;
+                    hl_style = *st;
                 }
             }
             let in_marked = marked.is_some_and(|mr| mr.start <= a && b <= mr.end && mr.start < mr.end);
@@ -1036,13 +1036,17 @@ pub fn build_runs(
                     font.family = f.into();
                 }
             }
-            if hl_italic {
+            if hl_style.italic {
                 font.style = FontStyle::Italic;
+            }
+            if hl_style.bold {
+                font.weight = bold_weight();
             }
             if m.code && !spec.mono {
                 font.weight = if m.bold { bold_weight() } else { FontWeight::NORMAL };
             }
             let background_color = mark_bg(spec, m);
+            let strikethrough = hl_style.strike.then_some(StrikethroughStyle { thickness: px(1.), color: Some(color) });
             let fonts = match &spec.font_runs { Some(f) => f(&text.text[a..b]), None => vec![(b - a, font)] };
             for (len, font) in fonts {
                 runs.push(TextRun {
@@ -1051,7 +1055,7 @@ pub fn build_runs(
                     color: match background_color { Some(b) => crate::theme::on_mark(color, b), None => color },
                     background_color,
                     underline,
-                    strikethrough: None,
+                    strikethrough,
                 });
             }
         }
@@ -1191,7 +1195,7 @@ impl Element for RichTextElement {
                         None => (SharedString::default(), vec![]),
                     }
                 } else {
-                    let hl = highlight.as_deref().map(|lang| crate::highlight::spans(lang, &src_text.text));
+                    let hl = highlight.as_deref().map(|lang| crate::highlight::styled_spans(lang, &src_text.text));
                     let mut runs = build_runs(src_text, &spec, marked.as_ref(), hl.as_ref());
                     let mut raw = src_text.text.clone();
                     if has_inline {

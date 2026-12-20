@@ -870,10 +870,17 @@ impl R<'_> {
         let folded = b.folded;
         let show_code = matches!(b.kind, BlockKind::Code { show_code: true, .. });
         let mermaid = !folded && lang == crate::mermaid::LANG;
-        let reveal = editing && !self.ed.read_only;
+        let md_lang = !folded && is_markdown_lang(lang);
+        let reveal = (editing || (lang_open && self.ed.core.sel.head.block == id)) && !self.ed.read_only;
         let (d_top, d_side) = if feishu { (40., 20.) } else { (36., 16.) };
-        let diagram = if mermaid && !show_code { self.diagram(b, reveal, d_top, d_side, cx) } else { None };
-        let (diagram, code_too) = diagram.map_or((None, false), |(d, c)| (Some(d), c));
+        let preview = if mermaid && !show_code {
+            self.diagram(b, reveal, d_top, d_side, cx)
+        } else if md_lang && !show_code {
+            self.markdown_preview(b, reveal, d_top, d_side, cx)
+        } else {
+            None
+        };
+        let (diagram, code_too) = preview.map_or((None, false), |(d, c)| (Some(d), c));
         let menu_on = matches!(&self.ed.menu, Some(Menu::Block { block, .. }) | Some(Menu::Add { block, .. }) if *block == id);
         let selected = !menu_on && self.selected.contains(&id);
         let header_btn = |id_s: &'static str| {
@@ -1076,21 +1083,33 @@ impl R<'_> {
                                             cx.listener(move |e, _, window, cx| {
                                                 cx.stop_propagation();
                                                 e.core.checkpoint(core::EditKind::Other);
+                                                let mut next_wrap = None;
                                                 if let Some(b) = e.core.block_mut(id)
                                                     && let BlockKind::Code { wrap, .. } = &mut b.kind
                                                 {
                                                     *wrap = !*wrap;
+                                                    next_wrap = Some(*wrap);
+                                                }
+                                                if let Some(on) = next_wrap {
+                                                    crate::settings::remember_code_wrap(on);
                                                 }
                                                 e.changed_preserving_viewport(window, cx);
                                             }),
                                         ),
                                 )
                             })
-                            .when(mermaid, |d| {
+                            .when(mermaid || md_lang, |d| {
+                                let label = if mermaid {
+                                    if show_code { crate::settings::tr("显示图表", "Show diagram") } else { crate::settings::tr("隐藏图表", "Hide diagram") }
+                                } else if show_code {
+                                    crate::settings::tr("显示预览", "Show preview")
+                                } else {
+                                    crate::settings::tr("隐藏预览", "Hide preview")
+                                };
                                 d.child(
                                     header_btn("code-view")
                                         .child(icon(if show_code { "view-preview" } else { "code" }, btn_icon, Theme::icon()))
-                                        .child(if show_code { crate::settings::tr("显示图表", "Show diagram") } else { crate::settings::tr("隐藏图表", "Hide diagram") })
+                                        .child(label)
                                         .child(sep(btn_sep))
                                         .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
                                             cx.stop_propagation();
@@ -1167,7 +1186,40 @@ fn code_lines(b: &Block) -> bool {
     !matches!(b.kind, BlockKind::Code { lines: false, .. })
 }
 
+fn is_markdown_lang(lang: &str) -> bool {
+    fdl_core::lang::exact(lang) == Some("Markdown")
+}
+
 impl R<'_> {
+    fn markdown_preview(&self, b: &Block, below: bool, top: f32, side: f32, cx: &mut Context<Editor>) -> Option<(AnyElement, bool)> {
+        if b.text.text.trim().is_empty() {
+            return None;
+        }
+        let id = b.id;
+        let el = div()
+            .id(("code-markdown", id.0))
+            .relative()
+            .when(below, |d| d.mt(px(-4.)).pt(px(12.)).border_t_1().border_color(Theme::line_divider()))
+            .when(!below, |d| d.pt(px(top)))
+            .pb(px(16.))
+            .px(px(side))
+            .child(super::md_preview::render_preview(&b.text.text))
+            .when(!below && !self.ed.read_only, |d| {
+                d.cursor_text().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        e.core.clear_block_sel();
+                        e.menu = None;
+                        e.core.caret_to_end_of(id);
+                        window.focus(&e.focus, cx);
+                        cx.notify();
+                    }),
+                )
+            })
+            .into_any_element();
+        Some((el, false))
+    }
     fn diagram(&self, b: &Block, below: bool, top: f32, side: f32, cx: &mut Context<Editor>) -> Option<(AnyElement, bool)> {
         if b.text.text.trim().is_empty() { return None; }
         let id = b.id;
@@ -1264,8 +1316,9 @@ impl Editor {
 
     fn diagram_nonce(&self, focused: bool) -> Option<(BlockId, u64)> {
         let id = self.core.sel.head.block;
-        let on = focused && !self.read_only
-            && matches!(self.core.kind_of(id), Some(BlockKind::Code { lang, show_code: false, .. }) if lang == crate::mermaid::LANG);
+        let active = focused || matches!(&self.menu, Some(Menu::Lang { block, .. }) if *block == id);
+        let on = active && !self.read_only
+            && matches!(self.core.kind_of(id), Some(BlockKind::Code { lang, show_code: false, .. }) if lang == crate::mermaid::LANG || is_markdown_lang(lang));
         on.then(|| (id, 0x6d65_726d_u64.wrapping_mul(id.0 | 1)))
     }
 }

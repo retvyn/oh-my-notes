@@ -513,6 +513,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("无效公式", "Công thức không hợp lệ"),
     ("显示图表", "Hiện sơ đồ"),
     ("隐藏图表", "Ẩn sơ đồ"),
+    ("显示预览", "Hiện bản xem trước"),
+    ("隐藏预览", "Ẩn bản xem trước"),
     ("正在绘制图表…", "Đang vẽ sơ đồ…"),
     ("图表有误：", "Sơ đồ có lỗi: "),
     ("放大查看", "Xem lớn hơn"),

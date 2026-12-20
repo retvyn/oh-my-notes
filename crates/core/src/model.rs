@@ -970,6 +970,9 @@ pub enum BlockKind {
 }
 
 static CODE_WRAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_CODE_LANG: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+static LAST_CODE_WRAP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 pub fn set_code_wrap(on: bool) {
     CODE_WRAP.store(on, Ordering::Relaxed);
     #[cfg(test)]
@@ -978,13 +981,68 @@ pub fn set_code_wrap(on: bool) {
 #[cfg(not(test))]
 pub fn code_wrap() -> bool { CODE_WRAP.load(Ordering::Relaxed) }
 #[cfg(test)]
-thread_local! { static CODE_WRAP_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! {
+    static CODE_WRAP_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_CODE_LANG_HERE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static LAST_CODE_WRAP_HERE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 #[cfg(test)]
 pub fn code_wrap() -> bool { CODE_WRAP_HERE.with(|c| c.get()) }
+
+pub fn set_last_code_lang(lang: &str) {
+    let val = lang.trim();
+    let val = if val.is_empty() { String::new() } else { crate::lang::exact(val).unwrap_or(val).to_string() };
+    *LAST_CODE_LANG.write().unwrap_or_else(|e| e.into_inner()) = val.clone();
+    #[cfg(test)]
+    LAST_CODE_LANG_HERE.with(|c| *c.borrow_mut() = val);
+}
+
+#[cfg(not(test))]
+pub fn last_code_lang() -> String {
+    let s = LAST_CODE_LANG.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if s.trim().is_empty() { crate::lang::PLAIN.into() } else { s }
+}
+
+#[cfg(test)]
+pub fn last_code_lang() -> String {
+    LAST_CODE_LANG_HERE.with(|c| {
+        let s = c.borrow();
+        if s.trim().is_empty() { crate::lang::PLAIN.into() } else { s.clone() }
+    })
+}
+
+pub fn set_last_code_wrap(on: Option<bool>) {
+    let v = match on { None => 0, Some(false) => 1, Some(true) => 2 };
+    LAST_CODE_WRAP.store(v, Ordering::Relaxed);
+    #[cfg(test)]
+    LAST_CODE_WRAP_HERE.with(|c| c.set(v));
+}
+
+#[cfg(not(test))]
+pub fn last_code_wrap() -> Option<bool> {
+    match LAST_CODE_WRAP.load(Ordering::Relaxed) { 1 => Some(false), 2 => Some(true), _ => None }
+}
+
+#[cfg(test)]
+pub fn last_code_wrap() -> Option<bool> {
+    match LAST_CODE_WRAP_HERE.with(|c| c.get()) { 1 => Some(false), 2 => Some(true), _ => None }
+}
+
+pub fn new_code_wrap() -> bool {
+    last_code_wrap().unwrap_or_else(code_wrap)
+}
 
 impl BlockKind {
     pub fn code(lang: impl Into<String>) -> BlockKind {
         BlockKind::Code { lang: lang.into(), caption: None, wrap: code_wrap(), show_code: false, raw: false, lines: true }
+    }
+
+    pub fn new_code(lang: Option<&str>) -> BlockKind {
+        let lang = lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(last_code_lang, |s| crate::lang::exact(s).unwrap_or(s).to_string());
+        BlockKind::Code { lang, caption: None, wrap: new_code_wrap(), show_code: false, raw: false, lines: true }
     }
 
     pub fn has_text(&self) -> bool {

@@ -565,6 +565,7 @@ pub struct Core {
     pub markdown: bool,
     pub typing: Typing,
     typed_in_equation: Option<Pos>,
+    last_explicit_code: Option<(BlockId, String)>,
     group: EditGroup,
 }
 
@@ -629,8 +630,13 @@ impl Core {
             markdown: false,
             typing: Typing::default(),
             typed_in_equation: None,
+            last_explicit_code: None,
             group: EditGroup(None),
         }
+    }
+
+    pub fn take_explicit_code_fence(&mut self) -> Option<(BlockId, String)> {
+        self.last_explicit_code.take()
     }
 
     pub fn reminders(&self) -> Vec<InlineReminder> {
@@ -4321,24 +4327,30 @@ impl Core {
         self.parent_of(id).is_some_and(|p| f(&p.kind))
     }
 
-    fn block_trigger(&self, id: BlockId, prefix: &str, enter: bool) -> Option<BlockKind> {
+    fn block_trigger(&self, id: BlockId, prefix: &str, enter: bool) -> Option<(BlockKind, bool)> {
         let prefix = &ascii_marker(prefix);
         let cur = self.kind_of(id)?;
         let in_cell = self.is_in_table(id);
         let in_quote = self.parent_kind_is(id, |k| matches!(k, BlockKind::Quote));
         let in_callout = self.parent_kind_is(id, |k| matches!(k, BlockKind::Callout { .. }));
-        let code = |lang: &str| -> Option<BlockKind> {
-            (!lang.contains(char::is_whitespace) && !in_callout)
-                .then(|| BlockKind::code(crate::lang::resolve(lang)))
+        let code = |lang: &str| -> Option<(BlockKind, bool)> {
+            if lang.contains(char::is_whitespace) || in_callout {
+                return None;
+            }
+            if lang.is_empty() {
+                Some((BlockKind::new_code(None), false))
+            } else {
+                Some((BlockKind::new_code(Some(crate::lang::resolve(lang))), true))
+            }
         };
         if enter {
             return prefix.strip_prefix("```").and_then(code);
         }
         let body = prefix.strip_suffix(' ')?;
         match body {
-            "-" | "*" | "+" => return Some(BlockKind::Bullet),
-            "[]" | "[ ]" | "【】" => return Some(BlockKind::Todo { done: false }),
-            ">" | "|" | "》" if !in_cell && !in_quote => return Some(BlockKind::Quote),
+            "-" | "*" | "+" => return Some((BlockKind::Bullet, false)),
+            "[]" | "[ ]" | "【】" => return Some((BlockKind::Todo { done: false }, false)),
+            ">" | "|" | "》" if !in_cell && !in_quote => return Some((BlockKind::Quote, false)),
             _ => {}
         }
         if !body.is_empty() && body.len() <= 9 && body.bytes().all(|c| c == b'#') {
@@ -4346,7 +4358,7 @@ impl Core {
             if matches!(cur, BlockKind::Heading { level: l, .. } if *l == level) {
                 return None;
             }
-            return Some(BlockKind::Heading { level, seq_auto: false });
+            return Some((BlockKind::Heading { level, seq_auto: false }, false));
         }
         if let Some(num) = body.strip_suffix('.').or_else(|| body.strip_suffix('。'))
             && !num.is_empty()
@@ -4354,9 +4366,9 @@ impl Core {
         {
             let n: u32 = num.parse().ok()?;
             if let BlockKind::Heading { level, .. } = cur {
-                return (!self.markdown).then_some(BlockKind::Heading { level: *level, seq_auto: true });
+                return (!self.markdown).then_some((BlockKind::Heading { level: *level, seq_auto: true }, false));
             }
-            return Some(BlockKind::Ordered { seq: (n != 1).then_some(n) });
+            return Some((BlockKind::Ordered { seq: (n != 1).then_some(n) }, false));
         }
         if let BlockKind::Heading { level, .. } = cur
             && !self.markdown
@@ -4364,7 +4376,7 @@ impl Core {
             && num.contains('.')
             && num.split('.').all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
         {
-            return Some(BlockKind::Heading { level: *level, seq_auto: true });
+            return Some((BlockKind::Heading { level: *level, seq_auto: true }, false));
         }
         if let Some(lang) = body.strip_prefix("```") {
             return code(lang);
@@ -4386,7 +4398,12 @@ impl Core {
             return false;
         }
         let prefix = self.text_of(p.block).unwrap().text[..p.offset].to_string();
-        let Some(kind) = self.block_trigger(p.block, &prefix, enter) else { return false };
+        let Some((kind, explicit_code)) = self.block_trigger(p.block, &prefix, enter) else { return false };
+        let explicit = if explicit_code && let BlockKind::Code { lang, .. } = &kind {
+            Some((p.block, lang.clone()))
+        } else {
+            None
+        };
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         let t = self.text_mut(p.block).unwrap();
@@ -4403,6 +4420,7 @@ impl Core {
         }
         self.normalize();
         self.sel = Selection::caret(Pos::new(p.block, 0));
+        self.last_explicit_code = explicit;
         true
     }
 
@@ -6714,6 +6732,37 @@ mod tests {
         c.sel = Selection::caret(Pos::new(id(&c, 1), 0));
         typed(&mut c, "[x] ");
         assert!(xml(&c).contains("<p>[x] </p>"), "{}", xml(&c));
+    }
+
+    #[test]
+    fn bare_code_fence_inherits_remembered_lang_and_wrap() {
+        crate::model::set_last_code_lang("Bash");
+        crate::model::set_last_code_wrap(Some(true));
+
+        let mut c = doc("<title>T</title><p></p>");
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        typed(&mut c, "``` ");
+        assert!(matches!(c.kind_of(b), Some(BlockKind::Code { lang, wrap: true, .. }) if lang == "Bash"));
+        assert_eq!(c.take_explicit_code_fence(), None);
+
+        let mut c2 = doc("<title>T</title><p></p>");
+        let b2 = id(&c2, 1);
+        c2.sel = Selection::caret(Pos::new(b2, 0));
+        typed(&mut c2, "```");
+        assert!(c2.markdown_enter_shortcut());
+        assert!(matches!(c2.kind_of(b2), Some(BlockKind::Code { lang, wrap: true, .. }) if lang == "Bash"));
+        assert_eq!(c2.take_explicit_code_fence(), None);
+
+        let mut c3 = doc("<title>T</title><p></p>");
+        let b3 = id(&c3, 1);
+        c3.sel = Selection::caret(Pos::new(b3, 0));
+        typed(&mut c3, "```py ");
+        assert!(matches!(c3.kind_of(b3), Some(BlockKind::Code { lang, wrap: true, .. }) if lang == "Python"));
+        assert_eq!(c3.take_explicit_code_fence(), Some((b3, "Python".into())));
+
+        crate::model::set_last_code_lang("");
+        crate::model::set_last_code_wrap(None);
     }
 
     #[test]

@@ -195,6 +195,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("取消换行", "Ne pas renvoyer à la ligne"),
     ("显示图表", "Afficher le diagramme"),
     ("隐藏图表", "Masquer le diagramme"),
+    ("显示预览", "Afficher l’aperçu"),
+    ("隐藏预览", "Masquer l’aperçu"),
     ("正在绘制图表…", "Dessin du diagramme…"),
     ("图表有误：", "Erreur dans le diagramme : "),
     ("放大查看", "Agrandir"),

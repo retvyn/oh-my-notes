@@ -10,6 +10,15 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
     dom_to_blocks(&root, has_class(&dom.document, "lark-doc"))
 }
 
+pub fn html_code_lang(html: &str) -> Option<String> {
+    let dom = html5ever::parse_document(RcDom::default(), Default::default()).from_utf8().read_from(&mut html.as_bytes()).ok()?;
+    let root = find(&dom.document, "body").unwrap_or_else(|| dom.document.clone());
+    let target = find(&root, "pre").or_else(|| find(&root, "code"))?;
+    let raw = code_lang(&target).or_else(|| find(&target, "code").and_then(|c| code_lang(&c)))?;
+    let resolved = crate::lang::resolve(&raw);
+    (resolved != crate::lang::PLAIN).then(|| resolved.to_string())
+}
+
 pub(crate) fn dom_to_blocks(root: &Handle, is_lark: bool) -> Vec<Block> {
     let mut out = vec![];
     let mut all_sizes = Sizes::default();

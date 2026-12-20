@@ -107,7 +107,7 @@ pub enum Menu {
 
 pub type BoundsMap = Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrollIntent { RevealCaret, PreserveViewport }
 
 #[derive(Clone, Copy)]
@@ -179,6 +179,7 @@ pub struct Editor {
     pub(super) custom_pick: Option<(bool, Option<BlockId>)>,
     pub(super) color_field: Entity<TextField>,
     pub last_lang: String,
+    explicit_code_lang: rustc_hash::FxHashSet<BlockId>,
     pub link_field: Entity<TextField>,
     pub link_text_field: Entity<TextField>,
     pub(super) link_ui: super::link::LinkUi,
@@ -506,7 +507,8 @@ impl Editor {
             tw_snap: false,
             custom_pick: None,
             color_field,
-            last_lang: "Plain Text".into(),
+            last_lang: crate::settings::last_code_lang(),
+            explicit_code_lang: Default::default(),
             link_field,
             link_text_field,
             link_ui: Default::default(),
@@ -732,6 +734,7 @@ impl Editor {
         self.sync_marked();
         self.menu = None;
         self.slash = None;
+        self.explicit_code_lang.clear();
         self.items_key = None;
         self.items_synced = None;
         self.item_by_block.clear();
@@ -756,6 +759,7 @@ impl Editor {
     }
 
     fn changed_with_scroll(&mut self, intent: ScrollIntent, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_explicit_code_fence();
         let reveal = intent == ScrollIntent::RevealCaret;
         self.core.equation_on_leave();
         self.sync_marked();
@@ -774,10 +778,7 @@ impl Editor {
         }
         self.sync_slash();
         self.sync_mention();
-        self.autoscroll = reveal;
-        if !reveal && matches!(self.reveal, Some((super::render::Reveal::Caret, _))) {
-            self.reveal = None;
-        }
+        apply_scroll_intent(intent, &mut self.autoscroll, &mut self.reveal);
         self.restart_blink(window, cx);
         cx.notify();
     }
@@ -1399,17 +1400,18 @@ impl Editor {
         }
     }
 
-    pub fn set_lang(&mut self, block: BlockId, lang: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.core.checkpoint(core::EditKind::Other);
-        if let Some(b) = self.core.block_mut(block)
-            && let BlockKind::Code { lang: l, raw, .. } = &mut b.kind
-        {
-            if l != lang { *raw = false; }
-            *l = lang.to_string();
+    fn sync_explicit_code_fence(&mut self) {
+        if let Some((bid, lang)) = self.core.take_explicit_code_fence() {
+            self.explicit_code_lang.insert(bid);
+            self.last_lang = lang.clone();
+            crate::settings::remember_code_lang(&lang);
         }
-        self.last_lang = lang.to_string();
+    }
+
+    pub fn set_lang(&mut self, block: BlockId, lang: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let intent = apply_set_lang(&mut self.core, &mut self.explicit_code_lang, &mut self.last_lang, block, lang);
         self.close_menu_focus(window, cx);
-        self.changed(window, cx);
+        self.changed_with_scroll(intent, window, cx);
     }
 
     pub fn open_lang_menu(&mut self, block: BlockId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1511,7 +1513,7 @@ impl Editor {
             ids = vec![block];
         }
         self.core.set_block_bg(&ids, bg);
-        self.changed(window, cx);
+        self.changed_preserving_viewport(window, cx);
     }
 
     pub fn whole_blocks(&self) -> Option<Vec<BlockId>> {
@@ -2432,6 +2434,14 @@ impl Editor {
         self.paste_with(true, false, window, cx);
     }
 
+    fn code_paste_detect_target(&self, target: BlockId) -> Option<BlockId> {
+        code_paste_detect_target_in(&self.core, &self.explicit_code_lang, target)
+    }
+
+    fn maybe_autodetect_code_lang(&mut self, target: Option<BlockId>, hint: Option<String>) {
+        autodetect_code_lang_in(&mut self.core, target, hint);
+    }
+
     fn paste_with(&mut self, plain: bool, text_only: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard(window, cx) {
             return;
@@ -2467,10 +2477,29 @@ impl Editor {
         }
         let target = self.core.paste_target_block();
         let rich_target = target != TITLE && !self.core.is_code(target);
+        let code_detect_target = self.code_paste_detect_target(target);
         let md = self.markdown;
         let keep = |b: Vec<Block>| if md { crate::markdown::keepable(b) } else { b };
         let internal = meta.and_then(|xml| docxml::parse(&xml).ok()).map(|d| keep(d.blocks)).filter(|b| !b.is_empty());
+        let internal_code_lang = code_detect_target.and_then(|_| {
+            internal.as_ref().and_then(|bs| match bs.as_slice() {
+                [one] => match &one.kind {
+                    BlockKind::Code { lang, .. } if !lang.trim().is_empty() && !lang.eq_ignore_ascii_case(fdl_core::lang::PLAIN) => Some(lang.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+        });
         let plain = plain || (text_only && internal.is_none() && image.is_none() && file_refs.is_none_or(|f| f.is_empty()));
+        let code_html_lang = if code_detect_target.is_some() && !plain && internal.is_none() {
+            let raw_html = match &fake {
+                Some(f) => f.html.clone(),
+                None => crate::clipboard::clipboard_html(item.as_ref()),
+            };
+            raw_html.as_deref().and_then(crate::paste::html_code_lang)
+        } else {
+            None
+        };
         if !plain && !md && rich_target && internal.is_none() && let Some(mut bd) = text.as_deref().and_then(crate::whiteboard::Board::from_clipboard) {
             crate::board::tools::image::store_inline_files(&mut bd.files, None);
             self.core.paste_blocks(vec![Block::new(BlockKind::Board(std::sync::Arc::new(bd)), RichText::default()), Block::text("")]);
@@ -2560,6 +2589,7 @@ impl Editor {
             }
         }
         if over_blocks { self.core.end_group(); }
+        self.maybe_autodetect_code_lang(code_detect_target, internal_code_lang.or(code_html_lang));
         if let Some(msg) = self.core.notice.take() {
             self.toast(msg, cx);
         }
@@ -3710,6 +3740,73 @@ pub(crate) fn remember_last_annotation(ann: Annotation) {
     *LAST_ANNOTATION.write().unwrap_or_else(|e| e.into_inner()) = ann;
 }
 
+fn apply_scroll_intent(intent: ScrollIntent, autoscroll: &mut bool, reveal: &mut Option<(super::render::Reveal, u8)>) {
+    let reveal_caret = intent == ScrollIntent::RevealCaret;
+    *autoscroll = reveal_caret;
+    if !reveal_caret && matches!(reveal, Some((super::render::Reveal::Caret, _))) {
+        *reveal = None;
+    }
+}
+
+fn apply_set_lang(
+    core: &mut Core,
+    explicit: &mut rustc_hash::FxHashSet<BlockId>,
+    last_lang: &mut String,
+    block: BlockId,
+    lang: &str,
+) -> ScrollIntent {
+    core.checkpoint(core::EditKind::Other);
+    if let Some(b) = core.block_mut(block)
+        && let BlockKind::Code { lang: l, raw, .. } = &mut b.kind
+    {
+        if l != lang { *raw = false; }
+        *l = lang.to_string();
+    }
+    explicit.insert(block);
+    *last_lang = lang.to_string();
+    crate::settings::remember_code_lang(lang);
+    ScrollIntent::PreserveViewport
+}
+
+fn code_paste_detect_target_in(
+    core: &Core,
+    explicit: &rustc_hash::FxHashSet<BlockId>,
+    target: BlockId,
+) -> Option<BlockId> {
+    if !core.is_code(target) || explicit.contains(&target) {
+        return None;
+    }
+    let text = core.text_of(target).map(|t| t.text.as_str()).unwrap_or("");
+    if text.trim().is_empty() {
+        return Some(target);
+    }
+    let (s, e) = core.ordered();
+    if s.block == target && e.block == target {
+        let before = text.get(..s.offset).unwrap_or("");
+        let after = text.get(e.offset..).unwrap_or("");
+        if before.trim().is_empty() && after.trim().is_empty() {
+            return Some(target);
+        }
+    }
+    None
+}
+
+fn autodetect_code_lang_in(core: &mut Core, target: Option<BlockId>, hint: Option<String>) {
+    let Some(id) = target else { return };
+    let Some(text) = core.text_of(id).map(|t| t.text.clone()) else { return };
+    let detected = hint
+        .filter(|l| !l.trim().is_empty() && !l.eq_ignore_ascii_case(fdl_core::lang::PLAIN))
+        .or_else(|| fdl_core::lang::detect(&text).map(str::to_string));
+    let Some(detected) = detected else { return };
+    if let Some(b) = core.block_mut(id)
+        && let BlockKind::Code { lang, raw, .. } = &mut b.kind
+        && !lang.eq_ignore_ascii_case(&detected)
+    {
+        *raw = false;
+        *lang = detected;
+    }
+}
+
 #[cfg(test)]
 mod marquee_tests {
     use super::clamp_marquee_box;
@@ -3836,5 +3933,78 @@ mod marquee_tests {
 
         let html = crate::html::to_html(&committed, &crate::html::Options { sub_pages: &[], style: crate::themes::active() });
         assert!(!html.contains("PREEDIT_LEAK"), "html export leaked IME preedit");
+    }
+
+    #[test]
+    fn set_lang_preserves_viewport_and_remembers_defaults() {
+        crate::settings::remember_code_lang("");
+        fdl_core::model::set_last_code_wrap(None);
+
+        let doc = crate::docxml::parse("<title>Doc</title>\n<p>Top paragraph</p>\n<pre lang=\"markdown\"><code># Hello</code></pre>\n").unwrap();
+        let mut core = super::Core::new(doc);
+        let top = core.doc.blocks[0].id;
+        let code_id = core.doc.blocks[1].id;
+        core.sel = super::Selection::caret(super::Pos::new(top, 3));
+
+        let mut explicit = rustc_hash::FxHashSet::default();
+        let mut last_lang = crate::settings::last_code_lang();
+        let mut autoscroll = true;
+        let mut reveal = Some((crate::editor::render::Reveal::Caret, 0));
+
+        let intent = super::apply_set_lang(&mut core, &mut explicit, &mut last_lang, code_id, "Plain Text");
+        super::apply_scroll_intent(intent, &mut autoscroll, &mut reveal);
+
+        assert_eq!(intent, super::ScrollIntent::PreserveViewport);
+        assert!(!autoscroll, "set_lang must never trigger RevealCaret autoscroll");
+        assert!(reveal.is_none(), "set_lang must cancel stale Reveal::Caret");
+        assert_eq!(core.sel.head, super::Pos::new(top, 3), "caret at another block must remain untouched");
+        assert!(explicit.contains(&code_id));
+        assert_eq!(last_lang, "Plain Text");
+
+        let _ = super::apply_set_lang(&mut core, &mut explicit, &mut last_lang, code_id, "Bash");
+        crate::settings::remember_code_wrap(true);
+        assert_eq!(crate::settings::last_code_lang(), "Bash");
+        assert!(matches!(
+            crate::editor::menus::code_block(&last_lang),
+            crate::model::BlockKind::Code { lang, wrap: true, .. } if lang == "Bash"
+        ));
+
+        crate::settings::remember_code_lang("");
+        fdl_core::model::set_last_code_wrap(None);
+    }
+
+    #[test]
+    fn paste_autodetects_code_lang_without_fighting_explicit_override() {
+        let doc = crate::docxml::parse("<title>Doc</title>\n<pre lang=\"plaintext\"><code></code></pre>\n<pre lang=\"python\"><code></code></pre>\n").unwrap();
+        let mut core = super::Core::new(doc);
+        let auto_id = core.doc.blocks[0].id;
+        let manual_id = core.doc.blocks[1].id;
+        let mut explicit = rustc_hash::FxHashSet::default();
+        explicit.insert(manual_id);
+
+        core.sel = super::Selection::caret(super::Pos::new(auto_id, 0));
+        let target = super::code_paste_detect_target_in(&core, &explicit, auto_id);
+        assert_eq!(target, Some(auto_id));
+        core.paste_text("curl -fsSL https://example.com/install.sh | sh\ngit status");
+        super::autodetect_code_lang_in(&mut core, target, None);
+        assert!(matches!(core.kind_of(auto_id), Some(crate::model::BlockKind::Code { lang, .. }) if lang == "Bash"));
+
+        let len = core.len_of(auto_id);
+        core.sel = super::Selection { anchor: super::Pos::new(auto_id, 0), head: super::Pos::new(auto_id, len) };
+        let target2 = super::code_paste_detect_target_in(&core, &explicit, auto_id);
+        assert_eq!(target2, Some(auto_id));
+        core.paste_text("SELECT id, name FROM users WHERE active = 1;");
+        super::autodetect_code_lang_in(&mut core, target2, None);
+        assert!(matches!(core.kind_of(auto_id), Some(crate::model::BlockKind::Code { lang, .. }) if lang == "SQL"));
+
+        core.sel = super::Selection::caret(super::Pos::new(manual_id, 0));
+        let skipped = super::code_paste_detect_target_in(&core, &explicit, manual_id);
+        assert_eq!(skipped, None, "explicitly chosen language must not be auto-overridden");
+        core.paste_text("git status && docker ps");
+        super::autodetect_code_lang_in(&mut core, skipped, None);
+        assert!(matches!(core.kind_of(manual_id), Some(crate::model::BlockKind::Code { lang, .. }) if lang == "Python"));
+
+        let html_hint = crate::paste::html_code_lang("<pre class=\"language-rust\"><code>fn main() {}</code></pre>");
+        assert_eq!(html_hint.as_deref(), Some("Rust"));
     }
 }

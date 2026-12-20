@@ -189,6 +189,10 @@ pub struct Preferences {
     pub smooth_caret: bool,
     pub page_numbers: bool,
     pub code_wrap: bool,
+    #[serde(default)]
+    pub last_code_lang: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_code_wrap: Option<bool>,
     pub code_indent: String,
     pub md_shortcuts: bool,
     pub auto_pair: bool,
@@ -229,6 +233,35 @@ pub fn remember_last_colors(text: Option<Option<String>>, bg: Option<Option<Stri
     if let Some(x) = bg { b = x; }
     if p.last_colors.as_ref() == Some(&(t.clone(), b.clone())) { return; }
     p.last_colors = Some((t, b));
+    let _ = save(&p);
+}
+
+pub fn last_code_lang() -> String {
+    #[cfg(test)]
+    { fdl_core::model::last_code_lang() }
+    #[cfg(not(test))]
+    {
+        let l = prefs().last_code_lang;
+        if l.trim().is_empty() { fdl_core::lang::PLAIN.into() } else { l }
+    }
+}
+
+pub fn remember_code_lang(lang: &str) {
+    let lang = fdl_core::lang::exact(lang).unwrap_or(lang);
+    fdl_core::model::set_last_code_lang(lang);
+    if cfg!(test) { return; }
+    let mut p = prefs();
+    if p.last_code_lang == lang { return; }
+    p.last_code_lang = lang.into();
+    let _ = save(&p);
+}
+
+pub fn remember_code_wrap(on: bool) {
+    fdl_core::model::set_last_code_wrap(Some(on));
+    if cfg!(test) { return; }
+    let mut p = prefs();
+    if p.last_code_wrap == Some(on) { return; }
+    p.last_code_wrap = Some(on);
     let _ = save(&p);
 }
 
@@ -274,7 +307,7 @@ fn system_lang() -> Lang {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), update_offered: String::new(), close_to_tray: true, tray_hinted: false, motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, folder_name_unfolds: true, browser: String::new(), opaque_window: false, glass_opacity: None, glass_whole_app: false, paper_preset: String::new(), sidebar_density: String::new(), emoji_style: String::new(), hide_outline: false, outline_right: false, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), line_height: String::new(), para_gap: String::new(), title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), typewriter: false, paragraph_focus: false, insert_menu: String::new(), link_schemes: vec![], vim: false, vim_ime: true, spell_check: false, grammar_check: false, spell_lang: String::new(), doc_info: false, doc_props: false, smooth_caret: false, page_numbers: false, image_width: String::new(), image_align: String::new(), code_wrap: false, code_indent: String::new(), md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, paste_plain: false, custom_colors: vec![], last_colors: None, color_presets: vec![], board_top_picks: Default::default(), board: Default::default() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), update_offered: String::new(), close_to_tray: true, tray_hinted: false, motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, folder_name_unfolds: true, browser: String::new(), opaque_window: false, glass_opacity: None, glass_whole_app: false, paper_preset: String::new(), sidebar_density: String::new(), emoji_style: String::new(), hide_outline: false, outline_right: false, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), line_height: String::new(), para_gap: String::new(), title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), typewriter: false, paragraph_focus: false, insert_menu: String::new(), link_schemes: vec![], vim: false, vim_ime: true, spell_check: false, grammar_check: false, spell_lang: String::new(), doc_info: false, doc_props: false, smooth_caret: false, page_numbers: false, image_width: String::new(), image_align: String::new(), code_wrap: false, last_code_lang: String::new(), last_code_wrap: None, code_indent: String::new(), md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, paste_plain: false, custom_colors: vec![], last_colors: None, color_presets: vec![], board_top_picks: Default::default(), board: Default::default() }
     }
 }
 
@@ -359,6 +392,8 @@ fn apply(p: Preferences) {
     SMOOTH_CARET.store(p.smooth_caret, Ordering::Relaxed);
     TYPEWRITER.store(p.typewriter, Ordering::Relaxed);
     fdl_core::model::set_code_wrap(p.code_wrap);
+    fdl_core::model::set_last_code_lang(&p.last_code_lang);
+    fdl_core::model::set_last_code_wrap(p.last_code_wrap);
     DOC_INFO.store(p.doc_info, Ordering::Relaxed);
     DOC_PROPS.store(p.doc_props, Ordering::Relaxed);
     PARAGRAPH_FOCUS.store(p.paragraph_focus, Ordering::Relaxed);
@@ -2034,7 +2069,7 @@ impl Workspace {
             .child(group("group-quick-notes", Some(tr("快速笔记", "Quick notes")), self.quick_notes(cx)))
             .child(group("group-code", Some(tr("代码块", "Code blocks")), vec![
                 row(tr("代码块自动换行", "Wrap code blocks"), desc(tr("新建和粘贴的代码块把长行折到下一行显示，Markdown 文件里的代码块也是。单个代码块仍可在它的菜单里改。", "New and pasted code blocks show long lines wrapped, as do those in Markdown files. Each block can still change it from its menu.")),
-                    switch("pref-code-wrap", p.code_wrap).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.code_wrap = !p.code_wrap, cx)))).into_any_element(),
+                    switch("pref-code-wrap", p.code_wrap).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| { p.code_wrap = !p.code_wrap; p.last_code_wrap = None; }, cx)))).into_any_element(),
                 row(tr("代码缩进", "Code indent"), desc(tr("在代码块里按 Tab 插入的内容。", "What Tab puts in a code block.")),
                     segmented("pref-code-indent", &[tr("4 个空格", "4 spaces"), tr("2 个空格", "2 spaces"), tr("制表符", "Tab")], match p.code_indent.as_str() { "2" => 1, "tab" => 2, _ => 0 },
                         |w, i, cx| w.set_pref(|p| p.code_indent = ["", "2", "tab"][i].into(), cx), cx)).into_any_element(),
@@ -3549,6 +3584,18 @@ mod prefs_tests {
         let expected = serde_json::to_value(Preferences { language: String::new(), ..Preferences::default() }).unwrap();
         assert_eq!(serde_json::to_value(from_empty).unwrap(), expected);
         assert_eq!(serde_json::to_value(from_future).unwrap(), expected);
+    }
+
+    #[test]
+    fn code_block_defaults_round_trip_in_preferences() {
+        let p = Preferences { last_code_lang: "Bash".into(), last_code_wrap: Some(true), ..Preferences::default() };
+        let json = serde_json::to_string(&p).unwrap();
+        let back: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_code_lang, "Bash");
+        assert_eq!(back.last_code_wrap, Some(true));
+        let old: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.last_code_lang, "");
+        assert_eq!(old.last_code_wrap, None);
     }
 
     #[test]

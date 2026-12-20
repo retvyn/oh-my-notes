@@ -302,6 +302,7 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
             } else if !c.markdown_enter_shortcut() {
                 c.enter();
             }
+            let _ = c.take_explicit_code_fence();
             format!("markdown({s:?})")
         }
         24 if rng.chance(15) => format!("space_document = {}", c.space_document()),

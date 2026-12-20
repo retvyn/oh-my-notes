@@ -192,6 +192,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("取消换行", "Satır Kaydırmayı Kapat"),
     ("显示图表", "Diyagramı Göster"),
     ("隐藏图表", "Diyagramı Gizle"),
+    ("显示预览", "Önizlemeyi Göster"),
+    ("隐藏预览", "Önizlemeyi Gizle"),
     ("正在绘制图表…", "Diyagram çiziliyor…"),
     ("图表有误：", "Diyagram hatası: "),
     ("放大查看", "Büyük görüntüle"),

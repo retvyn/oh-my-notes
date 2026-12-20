@@ -27,6 +27,7 @@ mod link;
 pub(crate) use link::{normalize as link_url, not_opened as link_not_opened, open as open_link, follow as follow_link};
 pub mod links;
 pub mod math;
+mod md_preview;
 pub mod menus;
 pub(crate) mod overlays;
 mod numbering;
