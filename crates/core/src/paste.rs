@@ -7,16 +7,43 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
         return vec![];
     };
     let root = find(&dom.document, "body").unwrap_or_else(|| dom.document.clone());
+    dom_to_blocks(&root, has_class(&dom.document, "lark-doc"))
+}
+
+pub(crate) fn dom_to_blocks(root: &Handle, is_lark: bool) -> Vec<Block> {
     let mut out = vec![];
     let mut all_sizes = Sizes::default();
-    sized_text(&root, None, &mut all_sizes, false);
+    sized_text(root, None, &mut all_sizes, false);
     let mut prose_sizes = Sizes::default();
-    sized_text(&root, None, &mut prose_sizes, true);
+    sized_text(root, None, &mut prose_sizes, true);
     let body = if prose_sizes.chars() > 0 { prose_sizes.most() } else { all_sizes.most() };
     BODY.with(|b| b.set((body, all_sizes.chars())));
-    container(&root, &Ctx::default(), &mut out);
+    container(root, &Ctx::default(), &mut out);
     join_split_tables(&mut out);
-    if !has_class(&dom.document, "lark-doc") {
+    if !is_lark {
+        reparse_markdown(&mut out);
+    }
+    out
+}
+
+pub(crate) fn dom_nodes_to_blocks(nodes: &[Handle], is_lark: bool) -> Vec<Block> {
+    let mut out = vec![];
+    let mut all_sizes = Sizes::default();
+    let mut prose_sizes = Sizes::default();
+    for n in nodes {
+        sized_text(n, None, &mut all_sizes, false);
+        sized_text(n, None, &mut prose_sizes, true);
+    }
+    let body = if prose_sizes.chars() > 0 { prose_sizes.most() } else { all_sizes.most() };
+    BODY.with(|b| b.set((body, all_sizes.chars())));
+    let ctx = Ctx::default();
+    let mut para = RichText::default();
+    for n in nodes {
+        node(n, &ctx, &mut out, &mut para);
+    }
+    flush(&mut para, &ctx, &mut out);
+    join_split_tables(&mut out);
+    if !is_lark {
         reparse_markdown(&mut out);
     }
     out

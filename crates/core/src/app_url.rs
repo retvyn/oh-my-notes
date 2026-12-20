@@ -13,6 +13,7 @@ pub enum Target {
     Folder { top: String, folder: Option<String> },
     Trash,
     Sync { connect: Option<String> },
+    Clip { url: String, mode: Option<crate::clipper::ClipMode>, title: Option<String>, folder: Option<String>, source_clipboard: bool },
     App,
 }
 
@@ -55,18 +56,30 @@ impl Target {
             }
             Target::Trash => q.push(("view", "trash")),
             Target::Sync { connect } => { q.push(("view", "sync")); if let Some(c) = connect { q.push(("connect", c)); } }
+            Target::Clip { url, mode, title, folder, source_clipboard } => {
+                q.push(("url", url));
+                if let Some(m) = mode { q.push(("mode", m.as_str())); }
+                if let Some(t) = title { q.push(("title", t)); }
+                if let Some(f) = folder { q.push(("folder", f)); }
+                if *source_clipboard { q.push(("source", "clipboard")); }
+                return format!("{SCHEME}://clip?{}", q.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect::<Vec<_>>().join("&"));
+            }
             Target::App => return format!("{SCHEME}://open"),
         }
         format!("{SCHEME}://open?{}", q.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect::<Vec<_>>().join("&"))
     }
 
     pub fn parse(url: &str) -> Result<Target, String> {
-        if url.len() > 2048 { return Err("the link is too long".into()); }
         let (scheme, rest) = url.split_once("://").ok_or("not a link")?;
         if !is_scheme(scheme) { return Err(format!("not a {SCHEME}:// link")); }
         let (action, query) = rest.split_once('?').unwrap_or((rest, ""));
         let query = query.split_once('#').map_or(query, |(q, _)| q);
-        if action.trim_end_matches('/') != "open" { return Err(format!("unknown action {:?}: links only open things", action.trim_end_matches('/'))); }
+        let action = action.trim_end_matches('/');
+        if action == "clip" {
+            return parse_clip(url, query);
+        }
+        if url.len() > 2048 { return Err("the link is too long".into()); }
+        if action != "open" { return Err(format!("unknown action {action:?}: links only open or clip things")); }
         if !rest.contains(['?', '#']) { return Ok(Target::App) }
         let (mut top, mut doc, mut block, mut folder, mut view, mut connect, mut comment, mut element) = (None, None, None, None, None, None, None, None);
         for pair in query.split('&').filter(|p| !p.is_empty()) {
@@ -102,6 +115,54 @@ impl Target {
             (None, folder) => Ok(Target::Folder { top: top.ok_or("nothing to open: give doc, folder or top")?, folder }),
         }
     }
+}
+
+fn parse_clip(full_url: &str, query: &str) -> Result<Target, String> {
+    if full_url.len() > 4096 { return Err("the clip link is too long".into()); }
+    let (mut url, mut mode, mut title, mut folder, mut source) = (None, None, None, None, None);
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let v = decode(v).ok_or_else(|| format!("{k}: not a valid value"))?;
+        let slot = match k {
+            "url" => &mut url,
+            "mode" => &mut mode,
+            "title" => &mut title,
+            "folder" => &mut folder,
+            "source" => &mut source,
+            _ => return Err(format!("unknown clip parameter {k:?}")),
+        };
+        if slot.is_some() { return Err(format!("{k} given twice")); }
+        *slot = Some(v);
+    }
+    let raw_url = url.ok_or("clip link needs url")?;
+    if raw_url.len() > 2048 { return Err("url is too long".into()); }
+    let parsed_url = crate::clipper::url::parse_http_url(&raw_url).map_err(|e| format!("url: {e}"))?.to_url();
+    let mode = match mode {
+        Some(m) => match m.as_str() {
+            "article" => Some(crate::clipper::ClipMode::Article),
+            "full" => Some(crate::clipper::ClipMode::FullPage),
+            "bookmark" => Some(crate::clipper::ClipMode::Bookmark),
+            _ => return Err(format!("mode: {m:?} is not article, full or bookmark")),
+        },
+        None => None,
+    };
+    if let Some(t) = &title && (t.trim().is_empty() || t.chars().count() > 200 || t.chars().any(char::is_control)) {
+        return Err("title: invalid value".into());
+    }
+    if let Some(f) = &folder {
+        let bad = f.trim().is_empty()
+            || f.chars().count() > 200
+            || f.chars().any(char::is_control)
+            || f.starts_with(['/', '\\'])
+            || f.split(['/', '\\']).any(|seg| seg == "..");
+        if bad { return Err("folder: invalid value".into()); }
+    }
+    let source_clipboard = match source.as_deref() {
+        None => false,
+        Some("clipboard") => true,
+        Some(other) => return Err(format!("source: {other:?} is not supported")),
+    };
+    Ok(Target::Clip { url: parsed_url, mode, title, folder, source_clipboard })
 }
 
 #[cfg(test)]
@@ -144,5 +205,39 @@ mod tests {
             "ohmynotes://open?element=x", "ohmynotes://open?doc=d&element=a%20b", "ohmynotes://open?doc=d&element=", "ohmynotes://open?view=trash&element=x",
         ] { assert!(Target::parse(bad).is_err(), "{bad}"); }
         assert!(Target::parse(&format!("ohmynotes://open?doc={}", "a".repeat(3000))).is_err());
+    }
+
+    #[test]
+    fn clip_links_round_trip_and_reject_invalid() {
+        use crate::clipper::ClipMode;
+        for t in [
+            Target::Clip { url: "https://example.com/posts/1?a=b#sec".into(), mode: None, title: None, folder: None, source_clipboard: false },
+            Target::Clip { url: "https://example.com/page".into(), mode: Some(ClipMode::Article), title: Some("My Post".into()), folder: Some("Reading/Tech".into()), source_clipboard: false },
+            Target::Clip { url: "https://example.com/sel".into(), mode: Some(ClipMode::FullPage), title: None, folder: None, source_clipboard: true },
+            Target::Clip { url: "http://example.com/bm".into(), mode: Some(ClipMode::Bookmark), title: Some("书签".into()), folder: None, source_clipboard: false },
+        ] {
+            let link = t.to_url();
+            assert!(link.starts_with("ohmynotes://clip?"), "{link}");
+            assert_eq!(Target::parse(&link), Ok(t), "{link}");
+        }
+        assert_eq!(
+            Target::parse("ohmynote://clip/?url=https%3A%2F%2Fexample.com%2Fa&mode=bookmark"),
+            Ok(Target::Clip { url: "https://example.com/a".into(), mode: Some(ClipMode::Bookmark), title: None, folder: None, source_clipboard: false })
+        );
+        for bad in [
+            "ohmynotes://clip",
+            "ohmynotes://clip?",
+            "ohmynotes://clip?url=file%3A%2F%2F%2Fetc%2Fpasswd",
+            "ohmynotes://clip?url=javascript%3Aalert(1)",
+            "ohmynotes://clip?url=https%3A%2F%2Fuser%3Apass%40example.com%2F",
+            "ohmynotes://clip?url=https%3A%2F%2Fexample.com%2F&mode=pdf",
+            "ohmynotes://clip?url=https%3A%2F%2Fexample.com%2F&source=file",
+            "ohmynotes://clip?url=https%3A%2F%2Fexample.com%2F&folder=..%2Fetc",
+            "ohmynotes://clip?url=https%3A%2F%2Fexample.com%2F&run=1",
+            "ohmynotes://clip?url=https%3A%2F%2Fexample.com%2F&url=https%3A%2F%2Fb.com%2F",
+        ] {
+            assert!(Target::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Target::parse(&format!("ohmynotes://clip?url=https%3A%2F%2Fexample.com%2F{}", "a".repeat(4200))).is_err());
     }
 }

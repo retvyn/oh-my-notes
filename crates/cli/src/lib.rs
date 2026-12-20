@@ -1,6 +1,7 @@
 mod app_control;
 mod blocks;
 mod boards;
+mod clip;
 mod comments;
 mod entries;
 mod fail;
@@ -34,7 +35,7 @@ pub struct Args {
     flags: Vec<String>,
 }
 
-const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "seq-auto", "no-seq-auto", "relative", "all", "regex", "device", "merge", "everywhere", "token-stdin", "wrangler", "page", "solved", "history", "duplicates", "deleted", "internal", "off", "now", "exact", "qr", "chinese", "override-protect", "uri", "include-secrets", "no-options", "no-encryption", "no-status-bar"];
+const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "seq-auto", "no-seq-auto", "relative", "all", "regex", "device", "merge", "everywhere", "token-stdin", "wrangler", "page", "solved", "history", "duplicates", "deleted", "internal", "off", "now", "exact", "qr", "chinese", "override-protect", "uri", "include-secrets", "no-options", "no-encryption", "no-status-bar", "no-images"];
 
 pub fn parse(raw: Vec<String>) -> R<Args> {
     let a = parse_as(raw.clone(), false)?;
@@ -188,8 +189,8 @@ fn table_calls(sub: &str, a: &mut Args, input: &mut Input, v: &mut Value) -> R<&
             if a.has("any") { v["any"] = json!(true); }
             if !a.all("sort").is_empty() { v["sort"] = json!(a.all("sort")); }
             if !a.all("group").is_empty() { v["group"] = json!(a.all("group")); }
-            for (o, k) in [("hide", "hide"), ("show", "show"), ("wrap", "wrap"), ("nowrap", "nowrap"), ("order", "order"), ("clear", "clear"), ("stats", "stats")] { list(v, a, o, k); }
-            for k in ["stack", "date", "end"] { put(v, k, a.get(k)); }
+            for (o, k) in [("hide", "hide"), ("show", "show"), ("wrap", "wrap"), ("nowrap", "nowrap"), ("order", "order"), ("clear", "clear"), ("stats", "stats"), ("required", "required")] { list(v, a, o, k); }
+            for k in ["stack", "date", "end", "scale", "desc"] { put(v, k, a.get(k)); }
             "table_view_set"
         }
         ("view", Some(_)) => { v["view"] = json!(two(a, "the view's name")?); "table_view_delete" }
@@ -541,6 +542,7 @@ pub fn execute(raw: Vec<String>, mut input: Input, out: &mut String) -> R<()> {
     let dry = a.has("dry-run");
     let mut s = Session::open(a.get("library"))?;
     if cmd == "open" { return app_control::open(&mut s, &a, out); }
+    if cmd == "clip" { return clip::clip(&mut s, &a, &mut input, out); }
     if cmd == "run" {
         let code = match (a.get("code"), a.pos.first().map(String::as_str)) {
             (Some(c), _) => c.to_string(),

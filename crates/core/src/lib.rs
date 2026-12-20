@@ -8,6 +8,7 @@ pub mod block_ref;
 pub mod board;
 pub mod changes;
 pub mod clip_html;
+pub mod clipper;
 pub mod comments;
 pub(crate) mod data_images;
 pub mod diagram;

@@ -48,6 +48,8 @@ pub const HELP: &str = "omn — read, search, edit and script an Oh My Notes lib
   omn revert CHANGE | --batch ID       undo a change, or an agent's whole round, as a new change
   omn trash [purge NAME…|empty] | omn untrash NAME…   the trash
   omn import PATH… [--in FOLDER]       files, a folder of notes, 思源笔记
+  omn clip URL [--mode article|full|bookmark] [--in FOLDER] [--title T] [--tag TAG]… [--no-images] [--kind doc|md] [--html FILE|-] [--open]
+                                         clip a web page into a note with source properties
   omn settings [--trash-days N] [--history-retention-days N]   a top-level folder's settings
   omn assets [clean [NAME…]]           pictures and files no document uses
 
@@ -287,7 +289,7 @@ omn table field duplicate DOC NAME   复制字段: \"NAME 副本\" after it, its
 omn table view DOC                   the views and their settings
 omn table view add DOC NAME [--kind grid|kanban|calendar|gantt|form]
 omn table view set DOC NAME [--where COND]… [--any] [--sort F[:desc]]… [--group F]… [--hide A,B]
-      [--show A,B] [--nowrap A,B] [--wrap A,B] [--order A,B…] [--stack F] [--date F] [--end F] [--stats F=sum,…] [--clear filter|sort|group|stats|hidden]
+      [--show A,B] [--nowrap A,B] [--wrap A,B] [--order A,B…] [--stack F] [--date F] [--end F] [--scale day|week|month] [--required A,B] [--desc TEXT] [--stats F=sum,…] [--clear filter|sort|group|stats|hidden|scale|required|desc]
 omn table view rename DOC NAME NEW  |  omn table view delete DOC NAME
 omn table new DOC NAME [--fields A,B | --csv FILE|-]   another table in the file
 omn table rename DOC NAME NEW  |  omn table remove DOC NAME [--force]
@@ -660,6 +662,17 @@ link goes to the installed Oh My Notes (a development preview does not take them
 
   omn open 工作/周报#风险
   omn open --folder 工作/项目"),
+    (&["clip"], "omn clip URL [--mode article|full|bookmark] [--in FOLDER] [--title TITLE] [--tag TAG]… [--no-images] [--markdown|--kind doc|md] [--html FILE|-] [--open] [--dry-run] [--json]
+
+Clips a web page into a new note with structured properties (source, clipped, author,
+published, site, tags). Default mode is `article` (main-content extraction); `full` keeps
+the full body or piped selection HTML verbatim; `bookmark` creates a compact card with
+lead image, excerpt and canonical link. Images are downloaded into .assets/ by default
+(--no-images keeps remote URLs). Pass --html FILE or --html - to clip local or piped DOM
+HTML without fetching the page over HTTP.
+
+  omn clip https://example.com/post --in Reading --tag web --open
+  cat page.html | omn clip https://example.com/post --html - --mode full --kind md"),
     (&["duplicate", "cp"], "omn duplicate ITEM [TITLE]
 
 创建副本: a copy of the document (a 画板, a 数据库, a folder's 正文 too) or
