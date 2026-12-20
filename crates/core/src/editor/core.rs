@@ -4583,7 +4583,7 @@ impl Core {
         let next = t.text[p.offset..].chars().next();
         if !next.is_none_or(|c| c.is_whitespace() || PAIRS.iter().any(|(_, e)| *e == c) || "，。、；：！？,.;:!?".contains(c)) { return false; }
         let quote = typed.chars().next().is_some_and(|o| o == close);
-        if quote && t.text[..p.offset - typed.len()].chars().last().is_some_and(|c| c.is_alphanumeric()) { return false; }
+        if quote && t.text[..p.offset - typed.len()].chars().last().is_some_and(|c| c.is_alphanumeric() || c == close) { return false; }
         if typed == "`" && self.code_at(p.block, p.offset) && !self.is_code(p.block) { return false; }
         let marks = t.marks_at(p.offset);
         let before = self.block_text_flags(p.block);
@@ -6316,6 +6316,200 @@ mod tests {
             let t = Typing { code_indent: n, ..Default::default() };
             assert_eq!(t.indent(), unit);
         }
+    }
+
+    #[test]
+    fn auto_pair_triple_backticks_and_quotes() {
+        let text = |c: &Core, b| c.text_of(b).unwrap().text.clone();
+        let enter_like_view = |c: &mut Core| {
+            if !c.markdown_enter_shortcut() { c.enter(); }
+        };
+        let bs_like_view = |c: &mut Core| {
+            if !c.unpair_backspace() { c.backspace(); }
+        };
+
+        for auto_pair in [false, true] {
+            let mut c = doc("<title>T</title><p></p>");
+            c.typing.auto_pair = auto_pair;
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 0));
+            type_like_view(&mut c, "`");
+            assert_eq!(text(&c, b), if auto_pair { "``" } else { "`" });
+            assert_eq!(c.sel.head.offset, 1);
+            type_like_view(&mut c, "`");
+            assert_eq!(text(&c, b), "``");
+            assert_eq!(c.sel.head.offset, 2);
+            type_like_view(&mut c, "`");
+            assert_eq!(text(&c, b), "```", "auto_pair={auto_pair}: 3rd backtick must not pair");
+            assert_eq!(c.sel.head.offset, 3);
+            type_like_view(&mut c, "`");
+            assert_eq!(text(&c, b), "````", "auto_pair={auto_pair}: 4th backtick must not pair");
+            assert_eq!(c.sel.head.offset, 4);
+
+            let mut c = doc("<title>T</title><p></p>");
+            c.typing.auto_pair = auto_pair;
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 0));
+            type_like_view(&mut c, "``` ");
+            assert!(matches!(c.kind_of(b), Some(BlockKind::Code { .. })), "auto_pair={auto_pair}: {}", xml(&c));
+            assert_eq!(text(&c, b), "", "auto_pair={auto_pair}: no stray backtick on space");
+            assert_eq!(c.sel.head, Pos::new(b, 0));
+            c.undo();
+            assert_eq!(text(&c, b), "``` ", "auto_pair={auto_pair}: undo restores clean fence");
+
+            let mut c = doc("<title>T</title><p></p>");
+            c.typing.auto_pair = auto_pair;
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 0));
+            type_like_view(&mut c, "```");
+            enter_like_view(&mut c);
+            assert!(matches!(c.kind_of(b), Some(BlockKind::Code { .. })), "auto_pair={auto_pair}: {}", xml(&c));
+            assert_eq!(text(&c, b), "", "auto_pair={auto_pair}: no stray backtick on enter");
+            assert_eq!(c.sel.head, Pos::new(b, 0));
+
+            let mut c = doc("<title>T</title><p></p>");
+            c.typing.auto_pair = auto_pair;
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 0));
+            type_like_view(&mut c, "```rust ");
+            assert!(matches!(c.kind_of(b), Some(BlockKind::Code { lang, .. }) if lang == "Rust"), "auto_pair={auto_pair}: {}", xml(&c));
+            assert_eq!(text(&c, b), "", "auto_pair={auto_pair}: no stray backtick on lang + space");
+            assert_eq!(c.take_explicit_code_fence(), Some((b, "Rust".into())));
+
+            let mut c = doc("<title>T</title><p></p>");
+            c.typing.auto_pair = auto_pair;
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 0));
+            type_like_view(&mut c, "```python");
+            assert_eq!(text(&c, b), "```python", "auto_pair={auto_pair}: no stray backtick while typing lang");
+            assert_eq!(c.sel.head.offset, "```python".len());
+            enter_like_view(&mut c);
+            assert!(matches!(c.kind_of(b), Some(BlockKind::Code { lang, .. }) if lang == "Python"), "auto_pair={auto_pair}: {}", xml(&c));
+            assert_eq!(text(&c, b), "", "auto_pair={auto_pair}: no stray backtick on lang + enter");
+            assert_eq!(c.take_explicit_code_fence(), Some((b, "Python".into())));
+        }
+
+        let mut c = doc("<title>T</title><p> hello</p>");
+        c.typing.auto_pair = true;
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        type_like_view(&mut c, "```");
+        assert_eq!(text(&c, b), "``` hello");
+        assert_eq!(c.sel.head.offset, 3);
+        enter_like_view(&mut c);
+        assert!(matches!(c.kind_of(b), Some(BlockKind::Code { .. })));
+        assert_eq!(text(&c, b), " hello");
+
+        let mut c = doc("<title>T</title><p></p>");
+        c.typing.auto_pair = true;
+        c.typing.md_shortcuts = false;
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        type_like_view(&mut c, "``` text");
+        assert_eq!(text(&c, b), "``` text");
+        assert_eq!(c.sel.head.offset, "``` text".len());
+
+        let mut c = doc("<title>T</title><p></p>");
+        c.typing.auto_pair = true;
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        type_like_view(&mut c, "mid ```text");
+        assert_eq!(text(&c, b), "mid ```text");
+        type_like_view(&mut c, "```");
+        assert_eq!(text(&c, b), "mid ```text```");
+        type_like_view(&mut c, " `code`");
+        assert_eq!(xml(&c), "<title>T</title>\n<p>mid ```text``` <code>code</code></p>\n");
+
+        let mut c = doc("<title>T</title><p></p>");
+        c.typing.auto_pair = true;
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        type_like_view(&mut c, "`code`");
+        assert_eq!(xml(&c), "<title>T</title>\n<p><code>code</code></p>\n");
+
+        for q in ["\"", "'"] {
+            let mut c = doc("<title>T</title><p></p>");
+            c.typing.auto_pair = true;
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 0));
+            type_like_view(&mut c, q);
+            assert_eq!(text(&c, b), format!("{q}{q}"));
+            assert_eq!(c.sel.head.offset, 1);
+            type_like_view(&mut c, q);
+            assert_eq!(text(&c, b), format!("{q}{q}"));
+            assert_eq!(c.sel.head.offset, 2);
+            type_like_view(&mut c, q);
+            assert_eq!(text(&c, b), format!("{q}{q}{q}"));
+            assert_eq!(c.sel.head.offset, 3);
+            type_like_view(&mut c, &format!("doc{q}{q}{q}"));
+            assert_eq!(text(&c, b), format!("{q}{q}{q}doc{q}{q}{q}"));
+            type_like_view(&mut c, &format!(" {q}ok{q}"));
+            assert_eq!(text(&c, b), format!("{q}{q}{q}doc{q}{q}{q} {q}ok{q}"));
+        }
+
+        let mut c = doc("<title>T</title><pre lang=\"python\"><code></code></pre>");
+        c.typing.auto_pair = true;
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        type_like_view(&mut c, "\"\"\"doc\"\"\"\n'''alt'''\n```md\n\"ok\" 'x' `y` () [] {}");
+        assert_eq!(text(&c, b), "\"\"\"doc\"\"\"\n'''alt'''\n```md\n\"ok\" 'x' `y` () [] {}");
+
+        let mut c = doc("<title>T</title><p></p>");
+        c.typing.auto_pair = true;
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        type_like_view(&mut c, "`");
+        bs_like_view(&mut c);
+        assert_eq!(text(&c, b), "", "backspace on empty backtick pair removes both");
+        type_like_view(&mut c, "```");
+        bs_like_view(&mut c);
+        assert_eq!(text(&c, b), "``", "backspace after 3rd backtick removes only 3rd");
+        type_like_view(&mut c, "` ");
+        assert!(matches!(c.kind_of(b), Some(BlockKind::Code { .. })));
+        assert_eq!(text(&c, b), "");
+
+        let mut c = doc("<title>T</title><p></p>");
+        c.typing.auto_pair = true;
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        type_like_view(&mut c, "``");
+        bs_like_view(&mut c);
+        assert_eq!(text(&c, b), "`");
+        type_like_view(&mut c, "`` ");
+        assert!(matches!(c.kind_of(b), Some(BlockKind::Code { .. })));
+        assert_eq!(text(&c, b), "");
+
+        let mut c = doc("<title>T</title><p></p>");
+        c.typing.auto_pair = true;
+        c.typing.smart_punct = true;
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        type_like_view(&mut c, "``` ");
+        assert!(matches!(c.kind_of(b), Some(BlockKind::Code { .. })));
+        assert_eq!(text(&c, b), "");
+
+        let mut c = doc("<title>T</title><p></p>");
+        c.typing.auto_pair = true;
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        type_like_view(&mut c, "x``` ``y``");
+        assert_eq!(text(&c, b), "x``` ``y``");
+
+        let mut c = doc("<title>T</title><p>word</p>");
+        c.typing.auto_pair = true;
+        let b = id(&c, 1);
+        c.sel = Selection { anchor: Pos::new(b, 0), head: Pos::new(b, 4) };
+        type_like_view(&mut c, "`");
+        assert_eq!(text(&c, b), "`word`");
+        assert_eq!((c.sel.anchor.offset, c.sel.head.offset), (1, 5));
+
+        let mut c = doc("<title>T</title><blockquote><p></p></blockquote>");
+        c.typing.auto_pair = true;
+        let b = c.doc.blocks[0].children[0].id;
+        c.sel = Selection::caret(Pos::new(b, 0));
+        type_like_view(&mut c, "```js ");
+        assert!(matches!(c.kind_of(b), Some(BlockKind::Code { lang, .. }) if lang == "JavaScript"));
+        assert_eq!(text(&c, b), "");
     }
 
     #[test]
