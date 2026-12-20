@@ -201,8 +201,8 @@ claude plugin install oh-my-notes@oh-my-notes
 - [x] `omn` 命令行工具、原子化 JS 脚本、Agent Skill 与 Codex / Claude MCP 插件
 - [x] 自托管同步（S3、WebDAV、Google Drive、OneDrive、Dropbox、Cloudflare Worker 端到端加密与 Git 镜像）
 - [x] 四大桌面发行目标：macOS Apple Silicon、macOS Intel、Windows x64、Windows ARM64
-- [ ] 更多数据库视图（看板、日历、甘特图、表单）
-- [ ] 网页剪藏
+- [x] 更多数据库视图（看板、日历、甘特图、表单）
+- [x] 网页剪藏
 
 ## 参与贡献
 

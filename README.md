@@ -201,8 +201,8 @@ A 120 Hz display allows `8.3 ms` per frame — even at P95 on a million-characte
 - [x] `omn` CLI, atomic JS scripting, agent skill, and Codex / Claude MCP plugins
 - [x] Self-hosted sync (S3, WebDAV, Google Drive, OneDrive, Dropbox, Cloudflare Worker with E2EE, and Git mirror)
 - [x] Four first-class desktop targets: macOS Apple Silicon, macOS Intel, Windows x64, Windows ARM64
-- [ ] Additional database views (Kanban, Calendar, Gantt, Form)
-- [ ] Web clipper
+- [x] Additional database views (Kanban, Calendar, Gantt, Form)
+- [x] Web clipper
 
 ## Contributing
 
