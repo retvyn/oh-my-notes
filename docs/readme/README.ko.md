@@ -47,8 +47,7 @@
 ## Oh-My-Notes를 선택하는 이유
 
 - **일반 파일, 종속성 제로.** 모든 폴더는 디스크의 실제 디렉터리(`.md`, `.xml`, `.excalidraw`, `.sqlite`)입니다. 기존 폴더를 그대로 열어 Obsidian, VS Code, Git과 함께 사용할 수 있습니다.
-- **네이티브 120 Hz GPU 속도.** Electron이나 WebView 없이 Rust와 [GPUI](https://www.gpui.rs/)로 직접 렌더링하며, 100만 자 노트에서 입력 시 프레임당 평균 `5.06 ms`(120 Hz 예산 `8.3 ms` 이내)를 유지합니다.
-- **올인원 로컬 워크스페이스.** 노트, 손그림 주석, 오프라인 KaTeX/Mermaid, Excalidraw 보드, 5가지 보기의 SQLite 데이터베이스, 웹 클리퍼, Space가 가벼운 네이티브 앱 하나에 담겨 있습니다.
+- **네이티브 120 Hz GPU 속도.** Electron이나 WebView 없이 Rust와 [GPUI](https://www.gpui.rs/)로 직접 렌더링하며, 100만 자 노트에서도 입력 P50 `5.06 ms`/프레임(120 Hz 예산 `8.3 ms` 이내)을 유지합니다.
 - **기본 프라이버시, 텔레메트리 제로.** 계정·공식 클라우드 없이 크래시 로그는 로컬에만 저장되며, 업데이트 확인·셀프호스트 동기화·글꼴 다운로드는 직접 켜기 전까지 비활성화됩니다.
 
 ## 기능
@@ -59,8 +58,8 @@
   <img src="../../docs/images/readme-write.webp" width="100%" alt="제목, 일러스트, 네이티브 인라인 및 블록 KaTeX 수식이 표시된 Oh-My-Notes 노트 화면.">
 </p>
 
-- **실시간 Markdown과 리치 문서:** `#`, `-`, `[]`, `>` 또는 `/` 메뉴로 즉시 서식을 적용합니다(`H1`–`H9`, 목록, 할 일, 콜아웃, 다단, 셀 병합 표, 커버, 속성, 목차, 하위 페이지, 미리 알림, 카운트다운, 인라인 댓글). `@멘션`, 백링크를 포함한 `[[위키링크]]`, HTML/Feishu 붙여넣기 구조를 보존하는 DocxXML 저장을 지원합니다.
-- **스마트 코드 블록:** 구문 강조와 실시간 GFM Markdown 미리보기(클릭해 소스 편집 및 미리보기 토글), 완전한 GFM 인라인 강조, 새 블록 간 기본 언어/자동 줄바꿈 설정 기억, 붙여넣기 시 언어 자동 감지를 제공합니다.
+- **실시간 Markdown과 리치 문서:** `#`, `-`, `[]`, `>` 단축 입력이나 `/` 메뉴로 즉시 서식을 적용합니다(`H1`–`H9`, 목록, 할 일, 콜아웃, 다단, 셀 병합 표, 커버, 속성, 목차, 하위 페이지, 미리 알림, 카운트다운, 인라인 댓글). `@멘션`, 백링크를 포함한 `[[위키링크]]`, HTML/Feishu 붙여넣기 구조를 보존하는 DocxXML 저장을 지원합니다.
+- **스마트 코드 블록:** 구문 강조, 완전한 GFM 인라인 강조, 렌더링된 GFM Markdown 미리보기와 원문 소스 간 제자리 전환을 지원하며, 새 블록의 기본 언어/줄바꿈 설정 기억과 붙여넣기 시 언어 자동 감지를 제공합니다.
 - **손그림 주석, 오프라인 수식 및 다이어그램:** 12가지 펜/형광펜 스타일과 7가지 색상(동작 줄이기 설정 준수), 라이트/다크 테마에 자동 대응하는 오프라인 KaTeX 수식(`katex-rs`)과 네이티브 Rust Mermaid 다이어그램(`pele-rs`).
 - **글쓰기 모드, Vim, 네이티브 교정:** 집중, 타자기, 문단 집중(`⌘⇧F`), 읽기, 부드러운 커서, **Vim 모드**(`⌘⇧J` / `Ctrl+Shift+J`: Normal/Insert/Visual, Flash 점프, Which-Key, IME 자동 해제), 선택형 macOS/Windows 맞춤법 및 문법 검사.
 
@@ -75,29 +74,29 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 ### 다중 보기 SQLite 데이터베이스
 
 - **23가지 필드 유형과 폴더 데이터베이스:** 로컬 `.sqlite` 파일에 레코드를 저장하거나 원하는 폴더를 그대로 데이터베이스로 열어 관리합니다. 수식, 룩업, 관계, 진행률, 평점, 각 셀이 실제 노트가 되는 **노트 열**, CSV 가져오기를 지원합니다.
-- **5가지 네이티브 보기:** **표(그리드)**, **칸반**, **캘린더**, **간트 차트**, **양식**이 하나의 통합 **ViewConfig**(필터, 정렬, 그룹화, 열 통계, 필드 표시/순서, 칸반 그룹 열, 캘린더/간트 날짜 및 배율, 양식 필수 필드)를 공유하며 `omn table view`로 스크립팅할 수 있습니다.
+- **5가지 네이티브 보기:** **표(그리드)**, **칸반**, **캘린더**, **간트 차트**, **양식**이 하나의 **ViewConfig**(필터, 정렬, 그룹화, 열 통계, 필드 표시/순서, 보기 레이아웃)를 공유하며 `omn table view`로 스크립팅할 수 있습니다.
 
 ### 웹 클리퍼
 
-- **앱 내 클리퍼(`⌘⇧U` / `Ctrl+Shift+U`):** Readability 기반 추출로 **본문(Article)**, **전체 페이지(Full Page)**, **북마크(Bookmark)** 모드를 지원하며, 출처 속성(`source`, `clipped`, `author`, `published`, `site`, `tags`)을 구조화해 기록하고 원격 이미지를 로컬 `.assets/`에 캐시합니다.
+- **앱 내 클리퍼(`⌘⇧U` / `Ctrl+Shift+U`):** Readability 기반 추출로 **본문(Article)**, **전체 페이지(Full Page)**, **북마크(Bookmark)** 모드를 지원하며, 출처 속성(`source`, `clipped`, `author`, `published`, `site`, `tags`)을 기록하고 원격 이미지를 로컬 `.assets/`에 캐시합니다.
 - **CLI 및 딥 링크:** `omn clip <url>`로 URL이나 파이프 HTML을 클립하거나(`--mode`, `--in`, `--tag`, `--no-images`, `--kind doc|md`, `--html -`), 외부 도구에서 `ohmynotes://clip`으로 페이지를 넘길 수 있습니다.
 - **빌드 없는 브라우저 확장 프로그램:** [integrations/web-clipper/](../../integrations/web-clipper/README.md)의 Manifest V3 확장을 Chrome, Edge, Brave, Arc, Firefox(`Alt+Shift+C`)에 바로 불러와 사용하세요 — 백그라운드 워커 없음, 로컬 HTTP 데몬 없음, 텔레메트리 제로.
 
 ### Space, 외관, 라이브러리 도구
 
-- **Space, 탭, 분할 창:** 색상으로 구분되는 최상위 **Space**(`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`)와 **전역 즐겨찾기**, 고정 탭(`⌘T` / `⌘⇧T`), 드래그로 조절하는 가로/세로 분할, 다중 창, 항상 위 고정, macOS 빠른 노트(`⌥ Space`).
+- **Space, 탭, 분할 창:** 색상으로 구분되는 **Space**(`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`)와 **전역 즐겨찾기**, 고정 탭(`⌘T` / `⌘⇧T`), 드래그로 조절하는 가로/세로 분할, 다중 창, 항상 위 고정, macOS 빠른 노트(`⌥ Space`).
 - **실제 폴더와 검색:** 카드 묶음 보기 또는 정렬 가능한 목록 보기, 실행 취소 가능한 중첩 폴더 드래그 이동, 단독 `.md` 제자리 편집, 전체 검색(`⌘J`), 정규식 찾기/바꾸기, 보관 기간 설정 가능한 휴지통.
 - **네이티브 글래스, 테마, 10개 언어:** macOS Liquid Glass / Vibrancy 및 Windows DWM 반투명, 4개 테마(**Feishu**, **Craft**, **Notion**, **Obsidian**), 5가지 **용지 색조**, 적응형 다크 모드(`⌃⌘D`), 실시간 리로드 커스텀 CSS([docs/THEMES.md](../../docs/THEMES.md)), 10개 UI 언어(RTL 아랍어 포함), 재지정 가능한 단축키(`⌘ /`).
 - **가져오기, 내보내기, 버전 기록:** **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** 및 일반 Markdown 폴더 비파괴 가져오기; Markdown, HTML, SVG, PDF 내보내기 및 인쇄; 인라인 비교/복원을 지원하는 자동 로컬 스냅샷(최대 30개)과 `omn assets clean`.
 
 ## 다운로드
 
-| 플랫폼 | 아키텍처 | 패키지 | 요구 사항 |
+| 플랫폼 | 아키텍처 | 패키지(`oh-my-notes-<version>-*`) | 요구 사항 |
 |---|---|---|---|
-| **macOS** | Apple Silicon (`arm64`) | `oh-my-notes-<version>-macos-arm64.dmg` · `oh-my-notes-<version>-macos-arm64.zip` | macOS 13+ |
-| **macOS** | Intel (`x86_64`) | `oh-my-notes-<version>-macos-x86_64.dmg` · `oh-my-notes-<version>-macos-x86_64.zip` | macOS 13+ |
-| **Windows** | `x64` | `oh-my-notes-<version>-windows-x64-setup.exe` · `oh-my-notes-<version>-windows-x64-portable.zip` | Windows 10 (1809)+ |
-| **Windows** | `ARM64` | `oh-my-notes-<version>-windows-arm64-setup.exe` · `oh-my-notes-<version>-windows-arm64-portable.zip` | Windows 10/11 ARM64 |
+| **macOS** | Apple Silicon (`arm64`) | `macos-arm64.dmg` · `macos-arm64.zip` | macOS 13+ |
+| **macOS** | Intel (`x86_64`) | `macos-x86_64.dmg` · `macos-x86_64.zip` | macOS 13+ |
+| **Windows** | `x64` | `windows-x64-setup.exe` · `windows-x64-portable.zip` | Windows 10 (1809)+ |
+| **Windows** | `ARM64` | `windows-arm64-setup.exe` · `windows-arm64-portable.zip` | Windows 10/11 ARM64 |
 
 - **macOS:** 해당하는 `.dmg`를 열어 **Oh My Notes**를 응용 프로그램 폴더로 끌어다 놓으세요(`.zip`에도 같은 `.app`이 들어 있습니다).
 - **Windows 설치 프로그램(`-setup.exe`):** 사용자 단위로 설치되고 `omn.exe`를 `PATH`에 추가하며, 제거해도 노트는 삭제되지 않습니다(SmartScreen이 뜨면 **추가 정보 → 실행** 클릭).
@@ -107,7 +106,7 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 
 ## 동기화 및 백업
 
-Oh-My-Notes는 공식 호스팅 클라우드를 운영하지 않습니다. 원하는 방식으로 동기화하세요:
+원하는 방식으로 동기화하세요(공식 호스팅 클라우드 없음):
 
 1. **내장 클라우드 동기화(설정 › 동기화):** 자체 **S3 호환 버킷**(S3, R2, MinIO, Aliyun OSS, B2), **WebDAV**(Nextcloud, Nutstore, NAS), **Google Drive**, **OneDrive**, **Dropbox**를 연결하며 클라이언트 측 암호화, 충돌 정책, 대량 삭제 보호, 자동 동기화, QR 설정 전송을 제공합니다.
 2. **셀프호스트 Cloudflare Worker:** 내 Cloudflare 계정(D1 + Durable Objects + 선택 R2)에서 E2EE와 블록 단위 이력(`omn log`, `omn diff`, `omn blame`, `omn revert`)을 지원하는 프라이빗 실시간 동기화를 운영합니다. **설정 › 동기화**, `omn sync deploy`, 또는 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost)로 배포하세요 — 안내: [cloud/selfhost/README.md](../../cloud/selfhost/README.md).
@@ -115,7 +114,7 @@ Oh-My-Notes는 공식 호스팅 클라우드를 운영하지 않습니다. 원�
 
 ## AI 에이전트와 함께 쓰기
 
-동봉된 `omn` CLI는 데스크톱 앱과 `fdl_core`를 공유해 개요와 블록 읽기/편집(`--expect-rev`, `--dry-run`), 웹 페이지 클립(`omn clip`), 데이터베이스 보기 설정(`omn table view`), 보드 및 댓글 편집, 원자적 JS 트랜잭션(`omn run`), stdio 기반 MCP 서버(`omn mcp` / `omn mcp --app`)를 제공합니다. 변경 사항은 자동 스냅샷과 함께 열려 있는 창에 실시간 반영되며 텔레메트리는 전혀 없습니다.
+동봉된 `omn` CLI는 데스크톱 앱과 `fdl_core`를 공유해 개요와 블록 읽기/편집(`--expect-rev`, `--dry-run`), 웹 클립, 데이터베이스 보기, 보드 및 댓글 편집, 원자적 JS 트랜잭션(`omn run`), stdio 기반 MCP 서버(`omn mcp` / `omn mcp --app`)를 제공하며, 변경 사항은 자동 스냅샷과 함께 열려 있는 창에 실시간 반영됩니다.
 
 1. **에이전트 스킬 설치**([skills/oh-my-notes/SKILL.md](../../skills/oh-my-notes/SKILL.md), Node.js 필요):
 
@@ -152,7 +151,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | 백스페이스 | **4.99 ms** | 5.55 ms |
 | 스크롤 | **2.08 ms** | 4.14 ms |
 
-**규모 및 런타임:** macOS 패키지 약 18 MB · Windows 설치 프로그램 약 14 MB · 순수 Rust + GPUI(Electron, WebView, 백그라운드 데몬 없음).
+**규모:** macOS 패키지 약 18 MB · Windows 설치 프로그램 약 14 MB · 백그라운드 데몬 없음.
 
 <sub>측정 환경: Apple M5 Pro / 48 GiB, macOS 26.5, 릴리스 빌드. 재현 스크립트, 메모리 할당 예산 게이트(`tools/perf/check_core_budget.py`), 5개 시나리오 GUI 벤치마크(`tools/perf/oh_my_notes_bench.py`): [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md).</sub>
 
@@ -164,18 +163,6 @@ claude plugin install oh-my-notes@oh-my-notes
 | `fdl_core` | `crates/core` | GPUI 비의존 문서, Markdown/DocxXML, SQLite 데이터베이스, 보드, Mermaid, 웹 클리퍼, 동기화 코어 |
 | `oh_my_notes_cli` | `crates/cli` | 독립 `omn` CLI, JS 스크립트 런타임, MCP 서버 |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows 콘솔 심(`omn.exe`로 패키징) |
-
-## 로드맵
-
-- [x] 리치 문서, 실시간 Markdown, 스마트 코드 블록(실시간 Markdown 미리보기, GFM 강조, 기본 설정 기억, 언어 자동 감지), 12가지 손그림 주석, 오프라인 KaTeX 및 Mermaid
-- [x] 내장 및 단독 Excalidraw 화이트보드(`vello_cpu`로 10,000+ 도형 지원)
-- [x] 다중 보기 SQLite 데이터베이스 및 폴더 데이터베이스(23가지 필드 유형; 표, 칸반, 캘린더, 간트 차트, 양식, 통합 ViewConfig 및 `omn table view`)
-- [x] 웹 클리퍼(앱 내 대화상자, Readability 추출, 로컬 이미지 캐시, `omn clip`, `ohmynotes://clip`, 빌드 없는 MV3 확장)
-- [x] 컬러 Space, 전역 즐겨찾기, 다중 창, 탭, 분할 창, 글쓰기 및 Vim 모드, OS 네이티브 맞춤법/문법 검사
-- [x] 네이티브 Liquid Glass, 4개 테마, 5가지 용지 색조, 실시간 CSS, 10개 UI 언어, 비파괴 가져오기(Obsidian, Logseq, SiYuan, Typora, iA Writer)
-- [x] `omn` CLI, 원자적 JS 트랜잭션, 에이전트 스킬, Codex / Claude MCP 플러그인
-- [x] 셀프호스트 동기화(S3, WebDAV, Google Drive, OneDrive, Dropbox, Cloudflare Worker E2EE, Git 미러)
-- [x] 4대 네이티브 데스크톱 타깃: macOS Apple Silicon, macOS Intel, Windows x64, Windows ARM64
 
 ## 기여하기
 

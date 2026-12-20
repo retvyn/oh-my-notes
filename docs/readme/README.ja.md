@@ -47,8 +47,7 @@
 ## Oh-My-Notes を選ぶ理由
 
 - **ロックインのない実ファイル管理。** すべてのフォルダはディスク上の本物のディレクトリ（`.md`、`.xml`、`.excalidraw`、`.sqlite`）。既存フォルダをそのまま開き、Obsidian・VS Code・Git と共存できます。
-- **ネイティブ 120 Hz の GPU 速度。** Electron や WebView を使わず Rust + [GPUI](https://www.gpui.rs/) で直接描画。100 万文字のノートでも入力処理は中央値 `5.06 ms`/フレーム（120 Hz の `8.3 ms` 予算内）です。
-- **オールインワンのローカル環境。** ノート、手描き風注釈、オフライン KaTeX/Mermaid、Excalidraw ボード、5 ビュー対応 SQLite データベース、Web クリッパー、空間（Spaces）を軽量なネイティブアプリひとつに統合。
+- **ネイティブ 120 Hz の GPU 速度。** Electron や WebView を使わず Rust + [GPUI](https://www.gpui.rs/) で直接描画。100 万文字のノートでも入力 P50 は `5.06 ms`/フレーム（120 Hz 予算 `8.3 ms` 以内）です。
 - **既定でプライベート・テレメトリゼロ。** アカウント不要・公式クラウドなし・クラッシュログはローカル保存のみ。更新確認・セルフホスト同期・フォント取得も明示的に有効化するまで通信しません。
 
 ## 機能
@@ -59,8 +58,8 @@
   <img src="../../docs/images/readme-write.webp" width="100%" alt="見出し、図版、ネイティブ描画のインラインおよびブロック KaTeX 数式を含む Oh-My-Notes のノート画面。">
 </p>
 
-- **即時整形 Markdown とリッチドキュメント：** `#`、`-`、`[]`、`>` や `/` メニューで素早く整形（`H1`–`H9`、リスト、ToDo、コールアウト、段組み、セル結合対応の表、カバー、プロパティ、目次、サブページ、リマインダー、カウントダウン、インラインコメント）。`@メンション`、`[[ウィキリンク]]`（バックリンク付き）、HTML・Feishu の貼り付け構造を保つ DocxXML に対応します。
-- **スマートコードブロック：** シンタックスハイライトに加え、リアルタイムの GFM Markdown プレビュー（クリックでソース編集へ切替＆プレビュー表示切替）と完全な GFM インラインハイライトに対応。新規ブロック間で言語・折り返しの既定設定を記憶し、貼り付け時に言語を自動判定します。
+- **即時整形 Markdown とリッチドキュメント：** インラインの `#`、`-`、`[]`、`>` や `/` メニューで素早く整形（`H1`–`H9`、リスト、ToDo、コールアウト、段組み、セル結合対応の表、カバー、プロパティ、目次、サブページ、リマインダー、カウントダウン、インラインコメント）。`@メンション`、`[[ウィキリンク]]`（バックリンク付き）、HTML・Feishu の貼り付け構造を保つ DocxXML に対応します。
+- **スマートコードブロック：** シンタックスハイライト、完全な GFM インラインハイライト、Markdown コードブロックのレンダリング済みプレビューと生ソースのその場切替に対応。新規ブロックの既定言語・折り返し設定を記憶し、貼り付け時に言語を自動判定します。
 - **手描き風注釈・オフライン数式＆図表：** 12 種のペン／蛍光ペン注釈と 7 色パレット（視差効果を減らす設定に配慮）、ライト／ダークテーマに自動追従するオフライン KaTeX 数式（`katex-rs`）とネイティブ Rust 製 Mermaid 図（`pele-rs`）。
 - **執筆モード・Vim・ネイティブ校正：** 集中、タイプライター、段落フォーカス（`⌘⇧F`）、閲覧、スムーズキャレット、**Vim モード**（`⌘⇧J` / `Ctrl+Shift+J`：Normal/Insert/Visual、Flash ジャンプ、Which-Key、IME 自動オフ）、およびオプトインの macOS / Windows スペリング＆文法チェック。
 
@@ -75,29 +74,29 @@ Excalidraw 互換ホワイトボードをノート内に埋め込むことも、
 ### マルチビュー SQLite データベース
 
 - **23 種類のフィールド型とフォルダデータベース：** ローカル `.sqlite` ファイルのほか任意のフォルダをそのままデータベースとして閲覧・編集可能。数式、ルックアップ、リレーション、進捗、評価、各セルが本物のノートになる**ノート列**、CSV インポートに対応します。
-- **5 種類のネイティブビュー：** **グリッド**、**カンバン**、**カレンダー**、**ガントチャート**、**フォーム**が共通の **ViewConfig**（フィルタ、並び替え、グループ化、列集計、フィールド表示／順序、カンバン軸、カレンダー／ガントの日付とスケール、フォーム必須項目）を共有し、`omn table view` からもスクリプト設定できます。
+- **5 種類のネイティブビュー：** **グリッド**、**カンバン**、**カレンダー**、**ガントチャート**、**フォーム**が共通の **ViewConfig**（フィルタ、並び替え、グループ化、列集計、フィールド表示／順序、ビューレイアウト）を共有し、`omn table view` からもスクリプト設定できます。
 
 ### Web クリッパー
 
 - **アプリ内クリッパー（`⌘⇧U` / `Ctrl+Shift+U`）：** Readability ベースで**本文（Article）**、**ページ全体（Full Page）**、**ブックマーク（Bookmark）**の 3 モードで抽出し、出典プロパティ（`source`、`clipped`、`author`、`published`、`site`、`tags`）を自動付与してリモート画像をローカル `.assets/` にキャッシュします。
-- **CLI とディープリンク：** `omn clip <url>` で URL や標準入力の HTML をクリップ（`--mode`、`--in`、`--tag`、`--no-images`、`--kind doc|md`、`--html -` に対応）、または `ohmynotes://clip` 経由で外部ツールからページを引き渡せます。
+- **CLI とディープリンク：** `omn clip <url>` で URL や標準入力の HTML をクリップ（`--mode`、`--in`、`--tag`、`--no-images`、`--kind doc|md`、`--html -`）、または `ohmynotes://clip` 経由で外部ツールからページを引き渡せます。
 - **ゼロビルドのブラウザ拡張機能：** [integrations/web-clipper/](../../integrations/web-clipper/README.md) の Manifest V3 拡張を Chrome、Edge、Brave、Arc、Firefox（`Alt+Shift+C`）にそのまま読み込み可能。バックグラウンド常駐なし・ローカル HTTP デーモンなし・テレメトリゼロ。
 
 ### 空間、外観、ライブラリ管理
 
-- **空間、タブ、分割ペイン：** 色分けできるトップレベルの**空間**（`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`）と**グローバルお気に入り**、ピン留めタブ（`⌘T` / `⌘⇧T`）、ドラッグ調整可能な左右・上下分割、複数ウィンドウ、最前面固定、macOS クイックノート（`⌥ Space`）。
+- **空間、タブ、分割ペイン：** 色分けできる**空間**（`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`）と**グローバルお気に入り**、ピン留めタブ（`⌘T` / `⌘⇧T`）、ドラッグ調整可能な左右・上下分割、複数ウィンドウ、最前面固定、macOS クイックノート（`⌥ Space`）。
 - **実フォルダと検索：** 紙束風のノートカード表示またはソート可能なリスト表示、取り消し可能なドラッグ移動、単独 `.md` のその場編集、全文検索（`⌘J`）、正規表現の検索・置換、保持期間を指定できるゴミ箱。
 - **ネイティブグラス、テーマ、10 言語 UI：** macOS Liquid Glass / Vibrancy と Windows DWM 透過、4 テーマ（**Feishu**、**Craft**、**Notion**、**Obsidian**）、5 種の**紙の色調**、自動ダークモード（`⌃⌘D`）、ホットリロード対応カスタム CSS（[docs/THEMES.md](../../docs/THEMES.md)）、10 言語 UI（RTL アラビア語含む）、変更可能なショートカット（`⌘ /`）。
 - **読み込み、書き出し、履歴：** **Obsidian**、**Logseq**、**iA Writer**、**Typora**、**SiYuan** および任意の Markdown フォルダからの非破壊インポート；Markdown、HTML、SVG、PDF、印刷への書き出し；自動ローカルスナップショット（最大 30 件）の差分比較・復元と `omn assets clean`。
 
 ## ダウンロード
 
-| プラットフォーム | アーキテクチャ | パッケージ | 動作要件 |
+| プラットフォーム | アーキテクチャ | パッケージ（`oh-my-notes-<version>-*`） | 動作要件 |
 |---|---|---|---|
-| **macOS** | Apple Silicon (`arm64`) | `oh-my-notes-<version>-macos-arm64.dmg` · `oh-my-notes-<version>-macos-arm64.zip` | macOS 13+ |
-| **macOS** | Intel (`x86_64`) | `oh-my-notes-<version>-macos-x86_64.dmg` · `oh-my-notes-<version>-macos-x86_64.zip` | macOS 13+ |
-| **Windows** | `x64` | `oh-my-notes-<version>-windows-x64-setup.exe` · `oh-my-notes-<version>-windows-x64-portable.zip` | Windows 10 (1809)+ |
-| **Windows** | `ARM64` | `oh-my-notes-<version>-windows-arm64-setup.exe` · `oh-my-notes-<version>-windows-arm64-portable.zip` | Windows 10/11 ARM64 |
+| **macOS** | Apple Silicon (`arm64`) | `macos-arm64.dmg` · `macos-arm64.zip` | macOS 13+ |
+| **macOS** | Intel (`x86_64`) | `macos-x86_64.dmg` · `macos-x86_64.zip` | macOS 13+ |
+| **Windows** | `x64` | `windows-x64-setup.exe` · `windows-x64-portable.zip` | Windows 10 (1809)+ |
+| **Windows** | `ARM64` | `windows-arm64-setup.exe` · `windows-arm64-portable.zip` | Windows 10/11 ARM64 |
 
 - **macOS：** 対応する `.dmg` を開き、**Oh My Notes** を「アプリケーション」へドラッグします（`.zip` にも同じ `.app` を同梱）。
 - **Windows インストーラー（`-setup.exe`）：** ユーザー単位で導入され、`omn.exe` を自動で `PATH` に追加し、アンインストールしてもノートは消しません（SmartScreen が表示された場合は **詳細情報 → 実行**）。
@@ -107,7 +106,7 @@ Excalidraw 互換ホワイトボードをノート内に埋め込むことも、
 
 ## 同期とバックアップ
 
-Oh-My-Notes に公式ホスト型クラウドはありません。同期方法は自由に選べます：
+同期方法は自由に選べます（公式ホスト型クラウドなし）：
 
 1. **組み込みクラウド同期（設定 › 同期）：** 自前の **S3 互換バケット**（S3、R2、MinIO、Aliyun OSS、B2）、**WebDAV**（Nextcloud、Nutstore、NAS）、**Google Drive**、**OneDrive**、**Dropbox** に対応。クライアント側暗号化、競合ポリシー、大量削除保護、自動同期、QR 設定移行を備えます。
 2. **セルフホスト Cloudflare Worker：** 自身の Cloudflare アカウント（D1 + Durable Objects + 任意 R2）で E2EE とブロック単位履歴（`omn log`、`omn diff`、`omn blame`、`omn revert`）を備えたプライベート同期を運用可能。**設定 › 同期**、`omn sync deploy`、または [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) からデプロイできます（詳細：[cloud/selfhost/README.md](../../cloud/selfhost/README.md)）。
@@ -115,7 +114,7 @@ Oh-My-Notes に公式ホスト型クラウドはありません。同期方法�
 
 ## AI エージェントとの連携
 
-同梱の `omn` CLI はデスクトップアプリと同じ `fdl_core` を共有し、アウトラインやブロックの読み書き（`--expect-rev`、`--dry-run`）、Web ページのクリップ（`omn clip`）、データベースビュー設定（`omn table view`）、ボード／コメント編集、アトミックな JS トランザクション（`omn run`）、stdio 経由の MCP サーバー（`omn mcp` / `omn mcp --app`）を提供します。変更は開いているウィンドウへ自動スナップショット付きで即座に反映され、テレメトリはゼロです。
+同梱の `omn` CLI はデスクトップアプリと同じ `fdl_core` を共有し、アウトラインやブロックの読み書き（`--expect-rev`、`--dry-run`）、Web クリップ、データベースビュー、ボード／コメント編集、アトミックな JS トランザクション（`omn run`）、stdio 経由の MCP サーバー（`omn mcp` / `omn mcp --app`）を提供。変更は自動スナップショット付きで開いているウィンドウへ即座に反映されます。
 
 1. **エージェントスキルを導入**（[skills/oh-my-notes/SKILL.md](../../skills/oh-my-notes/SKILL.md)、Node.js が必要）：
 
@@ -152,7 +151,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | Backspace | **4.99 ms** | 5.55 ms |
 | スクロール | **2.08 ms** | 4.14 ms |
 
-**フットプリント：** macOS パッケージ約 18 MB · Windows インストーラー約 14 MB · 純ネイティブ Rust + GPUI（Electron・WebView・常駐デーモンなし）。
+**フットプリント：** macOS パッケージ約 18 MB · Windows インストーラー約 14 MB · 常駐デーモンなし。
 
 <sub>測定環境：Apple M5 Pro / 48 GiB、macOS 26.5、リリースビルド。再現スクリプト、メモリ割り当て予算ゲート（`tools/perf/check_core_budget.py`）、5 シナリオ GUI ベンチマーク（`tools/perf/oh_my_notes_bench.py`）：[docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)。</sub>
 
@@ -164,18 +163,6 @@ claude plugin install oh-my-notes@oh-my-notes
 | `fdl_core` | `crates/core` | GPUI 非依存のドキュメント・Markdown/DocxXML・SQLite データベース・ボード・Mermaid・Web クリッパー・同期コア |
 | `oh_my_notes_cli` | `crates/cli` | スタンドアロン `omn` CLI、JS スクリプト実行環境、MCP サーバー |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows コンソール用シム（`omn.exe` として同梱） |
-
-## ロードマップ
-
-- [x] リッチドキュメント、即時 Markdown、スマートコードブロック（リアルタイム Markdown プレビュー、GFM ハイライト、既定設定の記憶、言語自動判定）、12 種の手描き風注釈、オフライン KaTeX＆Mermaid
-- [x] 埋め込み＆単独 Excalidraw ホワイトボード（`vello_cpu` で 10,000+ 図形に対応）
-- [x] マルチビュー SQLite データベース＆フォルダデータベース（23 フィールド型；グリッド、カンバン、カレンダー、ガントチャート、フォーム、共通 ViewConfig＆`omn table view`）
-- [x] Web クリッパー（アプリ内ダイアログ、Readability 抽出、ローカル画像キャッシュ、`omn clip`、`ohmynotes://clip`、ゼロビルド MV3 拡張）
-- [x] カラー空間、グローバルお気に入り、複数ウィンドウ、タブ、分割ペイン、執筆＆Vim モード、OS ネイティブスペル＆文法チェック
-- [x] ネイティブ Liquid Glass、4 テーマ、5 種の紙の色調、ライブ CSS、10 言語 UI、非破壊インポート（Obsidian、Logseq、SiYuan、Typora、iA Writer）
-- [x] `omn` CLI、アトミック JS トランザクション、エージェントスキル、Codex / Claude MCP プラグイン
-- [x] セルフホスト同期（S3、WebDAV、Google Drive、OneDrive、Dropbox、Cloudflare Worker E2EE、Git ミラー）
-- [x] 4 つのネイティブデスクトップターゲット：macOS Apple Silicon、macOS Intel、Windows x64、Windows ARM64
 
 ## コントリビュート
 

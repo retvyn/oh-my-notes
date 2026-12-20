@@ -47,9 +47,8 @@
 ## Por qué Oh-My-Notes
 
 - **Archivos reales, cero encierro.** Cada carpeta es un directorio real en disco (`.md`, `.xml`, `.excalidraw`, `.sqlite`): abre carpetas existentes directamente junto a Obsidian, VS Code o Git.
-- **Velocidad GPU nativa a 120 Hz.** Construido directamente con Rust y [GPUI](https://www.gpui.rs/), sin Electron ni WebView; escribir en una nota de un millón de caracteres promedia `5.06 ms` por fotograma (por debajo del margen de `8.3 ms` a 120 Hz).
-- **Espacio de trabajo local todo en uno.** Notas, anotaciones a mano alzada, KaTeX/Mermaid sin conexión, pizarras Excalidraw, bases de datos SQLite de 5 vistas, Web Clipper y Espacios conviven en una sola app nativa ligera.
-- **Privado por defecto.** Sin cuenta, sin nube oficial, registros de fallos solo en local y cero telemetría: las actualizaciones, la sincronización autoalojada y la descarga de fuentes permanecen desactivadas hasta que las actives.
+- **Velocidad GPU nativa a 120 Hz.** Construido directamente con Rust y [GPUI](https://www.gpui.rs/), sin Electron ni WebView: escritura en una nota de un millón de caracteres en `5.06 ms` P50 por fotograma (margen de `8.3 ms` a 120 Hz).
+- **Privado por defecto.** Sin cuenta, sin nube alojada, registros de fallos solo en local y cero telemetría: las actualizaciones, la sincronización autoalojada y la descarga de fuentes permanecen desactivadas hasta que las actives.
 
 ## Funciones
 
@@ -59,8 +58,8 @@
   <img src="../../docs/images/readme-write.webp" width="100%" alt="Nota abierta en Oh-My-Notes con encabezados, una ilustración incrustada y ecuaciones matemáticas KaTeX en línea y en bloque.">
 </p>
 
-- **Markdown en vivo y documentos enriquecidos:** Da formato al instante con `#`, `-`, `[]`, `>` o el menú `/` (`H1`–`H9`, listas, tareas, bloques destacados, columnas, tablas con celdas combinadas, portadas, propiedades, esquema/índice, subpáginas, recordatorios, cuentas regresivas y comentarios en línea). Admite `@menciones`, `[[wikilinks]]` con enlaces inversos y almacenamiento DocxXML que conserva el pegado desde HTML/Feishu.
-- **Bloques de código inteligentes:** Resaltado de sintaxis con vista previa de Markdown GFM en vivo (clic para editar el código fuente y alternar vista previa) y resaltado GFM en línea completo; recuerda el lenguaje y el ajuste de línea predeterminados en nuevos bloques, y detecta el lenguaje automáticamente al pegar.
+- **Markdown en vivo y documentos enriquecidos:** Atajos en línea `#`, `-`, `[]`, `>` y menú `/` (`H1`–`H9`, listas, tareas, bloques destacados, columnas, tablas con celdas combinadas, portadas, propiedades, índice, subpáginas, recordatorios, cuentas regresivas y comentarios en línea), además de `@menciones`, `[[wikilinks]]` con enlaces inversos y almacenamiento DocxXML que conserva el pegado desde HTML/Feishu.
+- **Bloques de código inteligentes:** Resaltado de sintaxis, resaltado GFM en línea completo y cambio en el lugar entre la vista previa GFM renderizada y el código fuente en bloques Markdown, además de recordar el lenguaje y ajuste de línea por defecto y detectar el lenguaje automáticamente al pegar.
 - **Anotaciones a mano alzada, matemáticas y diagramas sin conexión:** 12 trazos de lápiz/resaltador en 7 colores (respetando Reducir movimiento), además de ecuaciones KaTeX sin conexión (`katex-rs`) y diagramas Mermaid nativos en Rust (`pele-rs`) que se adaptan a temas claros y oscuros.
 - **Modos de escritura, Vim y corrección nativa:** Concentración, Máquina de escribir, Enfoque de párrafo (`⌘⇧F`), Lectura, cursor suave, **modo Vim** (`⌘⇧J` / `Ctrl+Shift+J` con Normal/Insertar/Visual, saltos Flash, Which-Key y desactivación automática de IME) y corrección ortográfica y gramatical opcional de macOS/Windows.
 
@@ -75,29 +74,29 @@ Inserta pizarras compatibles con Excalidraw en cualquier nota o guarda archivos 
 ### Bases de datos SQLite multivista
 
 - **23 tipos de campo y carpeta como base de datos:** Guarda registros en archivos `.sqlite` locales o abre cualquier carpeta directamente como base de datos, con columnas de fórmula, búsqueda, relación, progreso, valoración y **Nota** (cada celda es una nota real), además de importación CSV.
-- **5 vistas nativas:** **Cuadrícula**, **Kanban**, **Calendario**, **Gantt** y **Formulario** comparten un **ViewConfig** unificado (filtros, ordenación, agrupación, estadísticas de columna, visibilidad/orden de campos, apilado Kanban, fechas y escala de Calendario/Gantt, y campos obligatorios de Formulario), también automatizable mediante `omn table view`.
+- **5 vistas nativas:** **Cuadrícula**, **Kanban**, **Calendario**, **Gantt** y **Formulario** comparten un **ViewConfig** unificado (filtros, ordenación, agrupación, estadísticas de columna, visibilidad/orden de campos y diseño de vista), también automatizable mediante `omn table view`.
 
 ### Web Clipper
 
-- **Recortador integrado (`⌘⇧U` / `Ctrl+Shift+U`):** Extracción basada en Readability en modo **Artículo**, **Página completa** o **Marcador**, guardando propiedades de origen estructuradas (`source`, `clipped`, `author`, `published`, `site`, `tags`) y almacenando en caché local las imágenes remotas dentro de `.assets/`.
+- **Integrado (`⌘⇧U` / `Ctrl+Shift+U`):** Extracción basada en Readability en modo **Artículo**, **Página completa** o **Marcador**, guardando propiedades de origen (`source`, `clipped`, `author`, `published`, `site`, `tags`) y almacenando en caché local las imágenes remotas dentro de `.assets/`.
 - **CLI y enlace profundo:** Recorta URL o HTML por tubería con `omn clip <url>` (`--mode`, `--in`, `--tag`, `--no-images`, `--kind doc|md`, `--html -`), o envía páginas desde herramientas externas mediante `ohmynotes://clip`.
 - **Extensión de navegador sin compilación:** Carga la extensión Manifest V3 desde [integrations/web-clipper/](../../integrations/web-clipper/README.md) en Chrome, Edge, Brave, Arc o Firefox (`Alt+Shift+C`): sin workers en segundo plano, sin demonio HTTP local y sin telemetría.
 
 ### Espacios, apariencia y herramientas de biblioteca
 
-- **Espacios, pestañas y paneles divididos:** **Espacios** principales con color (`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`) y **Favoritos globales**, pestañas fijadas (`⌘T` / `⌘⇧T`), división horizontal y vertical ajustable, multiventana, Siempre visible (Always-on-Top) y Notas rápidas en macOS (`⌥ Space`).
+- **Espacios, pestañas y paneles divididos:** **Espacios** con color (`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`) y **Favoritos globales**, pestañas fijadas (`⌘T` / `⌘⇧T`), división horizontal y vertical ajustable, multiventana, Siempre visible (Always-on-Top) y Notas rápidas en macOS (`⌥ Space`).
 - **Carpetas reales y búsqueda:** Pilas de tarjetas o listas ordenables, carpetas anidadas con arrastre reversible, edición directa de archivos `.md` independientes, búsqueda de texto completo (`⌘J`), buscar y reemplazar con expresiones regulares y retención configurable de la papelera.
 - **Cristal nativo, temas y 10 idiomas:** Translucidez nativa de macOS Liquid Glass / Vibrancy y Windows DWM, 4 temas (**Feishu**, **Craft**, **Notion**, **Obsidian**), 5 **tonos de papel**, modo oscuro adaptativo (`⌃⌘D`), CSS personalizado con recarga en vivo ([docs/THEMES.md](../../docs/THEMES.md)), 10 idiomas de interfaz (incluido árabe RTL) y atajos reasignables (`⌘ /`).
 - **Importación, exportación e historial:** Importación no destructiva desde **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** o cualquier carpeta Markdown; exportación a Markdown, HTML, SVG, PDF o impresión; instantáneas locales automáticas (hasta 30) con vista de diferencias/restauración en línea y `omn assets clean`.
 
 ## Descargas
 
-| Plataforma | Arquitectura | Paquetes | Requisitos |
+| Plataforma | Arquitectura | Paquetes (`oh-my-notes-<version>-*`) | Requisitos |
 |---|---|---|---|
-| **macOS** | Apple Silicon (`arm64`) | `oh-my-notes-<version>-macos-arm64.dmg` · `oh-my-notes-<version>-macos-arm64.zip` | macOS 13+ |
-| **macOS** | Intel (`x86_64`) | `oh-my-notes-<version>-macos-x86_64.dmg` · `oh-my-notes-<version>-macos-x86_64.zip` | macOS 13+ |
-| **Windows** | `x64` | `oh-my-notes-<version>-windows-x64-setup.exe` · `oh-my-notes-<version>-windows-x64-portable.zip` | Windows 10 (1809)+ |
-| **Windows** | `ARM64` | `oh-my-notes-<version>-windows-arm64-setup.exe` · `oh-my-notes-<version>-windows-arm64-portable.zip` | Windows 10/11 ARM64 |
+| **macOS** | Apple Silicon (`arm64`) | `macos-arm64.dmg` · `macos-arm64.zip` | macOS 13+ |
+| **macOS** | Intel (`x86_64`) | `macos-x86_64.dmg` · `macos-x86_64.zip` | macOS 13+ |
+| **Windows** | `x64` | `windows-x64-setup.exe` · `windows-x64-portable.zip` | Windows 10 (1809)+ |
+| **Windows** | `ARM64` | `windows-arm64-setup.exe` · `windows-arm64-portable.zip` | Windows 10/11 ARM64 |
 
 - **macOS:** Abre el `.dmg` correspondiente y arrastra **Oh My Notes** a Aplicaciones (el `.zip` contiene la misma `.app`).
 - **Instalador de Windows (`-setup.exe`):** Instala por usuario, añade `omn.exe` al `PATH` y nunca borra tus notas al desinstalar (pulsa **Más información → Ejecutar de todas formas** si aparece SmartScreen).
@@ -107,7 +106,7 @@ Los binarios y `SHA256SUMS.txt` se publican en [GitHub Releases](https://github.
 
 ## Sincronización y copia de seguridad
 
-Oh-My-Notes no tiene nube alojada oficial; elige cómo sincronizar:
+Elige cómo sincronizar, sin nube alojada oficial:
 
 1. **Sincronización en la nube integrada (`Ajustes › Sincronización`):** Conecta tu propio **bucket compatible con S3** (S3, R2, MinIO, Aliyun OSS, B2), **WebDAV** (Nextcloud, Nutstore, NAS), **Google Drive**, **OneDrive** o **Dropbox**, con cifrado opcional en cliente, políticas de conflictos, protección contra borrados masivos, sincronización automática y transferencia de configuración por QR.
 2. **Cloudflare Worker autoalojado:** Sincronización privada en tiempo real en tu propia cuenta de Cloudflare (D1 + Durable Objects + R2 opcional) con E2EE e historial por bloques (`omn log`, `omn diff`, `omn blame`, `omn revert`). Despliega desde **Ajustes › Sincronización**, `omn sync deploy` o [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) — consulta [cloud/selfhost/README.md](../../cloud/selfhost/README.md).
@@ -115,7 +114,7 @@ Oh-My-Notes no tiene nube alojada oficial; elige cómo sincronizar:
 
 ## Trabajo con agentes de IA
 
-La CLI `omn` incluida comparte `fdl_core` con la aplicación de escritorio para leer y editar esquemas y bloques (`--expect-rev`, `--dry-run`), recortar páginas web (`omn clip`), configurar vistas de bases de datos (`omn table view`), editar pizarras y comentarios, ejecutar transacciones JS atómicas (`omn run`) y servir MCP por stdio (`omn mcp` / `omn mcp --app`). Los cambios se reflejan al instante en las ventanas abiertas, con instantáneas automáticas y cero telemetría.
+La CLI `omn` incluida comparte `fdl_core` con la aplicación de escritorio para leer y editar esquemas y bloques (`--expect-rev`, `--dry-run`), recortar páginas web, configurar vistas de bases de datos, editar pizarras y comentarios, ejecutar transacciones JS atómicas (`omn run`) y servir MCP por stdio (`omn mcp` / `omn mcp --app`), reflejando los cambios al instante en las ventanas abiertas con instantáneas automáticas.
 
 1. **Instala la skill del agente** ([skills/oh-my-notes/SKILL.md](../../skills/oh-my-notes/SKILL.md), requiere Node.js):
 
@@ -152,7 +151,7 @@ Tiempo de fotograma en 100 operaciones consecutivas sobre un documento mixto de 
 | Retroceso | **4.99 ms** | 5.55 ms |
 | Desplazamiento | **2.08 ms** | 4.14 ms |
 
-**Tamaño y entorno:** paquete macOS de ~18 MB · instalador Windows de ~14 MB · Rust + GPUI puro (sin Electron, WebView ni demonio en segundo plano).
+**Tamaño:** paquete macOS de ~18 MB · instalador Windows de ~14 MB · sin demonio en segundo plano.
 
 <sub>Medido en Apple M5 Pro / 48 GiB, macOS 26.5, compilación release. Scripts de reproducción, puerta de presupuesto de asignaciones (`tools/perf/check_core_budget.py`) y benchmark GUI de 5 escenarios (`tools/perf/oh_my_notes_bench.py`): [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md).</sub>
 
@@ -164,18 +163,6 @@ Tiempo de fotograma en 100 operaciones consecutivas sobre un documento mixto de 
 | `fdl_core` | `crates/core` | Núcleo sin GPUI para documentos, Markdown/DocxXML, bases de datos SQLite, pizarras, Mermaid, Web Clipper y sincronización |
 | `oh_my_notes_cli` | `crates/cli` | CLI `omn` independiente, motor de scripts JS y servidor MCP |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Adaptador de consola de Windows empaquetado como `omn.exe` |
-
-## Hoja de ruta
-
-- [x] Documentos enriquecidos, Markdown en vivo, bloques de código inteligentes (vista previa de Markdown en vivo, resaltado GFM, valores predeterminados recordados, detección automática de lenguaje), 12 anotaciones a mano alzada, KaTeX y Mermaid sin conexión
-- [x] Pizarras Excalidraw incrustadas e independientes (más de 10 000 formas con `vello_cpu`)
-- [x] Bases de datos SQLite multivista y carpeta como base de datos (23 tipos de campo; Cuadrícula, Kanban, Calendario, Gantt y Formulario con ViewConfig compartido y `omn table view`)
-- [x] Web Clipper (diálogo integrado, extracción Readability, caché local de imágenes, `omn clip`, `ohmynotes://clip`, extensión MV3 sin compilación)
-- [x] Espacios con color, Favoritos globales, multiventana, pestañas, paneles divididos, modos de escritura y Vim, y corrección ortográfica y gramatical nativa del SO
-- [x] Liquid Glass nativo, 4 temas, 5 tonos de papel, CSS en vivo, 10 idiomas de interfaz e importación no destructiva (Obsidian, Logseq, SiYuan, Typora, iA Writer)
-- [x] CLI `omn`, transacciones JS atómicas, skill de agente y plugins MCP para Codex / Claude
-- [x] Sincronización autoalojada (S3, WebDAV, Google Drive, OneDrive, Dropbox, Cloudflare Worker E2EE, espejo Git)
-- [x] Cuatro objetivos nativos de escritorio: macOS Apple Silicon, macOS Intel, Windows x64 y Windows ARM64
 
 ## Contribuir
 

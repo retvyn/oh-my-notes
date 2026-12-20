@@ -47,8 +47,7 @@
 ## 為什麼選擇 Oh-My-Notes
 
 - **純粹檔案，零鎖定。** 每個資料夾都是磁碟上的真實目錄（`.md`、`.xml`、`.excalidraw`、`.sqlite`），可直接原地開啟既有資料夾，與 Obsidian、VS Code 或 Git 共存。
-- **120 Hz 原生 GPU 速度。** 直接以 Rust 與 [GPUI](https://www.gpui.rs/) 繪製，無 Electron、無 WebView；在 100 萬字文件中連續輸入，單幀中位耗時僅 `5.06 ms`（低於 `8.3 ms` 的 120 Hz 預算）。
-- **一站式本機工作區。** 筆記、手繪標註、離線 KaTeX/Mermaid、Excalidraw 白板、五檢視 SQLite 資料庫、網頁剪藏與多彩空間，全部整合在單一輕量原生應用中。
+- **120 Hz 原生 GPU 速度。** 直接以 Rust 與 [GPUI](https://www.gpui.rs/) 繪製，無 Electron、無 WebView；在 100 萬字文件中連續輸入，P50 單幀耗時僅 `5.06 ms`（低於 `8.3 ms` 的 120 Hz 預算）。
 - **預設隱私，零遙測。** 無需帳號、沒有官方託管雲端、當機紀錄僅留在本機；更新檢查、自建同步與字體下載在主動啟用前均保持關閉。
 
 ## 功能
@@ -59,45 +58,45 @@
   <img src="../../docs/images/readme-write.webp" width="100%" alt="在 Oh-My-Notes 中開啟的筆記，呈現標題、插圖以及原生繪製的行內與區塊 KaTeX 數學公式。">
 </p>
 
-- **即時 Markdown 與富文本文件：** 輸入 `#`、`-`、`[]`、`>` 即時排版，或用 `/` 選單插入完整區塊（`H1`–`H9`、清單、待辦、醒目提示框、多欄排版、合併儲存格表格、封面、屬性、大綱目錄、子頁面、提醒、倒數計時、行內評論）。支援 `@提及`、`[[雙向連結]]` 與反向引用，並以 DocxXML 完整保留網頁與飛書貼上結構。
-- **智慧程式碼區塊：** 提供語法高亮、Markdown 程式碼區塊即時 GFM 渲染預覽（點擊切回原始碼與顯示/隱藏切換）與完整 GFM 行內高亮；自動記憶新建區塊的預設語言與自動換行狀態，貼上程式碼時自動辨識語言。
+- **即時 Markdown 與富文本文件：** 行內輸入 `#`、`-`、`[]`、`>` 或用 `/` 選單插入完整區塊（`H1`–`H9`、清單、待辦、醒目提示框、多欄排版、合併儲存格表格、封面、屬性、大綱目錄、子頁面、提醒、倒數計時、行內評論），支援 `@提及`、`[[雙向連結]]` 與反向引用，並以 DocxXML 保留網頁與飛書貼上結構。
+- **智慧程式碼區塊：** 支援語法高亮、完整 GFM 行內高亮，以及 Markdown 程式碼區塊在算繪預覽與原始碼編輯之間的原地切換；自動記憶新建區塊的預設語言與自動換行設定，貼上時自動辨識語言。
 - **手繪標註、離線公式與圖表：** 12 種手繪筆觸與 7 種配色（遵循系統「減少動態效果」），以及自動適配淺色/深色主題的離線 KaTeX 公式（`katex-rs`）與原生 Rust Mermaid 圖表（`pele-rs`）。
 - **寫作模式、Vim 與原生校對：** 內建專注、打字機、段落聚焦（`⌘⇧F`）、閱讀、平滑游標、**Vim 模式**（`⌘⇧J` / `Ctrl+Shift+J`，支援一般/插入/視覺模式、Flash 跳轉、Which-Key 與自動關閉輸入法），以及按需啟用的 macOS / Windows 系統原生拼字與文法檢查。
 
-### 無限畫板
+### 無限白板
 
 <p align="center">
-  <img src="../../docs/images/readme-board.webp" width="100%" alt="Oh-My-Notes 畫板：將示意圖、圖表與照片排版在分區內，搭配手寫標註、連結箭頭與便利貼。">
+  <img src="../../docs/images/readme-board.webp" width="100%" alt="Oh-My-Notes 白板：將示意圖、圖表與照片排版在分區內，搭配手寫標註、連結箭頭與便利貼。">
 </p>
 
-支援嵌入筆記正文或另存為獨立 `.excalidraw` 檔案（與 excalidraw.com 互通）。提供形狀、AutoShape、智慧吸附箭頭、手繪畫筆、便利貼、分區、圖片裁切、套索、油漆桶、雷射筆、吸色器、流程圖快捷鍵、Mermaid 轉畫板與素材庫，透過 GPUI + `vello_cpu` 混合算繪流暢承載 10,000+ 圖形並支援觸控板雙指縮放。
+支援嵌入筆記正文或另存為獨立 `.excalidraw` 檔案（與 excalidraw.com 互通）。提供形狀、AutoShape、智慧吸附箭頭、手繪畫筆、便利貼、分區、圖片裁切、套索、油漆桶、雷射筆、吸色器、流程圖快捷鍵、Mermaid 轉白板與素材庫，透過 GPUI + `vello_cpu` 混合算繪流暢承載 10,000+ 圖形並支援觸控板雙指縮放。
 
 ### 多檢視 SQLite 資料庫
 
 - **23 種欄位類型與資料夾資料庫：** 支援獨立 `.sqlite` 檔案，也可將任意資料夾直接作為資料庫檢視編輯，涵蓋公式、查閱參照、關聯、進度、評分以及**筆記欄**（每一格都是一篇真實筆記），並支援 CSV 匯入。
-- **5 種原生檢視：** **表格**、**看板**、**行事曆**、**甘特圖**與**表單**共用同一套 **ViewConfig** 設定（篩選、排序、分組、欄位統計、欄位顯隱與順序、看板分組欄、行事曆/甘特圖日期與時間刻度、表單必填欄位），亦可透過 `omn table view` 命令列設定。
+- **5 種原生檢視：** **表格**、**看板**、**行事曆**、**甘特圖**與**表單**共用同一套 **ViewConfig**（篩選、排序、分組、欄位統計、欄位顯隱與順序、檢視版面），亦可透過 `omn table view` 命令列設定。
 
 ### 網頁剪藏
 
-- **應用內剪藏視窗（`⌘⇧U` / `Ctrl+Shift+U`）：** 基於 Readability 提取文章，提供**內文（Article）**、**完整頁面（Full Page）**與**書籤（Bookmark）**三種模式，自動寫入來源屬性（`source`、`clipped`、`author`、`published`、`site`、`tags`）並將遠端圖片快取至本機 `.assets/`。
-- **命令列與深層連結：** 使用 `omn clip <url>` 剪藏網址或管線輸入的 HTML（支援 `--mode`、`--in`、`--tag`、`--no-images`、`--kind doc|md`、`--html -`），或透過 `ohmynotes://clip` 從外部工具喚起剪藏。
+- **應用內剪藏（`⌘⇧U` / `Ctrl+Shift+U`）：** 基於 Readability 提取文章，提供**內文（Article）**、**完整頁面（Full Page）**與**書籤（Bookmark）**三種模式，自動寫入來源屬性（`source`、`clipped`、`author`、`published`、`site`、`tags`）並將遠端圖片快取至本機 `.assets/`。
+- **命令列與深層連結：** 使用 `omn clip <url>` 剪藏網址或管線輸入的 HTML（`--mode`、`--in`、`--tag`、`--no-images`、`--kind doc|md`、`--html -`），或透過 `ohmynotes://clip` 從外部工具喚起剪藏。
 - **零建置瀏覽器擴充功能：** 直接載入 [integrations/web-clipper/](../../integrations/web-clipper/README.md) 中的 Manifest V3 擴充功能，支援 Chrome、Edge、Brave、Arc 與 Firefox（`Alt+Shift+C`）——無背景常駐程式、無本機 HTTP 服務、零遙測。
 
 ### 空間、外觀與文件庫工具
 
 - **空間、分頁與分割窗格：** 為頂層資料夾自訂多彩**空間**（`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`）與跨空間**全域收藏**；支援釘選分頁（`⌘T` / `⌘⇧T`）、可拖曳水平/垂直分割窗格、多視窗、視窗置頂與 macOS 全域快速筆記（`⌥ Space`）。
-- **真實資料夾與搜尋：** 堆疊卡片或可排序清單檢視、多層巢狀與可復原拖放、原地編輯單獨開啟的 `.md` 檔案、`⌘J` 全文檢索、正規表示式尋找取代與可自訂保留天數的垃圾桶。
+- **真實資料夾與搜尋：** 堆疊卡片或可排序清單檢視、多層巢狀與可復原拖放、原地編輯獨立 `.md` 檔案、`⌘J` 全文檢索、正規表示式尋找取代與可自訂保留天數的垃圾桶。
 - **原生液態玻璃、主題與 10 種語言：** macOS Liquid Glass / Vibrancy 與 Windows DWM 視窗材質、4 套主題（**飛書**、**Craft**、**Notion**、**Obsidian**）、5 種**紙張色調**、自適應深色模式（`⌃⌘D`）、即時重載自訂 CSS（[docs/THEMES.md](../../docs/THEMES.md)）、10 種介面語言（含阿拉伯文 RTL）與可改綁快捷鍵（`⌘ /`）。
 - **匯入、匯出與版本歷史：** 無損匯入 **Obsidian**、**Logseq**、**iA Writer**、**Typora**、**思源筆記**或任意 Markdown 資料夾；匯出 Markdown、HTML、SVG、PDF 或列印；自動本機快照（最多 30 份）支援原地差異比對與還原，並可用 `omn assets clean` 清理未使用附件。
 
 ## 下載
 
-| 平台 | 架構 | 安裝包 | 系統需求 |
+| 平台 | 架構 | 安裝包（`oh-my-notes-<version>-*`） | 系統需求 |
 |---|---|---|---|
-| **macOS** | Apple Silicon (`arm64`) | `oh-my-notes-<version>-macos-arm64.dmg` · `oh-my-notes-<version>-macos-arm64.zip` | macOS 13+ |
-| **macOS** | Intel (`x86_64`) | `oh-my-notes-<version>-macos-x86_64.dmg` · `oh-my-notes-<version>-macos-x86_64.zip` | macOS 13+ |
-| **Windows** | `x64` | `oh-my-notes-<version>-windows-x64-setup.exe` · `oh-my-notes-<version>-windows-x64-portable.zip` | Windows 10 (1809)+ |
-| **Windows** | `ARM64` | `oh-my-notes-<version>-windows-arm64-setup.exe` · `oh-my-notes-<version>-windows-arm64-portable.zip` | Windows 10/11 ARM64 |
+| **macOS** | Apple Silicon (`arm64`) | `macos-arm64.dmg` · `macos-arm64.zip` | macOS 13+ |
+| **macOS** | Intel (`x86_64`) | `macos-x86_64.dmg` · `macos-x86_64.zip` | macOS 13+ |
+| **Windows** | `x64` | `windows-x64-setup.exe` · `windows-x64-portable.zip` | Windows 10 (1809)+ |
+| **Windows** | `ARM64` | `windows-arm64-setup.exe` · `windows-arm64-portable.zip` | Windows 10/11 ARM64 |
 
 - **macOS：** 開啟對應 `.dmg` 並將 **Oh My Notes** 拖曳至「應用程式」（`.zip` 包含相同的 `.app`）。
 - **Windows 安裝版（`-setup.exe`）：** 僅安裝給目前使用者、自動將 `omn.exe` 加入 `PATH`，解除安裝絕不會刪除筆記（若出現 SmartScreen 請點選 **其他資訊 → 仍要執行**）。
@@ -107,7 +106,7 @@
 
 ## 同步與備份
 
-Oh-My-Notes 不提供官方託管雲端，同步方式完全由你掌控：
+自由選擇同步方式，沒有官方託管雲端：
 
 1. **內建雲端儲存同步（設定 › 同步）：** 支援自有的 **S3 相容儲存桶**（S3、R2、MinIO、阿里雲 OSS、B2）、**WebDAV**（Nextcloud、堅果雲、NAS）、**Google Drive**、**OneDrive** 或 **Dropbox**，提供用戶端加密、衝突策略、大量刪除防護、自動同步與 QR Code 設定移轉。
 2. **自建 Cloudflare Worker：** 在自己的 Cloudflare 帳號部署私有即時同步服務（D1 + Durable Objects + 可選 R2），支援端對端加密（E2EE）與區塊層級歷史紀錄（`omn log`、`omn diff`、`omn blame`、`omn revert`）。可透過 **設定 › 同步**、`omn sync deploy` 或 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) 部署——詳見 [docs/selfhost/README.md](../../docs/selfhost/README.md) 與 [cloud/selfhost/README.md](../../cloud/selfhost/README.md)。
@@ -115,7 +114,7 @@ Oh-My-Notes 不提供官方託管雲端，同步方式完全由你掌控：
 
 ## 與 AI Agent 協作
 
-內附的 `omn` 命令列工具與桌面應用共用 `fdl_core` 引擎，可讀寫大綱與區塊（`--expect-rev`、`--dry-run`）、剪藏網頁（`omn clip`）、設定資料庫檢視（`omn table view`）、操作畫板與評論、執行原子化 JS 交易腳本（`omn run`），並提供 MCP stdio 伺服器（`omn mcp` / `omn mcp --app`）。變更會即時串流至開啟中的視窗，自動留下快照且零遙測。
+內附的 `omn` 命令列工具與桌面應用共用 `fdl_core` 引擎，可讀寫大綱與區塊（`--expect-rev`、`--dry-run`）、剪藏網頁、設定資料庫檢視、操作白板與評論、執行原子化 JS 交易腳本（`omn run`），並提供 MCP stdio 伺服器（`omn mcp` / `omn mcp --app`）；變更即時串流至開啟中的視窗並自動留下快照。
 
 1. **安裝 Agent Skill**（[skills/oh-my-notes/SKILL.md](../../skills/oh-my-notes/SKILL.md)，需 Node.js）：
 
@@ -152,7 +151,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | 連續退格 | **4.99 ms** | 5.55 ms |
 | 連續捲動 | **2.08 ms** | 4.14 ms |
 
-**體積與執行環境：** macOS 安裝包約 18 MB · Windows 安裝包約 14 MB · 純原生 Rust + GPUI（無 Electron、無 WebView、無背景常駐服務）。
+**體積：** macOS 安裝包約 18 MB · Windows 安裝包約 14 MB · 無背景常駐服務。
 
 <sub>測試環境：Apple M5 Pro / 48 GiB，macOS 26.5，Release 建置。重現腳本、記憶體配置預算門檻（`tools/perf/check_core_budget.py`）與 5 場景 GUI 基準（`tools/perf/oh_my_notes_bench.py`）：[docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)。</sub>
 
@@ -161,21 +160,9 @@ claude plugin install oh-my-notes@oh-my-notes
 | Crate | 路徑 | 用途 |
 |---|---|---|
 | `oh_my_notes` | `.` | 桌面 GPUI 應用（亦透過 `omn` 符號連結 / `--cli` 提供 CLI 模式） |
-| `fdl_core` | `crates/core` | 不依賴 GPUI 的文件、Markdown/DocxXML、SQLite 資料庫、畫板、Mermaid、網頁剪藏與同步核心 |
+| `fdl_core` | `crates/core` | 不依賴 GPUI 的文件、Markdown/DocxXML、SQLite 資料庫、白板、Mermaid、網頁剪藏與同步核心 |
 | `oh_my_notes_cli` | `crates/cli` | 獨立 `omn` CLI、JS 腳本執行環境與 MCP 伺服器 |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows 主控台轉發層（打包為 `omn.exe`） |
-
-## 路線圖
-
-- [x] 富文本文件、即時 Markdown、智慧程式碼區塊（即時 Markdown 預覽、GFM 高亮、記憶預設設定、貼上自動辨識語言）、12 種手繪標註、離線 KaTeX 與 Mermaid
-- [x] 嵌入式與獨立 Excalidraw 白板（透過 `vello_cpu` 流暢支援 10,000+ 圖形）
-- [x] 多檢視 SQLite 資料庫與資料夾資料庫（23 種欄位類型；表格、看板、行事曆、甘特圖、表單，共用 ViewConfig 與 `omn table view`）
-- [x] 網頁剪藏（應用內視窗、Readability 文章提取、本機圖片快取、`omn clip`、`ohmynotes://clip`、零建置 MV3 擴充功能）
-- [x] 多彩空間、全域收藏、多視窗、分頁、分割窗格、寫作與 Vim 模式及系統原生拼字/文法檢查
-- [x] 原生液態玻璃、4 套主題、5 種紙張色調、即時重載 CSS、10 種介面語言與無損匯入（Obsidian、Logseq、思源筆記、Typora、iA Writer）
-- [x] `omn` CLI、原子化 JS 交易腳本、Agent Skill 與 Codex / Claude MCP 外掛
-- [x] 自建同步（S3、WebDAV、Google Drive、OneDrive、Dropbox、Cloudflare Worker E2EE 與 Git 鏡像）
-- [x] 四大原生桌面平台：macOS Apple Silicon、macOS Intel、Windows x64、Windows ARM64
 
 ## 參與貢獻
 
