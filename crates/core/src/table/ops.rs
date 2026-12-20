@@ -259,6 +259,7 @@ pub fn rename_fields(o: &mut ViewOpts, to: &HashMap<FieldId, FieldId>) {
     o.order.iter_mut().for_each(m);
     o.hidden = o.hidden.drain().map(|mut f| { m(&mut f); f }).collect();
     o.nowrap = o.nowrap.drain().map(|mut f| { m(&mut f); f }).collect();
+    o.required = o.required.drain().map(|mut f| { m(&mut f); f }).collect();
     o.widths = std::mem::take(&mut o.widths).into_iter().map(|(mut f, w)| { m(&mut f); (f, w) }).collect();
     o.stats = std::mem::take(&mut o.stats).into_iter().map(|(mut f, s)| { m(&mut f); (f, s) }).collect();
     o.filter.conds.iter_mut().for_each(|c| m(&mut c.field));
@@ -271,6 +272,7 @@ fn forget_field(o: &mut ViewOpts, id: FieldId) {
     o.order.retain(|f| *f != id);
     o.hidden.remove(&id);
     o.nowrap.remove(&id);
+    o.required.remove(&id);
     o.widths.remove(&id);
     o.filter.conds.retain(|c| c.field != id);
     o.sorts.retain(|s| s.field != id);
@@ -355,5 +357,27 @@ impl Doc {
 
     pub fn replace(&mut self, base: Base) {
         *self = Doc { rev: self.rev + 1, ..Doc::new(base) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_and_forget_cover_required() {
+        let mut o = ViewOpts {
+            required: [10, 20].into_iter().collect(),
+            stack: Some(10),
+            date: Some(20),
+            end: Some(30),
+            ..Default::default()
+        };
+        rename_fields(&mut o, &HashMap::from([(10, 100), (20, 200)]));
+        assert_eq!(o.required, [100, 200].into_iter().collect());
+        assert_eq!((o.stack, o.date, o.end), (Some(100), Some(200), Some(30)));
+        forget_field(&mut o, 100);
+        assert_eq!(o.required, [200].into_iter().collect());
+        assert_eq!(o.stack, None);
     }
 }

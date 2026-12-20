@@ -282,6 +282,15 @@ impl ViewKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GanttScale { Day, #[default] Week, Month }
+
+impl GanttScale {
+    pub const ALL: &'static [GanttScale] = &[GanttScale::Day, GanttScale::Week, GanttScale::Month];
+    pub fn label(self) -> &'static str { match self { GanttScale::Day => "日", GanttScale::Week => "周", GanttScale::Month => "月" } }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilterOp {
@@ -399,6 +408,12 @@ pub struct ViewOpts {
     pub date: Option<FieldId>,
     pub end: Option<FieldId>,
     pub folded: HashSet<String>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub scale: GanttScale,
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    pub required: HashSet<FieldId>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub form_desc: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -730,6 +745,8 @@ mod tests {
         }));
         let board = d.add_view(t, ViewKind::Kanban, "").unwrap();
         assert!(d.edit_view(t, board, |v| v.opts.stack = Some(num)));
+        let form = d.add_view(t, ViewKind::Form, "").unwrap();
+        assert!(d.edit_view(t, form, |v| { v.opts.required.insert(num); }));
         let before = d.base.clone();
         assert!(d.remove_field(t, num));
         let tb = &d.base.tables[0];
@@ -737,11 +754,25 @@ mod tests {
         let o = &tb.view(grid).unwrap().opts;
         assert!(!o.widths.contains_key(&num) && o.sorts.is_empty() && o.groups.is_empty() && o.filter.conds.is_empty() && !o.stats.contains_key(&num));
         assert_eq!(tb.view(board).unwrap().opts.stack, None);
+        assert!(!tb.view(form).unwrap().opts.required.contains(&num));
+        assert!(tb.view(form).unwrap().opts.required.contains(&title));
         assert!(d.undo());
         assert_eq!(d.base, before);
         assert!(d.redo());
         assert!(d.base.tables[0].field(num).is_none());
         assert!(!d.remove_field(t, title));
         assert!(d.base.tables[0].field(title).is_some());
+    }
+
+    #[test]
+    fn view_opts_defaults_and_legacy_json() {
+        let legacy = r#"{"order":[],"hidden":[],"widths":{},"frozen":0,"row_height":"short","filter":{"all":true,"conds":[]},"sorts":[],"groups":[],"stats":{},"colors":[],"stack":null,"cover":null,"date":null,"end":null,"folded":[]}"#;
+        let opts: ViewOpts = serde_json::from_str(legacy).unwrap();
+        assert_eq!(opts, ViewOpts::default());
+        assert_eq!(opts.scale, GanttScale::Week);
+        assert!(opts.required.is_empty() && opts.form_desc.is_empty());
+        let encoded = serde_json::to_string(&ViewOpts::default()).unwrap();
+        assert!(!encoded.contains("scale") && !encoded.contains("required") && !encoded.contains("form_desc"));
+        assert_eq!(GanttScale::ALL.iter().map(|s| s.label()).collect::<Vec<_>>(), ["日", "周", "月"]);
     }
 }

@@ -266,6 +266,7 @@ fn view_config(o: &ViewOpts) -> String {
     use serde_json::Value as J;
     let mut v: J = serde_json::to_string(o).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(J::Null);
     if let Some(J::Array(a)) = v.get_mut("hidden") { a.sort_by_key(|x| x.as_u64()); }
+    if let Some(J::Array(a)) = v.get_mut("required") { a.sort_by_key(|x| x.as_u64()); }
     if let Some(J::Array(a)) = v.get_mut("folded") { a.sort_by(|x, y| x.as_str().cmp(&y.as_str())); }
     v.to_string()
 }
@@ -1635,5 +1636,41 @@ mod tests {
         assert!(stamp(&path).is_some());
         println!("stamp: {:?}", t.elapsed());
         assert_eq!(reload(&path), doc.base);
+    }
+
+    #[test]
+    fn view_opts_round_trip_and_compat() {
+        let dir = Tmp::new("view-opts");
+        let path = dir.file("views.sqlite");
+        let mut doc = Doc::new(Base::blank_seeded(T0, 99));
+        let tid = doc.base.tables[0].id;
+        let (f0, f1, f2) = (doc.base.tables[0].fields[0].id, doc.base.tables[0].fields[1].id, doc.base.tables[0].fields[2].id);
+        let d1 = doc.add_field(tid, None, "开始", FieldType::Date, field::default_opts(FieldType::Date)).unwrap();
+        let d2 = doc.add_field(tid, None, "结束", FieldType::Date, field::default_opts(FieldType::Date)).unwrap();
+        let gantt = doc.add_view(tid, ViewKind::Gantt, "排期").unwrap();
+        assert!(doc.edit_view(tid, gantt, |v| v.opts.scale = GanttScale::Month));
+        let form = doc.add_view(tid, ViewKind::Form, "收集").unwrap();
+        assert!(doc.edit_view(tid, form, |v| {
+            v.opts.required = [f2, f0, f1].into_iter().collect();
+            v.opts.form_desc = "提交新需求".into();
+        }));
+        create(&path, &doc.base).unwrap();
+        let loaded = reload(&path);
+        assert_eq!(loaded, doc.base);
+        let conn = Connection::open(&path).unwrap();
+        let grid_cfg: serde_json::Value = serde_json::from_str(&text(&grid(&conn, "select config from _views where type = 'grid'")[0][0])).unwrap();
+        assert!(grid_cfg.get("scale").is_none() && grid_cfg.get("required").is_none() && grid_cfg.get("form_desc").is_none());
+        let gantt_cfg: serde_json::Value = serde_json::from_str(&text(&grid(&conn, "select config from _views where name = '排期'")[0][0])).unwrap();
+        assert_eq!((gantt_cfg["scale"].as_str(), gantt_cfg["date"].as_u64(), gantt_cfg["end"].as_u64()), (Some("month"), Some(d1), Some(d2)));
+        let form_cfg: serde_json::Value = serde_json::from_str(&text(&grid(&conn, "select config from _views where name = '收集'")[0][0])).unwrap();
+        let mut sorted = vec![f0, f1, f2];
+        sorted.sort_unstable();
+        assert_eq!(form_cfg["required"], serde_json::json!(sorted));
+        assert_eq!(form_cfg["form_desc"], serde_json::json!("提交新需求"));
+        conn.execute("UPDATE _views SET config = '{}' WHERE type = 'grid'", []).unwrap();
+        drop(conn);
+        let compat = load(&path).unwrap();
+        let g = compat.tables[0].views.iter().find(|v| v.kind == ViewKind::Grid).unwrap();
+        assert_eq!((g.opts.scale, g.opts.required.is_empty(), g.opts.form_desc.is_empty()), (GanttScale::Week, true, true));
     }
 }

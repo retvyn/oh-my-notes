@@ -292,6 +292,25 @@ fn views_are_added_set_renamed_and_deleted() {
 }
 
 #[test]
+fn gantt_and_form_views_round_trip_via_cli() {
+    let lib = books();
+    let g = json(&lib, &["table", "view", "add", "书单", "进度甘特", "--kind", "gantt"]);
+    assert_eq!((g["added"]["kind"].as_str(), g["added"]["date"].as_str(), g["added"]["scale"].as_str()), (Some("gantt"), Some("读完"), Some("week")));
+    let f = json(&lib, &["table", "view", "add", "书单", "新书表单", "--kind", "form"]);
+    assert_eq!((f["added"]["kind"].as_str(), f["added"]["required"].clone()), (Some("form"), serde_json::json!(["书名"])));
+    let gs = json(&lib, &["call", "table_view_set", r#"{"doc":"书单","view":"进度甘特","scale":"month"}"#]);
+    assert_eq!(gs["view"]["scale"].as_str(), Some("month"));
+    fails(&lib, &["call", "table_view_set", r#"{"doc":"书单","view":"进度甘特","scale":"year"}"#], "bad_args", 2);
+    let fs = json(&lib, &["call", "table_view_set", r#"{"doc":"书单","view":"新书表单","required":["书名","作者"],"desc":"收集待读书单"}"#]);
+    assert_eq!(fs["view"]["required"], serde_json::json!(["书名", "作者"]));
+    assert_eq!(fs["view"]["form_desc"].as_str(), Some("收集待读书单"));
+    ok(&lib, &["table", "field", "add", "书单", "序号", "--type", "auto_number"]);
+    fails(&lib, &["call", "table_view_set", r#"{"doc":"书单","view":"新书表单","required":["序号"]}"#], "bad_args", 2);
+    let cleared = json(&lib, &["call", "table_view_set", r#"{"doc":"书单","view":"新书表单","clear":["required","desc"]}"#]);
+    assert_eq!((cleared["view"].get("required"), cleared["view"].get("form_desc")), (None, None));
+}
+
+#[test]
 fn tables_of_a_file_are_added_renamed_and_removed() {
     let lib = books();
     let n = json(&lib, &["table", "new", "书单", "作者", "--fields", "姓名,国家"]);

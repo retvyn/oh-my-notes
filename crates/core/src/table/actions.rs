@@ -66,7 +66,12 @@ impl Doc {
     }
 
     pub fn move_records(&mut self, tid: TableId, ids: &[RecId], to: usize) -> bool {
-        let Some(t) = self.base.table(tid) else { return false };
+        let ops = self.move_ops(tid, ids, to);
+        !ops.is_empty() && self.run(ops)
+    }
+
+    fn move_ops(&self, tid: TableId, ids: &[RecId], to: usize) -> Vec<BaseOp> {
+        let Some(t) = self.base.table(tid) else { return vec![] };
         let before: Option<RecId> = t.records.iter().skip(to).map(|r| r.id).find(|id| !ids.contains(id));
         let moved: Vec<RecId> = t.records.iter().map(|r| r.id).filter(|id| ids.contains(id)).collect();
         let mut order: Vec<RecId> = t.records.iter().map(|r| r.id).filter(|id| !ids.contains(id)).collect();
@@ -75,9 +80,29 @@ impl Doc {
         let keys = super::order::keys_between(ord(at.checked_sub(1).and_then(|i| order.get(i))), ord(order.get(at)), moved.len());
         let n = moved.len();
         order.splice(at..at, moved);
-        if order.iter().copied().eq(t.records.iter().map(|r| r.id)) { return false }
-        let ops = vec![BaseOp::Table(tid, Op::Move(order[at..at + n].iter().copied().zip(keys).collect()))];
-        self.run(ops)
+        if order.iter().copied().eq(t.records.iter().map(|r| r.id)) { return vec![] }
+        vec![BaseOp::Table(tid, Op::Move(order[at..at + n].iter().copied().zip(keys).collect()))]
+    }
+
+    pub fn move_kanban_card(&mut self, tid: TableId, stack_field: FieldId, rid: RecId, target_opt: Option<OptId>, target_pos: Option<usize>) -> bool {
+        let Some(t) = self.base.table(tid) else { return false };
+        let (Some(f), Some(r)) = (t.field(stack_field), t.record(rid)) else { return false };
+        if f.ty.computed() || !f.ty.select() || self.base.locked.contains(&(rid, stack_field)) { return false; }
+        if let Some(oid) = target_opt && f.option(oid).is_none() { return false; }
+        let new_val = match target_opt {
+            None => Value::Empty,
+            Some(oid) if f.ty == FieldType::SingleSelect => Value::Select(vec![oid]),
+            Some(oid) => {
+                let mut ids = vec![oid];
+                if let Value::Select(old) = r.get(stack_field) {
+                    for &id in old.iter().skip(1) { if id != oid && !ids.contains(&id) { ids.push(id); } }
+                }
+                Value::Select(ids)
+            }
+        };
+        let mut ops = if *r.get(stack_field) != new_val { self.cell_ops(tid, vec![(rid, stack_field, new_val)]) } else { vec![] };
+        if let Some(to) = target_pos { ops.extend(self.move_ops(tid, &[rid], to)); }
+        !ops.is_empty() && self.run(ops)
     }
 
     pub fn set_cells(&mut self, tid: TableId, cells: Vec<(RecId, FieldId, Value)>) -> bool { let ops = self.cell_ops(tid, cells); self.run(ops) }
@@ -231,13 +256,16 @@ impl Doc {
         let at = t.views.len();
         let mut opts = ViewOpts::default();
         match kind {
-            ViewKind::Kanban => opts.stack = t.fields.iter().find(|f| f.ty == FieldType::SingleSelect).map(|f| f.id),
+            ViewKind::Kanban => opts.stack = t.fields.iter().find(|f| f.ty == FieldType::SingleSelect)
+                .or_else(|| t.fields.iter().find(|f| f.ty == FieldType::Person))
+                .map(|f| f.id),
             ViewKind::Calendar | ViewKind::Gantt => {
                 let mut dates = t.fields.iter().filter(|f| f.ty == FieldType::Date).map(|f| f.id);
                 opts.date = dates.next();
                 opts.end = if kind == ViewKind::Gantt { dates.next() } else { None };
             }
-            _ => {}
+            ViewKind::Form => if let Some(p) = t.primary().filter(|f| !f.ty.computed()) { opts.required.insert(p.id); },
+            ViewKind::Grid => {}
         }
         let id = self.base.new_id();
         self.run_in(tid, vec![Op::InsertView { at, view: View { id, name, kind, opts } }]).then_some(id)
@@ -337,5 +365,57 @@ impl Doc {
             for f in fields.iter().filter(|f| t.field(**f).is_some_and(|f| f.ty.copies())) { cells.push((*rid, *f, from.get(*f).clone())); }
         }
         self.set_cells(tid, cells)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_view_defaults_and_kanban_move_atomic() {
+        let mut d = Doc::new(Base::blank_seeded(0, 7));
+        let tid = d.base.tables[0].id;
+        let primary = d.base.tables[0].fields[0].id;
+        let person = d.add_field(tid, None, "负责人", FieldType::Person, FieldOpts {
+            options: vec![SelectOption { id: 11, name: "甲".into(), color: 0 }, SelectOption { id: 12, name: "乙".into(), color: 1 }],
+            ..Default::default()
+        }).unwrap();
+        let kb_person = d.add_view(tid, ViewKind::Kanban, "").unwrap();
+        assert_eq!(d.base.table(tid).unwrap().view(kb_person).unwrap().opts.stack, Some(person));
+        let status = d.add_field(tid, None, "状态", FieldType::SingleSelect, FieldOpts {
+            options: vec![SelectOption { id: 21, name: "待办".into(), color: 0 }, SelectOption { id: 22, name: "进行中".into(), color: 1 }],
+            ..Default::default()
+        }).unwrap();
+        let kb_status = d.add_view(tid, ViewKind::Kanban, "").unwrap();
+        assert_eq!(d.base.table(tid).unwrap().view(kb_status).unwrap().opts.stack, Some(status));
+        let form = d.add_view(tid, ViewKind::Form, "").unwrap();
+        assert_eq!(d.base.table(tid).unwrap().view(form).unwrap().opts.required, [primary].into_iter().collect());
+
+        let ids: Vec<RecId> = d.base.table(tid).unwrap().records.iter().map(|r| r.id).collect();
+        assert!(d.set_cells(tid, vec![(ids[0], status, Value::Select(vec![21])), (ids[2], person, Value::Select(vec![11, 12]))]));
+        let before = d.base.clone();
+        assert!(d.move_kanban_card(tid, status, ids[0], Some(22), Some(3)));
+        let t = d.base.table(tid).unwrap();
+        assert_eq!(t.record(ids[0]).unwrap().get(status), &Value::Select(vec![22]));
+        assert_eq!(t.index_of(ids[0]), Some(2));
+        assert!(d.undo());
+        assert_eq!(d.base, before);
+        assert!(d.redo());
+        assert_eq!(d.base.table(tid).unwrap().record(ids[0]).unwrap().get(status), &Value::Select(vec![22]));
+        assert_eq!(d.base.table(tid).unwrap().index_of(ids[0]), Some(2));
+
+        assert!(!d.move_kanban_card(tid, status, ids[0], Some(22), Some(2)));
+        assert!(!d.move_kanban_card(tid, status, ids[0], Some(999), None));
+        assert!(!d.move_kanban_card(tid, primary, ids[0], Some(22), None));
+        assert!(d.move_kanban_card(tid, status, ids[0], None, None));
+        assert_eq!(d.base.table(tid).unwrap().record(ids[0]).unwrap().get(status), &Value::Empty);
+
+        let extra = d.base.new_id();
+        let mut pf = d.base.table(tid).unwrap().field(person).unwrap().clone();
+        pf.opts.options.push(SelectOption { id: extra, name: "丙".into(), color: 2 });
+        assert!(d.change_field(tid, pf));
+        assert!(d.move_kanban_card(tid, person, ids[2], Some(extra), None));
+        assert_eq!(d.base.table(tid).unwrap().record(ids[2]).unwrap().get(person), &Value::Select(vec![extra, 12]));
     }
 }

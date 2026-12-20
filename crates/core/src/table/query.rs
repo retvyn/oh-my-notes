@@ -403,6 +403,64 @@ pub fn kanban(base: &Base, t: &Table, view: &View) -> Vec<(Option<OptId>, Vec<us
     cols
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateSpan {
+    pub rec_idx: usize,
+    pub start_day: i64,
+    pub end_day: i64,
+}
+
+pub fn date_spans(base: &Base, t: &Table, view: &View) -> (Vec<DateSpan>, Vec<usize>) {
+    let (records, _) = ordered(base, t, view, false);
+    let start_f = view.opts.date.and_then(|id| t.field(id)).filter(|f| f.ty.is_date()).map(|f| f.id);
+    let end_f = view.opts.end.and_then(|id| t.field(id)).filter(|f| f.ty.is_date()).map(|f| f.id);
+    if start_f.is_none() && end_f.is_none() { return (vec![], records); }
+    let day_of = |r: &Record, fid: Option<FieldId>| fid.and_then(|id| match r.get(id) { Value::Date(ms) => Some(ms.div_euclid(DAY)), _ => None });
+    let (mut spans, mut unscheduled) = (Vec::new(), Vec::new());
+    for i in records {
+        let r = &t.records[i];
+        match (day_of(r, start_f), day_of(r, end_f)) {
+            (Some(s), Some(e)) => spans.push(DateSpan { rec_idx: i, start_day: s, end_day: e.max(s) }),
+            (Some(s), None) => spans.push(DateSpan { rec_idx: i, start_day: s, end_day: s }),
+            (None, Some(e)) => spans.push(DateSpan { rec_idx: i, start_day: e, end_day: e }),
+            (None, None) => unscheduled.push(i),
+        }
+    }
+    (spans, unscheduled)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarBar {
+    pub rec_idx: usize,
+    pub col_start: usize,
+    pub col_span: usize,
+    pub lane: usize,
+    pub starts_here: bool,
+    pub ends_here: bool,
+}
+
+pub fn calendar_week_bars(spans: &[DateSpan], week_start_day: i64) -> Vec<CalendarBar> {
+    let week_end_day = week_start_day + 6;
+    let mut items: Vec<(usize, usize, usize, bool, bool, usize)> = spans.iter().enumerate().filter_map(|(ord, s)| {
+        if s.end_day < week_start_day || s.start_day > week_end_day { return None; }
+        let c0 = (s.start_day.max(week_start_day) - week_start_day) as usize;
+        let c1 = (s.end_day.min(week_end_day) - week_start_day) as usize;
+        Some((s.rec_idx, c0, c1 - c0 + 1, s.start_day >= week_start_day, s.end_day <= week_end_day, ord))
+    }).collect();
+    items.sort_by_key(|&(_, col_start, col_span, _, _, ord)| (col_start, std::cmp::Reverse(col_span), ord));
+    let mut lane_ends: Vec<usize> = vec![];
+    let mut out = Vec::with_capacity(items.len());
+    for (rec_idx, col_start, col_span, starts_here, ends_here, _) in items {
+        let col_end = col_start + col_span;
+        let lane = match lane_ends.iter().position(|&end| end <= col_start) {
+            Some(i) => { lane_ends[i] = col_end; i }
+            None => { lane_ends.push(col_end); lane_ends.len() - 1 }
+        };
+        out.push(CalendarBar { rec_idx, col_start, col_span, lane, starts_here, ends_here });
+    }
+    out
+}
+
 pub fn defaults_for(t: &Table, view: &View, group: Option<&Group>) -> Vec<(FieldId, Value)> {
     fn put(out: &mut Vec<(FieldId, Value)>, f: &Field, v: Value) {
         if f.ty.computed() || v.is_empty() { return; }
@@ -1111,6 +1169,61 @@ mod tests {
         assert_eq!(kanban(&b, t, &view(|o| o.stack = Some(OWNER))), [(None, vec![2]), (Some(ZHANG), vec![1]), (Some(LI), vec![0])]);
         assert_eq!(kanban(&b, t, &view(|_| {})), [(None, vec![0, 1, 2])]);
         assert_eq!(kanban(&b, t, &view(|o| o.stack = Some(999))), [(None, vec![0, 1, 2])]);
+    }
+
+    #[test]
+    fn date_spans_and_calendar_bars() {
+        let end_id: FieldId = 23;
+        let mut b = base(vec![
+            vec![(TEXT, s("multi")), (DUE, day(2026, 11, 16)), (end_id, day(2026, 11, 25))],
+            vec![(TEXT, s("reversed")), (DUE, day(2026, 11, 20)), (end_id, day(2026, 11, 18))],
+            vec![(TEXT, s("start_only")), (DUE, day(2026, 11, 17))],
+            vec![(TEXT, s("end_only")), (end_id, day(2026, 11, 19))],
+            vec![(TEXT, s("none"))],
+        ]);
+        b.tables[0].fields.push(fld(end_id, "结束", FieldType::Date, &[]));
+        let t = &b.tables[0];
+        let d = |y, m, dd| ms(y, m, dd).div_euclid(DAY);
+        let v = view(|o| { o.date = Some(DUE); o.end = Some(end_id); });
+        let (spans, unsched) = date_spans(&b, t, &v);
+        assert_eq!(unsched, [4]);
+        assert_eq!(spans, [
+            DateSpan { rec_idx: 0, start_day: d(2026, 11, 16), end_day: d(2026, 11, 25) },
+            DateSpan { rec_idx: 1, start_day: d(2026, 11, 20), end_day: d(2026, 11, 20) },
+            DateSpan { rec_idx: 2, start_day: d(2026, 11, 17), end_day: d(2026, 11, 17) },
+            DateSpan { rec_idx: 3, start_day: d(2026, 11, 19), end_day: d(2026, 11, 19) },
+        ]);
+        let (single, single_unsched) = date_spans(&b, t, &view(|o| o.date = Some(DUE)));
+        assert_eq!(single_unsched, [3, 4]);
+        assert_eq!(single.iter().map(|s| (s.rec_idx, s.start_day == s.end_day)).collect::<Vec<_>>(), [(0, true), (1, true), (2, true)]);
+        let (none_s, none_u) = date_spans(&b, t, &view(|_| {}));
+        assert!(none_s.is_empty() && none_u == [0, 1, 2, 3, 4]);
+
+        let w1 = d(2026, 11, 16);
+        let bars1 = calendar_week_bars(&spans, w1);
+        assert_eq!(bars1, [
+            CalendarBar { rec_idx: 0, col_start: 0, col_span: 7, lane: 0, starts_here: true, ends_here: false },
+            CalendarBar { rec_idx: 2, col_start: 1, col_span: 1, lane: 1, starts_here: true, ends_here: true },
+            CalendarBar { rec_idx: 3, col_start: 3, col_span: 1, lane: 1, starts_here: true, ends_here: true },
+            CalendarBar { rec_idx: 1, col_start: 4, col_span: 1, lane: 1, starts_here: true, ends_here: true },
+        ]);
+        let w2 = d(2026, 11, 23);
+        let bars2 = calendar_week_bars(&spans, w2);
+        assert_eq!(bars2, [
+            CalendarBar { rec_idx: 0, col_start: 0, col_span: 3, lane: 0, starts_here: false, ends_here: true },
+        ]);
+        let pack = [
+            DateSpan { rec_idx: 10, start_day: w1, end_day: w1 + 1 },
+            DateSpan { rec_idx: 11, start_day: w1, end_day: w1 + 3 },
+            DateSpan { rec_idx: 12, start_day: w1 + 1, end_day: w1 + 2 },
+            DateSpan { rec_idx: 13, start_day: w1 + 2, end_day: w1 + 4 },
+        ];
+        assert_eq!(calendar_week_bars(&pack, w1), [
+            CalendarBar { rec_idx: 11, col_start: 0, col_span: 4, lane: 0, starts_here: true, ends_here: true },
+            CalendarBar { rec_idx: 10, col_start: 0, col_span: 2, lane: 1, starts_here: true, ends_here: true },
+            CalendarBar { rec_idx: 12, col_start: 1, col_span: 2, lane: 2, starts_here: true, ends_here: true },
+            CalendarBar { rec_idx: 13, col_start: 2, col_span: 3, lane: 1, starts_here: true, ends_here: true },
+        ]);
     }
 
     #[test]

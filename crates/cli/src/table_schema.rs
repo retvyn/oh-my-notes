@@ -1,4 +1,4 @@
-use fdl_core::table::{BaseOp, DateFmt, Field, FieldId, FieldOpts, FieldType, Filter, NumberStyle, RecId, Rollup, SelectOption, Table, TableId, Value as Cell, ViewKind, csv, field, formula, query};
+use fdl_core::table::{BaseOp, DateFmt, Field, FieldId, FieldOpts, FieldType, Filter, GanttScale, NumberStyle, RecId, Rollup, SelectOption, Table, TableId, Value as Cell, ViewKind, csv, field, formula, query};
 use serde_json::{Value, json};
 
 use crate::fail::{R, fail};
@@ -43,6 +43,21 @@ fn set_format(f: &mut Field, s: &str) -> R<()> {
 fn rollup_named(s: &str) -> R<Rollup> {
     Rollup::ALL.iter().copied().find(|r| loose(&key_of(*r)) == loose(s) || loose(r.label()) == loose(s))
         .ok_or_else(|| fail("bad_args", format!("rollup {s:?}: use {}", Rollup::ALL.iter().map(|r| key_of(*r)).collect::<Vec<_>>().join(", "))))
+}
+
+fn gantt_scale(s: &str) -> R<GanttScale> {
+    GanttScale::ALL.iter().copied().find(|x| loose(&key_of(*x)) == loose(s) || loose(x.label()) == loose(s))
+        .ok_or_else(|| fail("bad_args", format!("scale {s:?}: use day, week or month (日, 周, 月)")))
+}
+
+fn required_fields(t: &Table, names: &[String]) -> R<std::collections::HashSet<FieldId>> {
+    let mut out = std::collections::HashSet::new();
+    for n in names {
+        let f = field_of(t, n)?;
+        if f.ty.computed() { return Err(fail("bad_args", format!("{} is a computed {} field: it cannot be required", f.name, f.ty.key()))); }
+        out.insert(f.id);
+    }
+    Ok(out)
 }
 
 fn check_formula(t: &Table, src: &str) -> R<()> {
@@ -242,6 +257,9 @@ impl Session {
             if !o.nowrap.is_empty() { v["nowrap"] = json!(t.ordered_fields(w).iter().filter(|f| o.nowrap.contains(&f.id)).map(|f| f.name.as_str()).collect::<Vec<_>>()); }
             if !o.order.is_empty() { v["order"] = json!(t.ordered_fields(w).iter().map(|f| f.name.as_str()).collect::<Vec<_>>()); }
             for (key, f) in [("stack", o.stack), ("date", o.date), ("end", o.end)] { if let Some(f) = f { v[key] = json!(name(f)); } }
+            if w.kind == ViewKind::Gantt || o.scale != GanttScale::default() { v["scale"] = json!(key_of(o.scale)); }
+            if !o.required.is_empty() { v["required"] = json!(t.ordered_fields(w).iter().filter(|f| o.required.contains(&f.id)).map(|f| f.name.as_str()).collect::<Vec<_>>()); }
+            if !o.form_desc.is_empty() { v["form_desc"] = json!(o.form_desc); }
             if !o.stats.is_empty() { v["stats"] = json!(o.stats.iter().map(|(f, s)| (name(*f), json!(key_of(*s)))).collect::<serde_json::Map<_, _>>()); }
             v["rows"] = json!(query::run(base, t, w).records.len());
             v
@@ -298,7 +316,10 @@ impl Session {
                 "stats" => v.opts.stats.clear(),
                 "hidden" | "hide" => v.opts.hidden.clear(),
                 "order" => v.opts.order.clear(),
-                x => return Err(fail("bad_args", format!("--clear {x}: use filter, sort, group, stats, hidden or order"))),
+                "scale" => v.opts.scale = GanttScale::default(),
+                "required" => v.opts.required.clear(),
+                "desc" | "formdesc" => v.opts.form_desc.clear(),
+                x => return Err(fail("bad_args", format!("--clear {x}: use filter, sort, group, stats, hidden, order, scale, required or desc"))),
             }
         }
         let conds = items(a, "where").iter().map(|w| cond_arg(t, w)).collect::<R<Vec<_>>>()?;
@@ -325,6 +346,9 @@ impl Session {
             let slot = match key { "stack" => &mut v.opts.stack, "date" => &mut v.opts.date, _ => &mut v.opts.end };
             *slot = Some(f.id);
         }
+        if let Some(sc) = arg(a, "scale") { v.opts.scale = gantt_scale(sc)?; }
+        if a.get("required").is_some() { v.opts.required = required_fields(t, &names_arg(a, "required"))?; }
+        if let Some(d) = arg(a, "desc").or_else(|| arg(a, "form_desc")) { v.opts.form_desc = d.to_string(); }
         let stats: Vec<(String, String)> = match a.get("stats") {
             Some(Value::Object(o)) => o.iter().map(|(f, s)| (f.clone(), cell_text(s))).collect(),
             _ => names_arg(a, "stats").iter().map(|p| p.split_once('=').map(|(x, y)| (x.trim().to_string(), y.trim().to_string())).ok_or_else(|| fail("bad_args", format!("--stats {p:?}: write FIELD=STAT (a view keeps one 统计 per field)")))).collect::<R<_>>()?,
