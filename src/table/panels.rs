@@ -27,8 +27,6 @@ impl Render for FieldDrag {
     }
 }
 
-fn label(s: &str) -> String { crate::settings::label(s) }
-
 pub(crate) fn open(v: &mut TableView, kind: Kind, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<TableView>) {
     let search = (kind == Kind::Fields).then(|| {
         let input = cx.new(|cx| { let mut t = TextField::new("搜索", cx); t.size = text_sm(); t });
@@ -598,7 +596,7 @@ fn form_config(t: &Table, view: &View, panel: &Panel, room: f32, cx: &Context<Ta
                 .into_any_element()
         };
         let row = div().id(("tb-vc-f", fid)).flex_none().h(px(36.)).px(px(crate::design::space::S1)).rounded(px(crate::design::geo().menu_row_r))
-            .flex().items_center().gap(px(6.)).hover(|s| s.bg(Theme::fill_hover()))
+            .flex().items_center().gap(px(crate::design::space::S2)).hover(|s| s.bg(Theme::fill_hover()))
             .child(order_ctrl)
             .child(icon(field_glyph(f.ty), 14., if hidden { Theme::text_disabled() } else { Theme::icon() }))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
@@ -626,7 +624,7 @@ fn form_config(t: &Table, view: &View, panel: &Panel, room: f32, cx: &Context<Ta
         .child(div().flex().flex_col().gap(px(crate::design::space::S1))
             .child(div().flex().items_center().justify_between().px(px(crate::design::space::S1))
                 .child(field_label(label("字段配置")))
-                .child(div().flex().items_center().gap(px(6.)).text_size(px(text_xs())).text_color(Theme::text_caption())
+                .child(div().flex().items_center().gap(px(crate::design::space::S2)).text_size(px(text_xs())).text_color(Theme::text_caption())
                     .child(div().w(px(crate::design::space::S8)).flex().justify_center().child(ui_text(label("必填")).optical()))
                     .child(div().w(px(crate::design::space::S10)).flex().justify_center().child(ui_text(label("显示")).optical()))))
             .child(list.child(crate::design::scroll::bar("tb-vc-fields", &crate::design::scroll::handle("tb-vc-fields"), 0.))))

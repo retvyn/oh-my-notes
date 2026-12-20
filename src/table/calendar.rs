@@ -5,13 +5,13 @@ use crate::ui::ui_text;
 use std::time::Duration;
 use web_time::Instant;
 
-const DAY_MS: i64 = 86_400_000;
 const SUB_H: f32 = 40.;
 const WEEKDAY_H: f32 = 28.;
 const DAY_HEAD_H: f32 = 28.;
 const BAR_H_PX: f32 = 22.;
 const BAR_STEP: f32 = 24.;
 const MAX_LANES: usize = 3;
+const CAL_MORE_GRP: SharedString = SharedString::new_static("tb-cal-more");
 
 #[derive(Clone)]
 struct CalDrag {
@@ -100,31 +100,10 @@ fn month_grid(year: i64, month: u32) -> (i64, usize) {
     (first - lead, weeks)
 }
 
-fn day_civil(day: i64) -> (i64, u32, u32) {
-    let (y, m, d, ..) = field::date_parts(day * DAY_MS);
-    (y, m, d)
-}
-
-fn month_name(m: u32) -> &'static str {
-    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][(m.clamp(1, 12) - 1) as usize]
-}
-
 fn bound_dates(t: &Table, view: &View) -> (Option<FieldId>, Option<FieldId>) {
     let start = view.opts.date.and_then(|id| t.field(id)).filter(|f| f.ty.is_date()).map(|f| f.id);
     let end = view.opts.end.and_then(|id| t.field(id)).filter(|f| f.ty.is_date()).map(|f| f.id);
     (start, end)
-}
-
-fn bar_colors(base: &Base, t: &Table, r: &Record, view: &View, today: i64) -> (Hsla, Hsla) {
-    if let Some(slot) = query::row_color(base, t, r, view, today) { return tag_colors(slot); }
-    for f in &t.fields {
-        if f.ty == FieldType::SingleSelect && let Value::Select(ids) = r.get(f.id)
-            && let Some(opt) = ids.first().and_then(|id| f.option(*id))
-        {
-            return tag_colors(opt.color);
-        }
-    }
-    (color::accent(), color::accent_foreground())
 }
 
 fn shifted_cells(rec: &Record, date_fid: FieldId, end_fid: Option<FieldId>, orig_start_day: i64, orig_end_day: i64, target_day: i64) -> Vec<(RecId, FieldId, Value)> {
@@ -171,34 +150,8 @@ fn commit_reschedule(v: &mut TableView, drag: &CalDrag, target_day: i64, cx: &mu
     cx.notify();
 }
 
-fn empty_calendar(t: &Table, view: &View, cx: &Context<TableView>) -> AnyElement {
-    let dates: Vec<(FieldId, String)> = t.ordered_fields(view).into_iter()
-        .filter(|f| f.ty == FieldType::Date).map(|f| (f.id, f.name.clone())).collect();
-    let mut box_ = div().id("tb-cal-empty").flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(space::S3))
-        .child(icon(view_glyph(ViewKind::Calendar), 24., Theme::icon()));
-    if !dates.is_empty() {
-        let (mk, at) = TableView::mark();
-        let list = dates.clone();
-        box_ = box_.child(pick_box("tb-cal-pick-date", div().text_color(Theme::text_placeholder()).child(style::label("选择字段")))
-            .w(px(220.)).child(mk).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                let items: Vec<DropItem> = list.iter().map(|(_, n)| DropItem::new(n.clone()).glyph(field_glyph(FieldType::Date))).collect();
-                let ids: Vec<FieldId> = list.iter().map(|(id, _)| *id).collect();
-                v.open_dropdown(at.get(), 220., items, move |v, k, _, cx| if let Some(&fid) = ids.get(k) {
-                    v.edit_view(cx, |view| view.opts.date = Some(fid));
-                }, cx);
-            })));
-        box_ = box_.child(Button::outline("tb-cal-create-date").icon("plus").label(style::label("新建日期字段"))
-            .on_click(cx.listener(|v, _, _, cx| { v.create_date_field(cx); })));
-    } else {
-        box_ = box_.child(Button::primary("tb-cal-create-date").icon("plus").label(style::label("新建日期字段"))
-            .on_click(cx.listener(|v, _, _, cx| { v.create_date_field(cx); })));
-    }
-    box_.into_any_element()
-}
-
 fn sub_header(v: &TableView, vy: i64, vm: u32, unscheduled_count: usize, cx: &Context<TableView>) -> AnyElement {
-    let m_name = month_name(vm);
-    let heading = crate::localized_format!("{vy}年 {vm}月", "{m_name} {vy}");
+    let heading = month_year_label(vy, vm);
     let nav_btn = |id: &'static str, by: i32, glyph: &'static str| {
         div().id(id).flex_none().h(px(space::S8)).px(px(2.)).flex().items_center().justify_center().cursor_control()
             .group(id)
@@ -274,9 +227,9 @@ fn render_day_cell(ctx: &CalCtx<'_>, slot: usize, day: i64, overflow_count: usiz
     };
     let date_fid = ctx.date_fid;
     let add_btn = ctx.editable_date.then(|| {
-        div().id(("tb-cal-add", slot)).flex_none().w(px(space::S8)).h(px(DAY_HEAD_H)).mr(px(-4.))
+        div().id(("tb-cal-add", slot)).flex_none().size(px(space::S8)).my(px(-2.)).mr(px(-4.))
             .flex().items_center().justify_center().cursor_control().invisible().group_hover(group.clone(), |s| s.visible())
-            .child(div().size(px(22.)).rounded(px(6.)).flex().items_center().justify_center().hover(|s| s.bg(Theme::fill_hover()))
+            .child(div().size(px(24.)).rounded(px(6.)).flex().items_center().justify_center().hover(|s| s.bg(Theme::fill_hover()))
                 .child(icon("plus", 12., Theme::icon())))
             .on_click(cx.listener(move |v, _, window, cx| { v.add_record_with(vec![(date_fid, Value::Date(day * DAY_MS))], true, window, cx); }))
     });
@@ -286,10 +239,13 @@ fn render_day_cell(ctx: &CalCtx<'_>, slot: usize, day: i64, overflow_count: usiz
         .when(is_drop, |el| el.child(div().absolute().inset_0().bg(color::accent()).shadow(vec![shadow::ring(Theme::primary(), 1.5)])))
         .child(div().h(px(DAY_HEAD_H)).px(px(space::S2)).flex().items_center().justify_between().child(num).children(add_btn))
         .when(overflow_count > 0, |el| el.child(
-            div().id(("tb-cal-more", slot)).absolute().left(px(space::S1)).bottom(px(2.)).h(px(20.)).px(px(6.)).rounded(px(4.))
-                .flex().items_center().cursor_control().text_size(px(11.)).font_features(text::tabular_nums())
-                .text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover()).text_color(Theme::text()))
-                .child(ui_text(format!("+{overflow_count}")).optical())
+            div().id(("tb-cal-more", slot)).group(CAL_MORE_GRP)
+                .absolute().left(px(space::S1)).bottom_0().h(px(space::S8)).pb(px(space::S1))
+                .flex().items_end().cursor_control()
+                .child(div().h(px(space::S5)).px(px(space::S2)).rounded(px(4.)).flex().items_center()
+                    .text_size(px(11.)).font_features(text::tabular_nums())
+                    .text_color(Theme::text_caption()).group_hover(CAL_MORE_GRP, |s| s.bg(Theme::fill_hover()).text_color(Theme::text()))
+                    .child(ui_text(format!("+{overflow_count}")).optical()))
                 .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
                     v.calendar.unscheduled_open = false;
                     v.calendar.overflow_day = Some((day, ev.position()));
@@ -304,10 +260,10 @@ fn render_bar(ctx: &CalCtx<'_>, w_idx: usize, bar: &query::CalendarBar, span_day
     let rid = r.id;
     let title = ctx.t.title(r);
     let shown = if title.is_empty() { style::label("未命名记录") } else { title.clone() };
-    let (bg, fg) = bar_colors(ctx.base, ctx.t, r, ctx.view, ctx.today_ms);
+    let (bg, fg) = bar_colors(ctx.base, ctx.t, r, ctx.view, ctx.today_ms, true);
     let top = DAY_HEAD_H + bar.lane as f32 * BAR_STEP;
     let bar_id = (rid as usize) << 6 | (w_idx << 3) | bar.col_start;
-    let pill = div().id(("tb-cal-bar", bar_id)).w_full().h_full().px(px(6.))
+    let pill = div().id(("tb-cal-bar", bar_id)).w_full().h_full().px(px(space::S2))
         .bg(bg).text_color(fg).flex().items_center().cursor_control().overflow_hidden()
         .when(bar.starts_here, |d| d.rounded_l(px(4.)))
         .when(bar.ends_here, |d| d.rounded_r(px(4.)))
@@ -364,7 +320,7 @@ fn unscheduled_popover(ctx: &CalCtx<'_>, unscheduled: &[usize], cx: &Context<Tab
         let r = &ctx.t.records[ri];
         let rid = r.id;
         let title = ctx.t.title(r);
-        let (bg, _) = bar_colors(ctx.base, ctx.t, r, ctx.view, ctx.today_ms);
+        let (bg, _) = bar_colors(ctx.base, ctx.t, r, ctx.view, ctx.today_ms, true);
         list = list.child(list_row(("tb-cal-u", rid as usize))
             .child(div().flex_none().size(px(8.)).rounded_full().bg(bg))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
@@ -386,7 +342,7 @@ fn day_overflow_popover(ctx: &CalCtx<'_>, cx: &Context<TableView>) -> Option<Any
         let r = &ctx.t.records[s.rec_idx];
         let rid = r.id;
         let title = ctx.t.title(r);
-        let (bg, _) = bar_colors(ctx.base, ctx.t, r, ctx.view, ctx.today_ms);
+        let (bg, _) = bar_colors(ctx.base, ctx.t, r, ctx.view, ctx.today_ms, true);
         list = list.child(list_row(("tb-cal-o", rid as usize))
             .child(div().flex_none().size(px(8.)).rounded_full().bg(bg))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
@@ -399,7 +355,7 @@ fn day_overflow_popover(ctx: &CalCtx<'_>, cx: &Context<TableView>) -> Option<Any
 
 pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window: &mut Window, cx: &Context<TableView>) -> AnyElement {
     let (start_f, end_f) = bound_dates(t, view);
-    let Some(date_fid) = start_f.or(end_f) else { return empty_calendar(t, view, cx) };
+    let Some(date_fid) = start_f.or(end_f) else { return TableView::date_empty_state("tb-cal-empty", ViewKind::Calendar, t, view, cx) };
     let editable_date = t.field(date_fid).is_some_and(|f| !f.ty.computed());
     let today_ms = field::today();
     let today_day = today_ms.div_euclid(DAY_MS);

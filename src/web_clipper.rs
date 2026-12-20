@@ -24,7 +24,6 @@ const MAX_INDENT_DEPTH: usize = 5;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DestOption {
     pub id: String,
-    pub top: String,
     pub name: String,
     pub rel_path: String,
     pub full_path: String,
@@ -243,7 +242,6 @@ fn build_dest_options(store: &crate::shared_store::SharedStore, entries: &[crate
         let full_path = stack.join("/");
         out.push(DestOption {
             id: entry.id.clone(),
-            top: entry.top.clone(),
             name,
             rel_path,
             full_path,
@@ -286,7 +284,7 @@ impl Workspace {
         let default_dest = parent.or_else(|| self.creation_parent()).or_else(|| self.default_folder());
         let clipboard_url = read_clipboard_text(cx).as_deref().and_then(extract_clipboard_url);
         let state = ClipFormState::manual(default_dest, clipboard_url);
-        self.install_web_clipper(state, true, window, cx);
+        self.install_web_clipper(state, window, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -307,10 +305,10 @@ impl Workspace {
         let options = build_dest_options(&self.store, &self.entries);
         let default_dest = self.creation_parent().or_else(|| self.default_folder());
         let state = ClipFormState::from_target(url, mode, title, folder, source_clipboard, default_dest, &options);
-        self.install_web_clipper(state, true, window, cx);
+        self.install_web_clipper(state, window, cx);
     }
 
-    fn install_web_clipper(&mut self, state: ClipFormState, select_url: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn install_web_clipper(&mut self, state: ClipFormState, window: &mut Window, cx: &mut Context<Self>) {
         let was_open = self.web_clipper.is_some();
         self.web_clipper = None;
         let initial = state.initial_url.clone();
@@ -321,9 +319,7 @@ impl Workspace {
             f.placeholder_color = color::placeholder();
             if let Some(text) = &initial {
                 f.set_text(text, cx);
-                if select_url {
-                    f.select_all_text(cx);
-                }
+                f.select_all_text(cx);
             }
             f
         });
@@ -834,13 +830,6 @@ impl Workspace {
         } else {
             IconMorph::new("web-clipper-go-icon", mode_icon(dlg.state.mode), 16., fg).into_any_element()
         };
-        let icon_slot = div()
-            .size(px(16.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(action_icon);
 
         div()
             .w_full()
@@ -858,7 +847,7 @@ impl Workspace {
                 Button::primary("web-clipper-ok")
                     .w(px(PRIMARY_BTN_W))
                     .disabled(busy || url_empty)
-                    .child(icon_slot)
+                    .child(action_icon)
                     .child(ui_text(tr("剪藏", "Clip")).optical())
                     .on_click(cx.listener(|w, _, window, cx| w.submit_web_clipper(window, cx))),
             )
@@ -875,7 +864,6 @@ mod tests {
         vec![
             DestOption {
                 id: "__top__:personal".into(),
-                top: "personal".into(),
                 name: "Personal".into(),
                 rel_path: String::new(),
                 full_path: "Personal".into(),
@@ -885,7 +873,6 @@ mod tests {
             },
             DestOption {
                 id: "f-read".into(),
-                top: "personal".into(),
                 name: "Reading".into(),
                 rel_path: "Reading".into(),
                 full_path: "Personal/Reading".into(),
@@ -895,7 +882,6 @@ mod tests {
             },
             DestOption {
                 id: "f-tech".into(),
-                top: "personal".into(),
                 name: "Tech".into(),
                 rel_path: "Reading/Tech".into(),
                 full_path: "Personal/Reading/Tech".into(),

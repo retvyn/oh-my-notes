@@ -3,8 +3,6 @@ use std::time::Duration;
 
 pub const FAST: Duration = Duration::from_millis(150);
 pub const NORMAL: Duration = Duration::from_millis(180);
-#[allow(dead_code)]
-pub const MAX: Duration = Duration::from_millis(220);
 pub const STAGGER_STEP_MS: u64 = 40;
 pub const STAGGER_CAP_MS: u64 = 280;
 
@@ -24,13 +22,11 @@ pub fn fast_out(t: f32) -> f32 {
     ((3. - 2. * u) * u * u).clamp(0., 1.)
 }
 
-#[allow(dead_code)]
 pub const fn stagger_delay(index: usize) -> Duration {
     let ms = (index as u64).saturating_mul(STAGGER_STEP_MS);
     Duration::from_millis(if ms > STAGGER_CAP_MS { STAGGER_CAP_MS } else { ms })
 }
 
-#[allow(dead_code)]
 pub fn stagger_opacity(elapsed: Duration, index: usize, reduced: bool) -> f32 {
     if reduced { return 1.; }
     let delay = stagger_delay(index);
@@ -38,7 +34,6 @@ pub fn stagger_opacity(elapsed: Duration, index: usize, reduced: bool) -> f32 {
     fast_out((elapsed - delay).as_secs_f32() / NORMAL.as_secs_f32())
 }
 
-#[allow(dead_code)]
 pub fn stagger_active(elapsed: Duration, count: usize, reduced: bool) -> bool {
     !reduced && count > 0 && elapsed < stagger_delay(count - 1) + NORMAL
 }

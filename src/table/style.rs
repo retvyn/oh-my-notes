@@ -98,14 +98,39 @@ pub fn view_glyph(kind: ViewKind) -> &'static str {
 }
 
 pub fn scale_label(s: GanttScale) -> String {
-    let key = match s { GanttScale::Day => "按日", GanttScale::Week => "按周", GanttScale::Month => "按月" };
-    let translated = crate::settings::label(key);
-    if translated != key { return translated; }
-    if crate::settings::lang() == crate::settings::Lang::Zh {
-        s.label().to_string()
-    } else {
-        match s { GanttScale::Day => "Day", GanttScale::Week => "Week", GanttScale::Month => "Month" }.to_string()
+    crate::settings::label(match s { GanttScale::Day => "按日", GanttScale::Week => "按周", GanttScale::Month => "按月" })
+}
+
+pub(crate) const DAY_MS: i64 = 86_400_000;
+
+pub(crate) fn day_civil(day: i64) -> (i64, u32, u32) {
+    let (y, m, d, ..) = fdl_core::table::field::date_parts(day * DAY_MS);
+    (y, m, d)
+}
+
+pub(crate) fn month_year_label(vy: i64, vm: u32) -> String {
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let m_name = MONTHS[(vm.clamp(1, 12) - 1) as usize];
+    crate::localized_format!("{vy}年 {vm}月", "{m_name} {vy}")
+}
+
+pub(crate) fn bar_colors(
+    base: &fdl_core::table::Base,
+    t: &fdl_core::table::Table,
+    r: &fdl_core::table::Record,
+    view: &fdl_core::table::View,
+    today: i64,
+    accent_fallback: bool,
+) -> (Hsla, Hsla) {
+    if let Some(slot) = fdl_core::table::query::row_color(base, t, r, view, today) { return tag_colors(slot); }
+    for f in &t.fields {
+        if f.ty == FieldType::SingleSelect && let fdl_core::table::Value::Select(ids) = r.get(f.id)
+            && let Some(opt) = ids.first().and_then(|id| f.option(*id))
+        {
+            return tag_colors(opt.color);
+        }
     }
+    if accent_fallback { (color::accent(), color::accent_foreground()) } else { tag_colors(0) }
 }
 
 pub fn inline_body_h(kind: ViewKind, grid_h: f32, record_count: usize) -> f32 {

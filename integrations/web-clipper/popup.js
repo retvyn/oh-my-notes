@@ -178,7 +178,7 @@ async function init() {
         selectionBadgeEl.textContent = `${state.selectionChars} chars`;
         selectionBadgeEl.hidden = false;
         fullLabelEl.textContent = "Selection";
-        fullTipEl.textContent = "Selection";
+        fullTipEl.textContent = "Selected DOM";
         setMode("full");
       }
     }

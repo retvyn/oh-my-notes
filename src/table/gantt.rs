@@ -5,14 +5,14 @@ use crate::ui::ui_text;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 use web_time::Instant;
 
-const DAY_MS: i64 = 86_400_000;
 const LEFT_W: f32 = 220.;
 const SUB_H: f32 = 40.;
 const HDR_H: f32 = 44.;
 const ROW_H: f32 = 36.;
-const BAR_H: f32 = 22.;
+const BAR_H: f32 = space::S6;
 const BAR_Y: f32 = (ROW_H - BAR_H) / 2.;
 const BAR_R: f32 = 6.;
 const HANDLE_W: f32 = 8.;
@@ -119,11 +119,6 @@ fn today_scroll_x(today_day: i64, origin_day: i64, px_day: f32, viewport_w: f32,
 
 fn today_day() -> i64 { field::today().div_euclid(DAY_MS) }
 
-fn day_parts(day: i64) -> (i64, u32, u32) {
-    let (y, m, d, ..) = field::date_parts(day * DAY_MS);
-    (y, m, d)
-}
-
 fn day_weekday(day: i64) -> u32 { (day + 3).rem_euclid(7) as u32 }
 
 fn month_start_day(y: i64, m: u32) -> i64 { fdl_core::time::days_from_civil(y, m, 1) }
@@ -131,25 +126,16 @@ fn month_start_day(y: i64, m: u32) -> i64 { fdl_core::time::days_from_civil(y, m
 fn next_month(y: i64, m: u32) -> (i64, u32) { if m >= 12 { (y + 1, 1) } else { (y, m + 1) } }
 
 fn short_date(day: i64) -> String {
-    let (y, m, d) = day_parts(day);
+    let (y, m, d) = day_civil(day);
     format!("{y:04}-{m:02}-{d:02}")
-}
-
-fn month_label(y: i64, m: u32) -> String {
-    const EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    if crate::settings::lang() == crate::settings::Lang::Zh || crate::settings::lang() == crate::settings::Lang::ZhTw {
-        format!("{y}年{m}月")
-    } else {
-        format!("{} {y}", EN[(m.clamp(1, 12) - 1) as usize])
-    }
 }
 
 fn month_short(m: u32) -> String {
     const EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    if crate::settings::lang() == crate::settings::Lang::Zh || crate::settings::lang() == crate::settings::Lang::ZhTw {
-        format!("{m}月")
-    } else {
-        EN[(m.clamp(1, 12) - 1) as usize].to_string()
+    match crate::settings::lang() {
+        crate::settings::Lang::Zh | crate::settings::Lang::ZhTw | crate::settings::Lang::Ja => format!("{m}月"),
+        crate::settings::Lang::Ko => format!("{m}월"),
+        _ => EN[(m.clamp(1, 12) - 1) as usize].to_string(),
     }
 }
 
@@ -207,45 +193,6 @@ struct Layout {
     today: i64,
     date_fid: FieldId,
     end_fid: Option<FieldId>,
-}
-
-fn bar_colors(base: &Base, t: &Table, rec: &Record, view: &View, today_ms: i64) -> (Hsla, Hsla) {
-    if let Some(slot) = query::row_color(base, t, rec, view, today_ms) {
-        return tag_colors(slot);
-    }
-    for f in &t.fields {
-        if f.ty == FieldType::SingleSelect
-            && let Value::Select(ids) = rec.get(f.id)
-            && let Some(opt) = ids.first().and_then(|id| f.option(*id))
-        {
-            return tag_colors(opt.color);
-        }
-    }
-    tag_colors(0)
-}
-
-fn render_empty(t: &Table, view: &View, cx: &Context<TableView>) -> AnyElement {
-    let dates: Vec<(FieldId, String)> = t.ordered_fields(view).into_iter()
-        .filter(|f| f.ty == FieldType::Date)
-        .map(|f| (f.id, f.name.clone())).collect();
-    let mut box_ = div().id("tb-gantt").flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(space::S3))
-        .child(icon("gantt", 28., Theme::text_placeholder()));
-    if dates.is_empty() {
-        box_ = box_.child(primary_btn("tb-gantt-add-date", label("新建日期字段")).icon("plus")
-            .on_click(cx.listener(|v, _, _, cx| { v.create_date_field(cx); })));
-    } else {
-        let (mk, at) = TableView::mark();
-        let body = div().text_color(Theme::text_placeholder()).child(label("开始日期"));
-        box_ = box_.child(div().w(px(220.)).child(pick_box("tb-gantt-pick-date", body).child(mk)
-            .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                let items: Vec<DropItem> = dates.iter().map(|(_, n)| DropItem::new(n.clone()).glyph(field_glyph(FieldType::Date))).collect();
-                let ids: Vec<FieldId> = dates.iter().map(|(id, _)| *id).collect();
-                v.open_dropdown(at.get(), 220., items, move |v, k, _, cx| if let Some(&fid) = ids.get(k) {
-                    v.edit_view(cx, |view| view.opts.date = Some(fid));
-                }, cx);
-            }))));
-    }
-    box_.into_any_element()
 }
 
 fn sub_header(view: &View, lay: &Layout, cx: &Context<TableView>) -> Stateful<Div> {
@@ -316,7 +263,7 @@ fn left_column(v: &TableView, t: &Table, spans: &HashMap<usize, query::DateSpan>
             .border_b_1().border_color(line()).cursor_control()
             .when(active, |d| d.bg(color::muted()))
             .when(!active, |d| d.hover(|s| s.bg(Theme::fill_hover())))
-            .child(div().flex_none().w(px(24.)).text_size(px(text_xs())).font_features(tabular_nums()).text_color(Theme::text_caption()).child(format!("{}", row_i + 1)))
+            .child(div().flex_none().w(px(24.)).text_size(px(text_xs())).font_features(tabular_nums()).text_color(Theme::text_caption()).child(ui_text(format!("{}", row_i + 1)).optical()))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
                 .text_color(if empty { Theme::text_placeholder() } else { Theme::text() })
                 .child(ui_text(if empty { label("未命名记录") } else { title }).optical()))
@@ -342,8 +289,8 @@ fn timeline_header(scale: GanttScale, lay: &Layout) -> Div {
     let mut top_tier = div().relative().h(px(HDR_H / 2.)).w_full().overflow_hidden().border_b_1().border_color(line());
     let mut bot_tier = div().relative().h(px(HDR_H / 2.)).w_full().overflow_hidden();
     if scale == GanttScale::Month {
-        let (mut y, mut m, _) = day_parts(vis_start);
-        let (end_y, ..) = day_parts(vis_end);
+        let (mut y, mut m, _) = day_civil(vis_start);
+        let (end_y, ..) = day_civil(vis_end);
         for yr in y..=end_y {
             let s = month_start_day(yr, 1);
             let e = month_start_day(yr + 1, 1);
@@ -372,7 +319,7 @@ fn timeline_header(scale: GanttScale, lay: &Layout) -> Div {
             (y, m) = (ny, nm);
         }
     } else {
-        let (mut y, mut m, _) = day_parts(vis_start);
+        let (mut y, mut m, _) = day_civil(vis_start);
         while month_start_day(y, m) <= vis_end {
             let s = month_start_day(y, m);
             let (ny, nm) = next_month(y, m);
@@ -384,7 +331,7 @@ fn timeline_header(scale: GanttScale, lay: &Layout) -> Div {
                 top_tier = top_tier.child(div().absolute().left(px(label_x)).top_0().bottom_0().w(px((right - label_x).max(0.)))
                     .px(px(space::S2)).flex().items_center().border_r_1().border_color(line())
                     .text_size(px(text_xs())).font_weight(FontWeight::MEDIUM).font_features(tabular_nums()).text_color(Theme::text())
-                    .child(ui_text(month_label(y, m)).optical()));
+                    .child(ui_text(month_year_label(y, m)).optical()));
             }
             (y, m) = (ny, nm);
         }
@@ -404,7 +351,7 @@ fn minor_ticks(scale: GanttScale, vis_start: i64, vis_end: i64, lay: &Layout) ->
     if scale == GanttScale::Day {
         for d in vis_start..=vis_end {
             let left = day_to_x(d, lay.origin, lay.px_day) - lay.sx;
-            let (_, _, day_num) = day_parts(d);
+            let (_, _, day_num) = day_civil(d);
             let is_today = d == lay.today;
             let weekend = day_weekday(d) >= 5;
             bot = bot.child(div().absolute().left(px(left)).top_0().bottom_0().w(px(lay.px_day))
@@ -416,7 +363,7 @@ fn minor_ticks(scale: GanttScale, vis_start: i64, vis_end: i64, lay: &Layout) ->
         let mut d = vis_start - day_weekday(vis_start) as i64;
         while d <= vis_end {
             let left = day_to_x(d, lay.origin, lay.px_day) - lay.sx;
-            let (_, m, day_num) = day_parts(d);
+            let (_, m, day_num) = day_civil(d);
             let w = 7. * lay.px_day;
             bot = bot.child(div().absolute().left(px(left)).top_0().bottom_0().w(px(w))
                 .px(px(space::S1)).flex().items_center().border_r_1().border_color(line())
@@ -455,7 +402,7 @@ fn grid_canvas(scale: GanttScale, lay: &Layout, bounds_cell: Rc<Cell<Bounds<Pixe
                     d += 7;
                 }
             } else {
-                let (mut y, mut m, _) = day_parts(vs);
+                let (mut y, mut m, _) = day_civil(vs);
                 while month_start_day(y, m) <= ve {
                     let x = day_to_x(month_start_day(y, m), origin, px_day) - sx;
                     window.paint_quad(fill(Bounds::new(point(b.origin.x + px(x), b.origin.y), size(px(1.), b.size.height)), border_c));
@@ -488,7 +435,7 @@ fn bar_element(v: &TableView, base: &Base, t: &Table, view: &View, row_i: usize,
     let bar_w = (((e_day - s_day + 1).max(1)) as f32 * lay.px_day).max(12.);
     if bar_x + bar_w < -240. || bar_x > lay.vw + 40. { return vec![]; }
     let bar_top = row_i as f32 * ROW_H - lay.sy + BAR_Y;
-    let (bar_bg, bar_fg) = bar_colors(base, t, rec, view, lay.today * DAY_MS);
+    let (bar_bg, bar_fg) = bar_colors(base, t, rec, view, lay.today * DAY_MS, false);
     let title = { let s = t.title(rec); if s.is_empty() { label("未命名记录") } else { s } };
     let inside = bar_w >= INSIDE_LABEL_MIN_W;
     let resizable = lay.end_fid.is_some() && bar_w >= 20.;
@@ -518,15 +465,15 @@ fn bar_element(v: &TableView, base: &Base, t: &Table, view: &View, row_i: usize,
     }
     let mut out = vec![bar.into_any_element()];
     if !inside {
-        out.push(div().absolute().left(px(bar_x + bar_w + 6.)).top(px(bar_top)).h(px(BAR_H)).max_w(px(200.))
+        out.push(div().absolute().left(px(bar_x + bar_w + space::S2)).top(px(bar_top)).h(px(BAR_H)).max_w(px(200.))
             .flex().items_center().overflow_hidden().whitespace_nowrap().text_ellipsis()
             .text_size(px(text_xs())).text_color(Theme::text()).opacity(op)
             .child(ui_text(title).optical()).into_any_element());
     }
     if dragging {
         let tip = if s_day == e_day { short_date(s_day) } else { format!("{} → {}", short_date(s_day), short_date(e_day)) };
-        out.push(div().absolute().left(px(bar_x.max(4.))).top(px((bar_top - 24.).max(2.))).h(px(20.)).px(px(space::S2))
-            .rounded(px(4.)).bg(color::popover()).shadow(shadow::popover()).flex().items_center()
+        out.push(div().absolute().left(px(bar_x.max(space::S1))).top(px((bar_top - space::S6).max(space::S1))).h(px(space::S5)).px(px(space::S2))
+            .rounded(px(crate::design::G.tip_r)).bg(color::popover()).shadow(shadow::popover()).flex().items_center()
             .text_size(px(text_xs())).font_features(tabular_nums()).text_color(color::foreground())
             .child(ui_text(tip).optical()).into_any_element());
     }
@@ -665,7 +612,7 @@ fn scrollbars(v: &TableView, lay: &Layout, cx: &Context<TableView>) -> Vec<AnyEl
 
 pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window: &mut Window, cx: &Context<TableView>) -> AnyElement {
     let Some(date_fid) = view.opts.date.and_then(|id| t.field(id)).filter(|f| f.ty.is_date()).map(|f| f.id) else {
-        return render_empty(t, view, cx);
+        return TableView::date_empty_state("tb-gantt-empty", ViewKind::Gantt, t, view, cx);
     };
     let end_fid = view.opts.end.and_then(|id| t.field(id)).filter(|f| f.ty.is_date()).map(|f| f.id);
     let (spans_vec, _) = query::date_spans(base, t, view);
@@ -687,7 +634,7 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window:
     let lay = Layout { origin, span, px_day, total_w, vw, vh, sx, sy, max_x, max_y, first_row, last_row, today: td, date_fid, end_fid };
 
     let reduced = motion::reduced(cx);
-    let elapsed = v.gantt.mounted_at.map_or(motion::MAX + motion::NORMAL, |at| at.elapsed());
+    let elapsed = v.gantt.mounted_at.map_or(Duration::from_secs(1), |at| at.elapsed());
     let vis_count = last_row.saturating_sub(first_row);
     if motion::stagger_active(elapsed, vis_count, reduced) { window.request_animation_frame(); }
 

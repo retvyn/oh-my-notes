@@ -189,7 +189,7 @@ body {
   border: 1px solid var(--hairline);
   background-clip: padding-box;
   box-shadow: var(--shadow-card);
-  min-height: 58px;
+  min-height: 60px;
 }
 
 .page-title {
@@ -201,7 +201,7 @@ body {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  min-height: 19px;
+  min-height: var(--s-5);
 }
 
 .page-host {
@@ -210,7 +210,7 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  min-height: 17px;
+  min-height: var(--s-4);
 }
 
 .mode-group {
@@ -234,7 +234,7 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: var(--s-1);
   min-height: 32px;
   min-width: 32px;
   padding: 0 var(--s-2);
@@ -302,7 +302,7 @@ body {
     position: absolute;
     left: 50%;
     bottom: calc(100% + var(--s-2));
-    padding: 5px var(--s-2);
+    padding: var(--s-1) var(--s-2);
     border-radius: 6px;
     background: var(--primary);
     color: var(--primary-fg);
@@ -312,7 +312,7 @@ body {
     text-box: trim-both cap alphabetic;
     pointer-events: none;
     opacity: 0;
-    transform: translate(-50%, 3px);
+    transform: translate(-50%, 4px);
     transition-property: opacity, transform;
     transition-duration: var(--tip-dur);
     transition-timing-function: var(--ease-out);

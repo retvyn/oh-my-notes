@@ -534,7 +534,6 @@ impl TableView {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub(super) fn add_record_with(&mut self, extra: Vec<(FieldId, Value)>, open: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<RecId> {
         self.commit_edit(true, window, cx);
         let mut with = self.defaults_for(None, cx);
@@ -600,9 +599,34 @@ impl TableView {
         })
     }
 
-    #[allow(dead_code)]
     pub(super) fn add_select_option(&mut self, fid: FieldId, name: &str, cx: &mut Context<Self>) -> Option<OptId> {
         editors::ensure_option(self, fid, name, cx)
+    }
+
+    pub(super) fn date_empty_state(prefix: &'static str, kind: ViewKind, t: &Table, view: &View, cx: &Context<Self>) -> AnyElement {
+        let dates: Vec<(FieldId, String)> = t.ordered_fields(view).into_iter()
+            .filter(|f| f.ty == FieldType::Date)
+            .map(|f| (f.id, f.name.clone())).collect();
+        let mut box_ = div().id((prefix, 0usize)).flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(crate::design::space::S3))
+            .child(icon(view_glyph(kind), 24., Theme::icon()));
+        if !dates.is_empty() {
+            let (mk, at) = TableView::mark();
+            let list = dates.clone();
+            box_ = box_.child(pick_box((prefix, 1usize), div().text_color(Theme::text_placeholder()).child(style::label("选择字段")))
+                .w(px(220.)).child(mk).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                    let items: Vec<DropItem> = list.iter().map(|(_, n)| DropItem::new(n.clone()).glyph(field_glyph(FieldType::Date))).collect();
+                    let ids: Vec<FieldId> = list.iter().map(|(id, _)| *id).collect();
+                    v.open_dropdown(at.get(), 220., items, move |v, k, _, cx| if let Some(&fid) = ids.get(k) {
+                        v.edit_view(cx, |view| view.opts.date = Some(fid));
+                    }, cx);
+                })));
+            box_ = box_.child(crate::design::Button::outline((prefix, 2usize)).icon("plus").label(style::label("新建日期字段"))
+                .on_click(cx.listener(|v, _, _, cx| { v.create_date_field(cx); })));
+        } else {
+            box_ = box_.child(crate::design::Button::primary((prefix, 2usize)).icon("plus").label(style::label("新建日期字段"))
+                .on_click(cx.listener(|v, _, _, cx| { v.create_date_field(cx); })));
+        }
+        box_.into_any_element()
     }
 
     pub(super) fn reset_view_ui(&mut self) {

@@ -2,8 +2,6 @@ use super::style::*;
 use super::*;
 use crate::ui::{ui_text, TipExt};
 
-fn label(s: &str) -> String { crate::settings::label(s) }
-
 type ToolEntry = (&'static str, &'static str, &'static str, usize, panels::Kind);
 
 fn tool_spec(kind: ViewKind, t: &Table, o: &ViewOpts) -> Vec<ToolEntry> {

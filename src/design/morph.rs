@@ -1,7 +1,6 @@
 use super::base::icon;
 use super::motion;
 use gpui::*;
-use std::time::Duration;
 use web_time::Instant;
 
 #[derive(Clone)]
@@ -20,20 +19,14 @@ pub(crate) fn morph_frame(t: f32) -> (f32, f32, f32, f32) {
 pub struct IconMorph {
     id: ElementId,
     name: SharedString,
-    editor: bool,
     size: f32,
     color: Hsla,
-    duration: Duration,
 }
 
 impl IconMorph {
     pub fn new(id: impl Into<ElementId>, name: impl Into<SharedString>, size: f32, color: Hsla) -> Self {
-        IconMorph { id: id.into(), name: name.into(), editor: false, size, color, duration: motion::NORMAL }
+        IconMorph { id: id.into(), name: name.into(), size, color }
     }
-    #[allow(dead_code)]
-    pub fn editor(mut self) -> Self { self.editor = true; self }
-    #[allow(dead_code)]
-    pub fn duration(mut self, duration: Duration) -> Self { self.duration = duration; self }
 }
 
 impl RenderOnce for IconMorph {
@@ -50,13 +43,13 @@ impl RenderOnce for IconMorph {
             };
             st.update(cx, |s, _| *s = snap.clone());
         }
-        let make = |name: &str| if self.editor { crate::editor_ui::icon(name, self.size, self.color) } else { icon(name, self.size, self.color) };
+        let make = |name: &str| icon(name, self.size, self.color);
         let frame = div().relative().flex_none().size(px(self.size));
         if reduced { return frame.child(make(&snap.cur)); }
         let Some((prev, at)) = snap.prev.as_deref().zip(snap.at) else {
             return frame.child(make(&snap.cur));
         };
-        let dur = self.duration.as_secs_f32().max(1e-3);
+        let dur = motion::NORMAL.as_secs_f32();
         let raw = (at.elapsed().as_secs_f32() / dur).clamp(0., 1.);
         if raw >= 1. {
             return frame.child(make(&snap.cur));

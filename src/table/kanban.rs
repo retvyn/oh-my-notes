@@ -32,7 +32,7 @@ impl Render for CardDrag {
             .bg(color::card()).shadow(shadow::picked()).opacity(0.96)
             .font_family(crate::theme::DOC_UI_FONT).text_size(px(text_sm())).text_color(Theme::text())
             .when_some(self.accent, |d, c| d.border_l(px(3.)).border_color(c))
-            .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(ui_text(title)))
+            .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(ui_text(title).optical()))
     }
 }
 
@@ -218,7 +218,7 @@ fn render_card(ctx: &BoardCtx<'_>, opt: Option<OptId>, pos: (usize, usize), r: &
     let drop_slot = ctx.v.kanban.drop_target.as_ref().filter(|d| d.col == opt).and_then(|d| d.slot);
     let line_top = drop_slot == Some(pos_in_col);
     let line_bot = pos_in_col + 1 == total_in_col && drop_slot == Some(total_in_col);
-    let mut body = div().w_full().p(px(space::S3)).when(accent.is_some(), |d| d.pl(px(space::S3 + 3.)))
+    let mut body = div().w_full().p(px(space::S3)).when(accent.is_some(), |d| d.pl(px(space::S4)))
         .flex().flex_col().gap(px(space::S2))
         .child(div().w_full().max_h(px(40.)).line_height(px(20.)).overflow_hidden().font_weight(FontWeight::MEDIUM)
             .text_color(if title.is_empty() { Theme::text_placeholder() } else { Theme::text() })
@@ -278,7 +278,7 @@ fn render_collapsed_col(ctx: &BoardCtx<'_>, opt: Option<OptId>, count: usize, cx
         .child(div().flex_none().size(px(space::S8)).flex().items_center().justify_center()
             .child(IconMorph::new(("tb-kb-im", cid), "chevron-right", 14., Theme::icon())))
         .child(div().flex_none().size(px(8.)).rounded_full().bg(dot_color))
-        .child(div().flex_none().text_size(px(text_xs())).font_features(text::tabular_nums()).text_color(Theme::text_caption()).child(format!("{count}")))
+        .child(div().flex_none().text_size(px(text_xs())).font_features(text::tabular_nums()).text_color(Theme::text_caption()).child(ui_text(format!("{count}")).optical()))
         .child(div().flex_1().min_h_0().overflow_hidden().flex().flex_col().items_center().gap(px(1.)).text_size(px(text_xs())).text_color(Theme::text_caption())
             .children(chars.into_iter().map(|ch| div().line_height(px(14.)).child(SharedString::from(ch)))))
         .on_click(cx.listener(move |v, _, _, cx| v.toggle_fold(&fold_key, cx)))
@@ -318,14 +318,14 @@ fn render_column(ctx: &BoardCtx<'_>, opt: Option<OptId>, recs: &[usize], seq_bas
     let header = div().flex_none().h(px(space::S8)).px(px(space::S1)).flex().items_center().justify_between().gap(px(space::S2))
         .child(div().flex_1().min_w_0().flex().items_center().gap(px(space::S2)).overflow_hidden()
             .child(badge)
-            .child(div().flex_none().text_size(px(text_xs())).font_features(text::tabular_nums()).text_color(Theme::text_caption()).child(format!("{}", recs.len()))))
+            .child(div().flex_none().text_size(px(text_xs())).font_features(text::tabular_nums()).text_color(Theme::text_caption()).child(ui_text(format!("{}", recs.len())).optical())))
         .child(div().id(("tb-kb-fold", cid)).flex_none().size(px(space::S8)).rounded(px(concentric(CARD_R, 2.))).flex().items_center().justify_center().cursor_control()
             .hover(|s| s.bg(Theme::fill_hover()))
             .child(IconMorph::new(("tb-kb-im", cid), "chevron-left", 14., Theme::icon()))
             .on_click(cx.listener(move |v, _, _, cx| v.toggle_fold(&fold_key, cx))));
     let mut list = sb.make_room(
         div().id(("tb-kb-list", cid)).flex_1().min_h_0().overflow_y_scroll().track_scroll(&handle)
-            .flex().flex_col().gap(px(space::S2)).py(px(2.)),
+            .flex().flex_col().gap(px(space::S2)).py(px(space::S1)),
         0.,
     );
     let total = recs.len();

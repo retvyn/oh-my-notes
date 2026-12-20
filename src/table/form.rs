@@ -7,8 +7,8 @@ use std::time::Duration;
 use web_time::Instant;
 
 const CARD_MAX_W: f32 = 600.;
-const CARD_R: f32 = 16.;
-const ERR_SLOT_H: f32 = 18.;
+const ERR_SLOT_H: f32 = space::S5;
+const STAR_GRP: SharedString = SharedString::new_static("tb-form-star");
 
 enum FormPicker {
     Select { field: FieldId, bounds: Bounds<Pixels> },
@@ -42,8 +42,6 @@ impl FormUi {
 
     pub(super) fn close_overlay(&mut self) { self.picker = None; }
 }
-
-fn text_static(s: &'static str) -> &'static str { crate::settings::text(s) }
 
 fn is_text_input(ty: FieldType) -> bool {
     matches!(
@@ -239,7 +237,7 @@ fn submit_form(v: &mut TableView, window: &mut Window, cx: &mut Context<TableVie
             reset_draft(v, cx);
             let now = Instant::now();
             v.form.submitted_at = Some(now);
-            v.toast(text_static("已提交记录"), cx);
+            v.toast(crate::settings::text("已提交记录"), cx);
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(1400)).await;
                 let _ = this.update(cx, |v, cx| {
@@ -269,7 +267,7 @@ fn toggle_select_option(v: &mut TableView, fid: FieldId, oid: OptId, cx: &mut Co
     cx.notify();
 }
 
-fn pick_attachments(v: &mut TableView, fid: FieldId, window: &mut Window, cx: &mut Context<TableView>) {
+fn pick_attachments(fid: FieldId, window: &mut Window, cx: &mut Context<TableView>) {
     let picked = crate::devtools::take_pick();
     let prompt = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions {
         files: true,
@@ -278,7 +276,6 @@ fn pick_attachments(v: &mut TableView, fid: FieldId, window: &mut Window, cx: &m
         prompt: Some(crate::settings::text("添加").into()),
         extensions: None,
     }));
-    let _ = v;
     cx.spawn_in(window, async move |this, cx| {
         let paths = match prompt { Some(p) => p.await.ok().and_then(Result::ok).flatten(), None => picked };
         let Some(paths) = paths else { return };
@@ -314,8 +311,8 @@ fn field_control(v: &TableView, base: &Base, f: &Field, is_primary: bool, has_er
     let border_c = field_border_color(has_err);
     if is_text_input(f.ty) {
         let multiline = f.ty == FieldType::Text && !is_primary;
-        return div().id(("tb-form-in", fid)).w_full().min_h(px(if multiline { 76. } else { geo().field_h }))
-            .px(px(space::S3)).py(px(if multiline { space::S2 } else { 6. })).rounded(px(r)).border_1().border_color(border_c)
+        return div().id(("tb-form-in", fid)).w_full().min_h(px(if multiline { 80. } else { geo().field_h }))
+            .px(px(space::S3)).py(px(if multiline { space::S2 } else { space::S1 })).rounded(px(r)).border_1().border_color(border_c)
             .bg(color::field()).shadow(shadow::xs()).flex().when(!multiline, |d| d.items_center()).cursor_text()
             .when(uses_tabular_nums(f.ty), |d| d.font_features(tabular_nums()))
             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
@@ -347,12 +344,14 @@ fn field_control(v: &TableView, base: &Base, f: &Field, is_primary: bool, has_er
 
 fn rating_control(fid: FieldId, max: u8, cur: f64, cx: &Context<TableView>) -> AnyElement {
     let hit_r = concentric(geo().field_r, 2.);
-    let mut row = div().flex().items_center().gap(px(space::S1));
+    let mut row = div().flex().items_center();
     for s in 1..=max {
         let on = (s as f64) <= cur;
-        row = row.child(div().id(("tb-form-star", (fid as usize) << 4 | s as usize)).size(px(space::S8)).rounded(px(hit_r))
-            .flex().items_center().justify_center().cursor_control().hover(|st| st.bg(Theme::fill_hover()))
-            .child(icon("star", 16., if on { star() } else { color::border() }))
+        row = row.child(div().id(("tb-form-star", (fid as usize) << 4 | s as usize)).group(STAR_GRP)
+            .size(px(space::S8)).flex().items_center().justify_center().cursor_control()
+            .child(div().size(px(28.)).rounded(px(hit_r)).flex().items_center().justify_center()
+                .group_hover(STAR_GRP, |st| st.bg(Theme::fill_hover()))
+                .child(icon("star", 16., if on { star() } else { color::border() })))
             .on_click(cx.listener(move |v, _, _, cx| {
                 if s as f64 == cur { v.form.draft.remove(&fid); } else { v.form.draft.insert(fid, Value::Number(s as f64)); }
                 v.form.errors.remove(&fid);
@@ -360,8 +359,8 @@ fn rating_control(fid: FieldId, max: u8, cur: f64, cx: &Context<TableView>) -> A
             })));
     }
     if cur > 0. {
-        row = row.child(div().pl(px(space::S1)).text_size(px(text_xs())).font_features(tabular_nums())
-            .text_color(Theme::text_caption()).child(format!("{}/{max}", cur as u8)));
+        row = row.child(div().pl(px(space::S2)).text_size(px(text_xs())).font_features(tabular_nums())
+            .text_color(Theme::text_caption()).child(ui_text(format!("{}/{max}", cur as u8)).optical()));
     }
     row.into_any_element()
 }
@@ -382,7 +381,7 @@ fn select_control(f: &Field, val: &Value, border_c: Hsla, cx: &Context<TableView
         body = body.text_color(Theme::text_placeholder()).child(ui_text(label(if is_person { "请选择人员" } else { "请选择选项" })).optical());
     }
     let (mk, at) = TableView::mark();
-    div().id(("tb-form-sel", fid)).relative().w_full().min_h(px(geo().field_h)).px(px(space::S3)).py(px(6.))
+    div().id(("tb-form-sel", fid)).relative().w_full().min_h(px(geo().field_h)).px(px(space::S3)).py(px(space::S1))
         .rounded(px(geo().field_r)).border_1().border_color(border_c).bg(color::field()).shadow(shadow::xs())
         .flex().items_center().gap(px(space::S2)).cursor_control().hover(|s| s.bg(color::field_hover()))
         .child(mk)
@@ -437,7 +436,7 @@ fn link_control(base: &Base, f: &Field, val: &Value, border_c: Hsla, cx: &Contex
         }
     }
     let (mk, at) = TableView::mark();
-    div().id(("tb-form-link", fid)).relative().w_full().min_h(px(geo().field_h)).px(px(space::S3)).py(px(6.))
+    div().id(("tb-form-link", fid)).relative().w_full().min_h(px(geo().field_h)).px(px(space::S3)).py(px(space::S1))
         .rounded(px(geo().field_r)).border_1().border_color(border_c).bg(color::field()).shadow(shadow::xs())
         .flex().items_center().gap(px(space::S2)).cursor_control().hover(|s| s.bg(color::field_hover()))
         .child(mk)
@@ -474,7 +473,7 @@ fn attach_control(fid: FieldId, val: &Value, cx: &Context<TableView>) -> AnyElem
         col = col.child(chips);
     }
     col.child(div().flex().child(Button::outline(("tb-form-fadd", fid)).sized(ButtonSize::Sm).icon("plus").label(label("添加附件"))
-        .on_click(cx.listener(move |v, _, window, cx| pick_attachments(v, fid, window, cx)))))
+        .on_click(cx.listener(move |_, _, window, cx| pick_attachments(fid, window, cx)))))
         .into_any_element()
 }
 
@@ -520,9 +519,9 @@ fn select_picker(v: &TableView, t: &Table, fid: FieldId, cx: &Context<TableView>
     } else if f.opts.options.is_empty() {
         list = list.child(div().px(px(space::S3)).py(px(space::S2)).text_color(Theme::text_placeholder()).child(label("没有选项")));
     }
-    Some(crate::design::Popover::new("tb-form-sel-pop").occlude().w(px(260.)).py(px(6.))
+    Some(crate::design::Popover::new("tb-form-sel-pop").occlude().w(px(260.)).py(px(space::S1))
         .on_mouse_down_out(cx.listener(|v, _, _, cx| { v.form.picker = None; cx.notify(); }))
-        .children(v.form.picker_input.as_ref().map(|(e, _)| div().px(px(space::S2)).pb(px(6.)).child(input_box("tb-fs-search").child(icon("search", 14., Theme::text_placeholder())).gap(px(6.)).child(div().flex_1().child(e.clone())))))
+        .children(v.form.picker_input.as_ref().map(|(e, _)| div().px(px(space::S2)).pb(px(space::S2)).child(input_box("tb-fs-search").child(icon("search", 14., Theme::text_placeholder())).gap(px(space::S2)).child(div().flex_1().child(e.clone())))))
         .child(list.child(crate::design::scroll::bar("tb-form-sel-list", &crate::design::scroll::handle("tb-form-sel-list"), 0.)))
         .into_any_element())
 }
@@ -592,9 +591,9 @@ fn links_picker(v: &TableView, base: &Base, t: &Table, fid: FieldId, cx: &Contex
     if shown == 0 {
         list = list.child(div().px(px(space::S3)).py(px(space::S2)).text_color(Theme::text_placeholder()).child(label("没有记录")));
     }
-    Some(crate::design::Popover::new("tb-form-link-pop").occlude().w(px(300.)).py(px(6.))
+    Some(crate::design::Popover::new("tb-form-link-pop").occlude().w(px(300.)).py(px(space::S1))
         .on_mouse_down_out(cx.listener(|v, _, _, cx| { v.form.picker = None; cx.notify(); }))
-        .children(v.form.picker_input.as_ref().map(|(e, _)| div().px(px(space::S2)).pb(px(6.)).child(input_box("tb-fl-search").child(icon("search", 14., Theme::text_placeholder())).gap(px(6.)).child(div().flex_1().child(e.clone())))))
+        .children(v.form.picker_input.as_ref().map(|(e, _)| div().px(px(space::S2)).pb(px(space::S2)).child(input_box("tb-fl-search").child(icon("search", 14., Theme::text_placeholder())).gap(px(space::S2)).child(div().flex_1().child(e.clone())))))
         .child(list.child(crate::design::scroll::bar("tb-form-link-list", &crate::design::scroll::handle("tb-form-link-list"), 0.)))
         .into_any_element())
 }
@@ -605,7 +604,7 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, _window
     let desc = view.opts.form_desc.trim();
     let just_submitted = v.form.submitted_at.is_some_and(|at| at.elapsed() < Duration::from_millis(1400));
 
-    let mut card = div().w_full().max_w(px(CARD_MAX_W)).mx_auto().p(px(space::S6)).rounded(px(CARD_R))
+    let mut card = div().w_full().max_w(px(CARD_MAX_W)).mx_auto().p(px(space::S6)).rounded(px(crate::design::G.card_r))
         .bg(color::card()).shadow(shadow::frame()).flex().flex_col().gap(px(space::S3))
         .child(div().flex().flex_col().gap(px(space::S2))
             .child(div().text_size(px(20.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).text_color(color::foreground())
@@ -628,9 +627,7 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, _window
         card = card.child(field_block);
     }
 
-    let submit_btn = div().id("tb-form-submit").min_w(px(96.)).h(px(geo().button_h)).px(px(space::S4)).rounded(px(geo().button_r))
-        .bg(color::primary()).hover(|s| s.bg(color::primary_hover())).text_color(color::primary_foreground())
-        .flex().items_center().justify_center().gap(px(space::S2)).cursor_control().relative().active(|s| s.top(px(1.)))
+    let submit_btn = Button::primary("tb-form-submit").min_w(px(96.))
         .child(IconMorph::new("tb-form-submit-morph", if just_submitted { "check" } else { "plus" }, 14., color::primary_foreground()))
         .child(ui_text(label("提交")).optical())
         .on_click(cx.listener(|v, _, window, cx| submit_form(v, window, cx)));
