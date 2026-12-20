@@ -4,7 +4,10 @@ use gpui::*;
 pub fn tree_step(depths: &[usize], at: Option<usize>, key: &str, opens: impl Fn(usize) -> bool, open: impl Fn(usize) -> bool) -> Option<Result<usize, bool>> {
     let n = depths.len();
     if n == 0 { return None }
-    let Some(i) = at.filter(|&i| i < n) else { return Some(Ok(if key == "end" || key == "up" { n - 1 } else { 0 })) };
+    let Some(i) = at.filter(|&i| i < n) else {
+        return matches!(key, "down" | "up" | "home" | "end" | "pagedown" | "pageup" | "right" | "left")
+            .then_some(Ok(if key == "end" || key == "up" { n - 1 } else { 0 }));
+    };
     const PAGE: usize = 10;
     Some(match key {
         "down" => Ok((i + 1).min(n - 1)),
@@ -103,6 +106,9 @@ mod tests {
         assert_eq!(tree_step(&d, Some(0), "left", opens, open), Some(Err(false)), "an open one shuts");
         assert_eq!(tree_step(&d, Some(1), "left", opens, open), Some(Ok(0)), "inside: to the parent");
         assert_eq!(tree_step(&d, Some(3), "left", opens, open), Some(Ok(3)));
+        assert_eq!(tree_step(&d, None, "escape", opens, open), None);
+        assert_eq!(tree_step(&d, None, "down", opens, open), Some(Ok(0)));
+        assert_eq!(tree_step(&d, None, "up", opens, open), Some(Ok(3)));
         assert_eq!(tree_step(&d, None, "down", opens, open), Some(Ok(0)));
         assert_eq!(tree_step(&d, None, "up", opens, open), Some(Ok(3)));
         assert_eq!(tree_step(&d, Some(1), "x", opens, open), None);

@@ -196,14 +196,20 @@ impl Editor {
     }
 
     pub(super) fn close_board(&mut self, board: Option<Arc<Board>>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board_file && self.focus_mode {
+            cx.emit(EditorEvent::FocusEscape);
+            cx.notify();
+            return;
+        }
         self.keep_open_board(cx);
-        let Some((id, ..)) = self.boards.open.take() else { return };
+        let Some(id) = self.boards.open.as_ref().map(|o| o.0) else { return };
         if !self.read_only && let Some(bd) = board && self.core.set_board(id, Arc::unwrap_or_clone(bd), self.boards.saved_once) {
             self.changed_preserving_viewport(window, cx);
         }
         if self.board_file {
             cx.emit(EditorEvent::Leave);
         } else {
+            self.boards.open = None;
             window.focus(&self.focus, cx);
         }
         cx.notify();

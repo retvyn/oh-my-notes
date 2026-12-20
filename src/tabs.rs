@@ -670,7 +670,6 @@ impl Workspace {
         let mut panes = vec![];
         let mut focus = None;
         let Some(root) = self.restored_node(saved, &mut panes, &mut focus, cx) else { return false };
-        if panes.iter().map(|p: &Pane| p.tabs.len()).sum::<usize>() < 2 && panes.first().is_some_and(|p| p.tabs[0].state.as_ref().is_some_and(|s| s.pending.is_none())) { return false }
         let focus = focus.unwrap_or(panes[0].id);
         let order: Vec<u64> = { let mut v = vec![]; root.leaves(&mut v); v.retain(|p| *p != focus); v.push(focus); v };
         let first = &mut panes[0];
@@ -1441,7 +1440,6 @@ impl Workspace {
         self.swap_anchors(pi);
         self.tabs.corner.set(!self.sidebar_open && !strip && tl == p);
         self.tabs.pane_w.set(w);
-        self.settle_default(cx);
         let main = self.render_main(window, cx);
         let el = self.pane_shell(p, main, strip, tl, window, cx);
         self.swap_anchors(pi);
@@ -1664,5 +1662,24 @@ mod tests {
         assert_eq!(l.leaves(), vec![1]);
         assert!(l.panes.iter().all(|p| !p.tabs.is_empty()));
         assert_eq!(l.front(), 2);
+    }
+
+    #[test]
+    fn blank_single_tab_serializes_and_round_trips_without_forcing_target() {
+        let l = Layout::default();
+        let front = saved_target_of(View::Default, View::Default, &None, &None);
+        assert_eq!(front, None);
+        let saved = l.saved(&front).expect("open window saves blank tab");
+        assert_eq!(
+            saved,
+            SavedNode::Pane {
+                tabs: vec![SavedTab { target: None, pinned: false }],
+                active: 0,
+                focus: true,
+            }
+        );
+        let json = serde_json::to_value(&saved).unwrap();
+        let restored: SavedNode = serde_json::from_value(json).unwrap();
+        assert_eq!(restored, saved);
     }
 }

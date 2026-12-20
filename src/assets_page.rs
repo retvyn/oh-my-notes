@@ -82,7 +82,7 @@ impl Workspace {
         }).detach();
     }
 
-    fn close_assets_page(&mut self, cx: &mut Context<Self>) { self.assets_page = None; cx.notify(); }
+    pub(crate) fn close_assets_page(&mut self, cx: &mut Context<Self>) { self.assets_page = None; cx.notify(); }
 
     fn open_asset_user(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.assets_page = None;

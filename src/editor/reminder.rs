@@ -251,7 +251,7 @@ pub(super) struct Panel {
 }
 
 pub(super) struct RmUi {
-    panel: Option<Panel>,
+    pub(super) panel: Option<Panel>,
     time: Entity<TextField>,
     selects: [Rc<Cell<Option<Bounds<Pixels>>>>; 2],
     list: ScrollHandle,
@@ -331,7 +331,7 @@ impl Editor {
         self.rm.time.update(cx, |f, cx| f.set_text(&t, cx));
     }
 
-    fn close_reminder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_reminder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.rm.panel = None;
         if matches!(self.menu, Some(Menu::Reminder { .. })) {
             self.menu = None;

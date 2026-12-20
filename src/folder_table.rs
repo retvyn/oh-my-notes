@@ -20,6 +20,12 @@ impl Workspace {
         self.folder_page.tables.0.borrow().values().any(|o| o.view.read(cx).focus.contains_focused(window, cx))
     }
 
+    pub(crate) fn dismiss_folder_table_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(folder) = self.folder_current.as_deref() else { return false };
+        let Some(view) = self.folder_page.tables.0.borrow().get(folder).map(|o| o.view.clone()) else { return false };
+        view.update(cx, |v, cx| crate::table::keys::dismiss_transient(v, window, cx))
+    }
+
     fn table_dir(&self, folder: &str) -> Option<PathBuf> {
         match crate::shared_store::top_of_row(folder) { Some(k) => self.store.top_path(k), None => self.store.folder_dir(Some(folder)) }
     }

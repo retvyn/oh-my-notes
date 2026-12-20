@@ -70,14 +70,6 @@ impl Workspace {
         }
         cx.notify();
     }
-
-    pub(crate) fn escape_to_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.view != View::Doc || self.editor.is_none() { return false }
-        let at = self.part_at(window, cx);
-        if !matches!(at, Some(Part::Sidebar | Part::Header)) { return false }
-        self.enter_part(Part::Page, window, cx);
-        true
-    }
 }
 
 #[cfg(test)]

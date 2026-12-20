@@ -478,7 +478,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn finish_version_rename(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn finish_version_rename(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.version_rename.take() else { return };
         let Some(h) = self.history.as_ref() else { return };
         let id = h.id.clone();

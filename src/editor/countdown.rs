@@ -437,7 +437,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn close_countdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_countdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.cd.dialog.take().is_some() {
             window.focus(&self.focus, cx);
             cx.notify();

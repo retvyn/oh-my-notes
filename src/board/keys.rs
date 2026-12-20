@@ -293,17 +293,22 @@ fn key_down(me: &mut BoardView, ev: &KeyDownEvent, window: &mut Window, cx: &mut
     }
 }
 
-fn escape(me: &mut BoardView, window: &mut Window, cx: &mut Context<BoardView>) {
-    if me.eye_dropper.is_some() { return super::eye_dropper::close(me, cx); }
+pub(crate) fn dismiss_transient(me: &mut BoardView, window: &mut Window, cx: &mut Context<BoardView>) -> bool {
+    if me.eye_dropper.is_some() { super::eye_dropper::close(me, cx); return true; }
     super::chrome::convert::close(me, cx);
-    if super::tools::flowchart::cancel(me, cx) { return; }
-    if me.links.dialog.is_some() { return super::links::close_dialog(me, window, cx); }
-    if super::tools::crop::finish(me, cx) { return; }
-    if me.menu.is_some() { me.menu = None; cx.notify(); return; }
-    if super::chrome::pop(cx).is_some() { super::chrome::set_pop(None, cx); return; }
-    if me.help { me.help = false; cx.notify(); return; }
-    if me.search.is_some() { return super::find::close(me, cx); }
-    if me.library.is_some() { return super::library::escape_canvas(me, cx); }
+    if super::tools::flowchart::cancel(me, cx) { return true; }
+    if me.links.dialog.is_some() { super::links::close_dialog(me, window, cx); return true; }
+    if super::tools::crop::finish(me, cx) { return true; }
+    if me.menu.is_some() { me.menu = None; cx.notify(); return true; }
+    if super::chrome::pop(cx).is_some() { super::chrome::set_pop(None, cx); return true; }
+    if me.help { me.help = false; cx.notify(); return true; }
+    if me.search.is_some() { super::find::close(me, cx); return true; }
+    if me.library.is_some() { super::library::escape_canvas(me, cx); return true; }
+    false
+}
+
+fn escape(me: &mut BoardView, window: &mut Window, cx: &mut Context<BoardView>) {
+    if dismiss_transient(me, window, cx) { return; }
     if matches!(me.gesture, Some(super::canvas::Gesture::ToolDrag(_))) { me.gesture = None; cx.notify(); return; }
     if matches!(me.gesture, Some(super::canvas::Gesture::TextPending(_))) { me.gesture = None; me.text_tool_hover = None; }
     if me.gesture.is_some() { return; }

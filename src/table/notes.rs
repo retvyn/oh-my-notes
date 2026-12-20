@@ -247,10 +247,11 @@ fn show(v: &mut TableView, cell: CellId, id: &str, window: &mut Window, cx: &mut
     });
     if let Some(p) = peer { let core = p.read(cx).core.clone(); editor.update(cx, |e, cx| e.receive_document(&core, cx)); }
     OPEN.with(|o| o.borrow_mut().push((id.to_string(), editor.downgrade())));
-    let sub = cx.subscribe_in(&editor, window, |v, _, ev: &EditorEvent, _, cx| match ev {
+    let sub = cx.subscribe_in(&editor, window, |v, _, ev: &EditorEvent, window, cx| match ev {
         EditorEvent::Changed => changed(v, cx),
         EditorEvent::Save => save(v, cx),
         EditorEvent::OpenDoc(id) | EditorEvent::OpenDocAt(id, _) => { save(v, cx); cx.emit(TableEvent::OpenNote(id.clone())); }
+        EditorEvent::Dismiss => { save(v, cx); v.close_record(window, cx); }
         _ => {}
     });
     v.notes.open = Some(OpenNote { cell, id: id.to_string(), editor, dirty: false, save: None, _sub: sub });

@@ -22,6 +22,12 @@ pub(crate) struct CreateNav {
     back: Option<FocusHandle>,
 }
 
+impl CreateNav {
+    pub(crate) fn is_focused(&self, window: &Window) -> bool {
+        self.focus.as_ref().is_some_and(|f| f.is_focused(window))
+    }
+}
+
 impl Workspace {
     pub(crate) fn create_doc(&mut self, markdown: bool, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.create_titled(markdown, parent, String::new(), window, cx);

@@ -222,7 +222,7 @@ impl Editor {
         which_key_delay(self.vim.flash.active, self.vim.pending_prefix, self.vim.pending_op)
     }
 
-    fn time_which_key(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn time_which_key(&mut self, cx: &mut Context<Self>) {
         let was = self.which_key.0;
         (self.which_key.0, self.which_key.1) = (false, None);
         if let Some(wait) = self.which_key_wait() {

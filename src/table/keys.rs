@@ -1,6 +1,36 @@
 use super::*;
 use std::ops::Range;
 
+pub(crate) fn dismiss_transient(v: &mut TableView, window: &mut Window, cx: &mut Context<TableView>) -> bool {
+    if v.notes.ask.is_some() || v.pages_ask.is_some() {
+        v.notes.ask = None;
+        v.pages_ask = None;
+        cx.notify();
+        return true;
+    }
+    if v.dropdown.is_some() {
+        v.dropdown = None;
+        cx.notify();
+        return true;
+    }
+    if v.close_view_overlays(window, cx) {
+        return true;
+    }
+    if v.popup.is_some() {
+        v.close_popup(window, cx);
+        return true;
+    }
+    if v.find.is_some() {
+        v.close_find(window, cx);
+        return true;
+    }
+    if v.expanded.is_some() {
+        v.close_record(window, cx);
+        return true;
+    }
+    false
+}
+
 pub(crate) fn key_down(v: &mut TableView, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<TableView>) {
     if !v.focus.is_focused(window) { return; }
     let m = &ev.keystroke.modifiers;
@@ -25,11 +55,7 @@ pub(crate) fn key_down(v: &mut TableView, ev: &KeyDownEvent, window: &mut Window
         "z" if cmd => v.undo(cx),
         "y" if cmd => v.redo(cx),
         "f" if cmd && is_grid => v.open_find(window, cx),
-        "escape" if v.dropdown.is_some() => { v.dropdown = None; cx.notify(); }
-        "escape" if v.close_view_overlays(window, cx) => {}
-        "escape" if v.popup.is_some() => v.close_popup(window, cx),
-        "escape" if v.find.is_some() => v.close_find(window, cx),
-        "escape" if v.expanded.is_some() => v.close_record(window, cx),
+        "escape" if dismiss_transient(v, window, cx) => {}
         "escape" if is_grid && (v.sel.is_some() || !v.rows_sel.is_empty() || !v.col_sel.is_empty()) => { v.clear_selection(); cx.notify(); }
         "c" if cmd && is_grid => copy(v, false, cx),
         "x" if cmd && is_grid => { copy(v, false, cx); v.clear_cells(cx); }

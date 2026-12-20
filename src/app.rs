@@ -736,7 +736,7 @@ impl Workspace {
             tree_cursor: None,
             tree_lit: None,
             page_nav: crate::page_keys::PageNav::new(cx),
-            view: View::Doc,
+            view: View::Default,
             folder_page: Default::default(),
             tabs: Default::default(),
             tab_pending: None,
@@ -787,21 +787,36 @@ impl Workspace {
 
     pub(crate) fn starting(&self) -> bool { self.start_later || self.store.loading() }
 
-    fn switch_space_slot(&mut self, idx: usize, cx: &mut Context<Self>) {
-        self.switch_space_by_index(idx, cx);
+    fn switch_space_slot(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_space_by_index(idx, window, cx);
     }
 
     fn open_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tree = self.restore_tree();
-        if crate::settings::prefs().start_folder { self.view = View::Default; return }
-        if self.restore_tabs(!tree, window, cx) { return }
-        let id = self.entries.iter().filter(|e| e.meta.opened > 0).max_by_key(|e| e.meta.opened).map(|e| e.id.clone())
-            .or_else(|| self.default_folder().and_then(|row| self.level_entries(Some(&row)).iter().find(|e| e.meta.folder.is_none()).map(|e| e.id.clone())))
-            .or_else(|| self.entries.iter().find(|e| e.meta.folder.is_none()).map(|e| e.id.clone()));
-        match id {
-            Some(id) => { if !tree { self.reveal_in_tree(&id); } self.open(&id, window, cx); }
-            None => self.view = View::Default,
+        let active_folder = self.active_space_tree_scope().map(|k| crate::shared_store::top_row(&k)).or_else(|| self.default_folder());
+        let start_folder = crate::settings::prefs().start_folder;
+        if start_folder {
+            match resolve_start_action(true, active_folder.is_some(), false) {
+                StartAction::OpenSpaceFolder => {
+                    if let Some(row) = active_folder { self.open_folder(&row, window, cx); }
+                }
+                StartAction::ShowEmpty | StartAction::KeepRestored => {
+                    self.view = View::Default;
+                    self.current = None;
+                    self.folder_current = None;
+                    window.focus(&self.focus, cx);
+                }
+            }
+            return;
         }
+        let restored = self.restore_tabs(!tree, window, cx);
+        if matches!(resolve_start_action(false, active_folder.is_some(), restored), StartAction::KeepRestored) {
+            return;
+        }
+        self.view = View::Default;
+        self.current = None;
+        self.folder_current = None;
+        window.focus(&self.focus, cx);
     }
 
     fn show_warnings(&mut self, cx: &mut Context<Self>) {
@@ -1045,6 +1060,7 @@ impl Workspace {
         let (doc, md_gaps) = match loaded {
             Ok(d) => d,
             Err(e) => {
+                if self.current.is_none() { self.view = View::Default; }
                 self.show_toast_with(crate::design::Toast::new(ToastKind::Error, crate::settings::tr("打开文档失败", "Opening the document failed")).description(crate::settings::diagnostic(&e.to_string())), cx);
                 cx.notify();
                 return false;
@@ -1124,7 +1140,7 @@ impl Workspace {
                 }
             }
             EditorEvent::CloudPick(record, keep) => { let (r, k) = (record.clone(), *keep); cx.defer_in(window, move |w, _, cx| w.resolve_conflict(r, k, cx)); }
-            EditorEvent::Leave => cx.defer_in(window, |this, window, cx| this.leave_board(window, cx)),
+            EditorEvent::Leave | EditorEvent::Dismiss => cx.defer_in(window, |this, window, cx| { this.dismiss_active_view(window, cx); }),
             EditorEvent::Catalogue(pinned) => {
                 if let Some(id) = this.current.clone() {
                     if let Some(e) = this.entries.edit().iter_mut().find(|e| e.id == id) {
@@ -1292,7 +1308,6 @@ impl Workspace {
                 None => if let Some(w) = self.store.top_writer(&key) { writers.push((key, w, vec![g])); },
             }
         }
-        let keys = self.sidebar_keys(window, cx);
         let task = cx.background_executor().spawn(async move {
             let (mut done, mut listed) = (DeletedDocs { deleted: vec![], errors: vec![], changes: vec![] }, vec![]);
             for (key, mut writer, groups) in writers {
@@ -1340,12 +1355,9 @@ impl Workspace {
                 w.row_menu = None;
                 let folder_left = back_to.filter(|f| matches!(w.view, View::Doc | View::Default) && (w.entries.iter().any(|e| e.id == *f) || crate::shared_store::top_of_row(f).is_some_and(|k| w.store.top_path(k).is_some())));
                 if w.current.is_none() && let Some(f) = folder_left { drop(task_guard); w.open_folder(&f, window, cx); }
-                else if w.current.is_none() && w.view != View::Folder {
-                    let view = w.view;
-                    match w.entries.first().map(|e| e.id.clone()) {
-                        Some(next) => { w.open_beside(&next, keys, window, cx); w.view = view; }
-                        None => w.view = if view == View::Doc { View::Default } else { view },
-                    }
+                else if w.current.is_none() && w.view == View::Doc {
+                    w.view = View::Default;
+                    window.focus(&w.focus, cx);
                 }
                 let token = w.remember_file_changes(done.changes, crate::settings::tr("删除", "Delete"));
                 let (stayed, taken): (Vec<_>, Vec<_>) = taken.into_iter().partition(|t| fdl_core::vfs::PathExt::fs_is_dir(t.path.as_path()));
@@ -1393,17 +1405,294 @@ impl Workspace {
         cx.notify();
     }
 
-    fn leave_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.flush(cx) { return; }
-        let Some(id) = self.current.take() else { return };
+    pub(crate) fn clear_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ed) = self.editor.clone() {
+            ed.update(cx, |e, cx| {
+                if let Some(bv) = e.board_view() {
+                    bv.update(cx, |v, cx| v.finish_pending(window, cx));
+                }
+            });
+        }
+        if let Some(cur) = self.current.clone()
+            && self.entries.iter().any(|e| e.id == cur && e.meta.kind == crate::store::DocKind::Table)
+        {
+            let _ = self.store.snapshot_table(&cur, true);
+        }
+        if self.history.is_some() { self.close_history(cx); }
+        self.remember_scroll(cx);
+        if self.focus_mode.on() { self.leave_focus(window, cx); }
+        self.opening = None;
+        self.downloading = None;
+        self.preloaded = None;
+        self.tab_pending = None;
+        if let Some(previous) = self.current.take() && self.document_peers(&previous, window, cx).is_empty() {
+            self.store.forget_loaded(&previous);
+        }
         self.editor = None;
         self.editor_sub = None;
-        if self.document_peers(&id, window, cx).is_empty() { self.store.forget_loaded(&id); }
-        match self.entries.iter().find(|e| e.id == id).and_then(|e| e.meta.parent.clone()) {
-            Some(p) => { self.open_folder(&p, window, cx); }
-            None => self.show_view(View::Default, cx),
-        }
+        self.conflicts_for = None;
+        self.folder_current = None;
+        self.view = View::Default;
+        self.status = SaveStatus::Idle;
+        self.unsaved = false;
+        self.dirty_since = None;
+        self.save_task = None;
+        self.shortcuts = false;
+        self.row_menu = None;
+        self.create_menu = None;
+        self.crumb_menu = None;
+        self.doc_menu = false;
+        self.doc_sub = None;
+        self.mode_menu = false;
+        self.doc_info = None;
+        self.folder_page.view_menu = false;
+        self.folder_page.sort_sub = false;
+        self.tree_cursor = None;
+        window.focus(&self.focus, cx);
+        self.tabs_changed(cx);
         cx.notify();
+    }
+
+    pub(crate) fn dismiss_active_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.view == View::Default
+            && self.current.is_none()
+            && self.folder_current.is_none()
+            && self.opening.is_none()
+            && self.downloading.is_none()
+        {
+            return false;
+        }
+        if let Some(ed) = self.editor.clone() {
+            ed.update(cx, |e, cx| {
+                if let Some(bv) = e.board_view() {
+                    bv.update(cx, |v, cx| v.finish_pending(window, cx));
+                }
+            });
+        }
+        if !self.save_before(cx, |w, window, cx| { w.dismiss_active_view(window, cx); }) {
+            return false;
+        }
+        self.clear_active_pane(window, cx);
+        if let Some((_, key, _, _)) = self.resolved_active_space() {
+            let _ = self.store.set_space_last_doc(&key, None);
+        }
+        true
+    }
+
+    fn has_unfocused_popover(&self, window: &Window) -> bool {
+        if crate::design::menu_has_focus(window) {
+            return false;
+        }
+        self.doc_menu
+            || self.mode_menu
+            || self.crumb_menu.is_some()
+            || self.tabs.menu.is_some()
+            || self.folder_drag.fav_menu.is_some()
+            || self.folder_drag.space_switcher.is_some()
+            || self.folder_page.view_menu
+            || self.trash_menu.is_some()
+            || self.trash_days_menu
+            || self.font_menu.is_some()
+    }
+
+    fn close_unfocused_popovers(&mut self, cx: &mut Context<Self>) -> bool {
+        let had = self.doc_menu
+            || self.mode_menu
+            || self.crumb_menu.is_some()
+            || self.tabs.menu.is_some()
+            || self.folder_drag.fav_menu.is_some()
+            || self.folder_drag.space_switcher.is_some()
+            || self.folder_page.view_menu
+            || self.trash_menu.is_some()
+            || self.trash_days_menu
+            || self.font_menu.is_some();
+        if !had {
+            return false;
+        }
+        self.doc_menu = false;
+        self.doc_sub = None;
+        self.mode_menu = false;
+        self.crumb_menu = None;
+        self.tabs.menu = None;
+        self.folder_drag.fav_menu = None;
+        self.folder_drag.space_switcher = None;
+        self.folder_page.view_menu = false;
+        self.folder_page.sort_sub = false;
+        self.trash_menu = None;
+        self.trash_days_menu = false;
+        self.close_font_menu(cx);
+        cx.notify();
+        true
+    }
+
+    fn escape_capture_state(&self, include_top: bool, window: &Window, cx: &App) -> WorkspaceEscapeCapture {
+        let dialog_focused = self.dialog_focus.handle.contains_focused(window, cx);
+        let in_page_view = self.editor.as_ref().is_some_and(|e| {
+            let e = e.read(cx);
+            e.focus.is_focused(window) || e.board_open() || e.table_block_open()
+        });
+        let list_menu = (self.create_menu.is_some() && !self.create_nav.is_focused(window))
+            || (self.row_menu.is_some() && !crate::design::menu_has_focus(window));
+        WorkspaceEscapeCapture {
+            preview: include_top && self.preview.is_some(),
+            version_rename: include_top && self.version_rename.is_some(),
+            history: include_top && self.history.is_some(),
+            card_drag: include_top && self.has_card_drag(),
+            folder_drag: include_top && (self.folder_drag.active.is_some() || self.folder_drag.pins.active.is_some()),
+            confirm: self.confirm.is_some(),
+            web_clipper: self.web_clipper.is_some(),
+            modal_dialog: self.export_md.is_some()
+                || self.import_apps.is_some()
+                || self.vault_switch.is_some()
+                || self.app_import.is_some()
+                || self.avatar_crop.is_some(),
+            e2ee_recover: self.e2ee_recover.is_some(),
+            move_dlg: self.move_dlg.is_some(),
+            search_open: self.search_open,
+            rename: self.rename.is_some(),
+            unfocused_dialog: !dialog_focused
+                && (self.doc_info.is_some() || self.comments_page.is_some() || self.assets_page.is_some()),
+            space_editor: self.folder_drag.space_editor.is_some(),
+            cloud_pop: self.cloud_pop.is_some(),
+            list_menu,
+            unfocused_popover: self.has_unfocused_popover(window),
+            shortcuts: self.shortcuts,
+            batch: self.batch.is_some(),
+            focus_mode_outside_page: self.focus_mode.on() && !in_page_view,
+        }
+    }
+
+    fn handle_escape_capture(&mut self, include_top: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match resolve_workspace_escape_capture(self.escape_capture_state(include_top, window, cx)) {
+            WorkspaceEscapeAction::None => false,
+            WorkspaceEscapeAction::ExitPreview => { self.exit_preview(cx); true }
+            WorkspaceEscapeAction::CancelVersionRename => { self.finish_version_rename(false, window, cx); true }
+            WorkspaceEscapeAction::CloseHistory => { self.close_history(cx); true }
+            WorkspaceEscapeAction::CancelCardDrag => { self.cancel_card_drag(cx); true }
+            WorkspaceEscapeAction::CancelFolderDrag => { self.end_folder_drag(true, cx); true }
+            WorkspaceEscapeAction::CancelConfirm => {
+                self.confirm = None;
+                self.after_save = None;
+                self.recover_clipper_after_save_cancel();
+                cx.notify();
+                true
+            }
+            WorkspaceEscapeAction::WebClipper => { self.web_clipper_escape(cx); true }
+            WorkspaceEscapeAction::CloseModal => {
+                self.export_md = None;
+                self.import_apps = None;
+                self.vault_switch = None;
+                self.app_import = None;
+                self.avatar_crop = None;
+                cx.notify();
+                true
+            }
+            WorkspaceEscapeAction::CloseE2eeRecover => { self.close_e2ee_form(window, cx); true }
+            WorkspaceEscapeAction::CloseMoveDialog => { self.close_move(window, cx); true }
+            WorkspaceEscapeAction::CloseSearch => { self.close_search(window, cx); true }
+            WorkspaceEscapeAction::CancelRename => { self.finish_rename(false, window, cx); true }
+            WorkspaceEscapeAction::CloseUnfocusedDialog => {
+                self.doc_info = None;
+                if self.comments_page.is_some() { self.close_comments_page(cx); }
+                if self.assets_page.is_some() { self.close_assets_page(cx); }
+                cx.notify();
+                true
+            }
+            WorkspaceEscapeAction::CloseSpaceEditor => {
+                self.folder_drag.space_editor = None;
+                cx.notify();
+                true
+            }
+            WorkspaceEscapeAction::CloseCloudPop => {
+                self.cloud_pop = None;
+                cx.notify();
+                true
+            }
+            WorkspaceEscapeAction::CloseListMenus => self.close_list_menus(window, cx),
+            WorkspaceEscapeAction::ClosePopovers => self.close_unfocused_popovers(cx),
+            WorkspaceEscapeAction::CloseShortcuts => {
+                self.shortcuts = false;
+                cx.notify();
+                true
+            }
+            WorkspaceEscapeAction::ClearBatch => {
+                self.batch = None;
+                self.batch_top = None;
+                cx.notify();
+                true
+            }
+            WorkspaceEscapeAction::LeaveFocus => { self.leave_focus(window, cx); true }
+            WorkspaceEscapeAction::CloseSettings | WorkspaceEscapeAction::DismissView => false,
+        }
+    }
+
+    fn handle_escape_bubble(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let has_remaining_overlay = self.doc_info.is_some()
+            || self.comments_page.is_some()
+            || self.assets_page.is_some()
+            || self.history.is_some()
+            || self.row_menu.is_some()
+            || self.create_menu.is_some()
+            || self.cloud_pop.is_some()
+            || self.folder_drag.space_editor.is_some()
+            || self.doc_menu
+            || self.mode_menu
+            || self.crumb_menu.is_some()
+            || self.tabs.menu.is_some()
+            || self.folder_drag.fav_menu.is_some()
+            || self.folder_drag.space_switcher.is_some()
+            || self.folder_page.view_menu
+            || self.trash_menu.is_some()
+            || self.trash_days_menu
+            || self.font_menu.is_some()
+            || self.shortcuts
+            || self.batch.is_some();
+        if has_remaining_overlay {
+            if self.doc_info.is_some() { self.doc_info = None; }
+            if self.comments_page.is_some() { self.close_comments_page(cx); }
+            if self.assets_page.is_some() { self.close_assets_page(cx); }
+            if self.history.is_some() { self.close_history(cx); }
+            self.row_menu = None;
+            self.create_menu = None;
+            self.cloud_pop = None;
+            self.folder_drag.space_editor = None;
+            self.close_unfocused_popovers(cx);
+            self.shortcuts = false;
+            self.batch = None;
+            self.batch_top = None;
+            cx.notify();
+            return true;
+        }
+        let settings_filter_focused = self.settings_filter.read(cx).is_focused(window);
+        let has_active_content = matches!(self.view, View::Doc | View::Folder)
+            && (self.current.is_some() || self.folder_current.is_some() || self.opening.is_some() || self.downloading.is_some());
+        match resolve_workspace_escape_bubble(WorkspaceEscapeBubble {
+            view: self.view,
+            settings_filter_focused,
+            focus_mode: self.focus_mode.on(),
+            has_active_content,
+        }) {
+            WorkspaceEscapeAction::CloseSettings => {
+                self.close_settings(cx);
+                true
+            }
+            WorkspaceEscapeAction::LeaveFocus => {
+                self.leave_focus(window, cx);
+                true
+            }
+            WorkspaceEscapeAction::DismissView => {
+                if self.view == View::Doc
+                    && self.editor.clone().is_some_and(|ed| ed.update(cx, |e, cx| e.dismiss_transient(window, cx)))
+                {
+                    return true;
+                }
+                if self.view == View::Folder && self.dismiss_folder_table_transient(window, cx) {
+                    return true;
+                }
+                self.dismiss_active_view(window, cx)
+            }
+            _ => false,
+        }
     }
 
     pub fn show_view(&mut self, view: View, cx: &mut Context<Self>) {
@@ -2393,14 +2682,6 @@ pub(crate) const HEADER_INSET_L: f32 = 18.;
 pub(crate) const HEADER_ACTIONS_GAP: f32 = 2.;
 
 impl Workspace {
-    pub(crate) fn settle_default(&mut self, _cx: &mut Context<Self>) {
-        if self.view == View::Default && let Some(row) = self.default_folder() {
-            self.folder_current = Some(row.clone());
-            self.view = View::Folder;
-            self.expanded.insert(row);
-        }
-    }
-
     pub(crate) fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.view {
             View::Doc if self.is_doc_history() => self.render_doc_history_view(window, cx),
@@ -2451,7 +2732,6 @@ impl Render for Workspace {
 impl Workspace {
     fn render_whole(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         crate::devtools::frame_begin();
-        self.settle_default(cx);
         self.note_shown(cx);
         self.note_place(cx);
         crate::design::menu::set_viewport(window);
@@ -2644,15 +2924,15 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &crate::tabs::SelectTab7, window, cx| w.select_tab(Some(6), window, cx)))
             .on_action(cx.listener(|w, _: &crate::tabs::SelectTab8, window, cx| w.select_tab(Some(7), window, cx)))
             .on_action(cx.listener(|w, _: &crate::tabs::SelectLastTab, window, cx| w.select_tab(None, window, cx)))
-            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace1, _, cx| w.switch_space_slot(0, cx)))
-            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace2, _, cx| w.switch_space_slot(1, cx)))
-            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace3, _, cx| w.switch_space_slot(2, cx)))
-            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace4, _, cx| w.switch_space_slot(3, cx)))
-            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace5, _, cx| w.switch_space_slot(4, cx)))
-            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace6, _, cx| w.switch_space_slot(5, cx)))
-            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace7, _, cx| w.switch_space_slot(6, cx)))
-            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace8, _, cx| w.switch_space_slot(7, cx)))
-            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace9, _, cx| w.switch_space_slot(8, cx)))
+            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace1, window, cx| w.switch_space_slot(0, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace2, window, cx| w.switch_space_slot(1, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace3, window, cx| w.switch_space_slot(2, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace4, window, cx| w.switch_space_slot(3, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace5, window, cx| w.switch_space_slot(4, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace6, window, cx| w.switch_space_slot(5, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace7, window, cx| w.switch_space_slot(6, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace8, window, cx| w.switch_space_slot(7, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::shortcuts::SwitchSpace9, window, cx| w.switch_space_slot(8, window, cx)))
             .on_action(cx.listener(|w, _: &crate::tabs::CloseOtherTabs, window, cx| { let t = w.tabs.front(); w.close_tabs_but(t, false, window, cx) }))
             .on_action(cx.listener(|w, _: &crate::tabs::SplitRight, window, cx| { let p = w.tabs.focus; w.split_pane(p, crate::tabs::Zone::Right, None, window, cx) }))
             .on_action(cx.listener(|w, _: &crate::tabs::SplitDown, window, cx| { let p = w.tabs.focus; w.split_pane(p, crate::tabs::Zone::Bottom, None, window, cx) }))
@@ -2712,33 +2992,18 @@ impl Workspace {
                     cx.stop_propagation();
                     return;
                 }
-                if ev.keystroke.key == "escape" && w.view == View::Settings && !w.settings_filter.read(cx).is_focused(window) {
-                    w.close_settings(cx);
+                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() && w.handle_escape_bubble(window, cx) {
                     cx.stop_propagation();
-                    return;
-                }
-                if ev.keystroke.key == "escape" && !w.doc_menu && !w.mode_menu && w.doc_info.is_none() && w.history.is_none() && w.escape_to_page(window, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                if ev.keystroke.key == "escape" && (w.doc_info.is_some() || w.history.is_some() || w.doc_menu || w.mode_menu) {
-                    w.doc_info = None;
-                    if w.history.is_some() { w.close_history(cx); }
-                    w.mode_menu = false;
-                    w.doc_menu = false;
-                    w.doc_sub = None;
-                    cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .capture_action(cx.listener(|w, _: &crate::editor::keymap::Escape, window, cx| {
-                if w.close_list_menus(window, cx) { cx.stop_propagation(); return; }
-                if w.doc_menu || w.mode_menu {
-                    w.mode_menu = false;
-                    w.doc_menu = false;
-                    w.doc_sub = None;
+                if w.handle_escape_capture(true, window, cx) {
                     cx.stop_propagation();
-                    cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(|w, _: &crate::board::keys::Escape, window, cx| {
+                if w.handle_escape_capture(true, window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .capture_key_down(cx.listener(|w, ev: &KeyDownEvent, window, cx| {
@@ -2749,54 +3014,26 @@ impl Workspace {
                 }
                 let undo = ev.keystroke.modifiers.secondary(cx) && matches!(ev.keystroke.key.as_str(), "z" | "y");
                 if w.store.file_task_busy() || (w.file_history.busy && !undo) { cx.stop_propagation(); return; }
-                if ev.keystroke.key == "escape" && w.preview.is_some() {
+                let plain_esc = ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified();
+                if plain_esc && w.preview.is_some() {
                     w.exit_preview(cx); cx.stop_propagation(); return;
                 }
-                if ev.keystroke.key == "escape" && w.history.is_some() {
+                if plain_esc && w.version_rename.is_some() {
+                    w.finish_version_rename(false, window, cx); cx.stop_propagation(); return;
+                }
+                if plain_esc && w.history.is_some() {
                     w.close_history(cx); cx.stop_propagation(); return;
                 }
-                if ev.keystroke.key == "escape" && w.has_card_drag() {
+                if plain_esc && w.has_card_drag() {
                     w.cancel_card_drag(cx); cx.stop_propagation(); return;
                 }
-                if ev.keystroke.key == "escape" && (w.folder_drag.active.is_some() || w.folder_drag.pins.active.is_some()) {
+                if plain_esc && (w.folder_drag.active.is_some() || w.folder_drag.pins.active.is_some()) {
                     w.end_folder_drag(true, cx); cx.stop_propagation(); return;
                 }
                 if w.record_shortcut(ev, cx) { return; }
-                if ev.keystroke.key == "escape" && w.confirm.is_some() {
-                    w.confirm = None;
-                    w.after_save = None;
-                    w.recover_clipper_after_save_cancel();
+                if plain_esc && w.handle_escape_capture(false, window, cx) {
                     cx.stop_propagation();
-                    cx.notify();
-                    return;
                 }
-                if ev.keystroke.key == "escape" && w.web_clipper.is_some() {
-                    w.web_clipper_escape(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if ev.keystroke.key == "escape" && (w.export_md.is_some() || w.import_apps.is_some() || w.vault_switch.is_some() || w.app_import.is_some()) {
-                    w.export_md = None;
-                    w.import_apps = None;
-                    w.vault_switch = None;
-                    w.app_import = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                if ev.keystroke.key == "escape" && w.focus_mode.on() && !w.search_open && !w.editor.as_ref().is_some_and(|e| e.read(cx).focus.is_focused(window)) {
-                    w.leave_focus(window, cx); cx.stop_propagation(); return;
-                }
-                if ev.keystroke.key == "escape" && !w.search_open && w.rename.is_none() && w.close_list_menus(window, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                if ev.keystroke.key != "escape" || w.batch.is_none() || w.search_open || w.rename.is_some() {
-                    return;
-                }
-                w.batch = None;
-                cx.stop_propagation();
-                cx.notify();
             }))
             .on_action(cx.listener(|w, _: &FocusSearch, window, cx| {
                 if w.search_open { w.close_search(window, cx); } else { w.open_search(window, cx); }
@@ -3067,5 +3304,214 @@ mod header_status_tests {
         };
         let waiting = resolve_header_status(&SaveStatus::Saved, false, true, Some(&waiting_snap), None, now);
         assert_eq!(waiting.text, "Saved locally");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartAction {
+    OpenSpaceFolder,
+    KeepRestored,
+    ShowEmpty,
+}
+
+pub(crate) fn resolve_start_action(start_folder: bool, has_active_folder: bool, restored_tabs: bool) -> StartAction {
+    if start_folder {
+        if has_active_folder { StartAction::OpenSpaceFolder } else { StartAction::ShowEmpty }
+    } else if restored_tabs {
+        StartAction::KeepRestored
+    } else {
+        StartAction::ShowEmpty
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkspaceEscapeCapture {
+    pub preview: bool,
+    pub version_rename: bool,
+    pub history: bool,
+    pub card_drag: bool,
+    pub folder_drag: bool,
+    pub confirm: bool,
+    pub web_clipper: bool,
+    pub modal_dialog: bool,
+    pub e2ee_recover: bool,
+    pub move_dlg: bool,
+    pub search_open: bool,
+    pub rename: bool,
+    pub unfocused_dialog: bool,
+    pub space_editor: bool,
+    pub cloud_pop: bool,
+    pub list_menu: bool,
+    pub unfocused_popover: bool,
+    pub shortcuts: bool,
+    pub batch: bool,
+    pub focus_mode_outside_page: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceEscapeBubble {
+    pub view: View,
+    pub settings_filter_focused: bool,
+    pub focus_mode: bool,
+    pub has_active_content: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceEscapeAction {
+    None,
+    ExitPreview,
+    CancelVersionRename,
+    CloseHistory,
+    CancelCardDrag,
+    CancelFolderDrag,
+    CancelConfirm,
+    WebClipper,
+    CloseModal,
+    CloseE2eeRecover,
+    CloseMoveDialog,
+    CloseSearch,
+    CancelRename,
+    CloseUnfocusedDialog,
+    CloseSpaceEditor,
+    CloseCloudPop,
+    CloseListMenus,
+    ClosePopovers,
+    CloseShortcuts,
+    ClearBatch,
+    LeaveFocus,
+    CloseSettings,
+    DismissView,
+}
+
+pub(crate) fn resolve_workspace_escape_capture(s: WorkspaceEscapeCapture) -> WorkspaceEscapeAction {
+    if s.preview {
+        WorkspaceEscapeAction::ExitPreview
+    } else if s.version_rename {
+        WorkspaceEscapeAction::CancelVersionRename
+    } else if s.history {
+        WorkspaceEscapeAction::CloseHistory
+    } else if s.card_drag {
+        WorkspaceEscapeAction::CancelCardDrag
+    } else if s.folder_drag {
+        WorkspaceEscapeAction::CancelFolderDrag
+    } else if s.confirm {
+        WorkspaceEscapeAction::CancelConfirm
+    } else if s.web_clipper {
+        WorkspaceEscapeAction::WebClipper
+    } else if s.modal_dialog {
+        WorkspaceEscapeAction::CloseModal
+    } else if s.e2ee_recover {
+        WorkspaceEscapeAction::CloseE2eeRecover
+    } else if s.move_dlg {
+        WorkspaceEscapeAction::CloseMoveDialog
+    } else if s.search_open {
+        WorkspaceEscapeAction::CloseSearch
+    } else if s.rename {
+        WorkspaceEscapeAction::CancelRename
+    } else if s.unfocused_dialog {
+        WorkspaceEscapeAction::CloseUnfocusedDialog
+    } else if s.space_editor {
+        WorkspaceEscapeAction::CloseSpaceEditor
+    } else if s.cloud_pop {
+        WorkspaceEscapeAction::CloseCloudPop
+    } else if s.list_menu {
+        WorkspaceEscapeAction::CloseListMenus
+    } else if s.unfocused_popover {
+        WorkspaceEscapeAction::ClosePopovers
+    } else if s.shortcuts {
+        WorkspaceEscapeAction::CloseShortcuts
+    } else if s.batch {
+        WorkspaceEscapeAction::ClearBatch
+    } else if s.focus_mode_outside_page {
+        WorkspaceEscapeAction::LeaveFocus
+    } else {
+        WorkspaceEscapeAction::None
+    }
+}
+
+pub(crate) fn resolve_workspace_escape_bubble(s: WorkspaceEscapeBubble) -> WorkspaceEscapeAction {
+    if (s.view == View::Settings && !s.settings_filter_focused) || s.view == View::Trash {
+        WorkspaceEscapeAction::CloseSettings
+    } else if s.focus_mode {
+        WorkspaceEscapeAction::LeaveFocus
+    } else if s.has_active_content && matches!(s.view, View::Doc | View::Folder) {
+        WorkspaceEscapeAction::DismissView
+    } else {
+        WorkspaceEscapeAction::None
+    }
+}
+
+#[cfg(test)]
+mod empty_pane_and_escape_tests {
+    use super::{
+        StartAction, View, WorkspaceEscapeAction as A, WorkspaceEscapeBubble as B, WorkspaceEscapeCapture as C,
+        resolve_start_action, resolve_workspace_escape_bubble, resolve_workspace_escape_capture,
+    };
+
+    #[test]
+    fn default_launch_shows_empty_pane_without_forcing_first_doc_or_folder() {
+        assert_eq!(resolve_start_action(false, true, false), StartAction::ShowEmpty);
+        assert_eq!(resolve_start_action(false, false, false), StartAction::ShowEmpty);
+        assert_eq!(resolve_start_action(false, true, true), StartAction::KeepRestored);
+        assert_eq!(resolve_start_action(true, true, false), StartAction::OpenSpaceFolder);
+        assert_eq!(resolve_start_action(true, false, false), StartAction::ShowEmpty);
+    }
+
+    #[test]
+    fn workspace_escape_capture_prioritizes_transient_ui_and_modals() {
+        let clean = C::default();
+        assert_eq!(resolve_workspace_escape_capture(clean), A::None);
+        assert_eq!(resolve_workspace_escape_capture(C { focus_mode_outside_page: true, ..clean }), A::LeaveFocus);
+        assert_eq!(resolve_workspace_escape_capture(C { batch: true, focus_mode_outside_page: true, ..clean }), A::ClearBatch);
+        assert_eq!(resolve_workspace_escape_capture(C { shortcuts: true, batch: true, ..clean }), A::CloseShortcuts);
+        assert_eq!(resolve_workspace_escape_capture(C { unfocused_popover: true, shortcuts: true, ..clean }), A::ClosePopovers);
+        assert_eq!(resolve_workspace_escape_capture(C { list_menu: true, unfocused_popover: true, ..clean }), A::CloseListMenus);
+        assert_eq!(resolve_workspace_escape_capture(C { cloud_pop: true, list_menu: true, ..clean }), A::CloseCloudPop);
+        assert_eq!(resolve_workspace_escape_capture(C { space_editor: true, cloud_pop: true, ..clean }), A::CloseSpaceEditor);
+        assert_eq!(resolve_workspace_escape_capture(C { unfocused_dialog: true, space_editor: true, ..clean }), A::CloseUnfocusedDialog);
+        assert_eq!(resolve_workspace_escape_capture(C { rename: true, unfocused_dialog: true, ..clean }), A::CancelRename);
+        assert_eq!(resolve_workspace_escape_capture(C { search_open: true, rename: true, ..clean }), A::CloseSearch);
+        assert_eq!(resolve_workspace_escape_capture(C { move_dlg: true, search_open: true, ..clean }), A::CloseMoveDialog);
+        assert_eq!(resolve_workspace_escape_capture(C { e2ee_recover: true, move_dlg: true, ..clean }), A::CloseE2eeRecover);
+        assert_eq!(resolve_workspace_escape_capture(C { modal_dialog: true, e2ee_recover: true, ..clean }), A::CloseModal);
+        assert_eq!(resolve_workspace_escape_capture(C { web_clipper: true, modal_dialog: true, ..clean }), A::WebClipper);
+        assert_eq!(resolve_workspace_escape_capture(C { confirm: true, web_clipper: true, ..clean }), A::CancelConfirm);
+        assert_eq!(resolve_workspace_escape_capture(C { folder_drag: true, confirm: true, ..clean }), A::CancelFolderDrag);
+        assert_eq!(resolve_workspace_escape_capture(C { card_drag: true, folder_drag: true, ..clean }), A::CancelCardDrag);
+        assert_eq!(resolve_workspace_escape_capture(C { history: true, card_drag: true, ..clean }), A::CloseHistory);
+        assert_eq!(resolve_workspace_escape_capture(C { version_rename: true, history: true, ..clean }), A::CancelVersionRename);
+        assert_eq!(resolve_workspace_escape_capture(C { preview: true, version_rename: true, ..clean }), A::ExitPreview);
+    }
+
+    #[test]
+    fn workspace_escape_bubble_dismisses_active_doc_or_folder_only_when_clean() {
+        assert_eq!(
+            resolve_workspace_escape_bubble(B { view: View::Doc, settings_filter_focused: false, focus_mode: false, has_active_content: true }),
+            A::DismissView
+        );
+        assert_eq!(
+            resolve_workspace_escape_bubble(B { view: View::Folder, settings_filter_focused: false, focus_mode: false, has_active_content: true }),
+            A::DismissView
+        );
+        assert_eq!(
+            resolve_workspace_escape_bubble(B { view: View::Default, settings_filter_focused: false, focus_mode: false, has_active_content: false }),
+            A::None
+        );
+        assert_eq!(
+            resolve_workspace_escape_bubble(B { view: View::Doc, settings_filter_focused: false, focus_mode: true, has_active_content: true }),
+            A::LeaveFocus
+        );
+        assert_eq!(
+            resolve_workspace_escape_bubble(B { view: View::Settings, settings_filter_focused: false, focus_mode: false, has_active_content: false }),
+            A::CloseSettings
+        );
+        assert_eq!(
+            resolve_workspace_escape_bubble(B { view: View::Settings, settings_filter_focused: true, focus_mode: false, has_active_content: false }),
+            A::None
+        );
+        assert_eq!(
+            resolve_workspace_escape_bubble(B { view: View::Trash, settings_filter_focused: false, focus_mode: false, has_active_content: false }),
+            A::CloseSettings
+        );
     }
 }

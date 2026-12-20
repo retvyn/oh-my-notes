@@ -308,7 +308,7 @@ impl Workspace {
                         if !is_active {
                             w.switch_space_in(&click_k, window, cx);
                         } else {
-                            w.open_folder(&crate::shared_store::top_row(&click_k), window, cx);
+                            cx.notify();
                         }
                     })),
             );

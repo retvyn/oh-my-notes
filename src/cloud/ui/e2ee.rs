@@ -273,7 +273,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_e2ee_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_e2ee_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.e2ee_recover = None;
         window.dismiss_virtual_keyboard();
         cx.notify();

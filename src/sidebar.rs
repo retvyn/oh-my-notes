@@ -221,11 +221,15 @@ impl Workspace {
     }
 
     pub(crate) fn activate_space_only(&mut self, target_key: &str, cx: &mut Context<Self>) {
-        if let Some((_, prev_key, _, _)) = self.resolved_active_space() && prev_key != target_key
-            && let Some(cur) = self.current.as_deref()
-            && self.entries.iter().any(|e| e.id == cur && e.top == prev_key)
-        {
-            let _ = self.store.set_space_last_doc(&prev_key, Some(cur.to_string()));
+        if let Some((_, prev_key, _, _)) = self.resolved_active_space() && prev_key != target_key {
+            if self.view == View::Doc
+                && let Some(cur) = self.current.as_deref()
+                && self.entries.iter().any(|e| e.id == cur && e.top == prev_key)
+            {
+                let _ = self.store.set_space_last_doc(&prev_key, Some(cur.to_string()));
+            } else if self.view == View::Default {
+                let _ = self.store.set_space_last_doc(&prev_key, None);
+            }
         }
         let _ = self.store.set_active_space(Some(target_key.to_string()));
         self.store.set_active_top(target_key);
@@ -239,30 +243,23 @@ impl Workspace {
     }
 
     pub(crate) fn switch_space_in(&mut self, target_key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.activate_space_only(target_key, cx);
-        let last_doc = self.store.space_meta(target_key).and_then(|m| m.last_doc)
-            .filter(|id| self.entries.iter().any(|e| e.id == *id && e.top == target_key));
-        if let Some(doc_id) = last_doc {
-            self.open(&doc_id, window, cx);
-        } else {
-            self.open_folder(&crate::shared_store::top_row(target_key), window, cx);
+        if self.resolved_active_space().is_some_and(|(_, k, _, _)| k == target_key) {
+            self.folder_drag.space_switcher = None;
+            cx.notify();
+            return;
         }
+        let target = target_key.to_string();
+        if !self.save_before(cx, move |w, window, cx| w.switch_space_in(&target, window, cx)) {
+            return;
+        }
+        self.activate_space_only(target_key, cx);
+        self.clear_active_pane(window, cx);
         cx.notify();
     }
 
-    pub fn switch_space_by_index(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some((_, target_key, _, meta)) = self.visible_spaces().into_iter().nth(idx) else { return };
-        self.activate_space_only(&target_key, cx);
-        let last_doc = meta.last_doc.filter(|id| self.entries.iter().any(|e| e.id == *id && e.top == target_key));
-        if let Some(doc_id) = last_doc {
-            let handle = self.window;
-            cx.defer(move |cx| {
-                if let Some(h) = handle.downcast::<Workspace>() {
-                    let _ = h.update(cx, |w, window, cx| w.open(&doc_id, window, cx));
-                }
-            });
-        }
-        cx.notify();
+    pub fn switch_space_by_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, target_key, _, _)) = self.visible_spaces().into_iter().nth(idx) else { return };
+        self.switch_space_in(&target_key, window, cx);
     }
 
     pub(crate) fn space_sidebar_bg(&self, window: &Window) -> Option<Background> {

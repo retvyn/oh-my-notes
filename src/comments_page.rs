@@ -82,7 +82,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_comments_page(&mut self, cx: &mut Context<Self>) { self.comments_page = None; cx.notify(); }
+    pub(crate) fn close_comments_page(&mut self, cx: &mut Context<Self>) { self.comments_page = None; cx.notify(); }
 
     fn pick_comment(&mut self, doc: &str, thread: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.comments_page = None;

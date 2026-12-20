@@ -32,6 +32,7 @@ pub enum EditorEvent {
     Info(crate::store::InfoRow),
     Duplicate,
     Leave,
+    Dismiss,
     HistoryEscape,
     FocusEscape,
     LibraryChanged,
@@ -2300,50 +2301,224 @@ impl Editor {
         self.changed(window, cx);
     }
 
-    fn on_escape(&mut self, _: &k::Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu_holds_keys() && self.focus.is_focused(window) {
-            self.menu = None;
-            return cx.notify();
+    fn has_inline_popup(&self) -> bool {
+        self.cd.dialog.is_some() || self.rm.panel.is_some() || self.btn.panel.is_some()
+    }
+
+    fn close_inline_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cd.dialog.is_some() {
+            self.close_countdown(window, cx);
+        } else if self.rm.panel.is_some() {
+            self.close_reminder(window, cx);
+        } else if self.btn.panel.is_some() {
+            self.button_escape(window, cx);
         }
-        if !self.guard(window, cx) {
-            return;
+    }
+
+    fn has_comment_overlay(&self) -> bool {
+        self.cm.menu.is_some()
+            || self.cm.reacting.is_some()
+            || self.cm.draft.is_some()
+            || self.cm.editing.is_some()
+            || self.cm.active.is_some()
+            || self.cm.history
+    }
+
+    fn close_comment_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.cm.menu.is_some() {
+            self.cm.menu = None;
+        } else if self.cm.reacting.is_some() {
+            self.cm.reacting = None;
+        } else if self.cm.draft.is_some() || self.cm.editing.is_some() {
+            self.cm.draft = None;
+            self.cm.editing = None;
+        } else if self.cm.active.is_some() {
+            self.cm.active = None;
+        } else if self.cm.history {
+            self.cm.history = false;
         }
-        if self.preview || self.history_drawer {
-            cx.emit(EditorEvent::HistoryEscape);
-            return;
+        cx.notify();
+    }
+
+    fn escape_state(&self) -> EditorEscapeState {
+        let has_selection = !self.core.sel.is_collapsed();
+        let composing = self.core.is_composing();
+        let vim_enabled = self.vim_enabled();
+        let vim_transient = vim_enabled
+            && (composing
+                || self.marked.is_some()
+                || self.vim.flash.active
+                || self.vim.mode != fdl_core::editor::vim::VimMode::Normal
+                || has_selection
+                || self.vim.pending_op.is_some()
+                || self.vim.pending_prefix.is_some()
+                || self.vim.count.is_some());
+        EditorEscapeState {
+            menu_holds_keys: self.menu_holds_keys(),
+            history_or_preview: self.preview || self.history_drawer,
+            lightbox: self.has_lightbox(),
+            board_block_open: self.board_block_open(),
+            table_block_open: self.table_block_open(),
+            cropping: self.cropping(),
+            inline_popup: self.has_inline_popup(),
+            mention: self.mention.is_some(),
+            slash_or_menu: self.slash.is_some()
+                || self.menu.is_some()
+                || self.custom_pick.is_some()
+                || self.spell.menu.is_some()
+                || self.link_ui.card.is_some(),
+            find: self.find.is_some(),
+            comment_overlay: self.has_comment_overlay(),
+            cell_sel: self.core.cell_sel.is_some(),
+            block_mode: self.core.in_block_mode(),
+            vim_enabled,
+            vim_transient,
+            composing,
+            has_selection,
+            focus_mode: self.focus_mode,
+        }
+    }
+
+    pub fn dismiss_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.board_file
+            && let Some(bv) = self.board_view()
+            && bv.update(cx, |v, cx| crate::board::keys::dismiss_transient(v, window, cx))
+        {
+            return true;
+        }
+        if self.table_file && self.dismiss_table_transient(window, cx) {
+            return true;
+        }
+        if self.has_lightbox() {
+            self.close_lightbox(window, cx);
+            return true;
+        }
+        if self.board_block_open() {
+            self.close_open_board(window, cx);
+            return true;
+        }
+        if self.table_block_open() {
+            self.close_open_table(window, cx);
+            return true;
         }
         if self.cropping() {
-            return self.cancel_crop(cx);
+            self.cancel_crop(cx);
+            return true;
+        }
+        if self.has_inline_popup() {
+            self.close_inline_popup(window, cx);
+            return true;
         }
         if self.mention.is_some() {
             self.mention = None;
-        } else if self.slash.is_some() || self.menu.is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.slash.is_some()
+            || self.menu.is_some()
+            || self.custom_pick.is_some()
+            || self.spell.menu.is_some()
+            || self.link_ui.card.is_some()
+        {
             self.slash = None;
             self.menu = None;
-        } else if self.find.is_some() {
-            return self.close_find(window, cx);
-        } else if self.focus_mode && self.core.cell_sel.is_none() && !self.core.in_block_mode() && (self.read_only || self.core.sel.is_collapsed()) {
-            return cx.emit(EditorEvent::FocusEscape);
-        } else if self.read_only {
-            self.core.sel = Selection::caret(self.core.sel.head);
-        } else if self.core.cell_sel.is_some() {
-            self.core.cell_sel = None;
-        } else if self.core.in_block_mode() {
-            self.core.clear_block_sel();
-        } else if self.vim_enabled() {
-            if self.core.is_composing() {
-                self.cancel_marked();
-            } else {
-                self.discard_marked();
+            self.custom_pick = None;
+            self.spell.menu = None;
+            self.hide_link_card(cx);
+            cx.notify();
+            return true;
+        }
+        if self.find.is_some() {
+            self.close_find(window, cx);
+            return true;
+        }
+        if self.has_comment_overlay() {
+            self.close_comment_overlay(cx);
+            return true;
+        }
+        false
+    }
+
+    fn on_escape(&mut self, _: &k::Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        match resolve_editor_escape(self.escape_state()) {
+            EditorEscapeAction::CloseMenu => {
+                self.menu = None;
+                return cx.notify();
             }
-            self.vim.enter_normal(&mut self.core);
-        } else if self.core.is_composing() {
-            self.cancel_marked();
-        } else if let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block).filter(|_| self.core.sel.is_collapsed()) {
-            self.core.select_cells(super::table::CellSel { table, anchor: (r, c), head: (r, c), kind: super::table::CellSelKind::Range });
-        } else {
-            let h = self.core.sel.head.block;
-            self.core.select_block(h);
+            EditorEscapeAction::HistoryEscape => {
+                cx.emit(EditorEvent::HistoryEscape);
+                return;
+            }
+            EditorEscapeAction::CloseLightbox => {
+                self.close_lightbox(window, cx);
+                return;
+            }
+            EditorEscapeAction::CloseBoardBlock => {
+                self.close_open_board(window, cx);
+                return;
+            }
+            EditorEscapeAction::CloseTableBlock => {
+                self.close_open_table(window, cx);
+                return;
+            }
+            EditorEscapeAction::CancelCrop => {
+                return self.cancel_crop(cx);
+            }
+            EditorEscapeAction::CloseInlinePopup => {
+                self.close_inline_popup(window, cx);
+                return;
+            }
+            EditorEscapeAction::CloseMention => {
+                self.mention = None;
+            }
+            EditorEscapeAction::CloseSlashOrMenu => {
+                self.slash = None;
+                self.menu = None;
+                self.custom_pick = None;
+                self.spell.menu = None;
+                self.hide_link_card(cx);
+            }
+            EditorEscapeAction::CloseFind => {
+                return self.close_find(window, cx);
+            }
+            EditorEscapeAction::CloseCommentOverlay => {
+                self.close_comment_overlay(cx);
+                return;
+            }
+            EditorEscapeAction::ClearCellSel => {
+                self.core.cell_sel = None;
+            }
+            EditorEscapeAction::ClearBlockSel => {
+                self.core.clear_block_sel();
+            }
+            EditorEscapeAction::VimNormal => {
+                if self.core.is_composing() {
+                    self.cancel_marked();
+                } else {
+                    self.discard_marked();
+                }
+                self.vim.flash = Default::default();
+                self.vim.enter_normal(&mut self.core);
+                self.time_which_key(cx);
+            }
+            EditorEscapeAction::CancelComposing => {
+                self.cancel_marked();
+            }
+            EditorEscapeAction::CollapseSelection => {
+                self.core.sel = Selection::caret(self.core.sel.head);
+            }
+            EditorEscapeAction::LeaveFocus => {
+                cx.emit(EditorEvent::FocusEscape);
+                return;
+            }
+            EditorEscapeAction::DismissDoc => {
+                cx.emit(EditorEvent::Dismiss);
+                return;
+            }
         }
         self.toolbar_hidden = true;
         self.changed(window, cx);
@@ -4178,5 +4353,120 @@ mod marquee_tests {
         let snap_edit = super::snapshot_caret(&core);
         assert!(core.undo());
         assert_eq!(super::history_scroll_intent(&snap_edit, &core), super::ScrollIntent::RevealCaret);
+    }
+
+    #[test]
+    fn editor_escape_prioritizes_transient_ui_vim_selections_and_focus_before_dismiss() {
+        use super::{EditorEscapeAction as A, EditorEscapeState as S, resolve_editor_escape};
+
+        let clean = S::default();
+        assert_eq!(resolve_editor_escape(clean), A::DismissDoc);
+
+        assert_eq!(resolve_editor_escape(S { focus_mode: true, ..clean }), A::LeaveFocus);
+        assert_eq!(resolve_editor_escape(S { focus_mode: true, has_selection: true, ..clean }), A::CollapseSelection);
+        assert_eq!(resolve_editor_escape(S { focus_mode: true, find: true, ..clean }), A::CloseFind);
+        assert_eq!(resolve_editor_escape(S { focus_mode: true, composing: true, ..clean }), A::CancelComposing);
+
+        assert_eq!(resolve_editor_escape(S { vim_enabled: true, vim_transient: true, focus_mode: true, ..clean }), A::VimNormal);
+        assert_eq!(resolve_editor_escape(S { vim_enabled: true, vim_transient: false, focus_mode: true, ..clean }), A::LeaveFocus);
+        assert_eq!(resolve_editor_escape(S { vim_enabled: true, vim_transient: false, ..clean }), A::DismissDoc);
+
+        assert_eq!(resolve_editor_escape(S { block_mode: true, has_selection: true, ..clean }), A::ClearBlockSel);
+        assert_eq!(resolve_editor_escape(S { cell_sel: true, block_mode: true, ..clean }), A::ClearCellSel);
+        assert_eq!(resolve_editor_escape(S { comment_overlay: true, cell_sel: true, ..clean }), A::CloseCommentOverlay);
+        assert_eq!(resolve_editor_escape(S { find: true, comment_overlay: true, ..clean }), A::CloseFind);
+        assert_eq!(resolve_editor_escape(S { slash_or_menu: true, find: true, ..clean }), A::CloseSlashOrMenu);
+        assert_eq!(resolve_editor_escape(S { mention: true, slash_or_menu: true, ..clean }), A::CloseMention);
+        assert_eq!(resolve_editor_escape(S { inline_popup: true, mention: true, ..clean }), A::CloseInlinePopup);
+        assert_eq!(resolve_editor_escape(S { cropping: true, inline_popup: true, ..clean }), A::CancelCrop);
+        assert_eq!(resolve_editor_escape(S { table_block_open: true, cropping: true, ..clean }), A::CloseTableBlock);
+        assert_eq!(resolve_editor_escape(S { board_block_open: true, table_block_open: true, ..clean }), A::CloseBoardBlock);
+        assert_eq!(resolve_editor_escape(S { lightbox: true, board_block_open: true, ..clean }), A::CloseLightbox);
+        assert_eq!(resolve_editor_escape(S { history_or_preview: true, lightbox: true, ..clean }), A::HistoryEscape);
+        assert_eq!(resolve_editor_escape(S { menu_holds_keys: true, history_or_preview: true, ..clean }), A::CloseMenu);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EditorEscapeState {
+    pub menu_holds_keys: bool,
+    pub history_or_preview: bool,
+    pub lightbox: bool,
+    pub board_block_open: bool,
+    pub table_block_open: bool,
+    pub cropping: bool,
+    pub inline_popup: bool,
+    pub mention: bool,
+    pub slash_or_menu: bool,
+    pub find: bool,
+    pub comment_overlay: bool,
+    pub cell_sel: bool,
+    pub block_mode: bool,
+    pub vim_enabled: bool,
+    pub vim_transient: bool,
+    pub composing: bool,
+    pub has_selection: bool,
+    pub focus_mode: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditorEscapeAction {
+    CloseMenu,
+    HistoryEscape,
+    CloseLightbox,
+    CloseBoardBlock,
+    CloseTableBlock,
+    CancelCrop,
+    CloseInlinePopup,
+    CloseMention,
+    CloseSlashOrMenu,
+    CloseFind,
+    CloseCommentOverlay,
+    ClearCellSel,
+    ClearBlockSel,
+    VimNormal,
+    CancelComposing,
+    CollapseSelection,
+    LeaveFocus,
+    DismissDoc,
+}
+
+pub(crate) fn resolve_editor_escape(state: EditorEscapeState) -> EditorEscapeAction {
+    if state.menu_holds_keys {
+        EditorEscapeAction::CloseMenu
+    } else if state.history_or_preview {
+        EditorEscapeAction::HistoryEscape
+    } else if state.lightbox {
+        EditorEscapeAction::CloseLightbox
+    } else if state.board_block_open {
+        EditorEscapeAction::CloseBoardBlock
+    } else if state.table_block_open {
+        EditorEscapeAction::CloseTableBlock
+    } else if state.cropping {
+        EditorEscapeAction::CancelCrop
+    } else if state.inline_popup {
+        EditorEscapeAction::CloseInlinePopup
+    } else if state.mention {
+        EditorEscapeAction::CloseMention
+    } else if state.slash_or_menu {
+        EditorEscapeAction::CloseSlashOrMenu
+    } else if state.find {
+        EditorEscapeAction::CloseFind
+    } else if state.comment_overlay {
+        EditorEscapeAction::CloseCommentOverlay
+    } else if state.cell_sel {
+        EditorEscapeAction::ClearCellSel
+    } else if state.block_mode {
+        EditorEscapeAction::ClearBlockSel
+    } else if state.vim_enabled && state.vim_transient {
+        EditorEscapeAction::VimNormal
+    } else if !state.vim_enabled && state.composing {
+        EditorEscapeAction::CancelComposing
+    } else if !state.vim_enabled && state.has_selection {
+        EditorEscapeAction::CollapseSelection
+    } else if state.focus_mode {
+        EditorEscapeAction::LeaveFocus
+    } else {
+        EditorEscapeAction::DismissDoc
     }
 }

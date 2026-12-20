@@ -8,7 +8,7 @@ mod form;
 mod gantt;
 mod grid;
 mod kanban;
-mod keys;
+pub(crate) mod keys;
 mod menus;
 mod notes;
 mod pages_ask;

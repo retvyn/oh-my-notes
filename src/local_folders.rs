@@ -500,13 +500,16 @@ impl Workspace {
         }
     }
 
-    fn folder_added(&mut self, key: &str, _window: &mut Window, cx: &mut Context<Self>) {
+    fn folder_added(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.folded_tops.remove(key);
         let _ = self.store.set_active_space(Some(key.to_string()));
         if self.store.set_active_top(key) { cx.defer(crate::settings::top_switched); }
         if let Some(entries) = crate::loading::begin_added(&mut self.store, key, cx) {
             self.entries.set(entries);
             self.sort();
+        }
+        if matches!(self.view, View::Doc | View::Folder) {
+            self.dismiss_active_view(window, cx);
         }
         self.show_store_warnings_from(&self.store.take_warnings(), cx);
         self.sync_active_space_theme(cx);
@@ -735,6 +738,9 @@ impl Workspace {
         let waiting = crate::cloud::ui::e2ee::waiting_note(&crate::cloud::Cloud::status(cx).e2ee).map(|n| div().w(px(440.)).max_w_full().mb(px(32.)).child(n
             .action(crate::design::Button::outline("empty-e2ee-sync").sized(crate::design::ButtonSize::Sm).label(tr("打开同步设置", "Open Sync Settings"))
                 .on_click(cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Sync, cx))))));
+        if !self.store.shown_tops().is_empty() {
+            return div().flex_1().flex().flex_col().items_center().justify_center().pb(px(64.)).px(px(16.)).children(waiting);
+        }
         div().flex_1().flex().flex_col().items_center().justify_center().pb(px(64.)).px(px(16.)).children(waiting)
             .child(img(crate::trash::illus_for("illus/empty-list.svg")).size(px(120.)))
             .child(div().mt(px(16.)).text_size(px(crate::theme::ui_font())).line_height(px((crate::theme::ui_font() * 1.46).round())).text_color(Theme::text_caption()).child(tr("还没有添加任何空间。每个空间对应电脑上的一个本地文件夹。", "No spaces added yet. Each space is a local folder on your computer.")))

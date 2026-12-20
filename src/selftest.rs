@@ -176,6 +176,7 @@ macro_rules! scenario {
 impl Run {
     async fn phase1(&mut self) {
         scenario!(self, "first-launch-guides", self.first_launch());
+        scenario!(self, "empty-pane-and-escape", self.empty_pane_and_escape());
         scenario!(self, "new-document-save", self.new_document());
         scenario!(self, "copy-as-markdown", self.copy_markdown());
         scenario!(self, "comment-add-and-persist", self.comment());
@@ -271,6 +272,107 @@ impl Run {
             if !f.is_file() { return Err(format!("{} is missing", f.display())) }
         }
         self.render()?;
+        Ok(())
+    }
+
+    async fn empty_pane_and_escape(&mut self) -> Step {
+        self.until("empty default pane on launch", 5, |w, _, _| {
+            w.view == View::Default && w.current.is_none() && w.folder_current.is_none() && w.editor.is_none()
+        }).await?;
+        let guide = self.ws(|w, _, _| w.entries.iter().find(|e| e.meta.folder.is_none()).map(|e| e.id.clone()))?.ok_or("no guide doc")?;
+        let g = guide.clone();
+        self.ws(move |w, window, cx| w.open(&g, window, cx))?;
+        let g = guide.clone();
+        self.until("guide document to open", 10, move |w, _, _| w.view == View::Doc && w.current.as_deref() == Some(&g) && w.editor.is_some()).await?;
+        self.settle().await?;
+
+        self.ws(|w, window, cx| w.open_search(window, cx))?;
+        self.settle().await?;
+        self.key("escape")?;
+        let g = guide.clone();
+        self.until("escape closes search without dismissing doc", 5, move |w, _, _| {
+            !w.search_open && w.view == View::Doc && w.current.as_deref() == Some(&g)
+        }).await?;
+
+        self.ws(|w, window, cx| w.find_in_doc(false, window, cx))?;
+        self.settle().await?;
+        self.key("escape")?;
+        let g = guide.clone();
+        self.until("escape closes find without dismissing doc", 5, move |w, _, cx| {
+            w.view == View::Doc
+                && w.current.as_deref() == Some(&g)
+                && w.editor.as_ref().is_some_and(|e| e.read(cx).find.is_none())
+        }).await?;
+
+        self.ws(|w, window, cx| {
+            if let Some(ed) = w.editor.clone() {
+                let focus = ed.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                ed.update(cx, |e, cx| {
+                    e.core.select_all();
+                    cx.notify();
+                });
+            }
+        })?;
+        self.settle().await?;
+        let had_selection = self.ws(|w, _, cx| w.editor.as_ref().is_some_and(|e| !e.read(cx).core.sel.is_collapsed()))?;
+        if had_selection {
+            self.key("escape")?;
+            let g = guide.clone();
+            self.until("escape collapses selection without dismissing doc", 5, move |w, _, cx| {
+                w.view == View::Doc
+                    && w.current.as_deref() == Some(&g)
+                    && w.editor.as_ref().is_some_and(|e| e.read(cx).core.sel.is_collapsed())
+            }).await?;
+        }
+
+        self.ws(|w, window, cx| w.toggle_focus(window, cx))?;
+        self.settle().await?;
+        self.key("escape")?;
+        let g = guide.clone();
+        self.until("escape leaves focus mode without dismissing doc", 5, move |w, _, _| {
+            !w.focus_mode.on() && w.view == View::Doc && w.current.as_deref() == Some(&g)
+        }).await?;
+
+        self.key("escape")?;
+        self.until("escape dismisses active document to empty pane", 5, |w, _, _| {
+            w.view == View::Default && w.current.is_none() && w.editor.is_none() && w.folder_current.is_none()
+        }).await?;
+        self.settle().await?;
+        self.render()?;
+        if self.ws(|w, _, _| w.sidebar_here.is_some())? {
+            return Err("sidebar_here remained set after dismissing doc".into());
+        }
+
+        let g = guide.clone();
+        self.ws(move |w, window, cx| w.open(&g, window, cx))?;
+        let g = guide.clone();
+        self.until("reopening dismissed document", 10, move |w, _, _| w.view == View::Doc && w.current.as_deref() == Some(&g) && w.editor.is_some()).await?;
+
+        let folder = self.ws(|w, _, _| w.default_folder())?.ok_or("no default folder")?;
+        let f = folder.clone();
+        self.ws(move |w, window, cx| w.open_folder(&f, window, cx))?;
+        let f = folder.clone();
+        self.until("folder page to open", 10, move |w, _, _| w.view == View::Folder && w.folder_current.as_deref() == Some(&f)).await?;
+        self.settle().await?;
+        self.key("escape")?;
+        self.until("escape dismisses active folder to empty pane", 5, |w, _, _| {
+            w.view == View::Default && w.folder_current.is_none() && w.current.is_none()
+        }).await?;
+        self.settle().await?;
+        if self.ws(|w, _, _| w.sidebar_here.is_some())? {
+            return Err("sidebar_here remained set after dismissing folder".into());
+        }
+
+        let f = folder.clone();
+        self.ws(move |w, window, cx| w.open_folder(&f, window, cx))?;
+        let f = folder.clone();
+        self.until("reopening dismissed folder", 10, move |w, _, _| w.view == View::Folder && w.folder_current.as_deref() == Some(&f)).await?;
+        self.settle().await?;
+        self.key("escape")?;
+        self.until("final escape returns to empty pane", 5, |w, _, _| {
+            w.view == View::Default && w.folder_current.is_none() && w.current.is_none()
+        }).await?;
         Ok(())
     }
 

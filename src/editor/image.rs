@@ -1841,7 +1841,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(lb) = &mut self.img.lightbox else { return };
         if lb.closing.is_none() {
             lb.closing = Some(Instant::now());

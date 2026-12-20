@@ -123,7 +123,7 @@ pub(super) struct BtnUi {
     pub(super) card_over: bool,
     pending: Option<(Option<Pos>, Task<()>)>,
     press: Option<Pos>,
-    panel: Option<Panel>,
+    pub(super) panel: Option<Panel>,
     text: Entity<TextField>,
     url: Entity<TextField>,
     select: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -411,7 +411,7 @@ impl Editor {
         }
     }
 
-    fn button_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn button_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &mut self.btn.panel {
             Some(p) if p.drop => {
                 p.drop = false;

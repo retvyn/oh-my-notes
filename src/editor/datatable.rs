@@ -205,6 +205,11 @@ impl Editor {
 
     pub fn table_open(&self) -> bool { self.datatables.open.is_some() }
 
+    pub(super) fn dismiss_table_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.datatables.open.and_then(|id| self.datatables.views.get(&id)).map(|v| v.0.clone()) else { return false };
+        view.update(cx, |v, cx| crate::table::keys::dismiss_transient(v, window, cx))
+    }
+
     pub fn commit_tables(&mut self, cx: &mut Context<Self>) {
         for (view, _) in self.datatables.views.values() { view.update(cx, |v, cx| v.commit_pending(cx)); }
     }
