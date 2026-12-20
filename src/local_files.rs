@@ -122,7 +122,10 @@ impl Workspace {
                 if let Some(link) = connect { crate::cloud::Cloud::offer(&link, cx) }
                 self.open_settings(crate::settings::Page::Sync, cx);
             }
-            Ok(Target::App) | Ok(Target::Clip { .. }) => {}
+            Ok(Target::Clip { url, mode, title, folder, source_clipboard }) => {
+                self.open_web_clipper_from_url(url, mode, title, folder, source_clipboard, window, cx);
+            }
+            Ok(Target::App) => {}
         }
     }
 
@@ -157,7 +160,7 @@ impl Workspace {
 
 }
 
-fn is_link(s: &str) -> bool { s.get(..fdl_core::app_url::SCHEME.len() + 3).is_some_and(|p| p.eq_ignore_ascii_case(&format!("{}://", fdl_core::app_url::SCHEME))) }
+fn is_link(s: &str) -> bool { s.split_once("://").is_some_and(|(scheme, _)| fdl_core::app_url::is_scheme(scheme)) }
 
 pub(crate) fn runs_program(p: &std::path::Path) -> bool {
     const RUN: &[&str] = &["app", "command", "tool", "terminal", "sh", "bash", "zsh", "csh", "fish", "py", "pyw", "pl", "rb", "php", "js", "jse",
@@ -324,5 +327,14 @@ mod tests {
         for p in ["a/会议记录.md", ".assets/files/x/notes.MD", "b.markdown", "c.mdown"] { assert!(super::opens_here(std::path::Path::new(p)), "{p}"); }
         for p in ["报告.pdf", "页.xml", "图.excalidraw", "表.sqlite", "幻灯片.pptx", "a.txt", ".md", "无扩展名"] { assert!(!super::opens_here(std::path::Path::new(p)), "{p}"); }
         for (ext, _, markdown) in fdl_core::shown::LIBRARY_FILES { assert_eq!(super::opens_here(std::path::Path::new(&format!("x.{ext}"))), markdown, "{ext}"); }
+    }
+
+    #[test]
+    fn app_links_accept_both_current_and_legacy_schemes() {
+        assert!(super::is_link("ohmynotes://clip?url=https%3A%2F%2Fexample.com"));
+        assert!(super::is_link("ohmynote://clip?url=https%3A%2F%2Fexample.com"));
+        assert!(super::is_link("OhMyNotes://open?doc=1"));
+        assert!(!super::is_link("https://example.com"));
+        assert!(!super::is_link("file:///tmp/a.md"));
     }
 }

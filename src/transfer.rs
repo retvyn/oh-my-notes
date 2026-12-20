@@ -20,7 +20,7 @@ const MARKDOWN_EXTS: [&str; 6] = ["md", "markdown", "mdown", "mdx", "mark", "txt
 pub(crate) enum ImportKind { Markdown, Folder, SiYuan, DocxXml, Csv }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ImportPick { Kind(ImportKind), Apps }
+pub(crate) enum ImportPick { Kind(ImportKind), Apps, WebClip }
 
 pub(crate) fn import_list() -> Vec<(&'static str, &'static str, &'static str, Option<&'static str>, ImportPick)> {
     use crate::settings::tr;
@@ -28,6 +28,7 @@ pub(crate) fn import_list() -> Vec<(&'static str, &'static str, &'static str, Op
         ("import-md", "doc-md", tr("导入 Markdown 文件…", "Import Markdown Files…"), None, ImportPick::Kind(ImportKind::Markdown)),
         ("import-folder", "folder", tr("导入文件夹…", "Import Folder…"), Some(tr("复制一份进来，原文件夹保持原样", "Copies it in; the original stays put")), ImportPick::Kind(ImportKind::Folder)),
         ("import-apps", "import", tr("从其他应用导入…", "Import from Another App…"), None, ImportPick::Apps),
+        ("import-web-clip", "globe", tr("剪藏网页…", "Clip Web Page…"), None, ImportPick::WebClip),
         ("import-xml", "doc", tr("导入 DocxXML…", "Import DocxXML…"), None, ImportPick::Kind(ImportKind::DocxXml)),
         ("import-csv", "table-import", tr("从 CSV 新建数据库…", "New Database from CSV…"), None, ImportPick::Kind(ImportKind::Csv)),
     ]
@@ -47,7 +48,7 @@ enum Imported { Empty { cloud: usize }, TooMany(usize), Done { top: Option<Strin
 
 pub(crate) struct Listed { key: String, writer: crate::store::Store, entries: Vec<crate::store::Entry> }
 impl Listed {
-    fn of(key: String, mut writer: crate::store::Store) -> Self { let entries = writer.list(); Listed { key, writer, entries } }
+    pub(crate) fn of(key: String, mut writer: crate::store::Store) -> Self { let entries = writer.list(); Listed { key, writer, entries } }
 }
 struct ImportedFiles { brought: Brought, changes: Vec<crate::store::FileDelta> }
 
@@ -712,7 +713,11 @@ impl Workspace {
 
     pub(crate) fn run_import(&mut self, pick: ImportPick, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.create_menu = None;
-        match pick { ImportPick::Kind(kind) => self.open_import_kind(kind, parent, window, cx), ImportPick::Apps => self.open_import_apps(parent, window, cx) }
+        match pick {
+            ImportPick::Kind(kind) => self.open_import_kind(kind, parent, window, cx),
+            ImportPick::Apps => self.open_import_apps(parent, window, cx),
+            ImportPick::WebClip => self.open_web_clipper(parent, window, cx),
+        }
     }
 
     pub fn open_import_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -849,7 +854,7 @@ impl Workspace {
         }).detach();
     }
 
-    fn take_import(&mut self, listed: Listed, cx: &mut Context<Self>) {
+    pub(crate) fn take_import(&mut self, listed: Listed, cx: &mut Context<Self>) {
         let Listed { key, writer, entries } = listed;
         let entries = self.store.adopt_listed(&key, writer, entries);
         self.sync_peers(cx, &entries, None);

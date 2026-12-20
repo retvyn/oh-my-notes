@@ -128,6 +128,7 @@ mod entries;
 mod tree_writes;
 mod ui;
 mod update;
+mod web_clipper;
 
 use fdl_core::{docxml, lang, markdown, model, palette, paste, store, time, whiteboard};
 
@@ -216,6 +217,7 @@ fn start(scripted: bool, background: bool, opening: impl FnOnce() -> (fdl_core::
 
 pub(crate) fn init_app(cx: &mut App) {
     cx.set_cursor_hide_mode(CursorHideMode::Never);
+    cx.set_reduce_motion(crate::reduce_motion::on());
     editor::math::load_fonts(cx);
     font_downloads::init(cx);
     board::fonts::load(cx);

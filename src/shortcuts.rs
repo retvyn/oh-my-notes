@@ -412,6 +412,7 @@ fn info(name: &str) -> Option<(usize, &'static str, &'static str)> {
         "OpenFile" => (1, "打开 Markdown 文件", "Open Markdown file"),
         "OpenFolder" => (1, "添加空间", "Add space"),
         "ImportDoc" => (1, "导入文档", "Import documents"),
+        "ClipWebPage" => (1, "剪藏网页", "Clip web page"),
         "Save" => (1, "保存文档", "Save document"),
         "EditMode" => (1, "编辑模式", "Edit mode"),
         "ReadMode" => (1, "阅读模式", "Reading mode"),

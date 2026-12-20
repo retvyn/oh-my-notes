@@ -18,7 +18,7 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 const SAVE_DELAY_WATCHED: Duration = Duration::from_millis(300);
 const SAVE_MAX_DELAY: Duration = Duration::from_secs(2);
 
-actions!(workspace, [NewDoc, OpenFile, OpenFolder, ImportDoc, ImportFolder, ImportFromApps, ToggleSidebar, RevealInSidebar, FocusSearch, FindInDoc, ReplaceInDoc, OpenSettings, OpenAbout, CheckForUpdates, CloseWindow, Quit,
+actions!(workspace, [NewDoc, OpenFile, OpenFolder, ImportDoc, ImportFolder, ImportFromApps, ClipWebPage, ToggleSidebar, RevealInSidebar, FocusSearch, FindInDoc, ReplaceInDoc, OpenSettings, OpenAbout, CheckForUpdates, CloseWindow, Quit,
     HideApp, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, ToggleDarkMode]);
 actions!(confirm, [ConfirmOk, ConfirmCancel]);
 
@@ -75,6 +75,7 @@ fn menu_bar(markdown: bool) -> Vec<Menu> {
                 MenuItem::action(tr("导入为文档…", "Import as Document…"), ImportDoc),
                 MenuItem::action(tr("导入文件夹…", "Import Folder…"), ImportFolder),
                 MenuItem::action(tr("从其他应用导入…", "Import from Another App…"), ImportFromApps),
+                MenuItem::action(tr("剪藏网页…", "Clip Web Page…"), ClipWebPage),
                 MenuItem::separator(),
                 MenuItem::action(tr("新建标签页", "New Tab"), crate::tabs::NewTab),
                 MenuItem::action(tr("重新打开关闭的标签页", "Reopen Closed Tab"), crate::tabs::ReopenClosedTab),
@@ -203,6 +204,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(crate::shortcuts::NEW_DOC, NewDoc, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-i", ImportDoc, None),
+        KeyBinding::new("cmd-shift-u", ClipWebPage, None),
         KeyBinding::new("cmd-o", OpenFile, None),
         KeyBinding::new("cmd-shift-o", OpenFolder, None),
         KeyBinding::new("cmd-alt-b", ToggleSidebar, None),
@@ -453,6 +455,7 @@ pub struct Workspace {
     pub move_dlg: Option<crate::tree::MoveDialog>,
     pub export_md: Option<crate::transfer::ExportMd>,
     pub import_apps: Option<crate::transfer::ImportApps>,
+    pub web_clipper: Option<crate::web_clipper::WebClipper>,
     pub mode_menu: bool,
     pub mode_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub more_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -554,11 +557,15 @@ impl Workspace {
                 let f = window.focus_lost_restore_target(cx).unwrap_or_else(|| this.focus.clone());
                 window.focus(&f, cx);
             }),
-            cx.observe_window_appearance(window, |this, _, cx| if crate::settings::sync_dark(cx) { crate::settings::refresh_all(this, cx); }),
+            cx.observe_window_appearance(window, |this, _, cx| {
+                cx.set_reduce_motion(crate::reduce_motion::on());
+                if crate::settings::sync_dark(cx) { crate::settings::refresh_all(this, cx); }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 let _s = crate::devtools::span("activate");
                 crate::cloud::e2ee::FRONT.store(window.is_window_active(), std::sync::atomic::Ordering::Relaxed);
                 if window.is_window_active() {
+                    cx.set_reduce_motion(crate::reduce_motion::on());
                     crate::settings::reread(this, cx);
                     if let Some(id) = &this.current { crate::quick_note::used(id, cx); }
                     if let Some(id) = this.current.clone().or_else(|| this.folder_current.clone()) && this.store.set_active(&id) { cx.defer(crate::settings::top_switched); }
@@ -751,6 +758,7 @@ impl Workspace {
             move_dlg: None,
             export_md: None,
             import_apps: None,
+            web_clipper: None,
             focus: cx.focus_handle(),
             save_task: None,
             view_state_task: None,
@@ -2548,7 +2556,7 @@ impl Workspace {
                 });
             }
         }).absolute().inset_0();
-        self.dialog_focus.sync(self.export_md.is_some() || self.doc_info.is_some() || self.import_apps.is_some() || self.comments_page.is_some() || self.assets_page.is_some() || self.vault_switch.is_some() || self.app_import.is_some(), window, cx);
+        self.dialog_focus.sync(self.export_md.is_some() || self.doc_info.is_some() || self.import_apps.is_some() || self.web_clipper.is_some() || self.comments_page.is_some() || self.assets_page.is_some() || self.vault_switch.is_some() || self.app_import.is_some(), window, cx);
         let confirm = self.render_confirm(window, cx);
         let avatar_crop = self.render_avatar_crop(cx);
         let trash_menu = self.render_trash_menu(cx);
@@ -2569,6 +2577,7 @@ impl Workspace {
         let move_dlg = self.render_move_dialog(cx);
         let export_md = self.render_export_md(cx);
         let import_apps = self.render_import_apps(cx);
+        let web_clipper = self.render_web_clipper(window, cx);
         let whole_glass = crate::theme::note_glass_active();
         let paned = self.tabs.strip() || self.tabs.split();
         let page = self.page_color();
@@ -2659,6 +2668,7 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &OpenFolder, window, cx| w.open_folder_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &ImportFolder, window, cx| w.open_import_folder(window, cx)))
             .on_action(cx.listener(|w, _: &ImportFromApps, window, cx| w.open_import_apps(None, window, cx)))
+            .on_action(cx.listener(|w, _: &ClipWebPage, window, cx| w.open_web_clipper(None, window, cx)))
             .on_action(cx.listener(|w, _: &crate::focus::ToggleFocus, window, cx| w.toggle_focus(window, cx)))
             .on_action(cx.listener(|w, _: &crate::regions::FocusNextPart, window, cx| w.focus_part(true, window, cx)))
             .on_action(cx.listener(|w, _: &crate::regions::FocusPrevPart, window, cx| w.focus_part(false, window, cx)))
@@ -2749,6 +2759,11 @@ impl Workspace {
                     w.end_folder_drag(true, cx); cx.stop_propagation(); return;
                 }
                 if w.record_shortcut(ev, cx) { return; }
+                if ev.keystroke.key == "escape" && w.web_clipper.is_some() {
+                    w.web_clipper_escape(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if ev.keystroke.key == "escape" && (w.confirm.is_some() || w.export_md.is_some() || w.import_apps.is_some() || w.vault_switch.is_some() || w.app_import.is_some()) {
                     w.confirm = None;
                     w.after_save = None;
@@ -2811,6 +2826,7 @@ impl Workspace {
             .children(move_dlg)
             .children(export_md)
             .children(import_apps)
+            .children(web_clipper)
             .children(search)
             .children(resize_overlay)
             .children(folder_drag_overlay)
