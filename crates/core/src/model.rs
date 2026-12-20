@@ -973,59 +973,89 @@ static CODE_WRAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static LAST_CODE_LANG: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 static LAST_CODE_WRAP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-pub fn set_code_wrap(on: bool) {
-    CODE_WRAP.store(on, Ordering::Relaxed);
-    #[cfg(test)]
-    CODE_WRAP_HERE.with(|c| c.set(on));
-}
-#[cfg(not(test))]
-pub fn code_wrap() -> bool { CODE_WRAP.load(Ordering::Relaxed) }
-#[cfg(test)]
 thread_local! {
+    static CODE_DEFAULTS_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(cfg!(test)) };
     static CODE_WRAP_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAST_CODE_LANG_HERE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static LAST_CODE_WRAP_HERE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
-#[cfg(test)]
-pub fn code_wrap() -> bool { CODE_WRAP_HERE.with(|c| c.get()) }
+
+pub struct CodeDefaultsGuard {
+    prev_local: bool,
+    prev_wrap: bool,
+    prev_lang: String,
+    prev_last_wrap: u8,
+}
+
+impl CodeDefaultsGuard {
+    pub fn isolate() -> Self {
+        let prev_local = CODE_DEFAULTS_LOCAL.with(|c| c.replace(true));
+        let prev_wrap = CODE_WRAP_HERE.with(|c| c.replace(false));
+        let prev_lang = LAST_CODE_LANG_HERE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        let prev_last_wrap = LAST_CODE_WRAP_HERE.with(|c| c.replace(0));
+        Self { prev_local, prev_wrap, prev_lang, prev_last_wrap }
+    }
+}
+
+impl Drop for CodeDefaultsGuard {
+    fn drop(&mut self) {
+        CODE_WRAP_HERE.with(|c| c.set(self.prev_wrap));
+        LAST_CODE_LANG_HERE.with(|c| *c.borrow_mut() = std::mem::take(&mut self.prev_lang));
+        LAST_CODE_WRAP_HERE.with(|c| c.set(self.prev_last_wrap));
+        CODE_DEFAULTS_LOCAL.with(|c| c.set(self.prev_local));
+    }
+}
+
+fn code_defaults_local() -> bool {
+    CODE_DEFAULTS_LOCAL.with(|c| c.get())
+}
+
+pub fn set_code_wrap(on: bool) {
+    if code_defaults_local() {
+        CODE_WRAP_HERE.with(|c| c.set(on));
+    } else {
+        CODE_WRAP.store(on, Ordering::Relaxed);
+    }
+}
+
+pub fn code_wrap() -> bool {
+    if code_defaults_local() { CODE_WRAP_HERE.with(|c| c.get()) } else { CODE_WRAP.load(Ordering::Relaxed) }
+}
 
 pub fn set_last_code_lang(lang: &str) {
     let val = lang.trim();
     let val = if val.is_empty() { String::new() } else { crate::lang::exact(val).unwrap_or(val).to_string() };
-    *LAST_CODE_LANG.write().unwrap_or_else(|e| e.into_inner()) = val.clone();
-    #[cfg(test)]
-    LAST_CODE_LANG_HERE.with(|c| *c.borrow_mut() = val);
+    if code_defaults_local() {
+        LAST_CODE_LANG_HERE.with(|c| *c.borrow_mut() = val);
+    } else {
+        *LAST_CODE_LANG.write().unwrap_or_else(|e| e.into_inner()) = val;
+    }
 }
 
-#[cfg(not(test))]
 pub fn last_code_lang() -> String {
-    let s = LAST_CODE_LANG.read().unwrap_or_else(|e| e.into_inner()).clone();
-    if s.trim().is_empty() { crate::lang::PLAIN.into() } else { s }
-}
-
-#[cfg(test)]
-pub fn last_code_lang() -> String {
-    LAST_CODE_LANG_HERE.with(|c| {
-        let s = c.borrow();
-        if s.trim().is_empty() { crate::lang::PLAIN.into() } else { s.clone() }
-    })
+    if code_defaults_local() {
+        LAST_CODE_LANG_HERE.with(|c| {
+            let s = c.borrow();
+            if s.trim().is_empty() { crate::lang::PLAIN.into() } else { s.clone() }
+        })
+    } else {
+        let s = LAST_CODE_LANG.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if s.trim().is_empty() { crate::lang::PLAIN.into() } else { s }
+    }
 }
 
 pub fn set_last_code_wrap(on: Option<bool>) {
     let v = match on { None => 0, Some(false) => 1, Some(true) => 2 };
-    LAST_CODE_WRAP.store(v, Ordering::Relaxed);
-    #[cfg(test)]
-    LAST_CODE_WRAP_HERE.with(|c| c.set(v));
+    if code_defaults_local() {
+        LAST_CODE_WRAP_HERE.with(|c| c.set(v));
+    } else {
+        LAST_CODE_WRAP.store(v, Ordering::Relaxed);
+    }
 }
 
-#[cfg(not(test))]
 pub fn last_code_wrap() -> Option<bool> {
-    match LAST_CODE_WRAP.load(Ordering::Relaxed) { 1 => Some(false), 2 => Some(true), _ => None }
-}
-
-#[cfg(test)]
-pub fn last_code_wrap() -> Option<bool> {
-    match LAST_CODE_WRAP_HERE.with(|c| c.get()) { 1 => Some(false), 2 => Some(true), _ => None }
+    let v = if code_defaults_local() { LAST_CODE_WRAP_HERE.with(|c| c.get()) } else { LAST_CODE_WRAP.load(Ordering::Relaxed) };
+    match v { 1 => Some(false), 2 => Some(true), _ => None }
 }
 
 pub fn new_code_wrap() -> bool {
@@ -1574,5 +1604,35 @@ mod tests {
                 assert_eq!(c, d, "replace_plain {lo}..{hi}");
             }
         }
+    }
+
+    #[test]
+    fn code_defaults_guard_isolates_and_restores_state() {
+        let _outer = CodeDefaultsGuard::isolate();
+        assert_eq!(last_code_lang(), crate::lang::PLAIN);
+        assert_eq!(last_code_wrap(), None);
+        assert!(!code_wrap());
+
+        set_last_code_lang("Rust");
+        set_last_code_wrap(Some(true));
+        set_code_wrap(true);
+        assert_eq!(last_code_lang(), "Rust");
+        assert_eq!(last_code_wrap(), Some(true));
+        assert!(code_wrap());
+
+        {
+            let _inner = CodeDefaultsGuard::isolate();
+            assert_eq!(last_code_lang(), crate::lang::PLAIN);
+            assert_eq!(last_code_wrap(), None);
+            assert!(!code_wrap());
+            set_last_code_lang("Bash");
+            set_last_code_wrap(Some(false));
+            assert_eq!(last_code_lang(), "Bash");
+            assert_eq!(last_code_wrap(), Some(false));
+        }
+
+        assert_eq!(last_code_lang(), "Rust");
+        assert_eq!(last_code_wrap(), Some(true));
+        assert!(code_wrap());
     }
 }

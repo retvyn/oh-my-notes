@@ -330,6 +330,13 @@ impl Preferences {
             _ => theme::DEFAULT_GLASS_OPACITY,
         }
     }
+    pub fn effective_code_wrap(&self) -> bool {
+        self.last_code_wrap.unwrap_or(self.code_wrap)
+    }
+    pub fn toggle_code_wrap(&mut self) {
+        self.code_wrap = !self.effective_code_wrap();
+        self.last_code_wrap = None;
+    }
 }
 
 pub fn sidebar_density_px_of(pref: &str) -> f32 {
@@ -2069,7 +2076,7 @@ impl Workspace {
             .child(group("group-quick-notes", Some(tr("快速笔记", "Quick notes")), self.quick_notes(cx)))
             .child(group("group-code", Some(tr("代码块", "Code blocks")), vec![
                 row(tr("代码块自动换行", "Wrap code blocks"), desc(tr("新建和粘贴的代码块把长行折到下一行显示，Markdown 文件里的代码块也是。单个代码块仍可在它的菜单里改。", "New and pasted code blocks show long lines wrapped, as do those in Markdown files. Each block can still change it from its menu.")),
-                    switch("pref-code-wrap", p.code_wrap).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| { p.code_wrap = !p.code_wrap; p.last_code_wrap = None; }, cx)))).into_any_element(),
+                    switch("pref-code-wrap", p.effective_code_wrap()).on_click(cx.listener(|w, _, _, cx| w.set_pref(Preferences::toggle_code_wrap, cx)))).into_any_element(),
                 row(tr("代码缩进", "Code indent"), desc(tr("在代码块里按 Tab 插入的内容。", "What Tab puts in a code block.")),
                     segmented("pref-code-indent", &[tr("4 个空格", "4 spaces"), tr("2 个空格", "2 spaces"), tr("制表符", "Tab")], match p.code_indent.as_str() { "2" => 1, "tab" => 2, _ => 0 },
                         |w, i, cx| w.set_pref(|p| p.code_indent = ["", "2", "tab"][i].into(), cx), cx)).into_any_element(),
@@ -3588,14 +3595,25 @@ mod prefs_tests {
 
     #[test]
     fn code_block_defaults_round_trip_in_preferences() {
-        let p = Preferences { last_code_lang: "Bash".into(), last_code_wrap: Some(true), ..Preferences::default() };
+        let mut p = Preferences { last_code_lang: "Bash".into(), last_code_wrap: Some(true), ..Preferences::default() };
         let json = serde_json::to_string(&p).unwrap();
         let back: Preferences = serde_json::from_str(&json).unwrap();
         assert_eq!(back.last_code_lang, "Bash");
         assert_eq!(back.last_code_wrap, Some(true));
+        assert!(back.effective_code_wrap());
+
+        p.code_wrap = true;
+        p.last_code_wrap = Some(false);
+        assert!(!p.effective_code_wrap());
+        p.toggle_code_wrap();
+        assert!(p.code_wrap);
+        assert_eq!(p.last_code_wrap, None);
+        assert!(p.effective_code_wrap());
+
         let old: Preferences = serde_json::from_str("{}").unwrap();
         assert_eq!(old.last_code_lang, "");
         assert_eq!(old.last_code_wrap, None);
+        assert!(!old.effective_code_wrap());
     }
 
     #[test]

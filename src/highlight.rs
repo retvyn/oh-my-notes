@@ -1748,8 +1748,23 @@ fn md_fence(t: &str) -> Option<(u8, usize, &str)> {
 }
 
 fn md_hr(t: &str) -> bool {
-    let bytes: Vec<u8> = t.bytes().filter(|&b| b != b' ' && b != b'\t').collect();
-    bytes.len() >= 3 && matches!(bytes[0], b'-' | b'*' | b'_') && bytes.iter().all(|&b| b == bytes[0])
+    let mut ch = 0u8;
+    let mut n = 0usize;
+    for b in t.bytes() {
+        if b == b' ' || b == b'\t' {
+            continue;
+        }
+        if ch == 0 {
+            if !matches!(b, b'-' | b'*' | b'_') {
+                return false;
+            }
+            ch = b;
+        } else if b != ch {
+            return false;
+        }
+        n += 1;
+    }
+    n >= 3
 }
 
 fn md_table_sep(t: &str) -> bool {
@@ -1770,7 +1785,85 @@ fn md_word_boundary(line: &str, pos: usize, before: bool) -> bool {
     }
 }
 
-fn md_find_delim(line: &str, from: usize, delim: &str, word_bound: bool) -> Option<usize> {
+struct MdTickRuns {
+    runs: Vec<(usize, usize)>,
+    next_same: Vec<Option<usize>>,
+}
+
+impl MdTickRuns {
+    fn build(line: &str) -> Self {
+        let bytes = line.as_bytes();
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                runs.push((start, i - start));
+            } else {
+                i += 1;
+            }
+        }
+        let mut order: Vec<usize> = (0..runs.len()).collect();
+        order.sort_unstable_by_key(|&k| (runs[k].1, k));
+        let mut next_same = vec![None; runs.len()];
+        for w in order.windows(2) {
+            if runs[w[0]].1 == runs[w[1]].1 {
+                next_same[w[0]] = Some(w[1]);
+            }
+        }
+        Self { runs, next_same }
+    }
+
+    fn lookup(&self, i: usize) -> (usize, Option<usize>) {
+        let idx = self.runs.partition_point(|&(pos, _)| pos < i);
+        let Some(&(pos, len)) = self.runs.get(idx) else { return (0, None) };
+        if pos != i {
+            return (0, None);
+        }
+        let close = self.next_same[idx].map(|j| self.runs[j].0 + self.runs[j].1);
+        (len, close)
+    }
+}
+
+#[derive(Default)]
+struct MdScan {
+    ticks: Option<MdTickRuns>,
+    next_rbracket: Option<Option<usize>>,
+    next_rbracket2: Option<Option<usize>>,
+    next_rparen: Option<Option<usize>>,
+    next_gt: Option<Option<usize>>,
+    next_comment_end: Option<Option<usize>>,
+    next_delim: [Option<Option<usize>>; 7],
+    next_math: [Option<Option<usize>>; 2],
+}
+
+enum MdStep {
+    Span(usize),
+    Skip(usize),
+}
+
+fn md_next_byte(line: &str, cache: &mut Option<Option<usize>>, from: usize, needle: u8) -> Option<usize> {
+    if let Some(pos) = *cache && pos.is_none_or(|p| p >= from) {
+        return pos;
+    }
+    let found = line.as_bytes().get(from..)?.iter().position(|&b| b == needle).map(|rel| from + rel);
+    *cache = Some(found);
+    found
+}
+
+fn md_next_sub(line: &str, cache: &mut Option<Option<usize>>, from: usize, needle: &str) -> Option<usize> {
+    if let Some(pos) = *cache && pos.is_none_or(|p| p >= from) {
+        return pos;
+    }
+    let found = line.get(from..)?.find(needle).map(|rel| from + rel);
+    *cache = Some(found);
+    found
+}
+
+fn md_find_delim(line: &str, from: usize, delim: &str, word_bound: bool, cache: &mut Option<Option<usize>>) -> Option<usize> {
     let start = from + delim.len();
     if start >= line.len() {
         return None;
@@ -1778,6 +1871,9 @@ fn md_find_delim(line: &str, from: usize, delim: &str, word_bound: bool) -> Opti
     let first = line[start..].chars().next()?;
     if first.is_whitespace() || (delim.len() == 1 && first == delim.chars().next().unwrap()) {
         return None;
+    }
+    if let Some(pos) = *cache && pos.is_none_or(|p| p >= start) {
+        return pos.map(|close| close + delim.len());
     }
     let mut scan = start;
     while let Some(rel) = line[scan..].find(delim) {
@@ -1789,98 +1885,130 @@ fn md_find_delim(line: &str, from: usize, delim: &str, word_bound: bool) -> Opti
             && !doubled
             && (!word_bound || md_word_boundary(line, after, false))
         {
+            *cache = Some(Some(close));
             return Some(after);
         }
         scan = close + 1;
     }
+    *cache = Some(None);
     None
 }
 
-fn md_inline_code_end(line: &str, i: usize) -> Option<usize> {
-    let ticks = line[i..].bytes().take_while(|&b| b == b'`').count();
-    if ticks == 0 {
+fn md_inline_code_step(line: &str, i: usize, scan: &mut MdScan) -> Option<MdStep> {
+    let runs = scan.ticks.get_or_insert_with(|| MdTickRuns::build(line));
+    let (len, close) = runs.lookup(i);
+    if len == 0 {
         return None;
     }
-    let mut scan = i + ticks;
-    while let Some(rel) = line[scan..].find('`') {
-        let pos = scan + rel;
-        let run = line[pos..].bytes().take_while(|&b| b == b'`').count();
-        if run == ticks {
-            return Some(pos + run);
-        }
-        scan = pos + run;
-    }
-    None
+    Some(match close {
+        Some(end) => MdStep::Span(end),
+        None => MdStep::Skip(len),
+    })
 }
 
-fn md_math_end(line: &str, i: usize) -> Option<usize> {
-    let delim = if line[i..].starts_with("$$") { "$$" } else { "$" };
+fn md_math_end(line: &str, i: usize, scan: &mut MdScan) -> Option<usize> {
+    let double = line[i..].starts_with("$$");
+    let delim = if double { "$$" } else { "$" };
     let start = i + delim.len();
-    if start >= line.len() || (delim == "$" && line[start..].starts_with([' ', '\t', '$'])) {
+    if start >= line.len() || (!double && line[start..].starts_with([' ', '\t', '$'])) {
         return None;
     }
-    let mut scan = start;
-    while let Some(rel) = line[scan..].find(delim) {
-        let close = scan + rel;
+    let cache = &mut scan.next_math[usize::from(double)];
+    if let Some(pos) = *cache && pos.is_none_or(|p| p >= start) {
+        return pos.map(|close| close + delim.len());
+    }
+    let mut pos = start;
+    while let Some(rel) = line[pos..].find(delim) {
+        let close = pos + rel;
         let prev = line[..close].chars().next_back();
-        if prev != Some('\\') && (delim == "$$" || !matches!(prev, Some(' ' | '\t'))) {
+        if prev != Some('\\') && (double || !matches!(prev, Some(' ' | '\t'))) {
+            *cache = Some(Some(close));
             return Some(close + delim.len());
         }
-        scan = close + 1;
+        pos = close + 1;
     }
+    *cache = Some(None);
     None
 }
 
-fn md_try_link_or_tag(line: &str, at: usize, i: usize, base_style: SpanStyle, out: &mut Vec<StyledSpan>) -> Option<usize> {
+fn md_try_link_or_tag(
+    line: &str,
+    at: usize,
+    i: usize,
+    base_style: SpanStyle,
+    scan: &mut MdScan,
+    out: &mut Vec<StyledSpan>,
+) -> Option<usize> {
     let rest = &line[i..];
     let ch = rest.chars().next()?;
-    if (rest.starts_with("![") || ch == '[') && let Some(bracket) = rest.find(']') && bracket > usize::from(ch == '!') {
-        let tail = &rest[bracket + 1..];
-        let close = tail.strip_prefix('(').and_then(|t| t.find(')')).or_else(|| tail.strip_prefix('[').and_then(|t| t.find(']')));
-        if let Some(end) = close {
-            push_md(out, at + i..at + i + bracket + 1, Tok::Attr, base_style);
-            push_md(out, at + i + bracket + 1..at + i + bracket + 1 + end + 2, Tok::String, base_style);
-            return Some(i + bracket + 1 + end + 2);
+    let is_img = rest.starts_with("![");
+    if is_img || ch == '[' {
+        let search_from = i + 1 + usize::from(is_img);
+        if let Some(abs_bracket) = md_next_byte(line, &mut scan.next_rbracket, search_from, b']') {
+            let tail_at = abs_bracket + 1;
+            let tail = &line[tail_at..];
+            let close_abs = if tail.starts_with('(') {
+                md_next_byte(line, &mut scan.next_rparen, tail_at + 1, b')')
+            } else if tail.starts_with('[') {
+                md_next_byte(line, &mut scan.next_rbracket2, tail_at + 1, b']')
+            } else {
+                None
+            };
+            if let Some(end_abs) = close_abs {
+                push_md(out, at + i..at + tail_at, Tok::Attr, base_style);
+                push_md(out, at + tail_at..at + end_abs + 1, Tok::String, base_style);
+                return Some(end_abs + 1);
+            }
         }
     }
-    if ch == '<' && let Some(end) = rest[1..].find('>') {
-        let inner = &rest[1..1 + end];
+    if ch == '<' && let Some(gt_abs) = md_next_byte(line, &mut scan.next_gt, i + 1, b'>') {
+        let inner = &line[i + 1..gt_abs];
         if inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:") || (inner.contains('@') && !inner.contains(' ')) {
-            push_md(out, at + i..at + i + end + 2, Tok::String, base_style);
-            return Some(i + end + 2);
+            push_md(out, at + i..at + gt_abs + 1, Tok::String, base_style);
+            return Some(gt_abs + 1);
         }
-        if rest.starts_with("<!--") && let Some(ce) = rest[4..].find("-->") {
-            push_md(out, at + i..at + i + 4 + ce + 3, Tok::Comment, SpanStyle { italic: true, ..base_style });
-            return Some(i + 4 + ce + 3);
+        if rest.starts_with("<!--") && let Some(ce_abs) = md_next_sub(line, &mut scan.next_comment_end, i + 4, "-->") {
+            push_md(out, at + i..at + ce_abs + 3, Tok::Comment, SpanStyle { italic: true, ..base_style });
+            return Some(ce_abs + 3);
         }
         if inner.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '/') {
-            push_md(out, at + i..at + i + end + 2, Tok::Tag, base_style);
-            return Some(i + end + 2);
+            push_md(out, at + i..at + gt_abs + 1, Tok::Tag, base_style);
+            return Some(gt_abs + 1);
         }
     }
     None
 }
 
-fn md_try_emphasis(line: &str, at: usize, i: usize, base_style: SpanStyle, out: &mut Vec<StyledSpan>) -> Option<usize> {
+fn md_try_emphasis(
+    line: &str,
+    at: usize,
+    i: usize,
+    base_style: SpanStyle,
+    scan: &mut MdScan,
+    out: &mut Vec<StyledSpan>,
+) -> Option<usize> {
     let rest = &line[i..];
     if rest.starts_with("~~~") {
         return None;
     }
-    if rest.starts_with("~~") && let Some(end) = md_find_delim(line, i, "~~", false) {
+    if rest.starts_with("~~") && let Some(end) = md_find_delim(line, i, "~~", false, &mut scan.next_delim[0]) {
         push_md(out, at + i..at + end, Tok::Comment, SpanStyle { strike: true, ..base_style });
         return Some(end);
     }
-    for (delim, tok, style, wb) in [
+    for (slot, (delim, tok, style, wb)) in [
         ("***", Tok::Keyword, SpanStyle { bold: true, italic: true, ..base_style }, false),
         ("___", Tok::Keyword, SpanStyle { bold: true, italic: true, ..base_style }, true),
         ("**", Tok::Keyword, SpanStyle { bold: true, ..base_style }, false),
         ("__", Tok::Keyword, SpanStyle { bold: true, ..base_style }, true),
         ("*", Tok::Type, SpanStyle { italic: true, ..base_style }, false),
         ("_", Tok::Type, SpanStyle { italic: true, ..base_style }, true),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if rest.starts_with(delim)
             && (!wb || md_word_boundary(line, i, true))
-            && let Some(end) = md_find_delim(line, i, delim, wb)
+            && let Some(end) = md_find_delim(line, i, delim, wb, &mut scan.next_delim[slot + 1])
         {
             push_md(out, at + i..at + end, tok, style);
             return Some(end);
@@ -1895,27 +2023,35 @@ fn md_try_inline(
     i: usize,
     table_row: bool,
     base_style: SpanStyle,
+    scan: &mut MdScan,
     out: &mut Vec<StyledSpan>,
-) -> Option<usize> {
+) -> Option<MdStep> {
     let rest = &line[i..];
     let ch = rest.chars().next()?;
     if ch == '\\' && rest.len() > 1 && rest.as_bytes()[1].is_ascii_punctuation() {
         push_md(out, at + i..at + i + 2, Tok::Comment, base_style);
-        return Some(i + 2);
+        return Some(MdStep::Span(i + 2));
     }
     if table_row && ch == '|' {
         push_md(out, at + i..at + i + 1, Tok::Comment, base_style);
-        return Some(i + 1);
+        return Some(MdStep::Span(i + 1));
     }
-    if ch == '`' && let Some(end) = md_inline_code_end(line, i) {
-        push_md(out, at + i..at + end, Tok::String, base_style);
-        return Some(end);
+    if ch == '`' {
+        return match md_inline_code_step(line, i, scan) {
+            Some(MdStep::Span(end)) => {
+                push_md(out, at + i..at + end, Tok::String, base_style);
+                Some(MdStep::Span(end))
+            }
+            other => other,
+        };
     }
-    if ch == '$' && let Some(end) = md_math_end(line, i) {
+    if ch == '$' && let Some(end) = md_math_end(line, i, scan) {
         push_md(out, at + i..at + end, Tok::Number, base_style);
-        return Some(end);
+        return Some(MdStep::Span(end));
     }
-    md_try_link_or_tag(line, at, i, base_style, out).or_else(|| md_try_emphasis(line, at, i, base_style, out))
+    md_try_link_or_tag(line, at, i, base_style, scan, out)
+        .or_else(|| md_try_emphasis(line, at, i, base_style, scan, out))
+        .map(MdStep::Span)
 }
 
 fn md_inline(
@@ -1927,20 +2063,27 @@ fn md_inline(
     out: &mut Vec<StyledSpan>,
 ) {
     let base_style = base.map_or_else(SpanStyle::default, |(_, s)| s);
+    let mut scan = MdScan::default();
     let mut i = start;
     let mut plain_start = start;
     while i < line.len() {
         let prev_len = out.len();
-        if let Some(next) = md_try_inline(line, at, i, table_row, base_style, out) {
-            if plain_start < i && let Some((tok, st)) = base {
-                let added = out.split_off(prev_len);
-                push_md(out, at + plain_start..at + i, tok, st);
-                out.extend(added);
+        match md_try_inline(line, at, i, table_row, base_style, &mut scan, out) {
+            Some(MdStep::Span(next)) => {
+                if plain_start < i && let Some((tok, st)) = base {
+                    let added = out.split_off(prev_len);
+                    push_md(out, at + plain_start..at + i, tok, st);
+                    out.extend(added);
+                }
+                i = next;
+                plain_start = i;
             }
-            i = next;
-            plain_start = i;
-        } else {
-            i += line[i..].chars().next().unwrap().len_utf8();
+            Some(MdStep::Skip(len)) => {
+                i += len;
+            }
+            None => {
+                i += line[i..].chars().next().unwrap().len_utf8();
+            }
         }
     }
     if let Some((tok, st)) = base {
@@ -2250,5 +2393,36 @@ mod tests {
         assert!(find("| --- | :---: |").is_some());
         assert!(find("rust").is_some());
         assert!(find("_bar_").is_none(), "snake_case underscores must not trigger italic");
+    }
+
+    #[test]
+    fn markdown_pathological_inline_runs_linear_time() {
+        let cases = [
+            format!("a{}", "`".repeat(50_000)),
+            "[".repeat(50_000),
+            format!("{}]", "[".repeat(50_000)),
+            format!("{}(", "[".repeat(50_000)),
+            format!("{}][", "[".repeat(25_000)),
+            "<".repeat(50_000),
+            format!("{}>", "<!--".repeat(12_500)),
+            "**a ".repeat(12_500),
+            "*a ".repeat(16_000),
+            "~~a ".repeat(12_500),
+            "_a ".repeat(16_000),
+            "$a ".repeat(16_000),
+            format!("# a{}", "`".repeat(20_000)),
+        ];
+        let start = std::time::Instant::now();
+        for src in &cases {
+            let out = styled_spans("Markdown", src);
+            let mut prev_end = 0usize;
+            for (r, _, _) in &out {
+                assert!(r.start < r.end && r.end <= src.len());
+                assert!(src.is_char_boundary(r.start) && src.is_char_boundary(r.end));
+                assert!(r.start >= prev_end);
+                prev_end = r.end;
+            }
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "pathological markdown scan took {:?}", start.elapsed());
     }
 }

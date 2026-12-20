@@ -187,42 +187,94 @@ fn detect_shebang(first: &str) -> Option<&'static str> {
     }
 }
 
-fn looks_like_json(trimmed: &str) -> bool {
-    let pair = (trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
-    if !pair || trimmed.len() < 4 {
+fn looks_like_json(trimmed: &str, truncated: bool) -> bool {
+    let open = trimmed.as_bytes().first().copied();
+    let closed = (open == Some(b'{') && trimmed.ends_with('}'))
+        || (open == Some(b'[') && trimmed.ends_with(']'));
+    if (!closed && !(truncated && matches!(open, Some(b'{' | b'[')))) || trimmed.len() < 4 {
         return false;
     }
     if trimmed.contains("=>") || trimmed.contains("function ") || trimmed.contains("const ") || trimmed.contains("let ") {
         return false;
     }
-    let inner = trimmed[1..trimmed.len() - 1].trim();
+    let inner = if closed { trimmed[1..trimmed.len() - 1].trim() } else { trimmed[1..].trim_start() };
     if inner.is_empty() {
         return false;
     }
-    if trimmed.starts_with('{') {
+    if open == Some(b'{') {
         return inner.starts_with('"') && inner.contains("\":");
     }
     inner.starts_with('{') && inner.contains("\":")
 }
 
-fn is_mermaid_header(line: &str) -> bool {
-    const EXACT: &[&str] = &[
+fn is_diff(lines: &[&str]) -> bool {
+    lines.iter().any(|l| l.starts_with("diff --git "))
+        || (lines.iter().any(|l| l.starts_with("--- "))
+            && lines.iter().any(|l| l.starts_with("+++ "))
+            && lines.iter().any(|l| l.starts_with("@@ -")))
+}
+
+fn is_mermaid_doc(lines: &[&str]) -> bool {
+    const STRICT: &[&str] = &[
         "sequencediagram", "classdiagram", "statediagram", "statediagram-v2", "erdiagram",
-        "gantt", "gitgraph", "mindmap", "timeline", "journey", "quadrantchart", "xychart-beta",
+        "gitgraph", "quadrantchart", "xychart-beta",
     ];
-    let lower = line.trim().to_ascii_lowercase();
-    if EXACT.iter().any(|k| lower == *k || lower.starts_with(&format!("{k} "))) {
+    let mut active = lines.iter().copied().filter(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with("%%")
+    });
+    let Some(first_raw) = active.next() else { return false };
+    let lower = first_raw.trim().to_ascii_lowercase();
+    if STRICT.iter().any(|k| lower == *k || lower.starts_with(&format!("{k} "))) {
         return true;
     }
     if let Some(rest) = lower.strip_prefix("flowchart ").or_else(|| lower.strip_prefix("graph ")) {
         let dir = rest.split_whitespace().next().unwrap_or("");
         return matches!(dir, "td" | "tb" | "bt" | "rl" | "lr");
     }
-    lower == "pie" || lower.starts_with("pie ")
+    let body: Vec<&str> = active.collect();
+    if body.is_empty() {
+        return false;
+    }
+    if lower == "pie" || lower == "pie showdata" || lower.starts_with("pie title ") || lower.starts_with("pie showdata title ") {
+        return body.iter().any(|l| {
+            let t = l.trim().to_ascii_lowercase();
+            t.starts_with("title ") || (t.starts_with('"') && t.contains(':'))
+        });
+    }
+    if matches!(lower.as_str(), "gantt" | "timeline" | "journey") {
+        return body.iter().any(|l| {
+            let t = l.trim().to_ascii_lowercase();
+            t.starts_with("title ") || t.starts_with("section ") || t.starts_with("dateformat ") || t.contains(':')
+        });
+    }
+    if lower == "mindmap" {
+        return body.iter().any(|l| l.starts_with([' ', '\t']) || l.trim().to_ascii_lowercase().starts_with("root"));
+    }
+    false
 }
 
-fn detect_exact_format(trimmed: &str, lines: &[&str]) -> Option<&'static str> {
+fn is_dockerfile(lines: &[&str]) -> bool {
+    let first = lines
+        .iter()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("ARG "));
+    let Some(from_line) = first else { return false };
+    if !from_line.starts_with("FROM ") || from_line.split_whitespace().count() < 2 || from_line.ends_with(';') {
+        return false;
+    }
+    lines.iter().any(|l| {
+        let t = l.trim_start();
+        ["RUN ", "COPY ", "ADD ", "WORKDIR ", "CMD ", "ENTRYPOINT ", "ENV ", "EXPOSE ", "ARG ", "USER "]
+            .iter()
+            .any(|k| t.starts_with(k))
+    })
+}
+
+fn detect_exact_format(trimmed: &str, lines: &[&str], truncated: bool) -> Option<&'static str> {
+    if is_diff(lines) {
+        return Some("Diff");
+    }
     if trimmed.starts_with("<?php") || lines.iter().any(|l| l.trim_start().starts_with("<?php")) {
         return Some("PHP");
     }
@@ -233,16 +285,7 @@ fn detect_exact_format(trimmed: &str, lines: &[&str]) -> Option<&'static str> {
     if low.starts_with("<!doctype html") || low.starts_with("<html") {
         return Some("HTML");
     }
-    if lines.iter().any(|l| l.starts_with("diff --git "))
-        || (lines.iter().any(|l| l.starts_with("--- "))
-            && lines.iter().any(|l| l.starts_with("+++ "))
-            && lines.iter().any(|l| l.starts_with("@@ -")))
-    {
-        return Some("Diff");
-    }
-    if let Some(first) = lines.iter().map(|l| l.trim()).find(|l| !l.is_empty() && !l.starts_with("%%"))
-        && is_mermaid_header(first)
-    {
+    if is_mermaid_doc(lines) {
         return Some("Mermaid");
     }
     if let Some(first) = lines.first().map(|l| l.trim()) {
@@ -257,27 +300,20 @@ fn detect_exact_format(trimmed: &str, lines: &[&str]) -> Option<&'static str> {
             return Some("HTTP");
         }
     }
-    if looks_like_json(trimmed) {
+    if looks_like_json(trimmed, truncated) {
         return Some("JSON");
     }
-    let has_from = lines.iter().any(|l| l.trim_start().starts_with("FROM ") && l.split_whitespace().count() >= 2);
-    let docker_ops = lines
-        .iter()
-        .filter(|l| {
-            let t = l.trim_start();
-            ["RUN ", "COPY ", "ADD ", "WORKDIR ", "CMD ", "ENTRYPOINT ", "ENV ", "EXPOSE ", "ARG ", "USER "]
-                .iter()
-                .any(|k| t.starts_with(k))
-        })
-        .count();
-    if has_from && docker_ops >= 1 {
+    if is_dockerfile(lines) {
         return Some("Dockerfile");
     }
     let latex_hits = ["\\documentclass", "\\begin{", "\\end{", "\\usepackage{", "\\section{", "\\frac{"]
         .iter()
         .filter(|k| trimmed.contains(**k))
         .count();
-    if trimmed.contains("\\documentclass") || (trimmed.contains("\\begin{") && trimmed.contains("\\end{")) || latex_hits >= 2 {
+    if trimmed.contains("\\documentclass")
+        || (((trimmed.contains("\\begin{") && trimmed.contains("\\end{")) || latex_hits >= 2)
+            && score_markdown(lines, trimmed) == 0)
+    {
         return Some("LaTeX");
     }
     None
@@ -336,6 +372,15 @@ fn has_known_cli_subcommand(cmd: &str, rest: &str) -> bool {
         "make" => matches!(sub, "all" | "build" | "test" | "clean" | "install" | "check" | "release" | "dev" | "lint"),
         _ => false,
     }
+}
+
+fn has_shell_path_token(rest: &str) -> bool {
+    rest.split_whitespace().any(|tok| {
+        let tok = tok.trim_matches(['"', '\'']);
+        tok.starts_with("./")
+            || tok.starts_with("~/")
+            || (tok.starts_with('/') && tok.len() > 1 && !tok.starts_with("//"))
+    })
 }
 
 fn has_strong_shell_flag(rest: &str) -> bool {
@@ -405,11 +450,18 @@ fn score_shell_segment(seg: &str, prompted: bool) -> u32 {
         if looks_like_prose_sentence(rest) {
             return 0;
         }
-        if has_known_cli_subcommand(cmd, rest) || prompted || saw_assign || has_strong_shell_flag(rest) {
+        let quoted_echo = matches!(cmd, "echo" | "printf" | "alias") && (rest.starts_with('"') || rest.starts_with('\''));
+        if has_known_cli_subcommand(cmd, rest)
+            || prompted
+            || saw_assign
+            || has_strong_shell_flag(rest)
+            || has_shell_path_token(rest)
+            || quoted_echo
+        {
             score += 5;
         } else if has_shell_arg_signal(rest) {
             score += 4;
-        } else if matches!(cmd, "echo" | "cd" | "source" | "alias" | "unset" | "which" | "whoami") && !rest.is_empty() {
+        } else if matches!(cmd, "echo" | "source" | "alias" | "unset" | "which" | "whoami") && !rest.is_empty() {
             score += 3;
         }
     } else if cmd.starts_with("./") || cmd.starts_with("~/") || (cmd.starts_with('/') && cmd.len() > 2 && !cmd.starts_with("//")) {
@@ -768,7 +820,37 @@ fn score_markdown(lines: &[&str], text: &str) -> u32 {
     if features >= 2 { score } else { 0 }
 }
 
+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let t = line.trim_start();
+    let b = *t.as_bytes().first()?;
+    if b != b'`' && b != b'~' {
+        return None;
+    }
+    let n = t.bytes().take_while(|&c| c == b).count();
+    (n >= 3).then(|| (b, n, t[n..].trim()))
+}
+
+fn strip_paired_fences<'a>(lines: &[&'a str]) -> Option<Vec<&'a str>> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut fence: Option<(u8, usize)> = None;
+    let mut pairs = 0usize;
+    for &l in lines {
+        if let Some((fc, flen)) = fence {
+            if let Some((c2, n2, rest)) = fence_marker(l) && c2 == fc && n2 >= flen && rest.is_empty() {
+                fence = None;
+                pairs += 1;
+            }
+        } else if let Some((fc, flen, _)) = fence_marker(l) {
+            fence = Some((fc, flen));
+        } else {
+            out.push(l);
+        }
+    }
+    (pairs > 0).then_some(out)
+}
+
 pub fn detect(code: &str) -> Option<&'static str> {
+    let truncated = code.len() > DETECT_MAX_BYTES;
     let sample = bounded_slice(code);
     let trimmed = sample.trim();
     if trimmed.len() < 2 {
@@ -781,27 +863,32 @@ pub fn detect(code: &str) -> Option<&'static str> {
     if let Some(lang) = detect_shebang(lines[0].trim_start()) {
         return Some(lang);
     }
-    if let Some(lang) = detect_exact_format(trimmed, &lines) {
+    if let Some(lang) = detect_exact_format(trimmed, &lines, truncated) {
         return Some(lang);
     }
-    let (js, ts) = score_js_ts(&lines, trimmed);
-    let (c, cpp, java) = score_c_family(&lines, trimmed);
+    let md_score = score_markdown(&lines, trimmed);
+    let stripped = (md_score >= 5).then(|| strip_paired_fences(&lines)).flatten();
+    let stripped_text = stripped.as_ref().map(|ls| ls.join("\n"));
+    let code_lines: &[&str] = stripped.as_deref().unwrap_or(&lines);
+    let code_text: &str = stripped_text.as_deref().unwrap_or(trimmed);
+    let (js, ts) = score_js_ts(code_lines, code_text);
+    let (c, cpp, java) = score_c_family(code_lines, code_text);
     let candidates = [
-        ("Bash", score_bash(&lines)),
-        ("Rust", score_rust(&lines, trimmed)),
-        ("Python", score_python(&lines, trimmed)),
+        ("Bash", score_bash(code_lines)),
+        ("Rust", score_rust(code_lines, code_text)),
+        ("Python", score_python(code_lines, code_text)),
         ("TypeScript", ts),
         ("JavaScript", js),
-        ("Go", score_go(&lines, trimmed)),
+        ("Go", score_go(code_lines, code_text)),
         ("C++", cpp),
         ("C", c),
         ("Java", java),
-        ("SQL", score_sql(&lines, trimmed)),
-        ("HTML", score_html(trimmed)),
-        ("CSS", score_css(&lines)),
-        ("TOML", score_toml(&lines)),
-        ("YAML", score_yaml(&lines)),
-        ("Markdown", score_markdown(&lines, trimmed)),
+        ("SQL", score_sql(code_lines, code_text)),
+        ("HTML", score_html(code_text)),
+        ("CSS", score_css(code_lines)),
+        ("TOML", score_toml(code_lines)),
+        ("YAML", score_yaml(code_lines)),
+        ("Markdown", md_score),
     ];
     let (best_lang, best_score) = candidates.into_iter().max_by_key(|(_, sc)| *sc)?;
     if best_score >= 5 { Some(best_lang) } else { None }
@@ -905,5 +992,40 @@ mod tests {
         assert_eq!(detect("brew coffee"), None);
         assert_eq!(detect("poetry collection"), None);
         assert_eq!(detect("helm of the ship"), None);
+        assert_eq!(detect("Timeline of Q3 release"), None);
+        assert_eq!(detect("Journey through Rust"), None);
+        assert_eq!(detect("Pie chart notes for Q3"), None);
+        assert_eq!(detect("Mindmap ideas for roadmap"), None);
+        assert_eq!(detect("Gantt plan for sprint"), None);
+    }
+
+    #[test]
+    fn detect_edge_cases_json_diff_sql_mermaid_markdown_bash() {
+        let mut big_json = String::from("{\n");
+        for i in 0..400 {
+            big_json.push_str(&format!("  \"field_{i}\": \"value_{i}_padding_text\",\n"));
+        }
+        big_json.push_str("  \"done\": true\n}");
+        assert!(big_json.len() > DETECT_MAX_BYTES);
+        assert_eq!(detect(&big_json), Some("JSON"));
+
+        let php_diff = "diff --git a/index.php b/index.php\n--- a/index.php\n+++ b/index.php\n@@ -1,3 +1,3 @@\n <?php\n-echo 1;\n+echo 2;\n";
+        assert_eq!(detect(php_diff), Some("Diff"));
+
+        let sql_alter = "ALTER TABLE orders\nADD COLUMN status TEXT;\nSELECT *\nFROM orders;";
+        assert_eq!(detect(sql_alter), Some("SQL"));
+
+        assert_eq!(detect("pie\n  \"Dogs\" : 386\n  \"Cats\" : 85"), Some("Mermaid"));
+        assert_eq!(detect("timeline\n  title History\n  2024 : Launch"), Some("Mermaid"));
+        assert_eq!(detect("mindmap\n  root((Root))\n    Child"), Some("Mermaid"));
+
+        let md_with_bash = "# Setup\n\n```bash\ngit clone https://example.com/repo.git\ncd repo && cargo build --release\n```\n";
+        assert_eq!(detect(md_with_bash), Some("Markdown"));
+
+        let md_with_math = "# Linear Algebra\n\nSee **matrix** below:\n\n$$\n\\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}\n$$\n";
+        assert_eq!(detect(md_with_math), Some("Markdown"));
+
+        assert_eq!(detect("echo \"hello world\""), Some("Bash"));
+        assert_eq!(detect("cat /etc/hosts"), Some("Bash"));
     }
 }

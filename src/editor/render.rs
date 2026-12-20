@@ -1107,6 +1107,8 @@ impl R<'_> {
                     .flex()
                     .items_center()
                     .font_family(theme::DOC_UI_FONT)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .children(caption)
                     .child(
                         div()
@@ -1195,26 +1197,30 @@ impl R<'_> {
         if b.text.text.trim().is_empty() {
             return None;
         }
+        let blocks = super::md_preview::parsed_blocks(&b.text.text);
+        if blocks.is_empty() {
+            return None;
+        }
         let id = b.id;
         let body = div()
             .w_full()
             .when(below, |d| d.pt(px(12.)).border_t_1().border_color(Theme::line_divider()))
             .pb(px(16.))
             .px(px(side))
-            .child(super::md_preview::render_preview(&b.text.text))
-            .when(!below && !self.ed.read_only, |d| {
-                d.cursor_text().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, window, cx| {
-                        cx.stop_propagation();
-                        e.core.clear_block_sel();
-                        e.menu = None;
-                        e.core.caret_to_end_of(id);
-                        window.focus(&e.focus, cx);
-                        cx.notify();
-                    }),
-                )
-            });
+            .child(super::md_preview::render_blocks(&blocks))
+            .when(!below && !self.ed.read_only, |d| d.cursor_text())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |e, _, window, cx| {
+                    cx.stop_propagation();
+                    if !below && !e.read_only {
+                        e.enter_code_preview(id, window, cx);
+                    } else if below && !e.read_only {
+                        e.keep_code_preview_focus(window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         let el = div()
             .id(("code-markdown", id.0))
             .relative()
@@ -1284,19 +1290,19 @@ impl R<'_> {
             .children(note.map(|n| {
                 div().w_full().font_family(theme::MONO_FONT).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).child(n)
             }))
-            .when(!below && !self.ed.read_only, |d| {
-                d.cursor_text().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, window, cx| {
-                        cx.stop_propagation();
-                        e.core.clear_block_sel();
-                        e.menu = None;
-                        e.core.caret_to_end_of(id);
-                        window.focus(&e.focus, cx);
-                        cx.notify();
-                    }),
-                )
-            });
+            .when(!below && !self.ed.read_only, |d| d.cursor_text())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |e, _, window, cx| {
+                    cx.stop_propagation();
+                    if !below && !e.read_only {
+                        e.enter_code_preview(id, window, cx);
+                    } else if below && !e.read_only {
+                        e.keep_code_preview_focus(window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         Some((
             div()
                 .id(("code-diagram", id.0))

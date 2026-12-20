@@ -416,13 +416,42 @@ fn read_prefs() -> serde_json::Map<String, Value> {
     std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
+fn apply_pref_updates(p: &mut serde_json::Map<String, Value>, set: &[(&'static str, Value)]) {
+    for (k, v) in set {
+        p.insert(k.to_string(), v.clone());
+        if *k == "code_wrap" {
+            p.remove("last_code_wrap");
+        }
+    }
+}
+
 pub(crate) fn write_prefs(set: &[(&'static str, Value)]) -> anyhow::Result<()> {
     let mut p = read_prefs();
-    for (k, v) in set { p.insert(k.to_string(), v.clone()); }
+    apply_pref_updates(&mut p, set);
     let path = prefs_path();
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
     let tmp = path.with_extension("json.cli-tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&Value::Object(p))?)?;
     std::fs::rename(tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_pref_updates;
+    use serde_json::{Map, Value};
+
+    #[test]
+    fn setting_code_wrap_clears_last_code_wrap_override() {
+        let mut prefs = Map::new();
+        prefs.insert("code_wrap".into(), Value::Bool(false));
+        prefs.insert("last_code_wrap".into(), Value::Bool(false));
+        apply_pref_updates(&mut prefs, &[("code_wrap", Value::Bool(true))]);
+        assert_eq!(prefs.get("code_wrap"), Some(&Value::Bool(true)));
+        assert!(!prefs.contains_key("last_code_wrap"));
+
+        prefs.insert("last_code_wrap".into(), Value::Bool(true));
+        apply_pref_updates(&mut prefs, &[("vim", Value::Bool(true))]);
+        assert_eq!(prefs.get("last_code_wrap"), Some(&Value::Bool(true)));
+    }
 }

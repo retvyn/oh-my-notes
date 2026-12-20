@@ -10,7 +10,11 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 const CACHE_MAX: usize = 64;
+const SPAN_CACHE_MAX: usize = 128;
 const MAX_DEPTH: usize = 8;
+const MAX_PREVIEW_BLOCKS: usize = 200;
+const MAX_NESTED_CODE_LINES: usize = 200;
+const MAX_TABLE_ROWS: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct CacheKey {
@@ -24,8 +28,24 @@ struct CacheEntry {
     blocks: Arc<Vec<Block>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SpanCacheKey {
+    theme_gen: u64,
+    fx: u64,
+    sip: u64,
+    lang_len: usize,
+    source_len: usize,
+}
+
+struct SpanCacheEntry {
+    lang: Arc<str>,
+    source: Arc<str>,
+    spans: Arc<Vec<crate::highlight::StyledSpan>>,
+}
+
 thread_local! {
     static MD_CACHE: RefCell<FxHashMap<CacheKey, CacheEntry>> = RefCell::new(FxHashMap::default());
+    static SPAN_CACHE: RefCell<FxHashMap<SpanCacheKey, SpanCacheEntry>> = RefCell::new(FxHashMap::default());
 }
 
 fn cache_key(source: &str) -> CacheKey {
@@ -36,6 +56,30 @@ fn cache_key(source: &str) -> CacheKey {
     CacheKey { fx: fx.finish(), sip: sip.finish(), len: source.len() }
 }
 
+fn span_cache_key(theme_gen: u64, lang: &str, source: &str) -> SpanCacheKey {
+    let mut fx = FxHasher::default();
+    let mut sip = DefaultHasher::new();
+    (lang, source).hash(&mut fx);
+    (lang, source).hash(&mut sip);
+    SpanCacheKey { theme_gen, fx: fx.finish(), sip: sip.finish(), lang_len: lang.len(), source_len: source.len() }
+}
+
+fn cached_nested_spans(lang: &str, source: &str) -> Arc<Vec<crate::highlight::StyledSpan>> {
+    let key = span_cache_key(crate::themes::generation(), lang, source);
+    SPAN_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(hit) = map.get(&key) && hit.lang.as_ref() == lang && hit.source.as_ref() == source {
+            return hit.spans.clone();
+        }
+        let spans = Arc::new(crate::highlight::styled_spans(lang, source));
+        if map.len() >= SPAN_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(key, SpanCacheEntry { lang: Arc::from(lang), source: Arc::from(source), spans: spans.clone() });
+        spans
+    })
+}
+
 pub(super) fn parsed_blocks(source: &str) -> Arc<Vec<Block>> {
     let key = cache_key(source);
     MD_CACHE.with(|cell| {
@@ -43,7 +87,8 @@ pub(super) fn parsed_blocks(source: &str) -> Arc<Vec<Block>> {
         if let Some(hit) = map.get(&key) && hit.source.as_ref() == source {
             return hit.blocks.clone();
         }
-        let blocks = Arc::new(fdl_core::paste::markdown_to_blocks(source, fdl_core::paste::Off::default()));
+        let off = fdl_core::paste::Off { file: true, alt: true, ..Default::default() };
+        let blocks = Arc::new(fdl_core::paste::markdown_to_blocks(source, off));
         if map.len() >= CACHE_MAX {
             map.clear();
         }
@@ -76,10 +121,14 @@ fn styled_rich_text(
             continue;
         }
         if let Some(inl) = m.inline.as_ref() {
-            let replacement = if let Some(eq) = inl.equation() {
-                format!(" {eq} ")
+            let (replacement, color, italic, code) = if let Some(eq) = inl.equation() {
+                (format!(" {eq} "), base_color, true, true)
+            } else if let Some(note) = inl.footnote() {
+                (format!("[^{note}]"), Theme::link(), false, true)
             } else if let Some(f) = inl.file() {
-                f.name.clone()
+                (f.name.clone(), base_color, false, true)
+            } else if let Some(dl) = inl.doc_link() {
+                (dl.title.clone(), Theme::link(), false, false)
             } else {
                 continue;
             };
@@ -90,9 +139,9 @@ fn styled_rich_text(
             text.push_str(&replacement);
             runs.push(TextRun {
                 len,
-                font: inline_font(family, FontWeight::NORMAL, true, true),
-                color: base_color,
-                background_color: Some(Theme::code_chip()),
+                font: inline_font(family, FontWeight::NORMAL, italic, code),
+                color,
+                background_color: code.then(Theme::code_chip),
                 underline: None,
                 strikethrough: None,
             });
@@ -139,28 +188,43 @@ fn render_nested_code(lang: &str, source: &str) -> AnyElement {
     let mono = theme::mono_font();
     let size = (theme::body_size() - 2.).clamp(11., 14.);
     let line_h = (size * 1.5).round();
-    let spans = crate::highlight::styled_spans(lang, source);
+    let spans = cached_nested_spans(lang, source);
     let mut body = div().flex().flex_col().font_family(mono).text_size(px(size)).line_height(px(line_h));
     let mut off = 0usize;
-    for line in source.split('\n') {
+    let mut span_ix = 0usize;
+    let mut truncated = false;
+    for (line_no, line) in source.split('\n').enumerate() {
+        if line_no >= MAX_NESTED_CODE_LINES {
+            truncated = true;
+            break;
+        }
         let end = off + line.len();
+        while span_ix < spans.len() && spans[span_ix].0.end <= off {
+            span_ix += 1;
+        }
         let mut cuts = vec![off, end];
-        for (r, _, _) in &spans {
+        let mut k = span_ix;
+        while k < spans.len() && spans[k].0.start < end {
+            let r = &spans[k].0;
             if r.start > off && r.start < end {
                 cuts.push(r.start);
             }
             if r.end > off && r.end < end {
                 cuts.push(r.end);
             }
+            k += 1;
         }
         cuts.sort_unstable();
         cuts.dedup();
+        let mut cur = span_ix;
         let runs: Vec<TextRun> = cuts
             .windows(2)
             .filter(|w| w[0] < w[1])
             .map(|w| {
-                let i = spans.partition_point(|(r, _, _)| r.end <= w[0]);
-                let hit = spans.get(i).filter(|(r, _, _)| r.start <= w[0] && w[1] <= r.end);
+                while cur < spans.len() && spans[cur].0.end <= w[0] {
+                    cur += 1;
+                }
+                let hit = spans.get(cur).filter(|(r, _, _)| r.start <= w[0] && w[1] <= r.end);
                 let mut f = font(mono);
                 let (col, strike) = match hit {
                     Some((_, c, st)) => {
@@ -183,6 +247,9 @@ fn render_nested_code(lang: &str, source: &str) -> AnyElement {
         let row = if line.is_empty() { StyledText::new(" ") } else { StyledText::new(line.to_string()).with_runs(runs) };
         body = body.child(div().min_w_0().w_full().child(row));
         off = end + 1;
+    }
+    if truncated {
+        body = body.child(div().text_color(Theme::text_caption()).child("…"));
     }
     let show_lang = !lang.trim().is_empty() && !lang.eq_ignore_ascii_case(fdl_core::lang::PLAIN);
     div()
@@ -223,7 +290,7 @@ fn render_table(table: &crate::model::Table, depth: usize, size: f32, line_h: f3
         .flex()
         .flex_col()
         .font_features(tabular_nums());
-    for (r_ix, row) in table.rows.iter().enumerate() {
+    for (r_ix, row) in table.rows.iter().take(MAX_TABLE_ROWS).enumerate() {
         let header = r_ix < table.header_rows;
         let mut row_el = div()
             .w_full()
@@ -258,25 +325,37 @@ fn render_table(table: &crate::model::Table, depth: usize, size: f32, line_h: f3
         }
         rows_el = rows_el.child(row_el);
     }
+    if table.rows.len() > MAX_TABLE_ROWS {
+        rows_el = rows_el.child(div().px(px(8.)).py(px(4.)).border_t_1().border_color(Theme::table_line()).text_color(Theme::text_caption()).child("…"));
+    }
     rows_el.into_any_element()
 }
 
-fn render_list(blocks: &[Block], depth: usize, size: f32, line_h: f32, list_depth: usize) -> Div {
+fn render_list(blocks: &[Block], depth: usize, size: f32, line_h: f32, list_depth: usize, budget: &mut usize) -> Div {
     let mut col = div().w_full().flex().flex_col().gap(px(if depth == 0 { 8. } else { 4. }));
     let mut ord = 0u32;
+    let mut truncated = false;
     for b in blocks {
+        if *budget == 0 {
+            truncated = true;
+            break;
+        }
+        *budget -= 1;
         match &b.kind {
             BlockKind::Ordered { seq } => {
                 ord = seq.unwrap_or(ord + 1);
             }
             _ => ord = 0,
         }
-        col = col.child(render_block(b, depth, size, line_h, list_depth, ord));
+        col = col.child(render_block(b, depth, size, line_h, list_depth, ord, budget));
+    }
+    if truncated && depth == 0 {
+        col = col.child(div().text_size(px(size)).line_height(px(line_h)).text_color(Theme::text_caption()).child("…"));
     }
     col
 }
 
-fn render_block(b: &Block, depth: usize, size: f32, line_h: f32, list_depth: usize, ord: u32) -> AnyElement {
+fn render_block(b: &Block, depth: usize, size: f32, line_h: f32, list_depth: usize, ord: u32, budget: &mut usize) -> AnyElement {
     let family = theme::body_font();
     match &b.kind {
         BlockKind::Heading { level, .. } => {
@@ -365,8 +444,8 @@ fn render_block(b: &Block, depth: usize, size: f32, line_h: f32, list_depth: usi
                     .child(marker)
                     .child(div().flex_1().min_w_0().text_size(px(size)).line_height(px(line_h)).child(st)),
             );
-            if !b.children.is_empty() && depth < MAX_DEPTH {
-                item = item.child(div().pl(px(20.)).child(render_list(&b.children, depth + 1, size, line_h, list_depth + 1)));
+            if !b.children.is_empty() && depth < MAX_DEPTH && *budget > 0 {
+                item = item.child(div().pl(px(20.)).child(render_list(&b.children, depth + 1, size, line_h, list_depth + 1, budget)));
             }
             item.into_any_element()
         }
@@ -378,8 +457,8 @@ fn render_block(b: &Block, depth: usize, size: f32, line_h: f32, list_depth: usi
                 .pl(px(12.))
                 .py(px(2.))
                 .text_color(Theme::text_caption());
-            if !b.children.is_empty() && depth < MAX_DEPTH {
-                body = body.child(render_list(&b.children, depth + 1, size, line_h, list_depth));
+            if !b.children.is_empty() && depth < MAX_DEPTH && *budget > 0 {
+                body = body.child(render_list(&b.children, depth + 1, size, line_h, list_depth, budget));
             } else {
                 let st = styled_rich_text(&b.text, family, FontWeight::NORMAL, Theme::text_caption(), false);
                 body = body.child(div().w_full().text_size(px(size)).line_height(px(line_h)).child(st));
@@ -409,8 +488,8 @@ fn render_block(b: &Block, depth: usize, size: f32, line_h: f32, list_depth: usi
                 .into_any_element()
         }
         _ => {
-            if !b.children.is_empty() && depth < MAX_DEPTH {
-                render_list(&b.children, depth + 1, size, line_h, list_depth).into_any_element()
+            if !b.children.is_empty() && depth < MAX_DEPTH && *budget > 0 {
+                render_list(&b.children, depth + 1, size, line_h, list_depth, budget).into_any_element()
             } else {
                 let st = styled_rich_text(&b.text, family, FontWeight::NORMAL, Theme::text(), false);
                 div().w_full().text_size(px(size)).line_height(px(line_h)).child(st).into_any_element()
@@ -419,30 +498,31 @@ fn render_block(b: &Block, depth: usize, size: f32, line_h: f32, list_depth: usi
     }
 }
 
-pub(super) fn render_preview(source: &str) -> Div {
-    let blocks = parsed_blocks(source);
+pub(super) fn render_blocks(blocks: &[Block]) -> Div {
     let size = (theme::body_size() - 1.).clamp(12., 16.);
     let line_h = (size * 1.55).round();
+    let mut budget = MAX_PREVIEW_BLOCKS;
     div()
         .w_full()
         .font_family(theme::body_font())
         .text_color(Theme::text())
-        .child(render_list(&blocks, 0, size, line_h, 0))
+        .child(render_list(blocks, 0, size, line_h, 0, &mut budget))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parsed_blocks;
+    use super::{cached_nested_spans, parsed_blocks};
     use crate::model::BlockKind;
     use std::sync::Arc;
 
     #[test]
     fn parsed_blocks_caches_and_parses_gfm_structures() {
-        let src = "# Title\n\nParagraph with **bold**, *italic*, ~~strike~~, `code`, and [link](https://example.com).\n\n- [x] Done\n- [ ] Todo\n\n1. First\n2. Second\n\n> Quoted\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```\n";
+        let src = "# Title\n\nParagraph with **bold**, *italic*, ~~strike~~, `code`, footnote[^1], and [link](https://example.com).\n\n![Diagram](https://example.com/a.png)\n\n- [x] Done\n- [ ] Todo\n\n1. First\n2. Second\n\n> Quoted\n> > Nested\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```\n";
         let a = parsed_blocks(src);
         let b = parsed_blocks(src);
         assert!(Arc::ptr_eq(&a, &b), "identical markdown source should hit cache");
         assert!(a.iter().any(|x| matches!(x.kind, BlockKind::Heading { level: 1, .. })));
+        assert!(a.iter().any(|x| matches!(&x.kind, BlockKind::Image { src, caption, .. } if src == "https://example.com/a.png" && caption.as_deref() == Some("Diagram"))));
         assert!(a.iter().any(|x| matches!(x.kind, BlockKind::Todo { done: true })));
         assert!(a.iter().any(|x| matches!(x.kind, BlockKind::Todo { done: false })));
         assert!(a.iter().any(|x| matches!(x.kind, BlockKind::Ordered { .. })));
@@ -452,5 +532,15 @@ mod tests {
 
         let c = parsed_blocks("# Different");
         assert!(!Arc::ptr_eq(&a, &c));
+
+        assert!(parsed_blocks("[ref]: https://example.com").is_empty());
+        assert!(parsed_blocks(">").is_empty());
+
+        let s1 = cached_nested_spans("Rust", "fn main() {}");
+        let s2 = cached_nested_spans("Rust", "fn main() {}");
+        assert!(Arc::ptr_eq(&s1, &s2));
+        crate::themes::touch();
+        let s3 = cached_nested_spans("Rust", "fn main() {}");
+        assert!(!Arc::ptr_eq(&s1, &s3), "theme generation change must invalidate nested span cache");
     }
 }
