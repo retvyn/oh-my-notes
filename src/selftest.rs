@@ -355,9 +355,9 @@ impl Run {
         write(&folder.join("子目录 Sub").join("乙 b.md"), "importedfoldermarkerB\n")?;
         let find = |marker: &'static str| move |w: &mut Workspace| w.entries.iter().find(|e| e.body.contains(marker)).map(|e| e.id.clone());
         self.ws(|w, window, cx| w.import_paths(std::slice::from_ref(&file), None, false, window, cx))?;
-        self.until("the imported file", 15, move |w, _, _| find("importedfilemarker")(w).is_some()).await?;
+        self.until("the imported file", 15, move |w, _, _| !w.store.file_task_busy() && find("importedfilemarker")(w).is_some()).await?;
         self.ws(|w, window, cx| w.import_folder(&folder, None, false, window, cx))?;
-        self.until("the imported folder", 15, move |w, _, _| find("importedfoldermarkerA")(w).is_some() && find("importedfoldermarkerB")(w).is_some()).await?;
+        self.until("the imported folder", 15, move |w, _, _| !w.store.file_task_busy() && find("importedfoldermarkerA")(w).is_some() && find("importedfoldermarkerB")(w).is_some()).await?;
         let (one, a, b, dir) = self.ws(move |w, _, _| (
             find("importedfilemarker")(w), find("importedfoldermarkerA")(w), find("importedfoldermarkerB")(w),
             w.entries.iter().find(|e| e.meta.folder.as_deref() == Some("文件夹 Folder")).map(|e| e.id.clone()),
@@ -377,23 +377,25 @@ impl Run {
     }
 
     async fn trash_restore(&mut self) -> Step {
+        self.until("idle file tasks", 10, |w, _, _| !w.store.file_task_busy() && !w.file_history.busy).await?;
         let id = self.ws(|w, _, _| w.entries.iter().find(|e| e.body.contains("importedfilemarker")).map(|e| e.id.clone()))?.ok_or("no imported file")?;
         let file = self.file_of(&id)?;
         let i = id.clone();
         self.ws(move |w, window, cx| w.delete_docs(std::slice::from_ref(&i), window, cx))?;
         let i = id.clone();
-        self.until("the document in 回收站", 10, move |w, _, _| w.trash.iter().any(|t| t.id == i) && !w.entries.iter().any(|e| e.id == i)).await?;
+        self.until("the document in 回收站", 10, move |w, _, _| !w.store.file_task_busy() && w.trash.iter().any(|t| t.id == i) && !w.entries.iter().any(|e| e.id == i)).await?;
         if file.exists() { return Err(format!("{} is still in place after deleting", file.display())) }
         let i = id.clone();
         self.ws(move |w, _, cx| w.restore_doc(&i, cx))?;
         let i = id.clone();
-        self.until("the restored document", 10, move |w, _, _| w.entries.iter().any(|e| e.id == i) && !w.trash.iter().any(|t| t.id == i)).await?;
+        self.until("the restored document", 10, move |w, _, _| !w.store.file_task_busy() && w.entries.iter().any(|e| e.id == i) && !w.trash.iter().any(|t| t.id == i)).await?;
         let back = self.file_of(&id)?;
         if !std::fs::read_to_string(&back).is_ok_and(|s| s.contains("importedfilemarker")) { return Err(format!("{} not restored", back.display())) }
         Ok(())
     }
 
     async fn delete_open_folder(&mut self) -> Step {
+        self.until("idle file tasks", 10, |w, _, _| !w.store.file_task_busy() && !w.file_history.busy).await?;
         let parent = self.carry.folder.clone();
         let p = parent.clone();
         let sub = self.ws(move |w, _, _| w.entries.iter().find(|e| e.meta.folder.as_deref() == Some("子目录 Sub") && e.meta.parent.as_deref() == Some(&p)).map(|e| e.id.clone()))?.ok_or("no 子目录 Sub")?;
@@ -404,7 +406,7 @@ impl Run {
         let s = sub.clone();
         self.ws(move |w, window, cx| w.delete_docs(std::slice::from_ref(&s), window, cx))?;
         let (s, p) = (sub.clone(), parent.clone());
-        self.until("the folder it was in", 10, move |w, _, _| !w.entries.iter().any(|e| e.id == s) && w.view == View::Folder && w.folder_current.as_deref() == Some(&p)).await?;
+        self.until("the folder it was in", 10, move |w, _, _| !w.store.file_task_busy() && !w.entries.iter().any(|e| e.id == s) && w.view == View::Folder && w.folder_current.as_deref() == Some(&p)).await?;
         Ok(())
     }
 
