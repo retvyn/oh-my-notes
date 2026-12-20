@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Fast, local-first notes that live as real files on your computer.</b><br>
-  A native Rust + GPUI desktop workspace for macOS and Windows — rich Markdown, hand-drawn annotations, Excalidraw whiteboards, SQLite databases, colorful Spaces, and AI agent tools. Free, open source, and zero telemetry.
+  A native Rust + GPUI workspace for macOS and Windows — rich Markdown, hand-drawn annotations, Excalidraw whiteboards, multi-view SQLite databases, Web Clipper, and AI agent tools. Free, open source, zero telemetry.
 </p>
 
 <p align="center">
@@ -42,93 +42,80 @@
 </p>
 
 > [!NOTE]
-> Oh-My-Notes is in **beta** and evolving quickly. If you hit a bug or have a suggestion, please [open an issue](https://github.com/retvyn/oh-my-notes/issues). For now we prefer issues over unsolicited pull requests so we can keep review bandwidth focused.
+> Oh-My-Notes is in **beta** and evolving quickly. Please report bugs or ideas on [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues) rather than opening unsolicited pull requests.
 
 ## Why Oh-My-Notes
 
-- **Plain files, zero lock-in.** Every sidebar folder is a real directory on disk: `.md` for Markdown, `.xml` for rich DocxXML documents, `.excalidraw` for whiteboards, and `.sqlite` for databases. Open existing folders in place alongside Obsidian, VS Code, or Git — if you ever move on, every file stays right where it is.
-- **Native 120 Hz GPU speed.** The entire interface is drawn directly on the GPU with Rust and [GPUI](https://www.gpui.rs/) — no Electron, no WebView wrapper. In a one-million-character document, typing averages `5.06 ms` per frame (well within an `8.3 ms` 120 Hz budget).
-- **Spaces, tabs, and split panes.** Group top-level folders into colorful **Spaces** with **Global Favorites**, organize active work across browser-style tabs, horizontal/vertical split panes, and multiple windows, or switch into Focus, Typewriter, Reading, or **Vim** mode.
-- **Write, annotate, draw, and query together.** Live Markdown formatting, 12 hand-drawn text annotations, offline KaTeX math and Mermaid diagrams, embedded Excalidraw whiteboards, and SQLite databases live side by side in one fast binary.
-- **Private by default — zero telemetry.** No account, no official hosted cloud, local-only crash logs, and zero background phone-home. Update checks, self-hosted sync, and optional font downloads remain off unless you explicitly configure them.
+- **Plain files, zero lock-in.** Every folder is a real directory on disk (`.md`, `.xml`, `.excalidraw`, `.sqlite`) — open existing folders in place alongside Obsidian, VS Code, or Git.
+- **Native 120 Hz GPU speed.** Built directly on Rust and [GPUI](https://www.gpui.rs/) with no Electron or WebView; typing in a 1M-character note averages `5.06 ms` per frame (under an `8.3 ms` 120 Hz budget).
+- **All-in-one local workspace.** Notes, hand-drawn annotations, offline KaTeX/Mermaid, Excalidraw boards, 5-view SQLite databases, Web Clipper, and Spaces live in one lightweight native app.
+- **Private by default.** No account, no official cloud, local-only crash logs, and zero telemetry — updates, self-hosted sync, and font downloads stay off until you opt in.
 
 ## Features
 
-### Write and annotate
+### Write, annotate, and code
 
 <p align="center">
   <img src="docs/images/readme-write.webp" width="100%" alt="A note open in Oh-My-Notes showing headings, an embedded illustration, and native inline and block KaTeX math equations.">
 </p>
 
-- **Live Markdown and rich documents:** Type `#`, `-`, `[]`, or `>` to format on the fly, or open the `/` menu for headings (`H1`–`H9`), lists, to-dos, quotes, callouts, multi-column layouts, tables with merged cells, syntax-highlighted code blocks, covers, document properties, outline/TOC, subpages, reminders, countdowns, and inline comments. Mention another note or use `[[wikilinks]]` with automatic backlinks. Rich notes store in Feishu/Lark DocxXML format and preserve structure when pasting from HTML or Feishu.
-- **12 hand-drawn text annotations:** Mark passages with Wavy, Circle, Highlight, Underline, Line, Dotted, Double, Strike, Cross, Arrow, Bracket, or Box strokes in 7 palette colors, with smooth draw-in animations that respect Reduce Motion.
-- **Offline KaTeX math and Mermaid diagrams:** Both inline/block LaTeX equations (`katex-rs`) and native Rust Mermaid diagrams (`pele-rs`) render offline and adapt automatically to your light/dark palette.
-- **Writing modes, Vim mode, and native proofing:** Switch on Focus Mode, Typewriter Mode, Paragraph Focus (`⌘⇧F`), Reading Mode, Smooth Caret, or text-only zoom. Press `⌘⇧J` (`Ctrl+Shift+J`) for **Vim Mode** (Normal, Insert, and Visual modes, block caret, Flash jump targets, Which-Key hints, and automatic IME-off in Normal mode). Opt-in **native macOS and Windows spell & grammar checking** auto-detects languages with a local custom dictionary.
+- **Live Markdown & rich docs:** Format inline with `#`, `-`, `[]`, `>` or the `/` menu (`H1`–`H9`, lists, to-dos, callouts, columns, merged-cell tables, covers, properties, outline/TOC, subpages, reminders, countdowns, inline comments). Supports `@mentions`, `[[wikilinks]]` with backlinks, and DocxXML storage preserving HTML/Feishu pastes.
+- **Smart code blocks:** Syntax highlighting with live GFM Markdown preview (click-to-edit source & preview toggle) and full GFM inline highlighting, remembered language/wrap defaults across new blocks, and automatic language detection on paste.
+- **Hand-drawn annotations, offline math & diagrams:** 12 pen/highlight strokes in 7 colors (respecting Reduce Motion), plus offline KaTeX equations (`katex-rs`) and native Rust Mermaid diagrams (`pele-rs`) that adapt to light/dark themes.
+- **Writing modes, Vim & native proofing:** Focus, Typewriter, Paragraph Focus (`⌘⇧F`), Reading, Smooth Caret, **Vim Mode** (`⌘⇧J` / `Ctrl+Shift+J` with Normal/Insert/Visual, Flash jumps, Which-Key, auto IME-off), and opt-in macOS/Windows spell & grammar checking.
 
-### Draw on infinite boards
+### Infinite whiteboards
 
 <p align="center">
   <img src="docs/images/readme-board.webp" width="100%" alt="An Oh-My-Notes whiteboard combining diagrams, charts, photos, handwritten labels, frames, connecting arrows, and sticky notes.">
 </p>
 
-Embed an Excalidraw-compatible whiteboard inside any note or keep it as a standalone `.excalidraw` file that opens cleanly on excalidraw.com. Includes shapes, AutoShape, smart-binding arrows, freehand drawing, text, sticky notes, frames, images, crop, lasso, bucket fill, laser pointer, eyedropper, flowchart shortcuts, Mermaid-to-board conversion, and shape libraries. A hybrid GPUI + `vello_cpu` renderer keeps boards smooth at 10,000+ shapes with trackpad pinch-to-zoom.
+Embed Excalidraw-compatible whiteboards in any note or save standalone `.excalidraw` files interoperable with excalidraw.com. Includes shapes, AutoShape, smart arrows, freehand, sticky notes, frames, image crop, lasso, fill, laser pointer, eyedropper, flowchart shortcuts, Mermaid-to-board conversion, and shape libraries — rendered via hybrid GPUI + `vello_cpu` for smooth 10,000+ shape boards with pinch-to-zoom.
 
-### Spaces, tabs, split panes, and real folders
+### Multi-view SQLite databases
 
-- **Colorful Spaces and Global Favorites:** Give each top-level folder its own accent color, tint intensity, and icon/emoji; switch Spaces instantly with `⌃⌘1`–`⌃⌘9` (macOS) or `Alt+1`–`Alt+9` (Windows), and pin **Global Favorites** across Spaces.
-- **Tabs, splits, and windows:** Work across pinned tabs (`⌘T`, `⌘⇧T` to reopen closed tabs, `⌘1`–`⌘9`), horizontal and vertical split panes with draggable dividers, multiple independent windows, Always-on-Top, and macOS global Quick Notes (`⌥ Space`).
-- **Real-folder browsing and search:** Inspect folders as stacked note-card decks or sortable list views, nest folders freely with undoable drag-and-drop, open standalone `.md` files in place, search titles and full text with `⌘J`, find and replace with regex, and keep deleted items in Trash for as many days as you choose.
+- **23 field types & folder-as-database:** Store records in local `.sqlite` files or view any folder directly as a database, including formula, lookup, relation, progress, rating, and **Note** columns (each cell is a real note), plus CSV import.
+- **5 native views:** **Grid**, **Kanban**, **Calendar**, **Gantt**, and **Form** share a unified **ViewConfig** (filters, sorts, groups, column stats, field visibility/order, Kanban stack, Calendar/Gantt dates & scale, Form required fields) — also scriptable via `omn table view`.
 
-### Structured SQLite databases
+### Web Clipper
 
-Store structured records in local `.sqlite` databases — or open any folder directly as a **folder-as-database** view. Supports **23 field types** (text, single/multi select, person, date, attachment, number, checkbox, URL, formula, lookup, auto number, phone, email, location, barcode, progress, currency, rating, relation link, created/modified time, and **Note**, where every cell is a real note), with filtering, sorting, grouping, column aggregations, and CSV import.
+- **In-app clipper (`⌘⇧U` / `Ctrl+Shift+U`):** Readability-based extraction in **Article**, **Full Page**, or **Bookmark** mode, saving structured source properties (`source`, `clipped`, `author`, `published`, `site`, `tags`) and caching remote images locally into `.assets/`.
+- **CLI & deep link:** Clip URLs or piped HTML with `omn clip <url>` (`--mode`, `--in`, `--tag`, `--no-images`, `--kind doc|md`, `--html -`), or hand off pages from external tools via `ohmynotes://clip`.
+- **Zero-build browser extension:** Load the Manifest V3 extension from [integrations/web-clipper/](integrations/web-clipper/README.md) in Chrome, Edge, Brave, Arc, or Firefox (`Alt+Shift+C`) — zero background workers, zero local HTTP daemon, zero telemetry.
 
-### Native glass, themes, and 10 languages
+### Spaces, appearance, and library tools
 
-- **Liquid Glass and translucent chrome:** Native macOS Liquid Glass / Vibrancy and Windows DWM backing with an adjustable glass opacity slider and optional whole-app translucency (automatically opaque in fullscreen).
-- **Document themes, paper tones, and CSS:** Choose from 4 built-in themes (**Feishu**, **Craft**, **Notion**, **Obsidian**), 5 **Paper Tones** (**Default**, **Warm**, **Sepia**, **Sage**, **Slate**), automatic adaptive Dark Mode (`⌃⌘D`), customizable UI/document/code fonts, or drop in live-reloading custom CSS ([docs/THEMES.md](docs/THEMES.md)).
-- **10 UI languages and rebindable keys:** English, Simplified Chinese, Traditional Chinese, Japanese, Korean, French, Spanish, Arabic (full RTL & shaping), Turkish, and Vietnamese. Press `⌘ /` (`Ctrl + /`) to inspect, rebind, or clear any shortcut.
-
-### Import, export, and version history
-
-- **Non-destructive import:** **File › Import from Another App…** auto-discovers local **Obsidian** (preserving `[[wikilinks]]`), **Logseq**, **iA Writer**, **Typora**, and **SiYuan** workspaces (converting SiYuan databases into tables), or imports any Markdown folder without touching the originals.
-- **Export:** Export notes to Markdown, HTML, SVG (boards), PDF, or send straight to Print.
-- **Local version history & housekeeping:** Every save records automatic snapshots (20 by default, up to 30) with inline diff view, custom version names, and one-click restore; scan for unused attachments in Settings › Sync or via `omn assets clean`.
+- **Spaces, tabs & split panes:** Color-coded top-level **Spaces** (`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`) with **Global Favorites**, pinned tabs (`⌘T` / `⌘⇧T`), draggable horizontal/vertical splits, multi-window, Always-on-Top, and macOS Quick Notes (`⌥ Space`).
+- **Real folders & search:** Stacked note-card decks or sortable lists, nested folders with undoable drag-and-drop, in-place standalone `.md` editing, full-text search (`⌘J`), regex find/replace, and configurable Trash retention.
+- **Native glass, themes & 10 languages:** macOS Liquid Glass / Vibrancy & Windows DWM translucency, 4 themes (**Feishu**, **Craft**, **Notion**, **Obsidian**), 5 **Paper Tones**, adaptive Dark Mode (`⌃⌘D`), live-reloading custom CSS ([docs/THEMES.md](docs/THEMES.md)), 10 UI languages (including RTL Arabic), and rebindable shortcuts (`⌘ /`).
+- **Import, export & history:** Non-destructive import from **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan**, or any Markdown folder; export to Markdown, HTML, SVG, PDF, or Print; automatic local snapshots (up to 30) with inline diff/restore and `omn assets clean`.
 
 ## Download
 
-<p align="center">
-  <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="docs/images/download-macos.svg" height="54" alt="Download for macOS — Apple Silicon and Intel"></a>
-  &nbsp;
-  <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="docs/images/download-windows.svg" height="54" alt="Download for Windows — x64 and ARM64"></a>
-</p>
-
 | Platform | Architecture | Packages | Requirements |
 |---|---|---|---|
-| **macOS** | Apple Silicon (`arm64`) | `oh-my-notes-<version>-macos-arm64.dmg` · `oh-my-notes-<version>-macos-arm64.zip` | macOS 13 or later |
-| **macOS** | Intel (`x86_64`) | `oh-my-notes-<version>-macos-x86_64.dmg` · `oh-my-notes-<version>-macos-x86_64.zip` | macOS 13 or later |
-| **Windows** | `x64` | `oh-my-notes-<version>-windows-x64-setup.exe` · `oh-my-notes-<version>-windows-x64-portable.zip` | Windows 10 (1809) or later |
+| **macOS** | Apple Silicon (`arm64`) | `oh-my-notes-<version>-macos-arm64.dmg` · `oh-my-notes-<version>-macos-arm64.zip` | macOS 13+ |
+| **macOS** | Intel (`x86_64`) | `oh-my-notes-<version>-macos-x86_64.dmg` · `oh-my-notes-<version>-macos-x86_64.zip` | macOS 13+ |
+| **Windows** | `x64` | `oh-my-notes-<version>-windows-x64-setup.exe` · `oh-my-notes-<version>-windows-x64-portable.zip` | Windows 10 (1809)+ |
 | **Windows** | `ARM64` | `oh-my-notes-<version>-windows-arm64-setup.exe` · `oh-my-notes-<version>-windows-arm64-portable.zip` | Windows 10/11 ARM64 |
 
-- **macOS (Apple Silicon & Intel):** Open the matching `.dmg`, drag **Oh My Notes** onto Applications, and launch from Applications. The `.zip` contains the same `.app` bundle.
-- **Windows (`x64` & `ARM64` installer):** Run `-setup.exe`. By default it installs per-user, adds `omn.exe` to your `PATH`, and uninstalling never deletes your notes. If SmartScreen prompts on first launch, click **More info → Run anyway**.
-- **Windows (`x64` & `ARM64` portable):** Unpack `-portable.zip` and run `oh_my_notes.exe`. Settings, logs, and caches stay in a `data/` folder beside the binary while your library remains wherever you choose.
+- **macOS:** Open the matching `.dmg` and drag **Oh My Notes** to Applications (`.zip` contains the same `.app`).
+- **Windows installer (`-setup.exe`):** Installs per-user, adds `omn.exe` to `PATH`, and never deletes notes on uninstall (click **More info → Run anyway** if SmartScreen prompts).
+- **Windows portable (`-portable.zip`):** Extract and run `oh_my_notes.exe`; settings and caches live beside it in `data/`.
 
-All release binaries and `SHA256SUMS.txt` checksums are published on [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases). To build or package from source on any of the four targets, see [docs/BUILD_PLATFORMS.md](docs/BUILD_PLATFORMS.md).
-
-On first launch, Oh-My-Notes opens an **Oh My Notes** folder in your Documents with an interactive **Getting started** guide — a ten-minute tour of the main features. Existing notes are never overwritten.
+Binaries and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases); source builds are covered in [docs/BUILD_PLATFORMS.md](docs/BUILD_PLATFORMS.md). First launch opens an **Oh My Notes** folder in Documents with an interactive **Getting started** guide without touching existing files.
 
 ## Sync and backup
 
-Oh-My-Notes does not run an official hosted cloud. You own where your notes are synced and backed up:
+Oh-My-Notes has no official hosted cloud — choose how you sync:
 
-1. **Built-in cloud storage sync (`Settings › Sync`):** Connect your own **S3-compatible bucket** (AWS S3, Cloudflare R2, MinIO, Aliyun OSS, Backblaze B2), **WebDAV server** (Nextcloud, Nutstore, NAS), **Google Drive**, **OneDrive**, or **Dropbox** — with optional client-side encryption, configurable conflict strategies, deletion-threshold protection, auto-sync intervals, and QR settings transfer.
-2. **Self-hosted Cloudflare Worker:** Deploy a private real-time sync server on your own Cloudflare account (D1 + Durable Objects + optional R2) with end-to-end encryption and block-level history (`omn log`, `omn diff`, `omn blame`, `omn revert`). Deploy from **Settings › Sync › Deploy to Cloudflare**, via `omn sync deploy`, or with the [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) button. Full guide: [cloud/selfhost/README.md](cloud/selfhost/README.md).
-3. **Git mirror & folder sync:** Mirror any folder to a Git repository with `omn sync mirror`, or let iCloud Drive, Syncthing, or Git sync your plain files on disk.
+1. **Built-in cloud sync (`Settings › Sync`):** Bring your own **S3-compatible bucket** (S3, R2, MinIO, Aliyun OSS, B2), **WebDAV** (Nextcloud, Nutstore, NAS), **Google Drive**, **OneDrive**, or **Dropbox** — with optional client-side encryption, conflict policies, bulk-delete guard, auto-sync, and QR config transfer.
+2. **Self-hosted Cloudflare Worker:** Private real-time sync on your own Cloudflare account (D1 + Durable Objects + optional R2) with E2EE and block-level history (`omn log`, `omn diff`, `omn blame`, `omn revert`). Deploy via **Settings › Sync**, `omn sync deploy`, or [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) — see [cloud/selfhost/README.md](cloud/selfhost/README.md).
+3. **Git mirror & folder sync:** Mirror any folder to Git with `omn sync mirror`, or sync plain files via iCloud Drive, Syncthing, or Git.
 
 ## Work with AI agents
 
-The `omn` CLI ships inside the Oh-My-Notes app and edits your library through the same `fdl_core` engine as the desktop UI. It reads outlines and blocks, enforces optimistic locking (`--expect-rev`) and `--dry-run` diffs, rewrites links when notes move, queries and edits databases, boards, and inline comments, executes atomic multi-step JavaScript transactions (`omn run`), and serves an MCP stdio server (`omn mcp` / `omn mcp --app`). Live changes appear immediately in open windows, every edit keeps a version snapshot, and `omn` sends zero telemetry.
+The bundled `omn` CLI shares `fdl_core` with the desktop app to read/edit outlines and blocks (`--expect-rev`, `--dry-run`), clip web pages (`omn clip`), configure database views (`omn table view`), edit boards and comments, run atomic JS transactions (`omn run`), and serve MCP over stdio (`omn mcp` / `omn mcp --app`). Changes stream live into open windows with automatic snapshots and zero telemetry.
 
 1. **Install the agent skill** ([skills/oh-my-notes/SKILL.md](skills/oh-my-notes/SKILL.md), requires Node.js):
 
@@ -136,16 +123,12 @@ The `omn` CLI ships inside the Oh-My-Notes app and edits your library through th
    npx skills add retvyn/oh-my-notes -g -y -a claude-code   # or -a codex; omit -a to pick interactively
    ```
 
-2. **Put `omn` on your `PATH`:**
-   - **macOS:** Click **Settings › Agent › Install Command** inside Oh-My-Notes (links into `~/.local/bin`), or run `ln -sf "/Applications/Oh My Notes.app/Contents/MacOS/omn" ~/.local/bin/omn`.
-   - **Windows:** The installer adds `omn.exe` to your `PATH` automatically (open a new terminal).
-3. **Verify:** `omn ls` lists the folders Oh-My-Notes currently has open.
-
-An agent can perform the entire setup for you — point it to [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) (or inspect [skills/oh-my-notes/references/guide.md](skills/oh-my-notes/references/guide.md)).
+2. **Add `omn` to `PATH`:** On macOS click **Settings › Agent › Install Command** (or `ln -sf "/Applications/Oh My Notes.app/Contents/MacOS/omn" ~/.local/bin/omn`); on Windows the installer adds `omn.exe` automatically.
+3. **Verify:** Run `omn ls` to list open folders. Agents can self-install via [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) (full reference: [skills/oh-my-notes/references/guide.md](skills/oh-my-notes/references/guide.md)).
 
 ### Codex and Claude MCP plugins
 
-Install the Oh-My-Notes plugin to expose the `omn` and `omn_run` tools — and open Oh-My-Notes in a side panel where the host supports MCP Apps:
+Expose `omn` and `omn_run` tools (and side-panel MCP Apps where supported):
 
 ```sh
 # Codex
@@ -157,11 +140,11 @@ claude plugin marketplace add retvyn/oh-my-notes
 claude plugin install oh-my-notes@oh-my-notes
 ```
 
-See [integrations/codex/README.md](integrations/codex/README.md) and [integrations/claude/README.md](integrations/claude/README.md) for setup details (including native Windows `omn.exe` MCP configuration).
+See [integrations/codex/README.md](integrations/codex/README.md) and [integrations/claude/README.md](integrations/claude/README.md) (including Windows `omn.exe` setup).
 
 ## Performance and architecture
 
-Frame processing time across 100 consecutive operations in a mixed document of **1,001,307 characters** and 549 chapters:
+Frame time across 100 consecutive operations in a **1,001,307-character**, 549-chapter mixed document (120 Hz budget: `8.3 ms`):
 
 | Operation | P50 | P95 |
 |---|---:|---:|
@@ -169,50 +152,38 @@ Frame processing time across 100 consecutive operations in a mixed document of *
 | Backspace | **4.99 ms** | 5.55 ms |
 | Scrolling | **2.08 ms** | 4.14 ms |
 
-A 120 Hz display allows `8.3 ms` per frame — even at P95 on a million-character note, headroom remains.
+**Footprint:** ~18 MB macOS package · ~14 MB Windows installer · Pure Rust + GPUI (no Electron, WebView, or background daemon).
 
-| Metric | Value |
-|---|---|
-| macOS package | ~18 MB |
-| Windows installer | ~14 MB |
-| Runtime | Pure native Rust + GPUI — no Electron, no WebView wrapper, no background daemon |
-
-<sub>Measured on Apple M5 Pro / 48 GiB, macOS 26.5, release build. Reproduction scripts, core allocation budget gate (`tools/perf/check_core_budget.py`), and 5-scenario GUI benchmark (`tools/perf/oh_my_notes_bench.py`): [docs/PERFORMANCE.md](docs/PERFORMANCE.md).</sub>
+<sub>Measured on Apple M5 Pro / 48 GiB, macOS 26.5, release build. Reproduction scripts, allocation budget gate (`tools/perf/check_core_budget.py`), and 5-scenario GUI benchmark (`tools/perf/oh_my_notes_bench.py`): [docs/PERFORMANCE.md](docs/PERFORMANCE.md).</sub>
 
 ### Workspace crates
 
 | Crate | Path | Purpose |
 |---|---|---|
 | `oh_my_notes` | `.` | Desktop GPUI application (also serves CLI via `omn` symlink / `--cli`) |
-| `fdl_core` | `crates/core` | GPUI-free document, Markdown/DocxXML, SQLite database, board, Mermaid, and sync core |
+| `fdl_core` | `crates/core` | GPUI-free document, Markdown/DocxXML, SQLite database, board, Mermaid, Web Clipper, and sync core |
 | `oh_my_notes_cli` | `crates/cli` | Standalone `omn` CLI, JS scripting runtime, and MCP server |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows console shim packaged as `omn.exe` |
 
 ## Roadmap
 
-- [x] Rich documents & in-place Markdown editing (headings, callouts, tables, columns, code, properties, comments, backlinks)
-- [x] 12 hand-drawn text annotations, offline KaTeX math, and native Rust Mermaid diagrams
+- [x] Rich documents, live Markdown, smart code blocks (live Markdown preview, GFM highlighting, remembered defaults, auto language detection), 12 hand-drawn annotations, offline KaTeX & Mermaid
 - [x] Embedded & standalone Excalidraw whiteboards (10,000+ shapes via `vello_cpu`)
-- [x] Colorful Spaces, Global Favorites, multi-window, browser-style tabs, and horizontal/vertical split panes
-- [x] SQLite databases (23 field types, grid views, folder-as-database)
-- [x] Writing modes (Focus, Typewriter, Paragraph Focus, Reading), Vim mode, and native OS spell & grammar checking
-- [x] Native Liquid Glass, 4 built-in themes, 5 paper tones, live CSS themes, and 10 UI languages
-- [x] Import from Obsidian, Logseq, SiYuan, Typora, iA Writer, and any Markdown folder
-- [x] `omn` CLI, atomic JS scripting, agent skill, and Codex / Claude MCP plugins
-- [x] Self-hosted sync (S3, WebDAV, Google Drive, OneDrive, Dropbox, Cloudflare Worker with E2EE, and Git mirror)
-- [x] Four first-class desktop targets: macOS Apple Silicon, macOS Intel, Windows x64, Windows ARM64
-- [x] Additional database views (Kanban, Calendar, Gantt, Form)
-- [x] Web clipper
+- [x] Multi-view SQLite databases & folder-as-database (23 field types; Grid, Kanban, Calendar, Gantt, Form with shared ViewConfig & `omn table view`)
+- [x] Web Clipper (in-app dialog, Readability extraction, local image cache, `omn clip`, `ohmynotes://clip`, zero-build MV3 extension)
+- [x] Colorful Spaces, Global Favorites, multi-window, tabs, split panes, writing & Vim modes, and native OS spell/grammar checking
+- [x] Native Liquid Glass, 4 themes, 5 paper tones, live CSS, 10 UI languages, and non-destructive imports (Obsidian, Logseq, SiYuan, Typora, iA Writer)
+- [x] `omn` CLI, atomic JS transactions, agent skill, and Codex / Claude MCP plugins
+- [x] Self-hosted sync (S3, WebDAV, Google Drive, OneDrive, Dropbox, Cloudflare Worker E2EE, Git mirror)
+- [x] Four native desktop targets: macOS Apple Silicon, macOS Intel, Windows x64, Windows ARM64
 
 ## Contributing
 
-Issues and bug reports are welcome on [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues). Build instructions, test tiers, static lint gates (`python3 scripts/lint.py`), and code conventions live in [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/BUILD_PLATFORMS.md](docs/BUILD_PLATFORMS.md). See everyone who has contributed on the [Contributors](https://github.com/retvyn/oh-my-notes/graphs/contributors) page.
+Bug reports and feature requests belong on [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues). Build instructions, test tiers, static lint gates (`python3 scripts/lint.py`), and conventions live in [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/BUILD_PLATFORMS.md](docs/BUILD_PLATFORMS.md). See all [Contributors](https://github.com/retvyn/oh-my-notes/graphs/contributors).
 
 ## License
 
-Source code is licensed under [MIT](LICENSE). Bundled open-source icons in `assets/icons/` (MIT) and `assets/editor-icons/` (MIT / Lucide ISC) carry their original licenses.
-
-The name **Oh-My-Notes** and the app icon are excluded from the MIT license and should be replaced in forks.
+Source code is licensed under [MIT](LICENSE); bundled icons in `assets/icons/` (MIT) and `assets/editor-icons/` (MIT / Lucide ISC) keep their original licenses. The **Oh-My-Notes** name and app icon are excluded from the MIT license and must be replaced in forks.
 
 ## Star History
 
