@@ -4,45 +4,106 @@ use crate::ui::{ui_text, TipExt};
 
 fn label(s: &str) -> String { crate::settings::label(s) }
 
-fn tool_icons(v: &TableView, t: &Table, view: &View, add: bool, cx: &Context<TableView>) -> Div {
-    let o = &view.opts;
+type ToolEntry = (&'static str, &'static str, &'static str, usize, panels::Kind);
+
+fn tool_spec(kind: ViewKind, t: &Table, o: &ViewOpts) -> Vec<ToolEntry> {
     let hidden = o.hidden.iter().filter(|f| t.field(**f).is_some()).count();
-    let mut tools: Vec<(&'static str, &'static str, &'static str, usize, panels::Kind)> = vec![
-        ("tb-t-fields", "view-settings", "字段配置", hidden, panels::Kind::Fields), ("tb-t-filter", "text-search", "筛选", o.filter.conds.len(), panels::Kind::Filter),
-        ("tb-t-group", "view-list", "分组", o.groups.len(), panels::Kind::Group), ("tb-t-sort", "sort-down", "排序", o.sorts.len(), panels::Kind::Sort)];
-    tools.push(("tb-t-height", "list", "行高", 0, panels::Kind::RowHeight));
-    tools.push(("tb-t-color", "palette", "填色", o.colors.len(), panels::Kind::Color));
-    let named = |id: &str| add && matches!(id, "tb-t-fields" | "tb-t-filter" | "tb-t-group" | "tb-t-sort" | "tb-t-height" | "tb-t-color");
-    let mut row = div().flex_none().flex().items_center().gap(px(4.));
+    let cfg: ToolEntry = ("tb-t-view", "settings-gear", "设置", 0, panels::Kind::ViewConfig);
+    let fields: ToolEntry = ("tb-t-fields", "view-settings", "字段配置", hidden, panels::Kind::Fields);
+    let filter: ToolEntry = ("tb-t-filter", "text-search", "筛选", o.filter.conds.len(), panels::Kind::Filter);
+    let group: ToolEntry = ("tb-t-group", "view-list", "分组", o.groups.len(), panels::Kind::Group);
+    let sort: ToolEntry = ("tb-t-sort", "sort-down", "排序", o.sorts.len(), panels::Kind::Sort);
+    let height: ToolEntry = ("tb-t-height", "list", "行高", 0, panels::Kind::RowHeight);
+    let color: ToolEntry = ("tb-t-color", "palette", "填色", o.colors.len(), panels::Kind::Color);
+    match kind {
+        ViewKind::Grid => vec![fields, filter, group, sort, height, color],
+        ViewKind::Kanban => vec![cfg, fields, filter, sort, color],
+        ViewKind::Calendar => vec![cfg, filter, color],
+        ViewKind::Gantt => vec![cfg, filter, sort, color],
+        ViewKind::Form => vec![cfg],
+    }
+}
+
+fn tool_icons(v: &TableView, t: &Table, view: &View, add: bool, cx: &Context<TableView>) -> Div {
+    let tools = tool_spec(view.kind, t, &view.opts);
+    let named = |id: &str| add && matches!(id, "tb-t-view" | "tb-t-fields" | "tb-t-filter" | "tb-t-group" | "tb-t-sort" | "tb-t-height" | "tb-t-color");
+    let mut row = div().flex_none().flex().items_center().gap(px(crate::design::space::S1));
     for (id, glyph, tip, n, kind) in tools {
         let b = if named(id) {
             let name = crate::settings::label(tip);
-            crate::design::Button::ghost(id).icon(glyph).has_popup().selected(n > 0).label(if n > 0 { format!("{name} {n}") } else { name.to_string() })
+            let b = crate::design::Button::ghost(id).icon(glyph).has_popup().selected(n > 0).label(if n > 0 { format!("{name} {n}") } else { name });
+            if n > 0 { b.font_features(crate::design::text::tabular_nums()) } else { b }
         } else { tool_btn(id, glyph, n).tip_above(crate::settings::text(tip), None) };
         let was = v.popup_open_from(id);
         row = row.child(b.relative().child(v.anchor(id))
-            .on_click(cx.listener(move |v, _, window, cx| if was { v.close_popup(window, cx) } else { v.hang_popup(id, crate::design::Align::End, |v, pos| panels::open(v, kind, pos, window, cx)) })));
+            .on_click(cx.listener(move |v, _, window, cx| if was { v.close_popup(window, cx) } else if kind == panels::Kind::ViewConfig { v.open_view_config(window, cx) } else { v.hang_popup(id, crate::design::Align::End, |v, pos| panels::open(v, kind, pos, window, cx)) })));
     }
     row
 }
 
 fn icon_button(id: &'static str, glyph: &'static str, off: bool) -> crate::design::Button { crate::design::Button::ghost(id).icon(glyph).disabled(off) }
 
+fn view_tabs(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>) -> Stateful<Div> {
+    let mut tabs = div().id("tb-views").min_w_0().flex().items_center().overflow_x_scroll();
+    let r = crate::design::concentric(crate::design::geo().menu_r, crate::design::space::S1);
+    for vw in &t.views {
+        let (vid, active) = (vw.id, vw.id == view.id);
+        if matches!(v.rename, Some(Rename::View(id)) if id == vid) {
+            tabs = tabs.child(div().flex_none().px(px(2.)).child(view_rename_box(v, cx)));
+            continue;
+        }
+        let key = format!("tb-view-{vid}");
+        let group: SharedString = format!("tb-vtab-{vid}").into();
+        let was = v.popup_open_from(&key);
+        let pill = div().flex_none().h(px(crate::design::geo().tool_h)).px(px(crate::design::space::S2)).rounded(px(r))
+            .flex().items_center().gap(px(crate::design::space::S1))
+            .when(active, |d| d.bg(crate::design::color::muted()).shadow(crate::design::shadow::xs()))
+            .when(!active, |d| d.group_hover(group.clone(), |s| s.bg(Theme::fill_hover())))
+            .child(icon(view_glyph(vw.kind), 14., if active { Theme::text() } else { Theme::icon() }))
+            .child(div().max_w(px(140.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                .text_color(if active { Theme::text() } else { Theme::text_caption() })
+                .when(!active, |d| d.group_hover(group.clone(), |s| s.text_color(Theme::text())))
+                .child(ui_text(vw.name.clone()).optical()));
+        tabs = tabs.child(div().id(("tb-view", vid)).group(group).relative().flex_none()
+            .h(px(crate::design::space::S8)).px(px(2.)).flex().items_center().cursor_control()
+            .child(v.anchor(key.clone()))
+            .child(pill)
+            .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
+                if ev.click_count() >= 2 { v.begin_rename(Rename::View(vid), window, cx); return; }
+                if !active { v.switch_view(vid, window, cx); return; }
+                if was { v.close_popup(window, cx); }
+                else { v.hang_popup(&key, crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewMenu(vid), cx)); }
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+                v.commit_edit(true, window, cx);
+                v.open_popup(ev.position, Popup::ViewMenu(vid), cx);
+            })));
+    }
+    tabs
+}
+
 pub(crate) fn bar(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>) -> AnyElement {
     let (can_undo, can_redo) = { let d = &v.state.read(cx).doc; (d.can_undo(), d.can_redo()) };
-    let divider = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(4.)).bg(line());
-    let more_open = v.popup_open_from("tb-more");
-    let left = crate::design::Button::ghost("tb-add").icon("plus").label(crate::settings::label("添加记录")).on_click(cx.listener(|v, _, window, cx| v.add_record(None, window, cx)));
-    let right = div().flex_none().flex().items_center().gap(px(4.))
+    let divider = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(crate::design::space::S1)).bg(line());
+    let (more_open, add_open) = (v.popup_open_from("tb-more"), v.popup_open_from("tb-view-add"));
+    let left = div().flex_1().min_w_0().flex().items_center().gap(px(crate::design::space::S1))
+        .child(view_tabs(v, t, view, cx))
+        .child(crate::design::Button::ghost("tb-view-add").icon("plus").has_popup().relative().child(v.anchor("tb-view-add"))
+            .tip_above(crate::settings::text("新建视图"), None)
+            .on_click(cx.listener(move |v, _, window, cx| if add_open { v.close_popup(window, cx) } else { v.hang_popup("tb-view-add", crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewAdd, cx)) })))
+        .when(view.kind != ViewKind::Form, |d| d
+            .child(divider())
+            .child(crate::design::Button::ghost("tb-add").icon("plus").label(crate::settings::label("添加记录")).on_click(cx.listener(|v, _, window, cx| v.add_record(None, window, cx)))));
+    let right = div().flex_none().flex().items_center().gap(px(crate::design::space::S1))
         .child(icon_button("tb-undo", "undo", !can_undo).on_click(cx.listener(|v, _, _, cx| v.undo(cx))))
         .child(icon_button("tb-redo", "redo", !can_redo).on_click(cx.listener(|v, _, _, cx| v.redo(cx))))
         .child(divider())
         .child(tool_icons(v, t, view, true, cx))
         .child(divider())
-        .child(icon_button("tb-find", "search", false).on_click(cx.listener(|v, _, window, cx| v.open_find(window, cx))))
+        .when(view.kind != ViewKind::Form, |d| d.child(icon_button("tb-find", "search", false).on_click(cx.listener(|v, _, window, cx| v.open_find(window, cx)))))
         .child(icon_button("tb-more", "ellipsis", false).has_popup().relative().child(v.anchor("tb-more")).on_click(cx.listener(move |v, _, window, cx| if more_open { v.close_popup(window, cx) } else { v.hang_popup("tb-more", crate::design::Align::End, |v, pos| v.open_popup(pos, Popup::More, cx)) })))
         .when(!v.standalone, |d| d.child(icon_button("tb-collapse", "x", false).tip_above(crate::settings::text("退出全屏"), None).on_click(cx.listener(|_, _, _, cx| cx.emit(TableEvent::Close)))));
-    div().id("tb-bar").flex_none().h(px(BAR_H)).flex().items_center().justify_between().gap(px(8.)).px(px(12.)).border_b_1().border_color(line())
+    div().id("tb-bar").flex_none().h(px(BAR_H)).flex().items_center().justify_between().gap(px(crate::design::space::S2)).px(px(crate::design::space::S3)).border_b_1().border_color(line())
         .child(left).child(right)
         .into_any_element()
 }
@@ -52,6 +113,22 @@ pub(crate) fn inline_header(v: &TableView, t: &Table, view: &View, cx: &Context<
     let tid = t.id;
     let (name, own) = { let p = &v.state.read(cx).path; if p.components().any(|c| c.as_os_str() == ".assets") { (t.name.clone(), true) } else { (p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), false) } };
     let renaming = matches!(v.rename, Some(Rename::Table(id)) if id == tid);
+    let view_ids: Vec<(ViewId, String, ViewKind)> = t.views.iter().map(|vw| (vw.id, vw.name.clone(), vw.kind)).collect();
+    let cur_vid = view.id;
+    let (in_mk, in_at) = TableView::mark();
+    let view_pill = crate::design::Button::ghost("tb-in-view").sized(crate::design::ButtonSize::Xs).has_popup()
+        .icon(view_glyph(view.kind)).label(view.name.clone()).icon_end("chevron-down")
+        .relative().child(in_mk).child(v.anchor("tb-in-view"))
+        .on_click(cx.listener(move |v, _, _, cx| {
+            let mut items: Vec<DropItem> = view_ids.iter().map(|(id, n, k)| DropItem::new(n.clone()).glyph(view_glyph(*k)).on(*id == cur_vid)).collect();
+            let count = items.len();
+            items.push(DropItem::new(label("新建视图")).glyph("plus"));
+            let ids: Vec<ViewId> = view_ids.iter().map(|(id, ..)| *id).collect();
+            v.open_dropdown(in_at.get(), 200., items, move |v, k, window, cx| {
+                if k < count { if let Some(&vid) = ids.get(k) { v.switch_view(vid, window, cx); } }
+                else { v.hang_popup("tb-in-view", crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewAdd, cx)); }
+            }, cx);
+        }));
     let left = div().flex_none().flex().items_center().gap(px(6.)).px(px(4.)).group("tb-in-name")
         .child(img("illus/kinds/datatable.svg").flex_none().size(px(16.)))
         .child(if renaming { rename_box(v, cx).into_any_element() } else {
@@ -61,11 +138,12 @@ pub(crate) fn inline_header(v: &TableView, t: &Table, view: &View, cx: &Context<
         .when(own && !renaming, |d| d.child(div().id("tb-in-rename").flex_none().size(px(24.)).rounded(px(4.)).flex().items_center().justify_center().cursor_control()
             .invisible().group_hover("tb-in-name", |s| s.visible()).hover(|s| s.bg(Theme::fill_hover()))
             .child(icon("pen-line", 14., Theme::text_caption())).tip_above(crate::settings::text("重命名"), None)
-            .on_click(cx.listener(move |v, _, window, cx| v.begin_rename(Rename::Table(tid), window, cx)))));
+            .on_click(cx.listener(move |v, _, window, cx| v.begin_rename(Rename::Table(tid), window, cx)))))
+        .child(view_pill);
     let open = v.popup.is_some();
-    let right = div().flex_none().flex().items_center().gap(px(4.)).when(!open, |d| d.invisible().group_hover("tb-block", |s| s.visible()))
+    let right = div().flex_none().flex().items_center().gap(px(crate::design::space::S1)).when(!open, |d| d.invisible().group_hover("tb-block", |s| s.visible()))
         .child(tool_icons(v, t, view, false, cx))
-        .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(4.)).bg(line()))
+        .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(crate::design::space::S1)).bg(line()))
         .child(icon_button("tb-in-full", "maximize", false).tip_above(crate::settings::text("全屏"), None).on_click(cx.listener(|_, _, _, cx| cx.emit(TableEvent::Expand))));
     let hint = (!open && (!o.filter.conds.is_empty() || !o.sorts.is_empty() || !o.groups.is_empty())).then(|| div().flex_none().group_hover("tb-block", |s| s.invisible())
         .size(px(6.)).rounded_full().bg(crate::design::color::foreground()));
@@ -76,6 +154,10 @@ pub(crate) fn inline_header(v: &TableView, t: &Table, view: &View, cx: &Context<
 
 pub(crate) fn rename_box(v: &TableView, cx: &Context<TableView>) -> Div {
     rename_frame(div().flex_none().w(px(160.)).h(px(28.)).px(px(8.)), cx).child(div().flex_1().child(v.aux.clone()))
+}
+
+fn view_rename_box(v: &TableView, cx: &Context<TableView>) -> Div {
+    rename_frame(div().flex_none().w(px(120.)).h(px(crate::design::geo().tool_h)).px(px(crate::design::space::S2)), cx).child(div().flex_1().min_w_0().child(v.aux.clone()))
 }
 
 fn rename_frame(d: Div, cx: &Context<TableView>) -> Div {
@@ -92,7 +174,7 @@ pub(crate) fn find_bar(v: &TableView, cx: &Context<TableView>) -> Option<AnyElem
     Some(div().absolute().top(px(8.)).right(px(16.)).child(crate::design::Popover::new("tb-findbar").occlude().h(px(40.)).w(px(320.)).px(px(10.)).flex().items_center().gap(px(6.))
         .child(icon("search", 14., Theme::text_placeholder()))
         .child(div().flex_1().min_w_0().child(v.find_input.clone()))
-        .child(div().flex_none().text_size(px(12.)).text_color(Theme::text_caption()).child(if empty { String::new() } else if n == 0 { label("无结果") } else { format!("{}/{n}", f.at + 1) }))
+        .child(div().flex_none().text_size(px(12.)).font_features(crate::design::text::tabular_nums()).text_color(Theme::text_caption()).child(if empty { String::new() } else if n == 0 { label("无结果") } else { format!("{}/{n}", f.at + 1) }))
         .child(step("tb-find-prev", "chevron-left", -1)).child(step("tb-find-next", "chevron-right", 1))
         .child(mini_btn("tb-find-close", "x").on_click(cx.listener(|v, _, window, cx| v.close_find(window, cx))))).into_any_element())
 }
@@ -103,7 +185,7 @@ pub(crate) fn selection_bar(v: &TableView, _t: &Table, cx: &Context<TableView>) 
     let sep = || div().w(px(1.)).h(px(16.)).bg(Theme::line_divider());
     let btn = |id: &'static str, glyph: &'static str, text: &str, danger: bool| ghost_btn(id, glyph, label(text)).variant(if danger { crate::design::ButtonVariant::Destructive } else { crate::design::ButtonVariant::Ghost });
     Some(div().absolute().bottom(px(16.)).left_0().right_0().flex().justify_center().child(crate::design::Popover::new("tb-selbar").occlude().h(px(44.)).px(px(12.)).flex().items_center().gap(px(8.))
-        .child(div().text_color(Theme::text()).child(crate::localized_count!(n, "已选 {n} 条记录", "{n} record selected", "{n} records selected")))
+        .child(div().font_features(crate::design::text::tabular_nums()).text_color(Theme::text()).child(crate::localized_count!(n, "已选 {n} 条记录", "{n} record selected", "{n} records selected")))
         .child(sep())
         .child(btn("tb-sel-dup", "copy", "创建副本", false).on_click(cx.listener(|v, _, _, cx| { let (tid, ids) = (v.table, v.rows_sel.iter().copied().collect::<Vec<_>>()); v.edit(cx, |d| d.duplicate_records(tid, &ids)); })))
         .child(btn("tb-sel-del", "bin", "删除", true).on_click(cx.listener(|v, _, window, cx| delete_rows(v, window, cx))))
@@ -116,6 +198,7 @@ pub(crate) fn delete_rows(v: &mut TableView, window: &mut Window, cx: &mut Conte
 }
 
 fn target_rows(v: &TableView, rec: Option<RecId>, cx: &App) -> Vec<RecId> {
+    if v.view_kind(cx) != ViewKind::Grid { return rec.into_iter().collect(); }
     if !v.rows_sel.is_empty() && rec.is_none_or(|r| v.rows_sel.contains(&r)) { return v.rows_sel.iter().copied().collect(); }
     let st = v.state.read(cx);
     let from_range = st.doc.base.table(v.table).and_then(|t| t.view(v.view).map(|view| (t, v.cols(t, view)))).map(|(t, cols)| v.sel_cells(t, &cols).iter().filter_map(|row| row.first().map(|c| c.0)).collect::<Vec<_>>()).unwrap_or_default();
@@ -154,6 +237,8 @@ pub(crate) fn popup(v: &TableView, base: &Base, t: &Table, view: &View, _window:
         Popup::Files { rec, field } => editors::files_popup(v, t, *rec, *field, cx),
         Popup::NotePick { rec, field, new } => notes::pick_popup(v, *rec, *field, *new, cx),
         Popup::Panel(panel) => panels::render(v, base, t, view, panel, cx),
+        Popup::ViewMenu(vid) => view_menu(v, t, *vid, cx),
+        Popup::ViewAdd => view_add_menu(v, cx),
         Popup::More => more_menu(v, cx),
         Popup::Fill => fill_menu(v, cx),
     };
@@ -241,10 +326,12 @@ fn field_menu(v: &TableView, t: &Table, view: &View, fid: FieldId, pos: Point<Pi
 
 fn cell_menu(v: &TableView, t: &Table, view: &View, rec: RecId, cx: &Context<TableView>) -> AnyElement {
     let tid = t.id;
+    let is_grid = view.kind == ViewKind::Grid;
     let n = target_rows(v, Some(rec), cx).len();
-    let manual = view.opts.sorts.is_empty() && view.opts.groups.is_empty();
+    let manual = is_grid && view.opts.sorts.is_empty() && view.opts.groups.is_empty();
     let insert = move |v: &mut TableView, below: bool, window: &mut Window, cx: &mut Context<TableView>| {
-        let (with, first) = { let st = v.state.read(cx); let t = st.doc.base.table(tid); (t.zip(t.and_then(|t| t.view(v.view))).map(|(t, view)| query::defaults_for(t, view, None)).unwrap_or_default(), t.and_then(|t| t.view(v.view).and_then(|view| t.visible_fields(view).first().map(|f| f.id)))) };
+        let with = v.defaults_for(None, cx);
+        let first = { let st = v.state.read(cx); st.doc.base.table(tid).and_then(|t| t.view(v.view).and_then(|view| t.visible_fields(view).first().map(|f| f.id))) };
         let rows = target_rows(v, Some(rec), cx);
         let ids = v.edit(cx, |d| {
             let at = d.base.table(tid).and_then(|t| { let at = rows.iter().filter_map(|r| t.index_of(*r)); if below { at.max() } else { at.min() } }).map(|i| i + below as usize);
@@ -258,13 +345,14 @@ fn cell_menu(v: &TableView, t: &Table, view: &View, rec: RecId, cx: &Context<Tab
             .child(menu_item("tb-cm-up", "plus", label("向上插入 1 行"), false).on_click(cx.listener(move |v, _, window, cx| insert(v, false, window, cx))))
             .child(menu_item("tb-cm-down", "plus", label("向下插入 1 行"), false).on_click(cx.listener(move |v, _, window, cx| insert(v, true, window, cx))))
             .child(menu_rule()))
-        .child(menu_item("tb-cm-open", "expand", label("查看详情"), false).on_click(cx.listener(move |v, _, window, cx| { v.popup = None; record::open(v, rec, window, cx); })))
-        .when_some(v.sel.map(|s| s.head).filter(|c| c.0 == rec && t.field(c.1).is_some_and(|f| f.ty == FieldType::Note) && notes::allowed(v, cx)), |d, cell| {
+        .child(menu_item("tb-cm-open", "expand", label("查看详情"), false).on_click(cx.listener(move |v, _, window, cx| { v.popup = None; v.open_record(rec, window, cx); })))
+        .when_some(v.sel.map(|s| s.head).filter(|c| is_grid && c.0 == rec && t.field(c.1).is_some_and(|f| f.ty == FieldType::Note) && notes::allowed(v, cx)), |d, cell| {
             let at = v.popup.as_ref().map(|p| p.0).unwrap_or_default();
             d.child(menu_item("tb-cm-note", "link", label("指向已有笔记"), false).on_click(cx.listener(move |v, _, window, cx| notes::open_pick(v, cell, at, false, window, cx))))
         })
-        .child(menu_item("tb-cm-copy", "copy", label("复制"), false).on_click(cx.listener(|v, _, window, cx| { keys::copy(v, false, cx); v.close_popup(window, cx); })))
-        .child(menu_item("tb-cm-paste", "file-text", label("粘贴"), false).on_click(cx.listener(|v, _, window, cx| { keys::paste(v, cx); v.close_popup(window, cx); })))
+        .when(is_grid, |d| d
+            .child(menu_item("tb-cm-copy", "copy", label("复制"), false).on_click(cx.listener(|v, _, window, cx| { keys::copy(v, false, cx); v.close_popup(window, cx); })))
+            .child(menu_item("tb-cm-paste", "file-text", label("粘贴"), false).on_click(cx.listener(|v, _, window, cx| { keys::paste(v, cx); v.close_popup(window, cx); }))))
         .child(menu_item("tb-cm-dup", "copy", label("创建副本"), false).on_click(cx.listener(move |v, _, window, cx| { let ids = target_rows(v, Some(rec), cx); v.edit(cx, |d| d.duplicate_records(tid, &ids)); v.close_popup(window, cx); })))
         .child(menu_rule())
         .child(menu_item("tb-cm-del", "bin", if n > 1 { crate::localized_format!("删除 {n} 条记录", "Delete {n} records") } else { label("删除记录") }, true).on_click(cx.listener(move |v, _, window, cx| {
@@ -294,9 +382,50 @@ fn refill(v: &mut TableView, mode: fdl_core::table::fill::Fill, cx: &mut Context
     grid::filled(v, f.src, f.dst, f.fields, f.up, mode, did, cx);
 }
 
+fn view_menu(v: &TableView, t: &Table, vid: ViewId, cx: &Context<TableView>) -> AnyElement {
+    let can_del = t.views.len() > 1;
+    shell("tb-view-menu", crate::design::menu_w::SM, v.popup_room(), cx)
+        .child(menu_item("tb-vm-rename", "pen-line", label("重命名"), false).on_click(cx.listener(move |v, _, window, cx| { v.dropdown = None; v.begin_rename(Rename::View(vid), window, cx); })))
+        .child(menu_item("tb-vm-dup", "copy", label("复制视图"), false).on_click(cx.listener(move |v, _, window, cx| { v.close_popup(window, cx); v.duplicate_view(vid, window, cx); })))
+        .when(can_del, |d| d
+            .child(menu_rule())
+            .child(menu_item("tb-vm-del", "bin", label("删除视图"), true).on_click(cx.listener(move |v, _, window, cx| { v.close_popup(window, cx); v.remove_view(vid, window, cx); }))))
+        .into_any_element()
+}
+
+fn view_add_menu(v: &TableView, cx: &Context<TableView>) -> AnyElement {
+    let mut m = shell("tb-view-add-menu", crate::design::menu_w::SM, v.popup_room(), cx)
+        .child(menu_title(label("新建视图")));
+    for (i, kind) in ViewKind::ALL.iter().copied().enumerate() {
+        m = m.child(menu_item(("tb-va", i), view_glyph(kind), label(kind.label()), false)
+            .on_click(cx.listener(move |v, _, window, cx| { v.close_popup(window, cx); v.add_view(kind, window, cx); })));
+    }
+    m.into_any_element()
+}
+
 fn more_menu(v: &TableView, cx: &Context<TableView>) -> AnyElement {
     shell("tb-more-menu", crate::design::menu_w::SM, v.popup_room(), cx)
         .child(menu_item("tb-mm-export", "export", label("导出为 CSV"), false).on_click(cx.listener(|v, _, window, cx| { v.close_popup(window, cx); keys::export_csv(v, window, cx); })))
         .child(menu_item("tb-mm-md", "copy", label("复制为 Markdown 表格"), false).on_click(cx.listener(|v, _, window, cx| { keys::copy(v, true, cx); v.close_popup(window, cx); })))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_spec;
+    use crate::table::{Base, ViewKind, ViewOpts, panels};
+
+    #[test]
+    fn tool_icons_match_view_kind_contract() {
+        let b = Base::blank_seeded(0, 1);
+        let t = &b.tables[0];
+        let o = ViewOpts::default();
+        let kinds = |k| tool_spec(k, t, &o).into_iter().map(|e| e.4).collect::<Vec<_>>();
+        use panels::Kind::*;
+        assert_eq!(kinds(ViewKind::Grid), [Fields, Filter, Group, Sort, RowHeight, Color]);
+        assert_eq!(kinds(ViewKind::Kanban), [ViewConfig, Fields, Filter, Sort, Color]);
+        assert_eq!(kinds(ViewKind::Calendar), [ViewConfig, Filter, Color]);
+        assert_eq!(kinds(ViewKind::Gantt), [ViewConfig, Filter, Sort, Color]);
+        assert_eq!(kinds(ViewKind::Form), [ViewConfig]);
+    }
 }

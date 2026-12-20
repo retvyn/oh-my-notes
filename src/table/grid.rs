@@ -214,26 +214,27 @@ impl TableView {
             if !self.col_sel.is_empty() { t.records.iter().flat_map(|r| self.col_sel.iter().map(move |f| (r.id, *f, Value::Empty))).collect() }
             else { self.sel_cells(t, &cols).into_iter().flatten().map(|(r, f)| (r, f, Value::Empty)).collect() }
         };
-        let tid = self.table;
-        self.edit(cx, |d| d.set_cells(tid, cells));
+        self.set_cells(cells, cx);
     }
 
     pub(crate) fn add_record(&mut self, group: Option<&query::Group>, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit(true, window, cx);
-        let (with, first) = {
+        let (with, first, is_grid) = {
             let st = self.state.read(cx);
             let Some(t) = st.doc.base.table(self.table) else { return };
             let Some(v) = t.view(self.view) else { return };
-            (query::defaults_for(t, v, group), t.visible_fields(v).first().map(|f| f.id))
+            (query::defaults_for(t, v, group), t.visible_fields(v).first().map(|f| f.id), v.kind == ViewKind::Grid)
         };
         let tid = self.table;
         let ids = self.edit(cx, |d| d.add_records(tid, None, 1, &with));
-        if let (Some(id), Some(f)) = (ids.first(), first) {
-            self.sel = Some(Sel { anchor: (*id, f), head: (*id, f) });
+        let Some(&id) = ids.first() else { return };
+        self.sync_now(cx);
+        if !is_grid { self.open_record(id, window, cx); return; }
+        if let Some(f) = first {
+            self.sel = Some(Sel { anchor: (id, f), head: (id, f) });
             self.rows_sel.clear();
             self.col_sel.clear();
-            self.sync_now(cx);
-            self.reveal((*id, f), cx);
+            self.reveal((id, f), cx);
         }
     }
 
@@ -618,7 +619,7 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window:
                             v.drag = Some(Drag::RowMove { ids, to: pos, y0: y, y, off, moved: false });
                         }))))
                     .when(!checked, |d| d.child(div().absolute().left_0().right_0().top_0().bottom_0().flex().items_center().justify_center().group_hover("tb-row", |s| s.invisible())
-                        .text_size(px(12.)).text_color(Theme::text_caption()).child(format!("{number}"))))
+                        .text_size(px(12.)).font_features(crate::design::text::tabular_nums()).text_color(Theme::text_caption()).child(format!("{number}"))))
                     .child(div().id(("tb-check", rid as usize)).absolute().left(px(CHECK_X)).top_0().bottom_0().w(px(NUM_W)).flex().items_center().justify_center().cursor_control()
                         .when(!checked, |d| d.invisible().group_hover("tb-row", |s| s.visible())).child(checkbox(checked))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| { cx.stop_propagation(); v.tick_row(rid, ev.modifiers.shift, window, cx); })))
@@ -649,7 +650,7 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window:
                         .when(link.is_some(), |d| { use crate::ui::TipExt; d.tip("打开链接", Some(crate::shortcuts::keys(crate::settings::text("⌘ + 点击")))) })
                         .when_some(cut.filter(|_| link.is_none()), |d, cut| crate::ui::tip_cut_text(d, match r.get(f.id) { Value::Text(s) | Value::Error(s) => s.clone(), v => field::display_in(base, f, v) }.into(), move || cut.get()))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
-                            if crate::shortcuts::secondary(&ev.modifiers) && let Some(url) = &link { if !crate::editor::follow_link(cx, url) { cx.emit(super::TableEvent::Toast(crate::editor::link_not_opened())); } return; }
+                            if crate::shortcuts::secondary(&ev.modifiers) && let Some(url) = &link { if !crate::editor::follow_link(cx, url) { v.toast(crate::editor::link_not_opened(), cx); } return; }
                             if v.editing == Some(id) { return; }
                             v.commit_edit(true, window, cx);
                             window.focus(&v.focus, cx);
@@ -672,7 +673,7 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window:
                                 if !inside { v.sel = Some(Sel { anchor: id, head: id }); }
                             }
                             v.col_sel.clear();
-                            v.open_popup(ev.position, Popup::CellMenu(rid), cx);
+                            v.open_cell_menu(rid, ev.position, cx);
                         }))
                 };
                 let mut fz = div().flex_none().flex().w(px(cols.frozen_w)).h_full().border_r_1().border_color(frozen_line()).child(gutter);
@@ -809,7 +810,7 @@ fn group_row(v: &TableView, t: &Table, g: &query::Group, top: f32, frozen_w: f32
         .child(div().flex_none().size(px(16.)).flex().items_center().justify_center().child(icon(if g.folded { "triangle-right" } else { "triangle-down" }, 10., Theme::text_caption())))
         .child(div().flex_none().text_size(px(12.)).text_color(Theme::text_caption()).child(ui_text(f.map(|f| f.name.clone()).unwrap_or_default())))
         .child(label)
-        .child(div().flex_none().text_size(px(12.)).text_color(Theme::text_placeholder()).child(format!("{}", g.count)))
+        .child(div().flex_none().text_size(px(12.)).font_features(crate::design::text::tabular_nums()).text_color(Theme::text_placeholder()).child(format!("{}", g.count)))
         .child(div().id(SharedString::from(format!("tb-group-add-{}", g.key))).flex_none().size(px(22.)).rounded(px(4.)).flex().items_center().justify_center().cursor_control()
             .invisible().group_hover("tb-group", |s| s.visible()).hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("plus", 13., Theme::icon()))
             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| { cx.stop_propagation(); v.add_record(Some(&group), window, cx); })))

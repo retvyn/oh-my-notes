@@ -2,7 +2,7 @@ pub use crate::design::icon;
 pub use crate::design::Pointer;
 use crate::design::{Button, ButtonSize, Checkbox, Field, FieldSize, Label, MenuItem, MenuLabel, MenuSeparator, Segment, Segmented, Switch, Badge, chip, color, geo, shadow};
 use crate::table::FieldType;
-use fdl_core::table::RowHeight;
+use fdl_core::table::{GanttScale, RowHeight, ViewKind};
 use gpui::*;
 
 pub struct Theme;
@@ -32,6 +32,11 @@ pub const ADD_FIELD_W: f32 = 145.;
 pub fn cell_pad_x() -> f32 { geo().cell_px }
 pub const INLINE_HEAD_H: f32 = 40.;
 pub const INLINE_MAX_ROWS_H: f32 = 1120.;
+pub const INLINE_KANBAN_H: f32 = 460.;
+pub const INLINE_CALENDAR_H: f32 = 600.;
+pub const INLINE_GANTT_MIN_H: f32 = 188.;
+pub const INLINE_GANTT_MAX_H: f32 = 584.;
+pub const INLINE_FORM_H: f32 = 520.;
 pub fn add_row_h() -> f32 { geo().add_row_h }
 pub const BAR_H: f32 = 44.;
 pub fn group_h() -> f32 { geo().group_h }
@@ -80,6 +85,39 @@ pub fn person(name: &str, slot: u8) -> Div {
 
 pub fn link_chip(title: &str) -> Badge { Badge::new(title.to_string()) }
 
+pub fn label(s: &str) -> String { crate::settings::label(s) }
+
+pub fn view_glyph(kind: ViewKind) -> &'static str {
+    match kind {
+        ViewKind::Grid => "table",
+        ViewKind::Kanban => "columns-2",
+        ViewKind::Calendar => "calendar",
+        ViewKind::Gantt => "gantt",
+        ViewKind::Form => "list-todo",
+    }
+}
+
+pub fn scale_label(s: GanttScale) -> String {
+    let key = match s { GanttScale::Day => "按日", GanttScale::Week => "按周", GanttScale::Month => "按月" };
+    let translated = crate::settings::label(key);
+    if translated != key { return translated; }
+    if crate::settings::lang() == crate::settings::Lang::Zh {
+        s.label().to_string()
+    } else {
+        match s { GanttScale::Day => "Day", GanttScale::Week => "Week", GanttScale::Month => "Month" }.to_string()
+    }
+}
+
+pub fn inline_body_h(kind: ViewKind, grid_h: f32, record_count: usize) -> f32 {
+    match kind {
+        ViewKind::Grid => grid_h,
+        ViewKind::Kanban => INLINE_KANBAN_H,
+        ViewKind::Calendar => INLINE_CALENDAR_H,
+        ViewKind::Gantt => (80. + (record_count.max(3) as f32) * 36.).clamp(INLINE_GANTT_MIN_H, INLINE_GANTT_MAX_H),
+        ViewKind::Form => INLINE_FORM_H,
+    }
+}
+
 pub fn field_glyph(ty: FieldType) -> &'static str {
     use FieldType::*;
     match ty {
@@ -120,7 +158,7 @@ pub fn ghost_btn(id: impl Into<ElementId>, glyph: &str, label: impl Into<SharedS
 
 pub fn tool_btn(id: impl Into<ElementId>, glyph: &str, n: usize) -> Button {
     let b = Button::ghost(id).icon(glyph.to_string()).has_popup().selected(n > 0);
-    if n > 0 { b.label(format!("{n}")).px(px(6.)) } else { b }
+    if n > 0 { b.label(format!("{n}")).font_features(crate::design::text::tabular_nums()).px(px(6.)) } else { b }
 }
 
 pub fn input_box(id: impl Into<ElementId>) -> Field { Field::new(id).sized(FieldSize::Sm) }
@@ -147,3 +185,30 @@ pub fn seg_track() -> Segmented { Segmented::new() }
 pub fn segment(id: impl Into<ElementId>, on: bool, label: impl Into<SharedString>) -> Segment { Segment::new(id, label).selected(on) }
 
 pub fn swatch(id: impl Into<ElementId>, fill: Hsla, size: f32, picked: bool) -> crate::design::Swatch { crate::design::Swatch::new(id, fill).sized(size).selected(picked) }
+
+#[cfg(test)]
+mod tests {
+    use super::{GanttScale, ViewKind, inline_body_h, scale_label, view_glyph};
+
+    #[test]
+    fn view_glyphs_and_gantt_svg_resolve() {
+        for k in ViewKind::ALL {
+            let g = view_glyph(*k);
+            assert!(!g.is_empty());
+        }
+        assert_eq!(view_glyph(ViewKind::Gantt), "gantt");
+        assert!(crate::assets::get("icons/gantt.svg").is_some());
+        for s in GanttScale::ALL { assert!(!scale_label(*s).is_empty()); }
+    }
+
+    #[test]
+    fn inline_heights_match_per_view_contract() {
+        assert_eq!(inline_body_h(ViewKind::Grid, 320., 10), 320.);
+        assert_eq!(inline_body_h(ViewKind::Kanban, 320., 10), 460.);
+        assert_eq!(inline_body_h(ViewKind::Calendar, 320., 10), 600.);
+        assert_eq!(inline_body_h(ViewKind::Form, 320., 10), 520.);
+        assert_eq!(inline_body_h(ViewKind::Gantt, 320., 0), 188.);
+        assert_eq!(inline_body_h(ViewKind::Gantt, 320., 5), 260.);
+        assert_eq!(inline_body_h(ViewKind::Gantt, 320., 100), 584.);
+    }
+}

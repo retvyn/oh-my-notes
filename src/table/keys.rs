@@ -16,32 +16,36 @@ pub(crate) fn key_down(v: &mut TableView, ev: &KeyDownEvent, window: &mut Window
         if matches!(key, "up" | "down" | "left" | "right" | "tab" | "enter" | "space" | "backspace" | "delete" | "f2" | "home" | "end" | "pageup" | "pagedown") { cx.stop_propagation(); }
         return;
     }
-    if header_key(v, key, m.shift, window, cx) { cx.stop_propagation(); return; }
+    let kind = v.view_kind(cx);
+    let is_grid = kind == ViewKind::Grid;
+    if is_grid && header_key(v, key, m.shift, window, cx) { cx.stop_propagation(); return; }
     let mut used = true;
     match key {
         "z" if cmd && m.shift => v.redo(cx),
         "z" if cmd => v.undo(cx),
         "y" if cmd => v.redo(cx),
-        "f" if cmd => v.open_find(window, cx),
-        "escape" if v.popup.is_some() || v.dropdown.is_some() => v.close_popup(window, cx),
+        "f" if cmd && kind != ViewKind::Form => v.open_find(window, cx),
+        "escape" if v.dropdown.is_some() => { v.dropdown = None; cx.notify(); }
+        "escape" if v.close_view_overlays(window, cx) => {}
+        "escape" if v.popup.is_some() => v.close_popup(window, cx),
         "escape" if v.find.is_some() => v.close_find(window, cx),
-        "escape" if v.expanded.is_some() => { notes::close(v, cx); v.expanded = None; cx.notify(); }
-        "escape" if v.sel.is_some() || !v.rows_sel.is_empty() || !v.col_sel.is_empty() => { v.clear_selection(); cx.notify(); }
-        "c" if cmd => copy(v, false, cx),
-        "x" if cmd => { copy(v, false, cx); v.clear_cells(cx); }
-        "v" if cmd => paste(v, cx),
-        "a" if cmd => select_all(v, cx),
-        "up" => v.step(-1, 0, m.shift, window, cx),
-        "down" => v.step(1, 0, m.shift, window, cx),
-        "left" => v.step(0, -1, m.shift, window, cx),
-        "right" => v.step(0, 1, m.shift, window, cx),
-        "tab" => v.step(0, if m.shift { -1 } else { 1 }, false, window, cx),
-        "enter" => v.step(if m.shift { -1 } else { 1 }, 0, false, window, cx),
-        "backspace" | "delete" => v.clear_cells(cx),
-        "f2" => if let Some(s) = v.sel { v.begin_edit(s.head, None, window, cx); },
-        "space" => if let Some(s) = v.sel {
+        "escape" if v.expanded.is_some() => v.close_record(window, cx),
+        "escape" if is_grid && (v.sel.is_some() || !v.rows_sel.is_empty() || !v.col_sel.is_empty()) => { v.clear_selection(); cx.notify(); }
+        "c" if cmd && is_grid => copy(v, false, cx),
+        "x" if cmd && is_grid => { copy(v, false, cx); v.clear_cells(cx); }
+        "v" if cmd && is_grid => paste(v, cx),
+        "a" if cmd && is_grid => select_all(v, cx),
+        "up" if is_grid => v.step(-1, 0, m.shift, window, cx),
+        "down" if is_grid => v.step(1, 0, m.shift, window, cx),
+        "left" if is_grid => v.step(0, -1, m.shift, window, cx),
+        "right" if is_grid => v.step(0, 1, m.shift, window, cx),
+        "tab" if is_grid => v.step(0, if m.shift { -1 } else { 1 }, false, window, cx),
+        "enter" if is_grid => v.step(if m.shift { -1 } else { 1 }, 0, false, window, cx),
+        "backspace" | "delete" if is_grid => v.clear_cells(cx),
+        "f2" if is_grid => if let Some(s) = v.sel { v.begin_edit(s.head, None, window, cx); },
+        "space" if is_grid => if let Some(s) = v.sel {
             let check = { let st = v.state.read(cx); st.doc.base.table(v.table).and_then(|t| t.field(s.head.1)).is_some_and(|f| f.ty == FieldType::Checkbox) };
-            if check { v.toggle_check(s.head, cx); } else { record::open(v, s.head.0, window, cx); }
+            if check { v.toggle_check(s.head, cx); } else { v.open_record(s.head.0, window, cx); }
         },
         _ => used = false,
     }
@@ -67,6 +71,7 @@ impl EntityInputHandler for TableView {
     fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if text.chars().any(char::is_control) { return; }
         if self.editing.is_some() { return self.input.update(cx, |t, cx| t.replace_text_in_range(r, text, window, cx)) }
+        if self.view_kind(cx) != ViewKind::Grid { return; }
         let Some(s) = self.sel else { return };
         if self.popup.is_some() || self.dropdown.is_some() || self.notes.ask.is_some() || self.pages_ask.is_some() { return; }
         if text.is_empty() { return; }
@@ -74,6 +79,7 @@ impl EntityInputHandler for TableView {
     }
     fn replace_and_mark_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, new_sel: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.is_some() { return self.input.update(cx, |t, cx| t.replace_and_mark_text_in_range(r, text, new_sel, window, cx)) }
+        if self.view_kind(cx) != ViewKind::Grid { return; }
         let Some(s) = self.sel else { return };
         if text.is_empty() { return; }
         self.begin_edit(s.head, Some(""), window, cx);

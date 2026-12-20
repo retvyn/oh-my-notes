@@ -30,11 +30,12 @@ fn value_view_cut(base: &Base, f: &Field, v: &Value, wrap: bool, cut: Option<Rc<
         Value::Number(n) if f.ty == FieldType::Rating => div().flex().items_center().gap(px(2.)).children((1..=f.stars()).map(|s| icon("star", 15., if (s as f64) <= *n { star() } else { crate::design::color::border() }))).into_any_element(),
         Value::Number(n) if f.ty == FieldType::Progress => div().w_full().flex().items_center().gap(px(8.))
             .child(div().flex_1().min_w(px(20.)).h(px(6.)).rounded(px(3.)).bg(crate::design::color::muted()).child(div().h_full().rounded(px(3.)).bg(Theme::primary()).w(relative(n.clamp(0., 1.) as f32))))
-            .child(div().flex_none().text_color(Theme::text()).child(field::format_number(*n, f))).into_any_element(),
-        Value::Number(n) => div().w_full().flex().justify_end().text_color(Theme::text()).line_height(px(20.)).whitespace_nowrap().child(ui_text(field::format_number(*n, f)).strut().end()).into_any_element(),
+            .child(div().flex_none().font_features(crate::design::text::tabular_nums()).text_color(Theme::text()).child(field::format_number(*n, f))).into_any_element(),
+        Value::Number(n) => div().w_full().flex().justify_end().font_features(crate::design::text::tabular_nums()).text_color(Theme::text()).line_height(px(20.)).whitespace_nowrap().child(ui_text(field::format_number(*n, f)).strut().end()).into_any_element(),
         Value::Text(s) if f.ty == FieldType::Url || f.ty == FieldType::Email => text_line(s.clone(), Theme::link(), false, cut).into_any_element(),
-        Value::Text(s) => text_line(s.clone(), Theme::text(), wrap, cut).into_any_element(),
-        Value::Date(_) | Value::List(_) => text_line(field::display_in(base, f, v), Theme::text(), wrap, cut).into_any_element(),
+        Value::Text(s) => text_line(s.clone(), Theme::text(), wrap, cut).when(f.ty.numeric() || matches!(f.ty, FieldType::Phone | FieldType::Barcode), |d| d.font_features(crate::design::text::tabular_nums())).into_any_element(),
+        Value::Date(_) => text_line(field::display_in(base, f, v), Theme::text(), wrap, cut).font_features(crate::design::text::tabular_nums()).into_any_element(),
+        Value::List(_) => text_line(field::display_in(base, f, v), Theme::text(), wrap, cut).when(f.ty.numeric() || f.ty.is_date(), |d| d.font_features(crate::design::text::tabular_nums())).into_any_element(),
     }
 }
 
@@ -59,8 +60,7 @@ pub(crate) fn content(v: &TableView, base: &Base, _t: &Table, f: &Field, r: &Rec
                         cx.stop_propagation();
                         v.commit_edit(true, window, cx);
                         v.sel = Some(Sel { anchor: cell, head: cell });
-                        let tid = v.table;
-                        v.edit(cx, |d| d.set_cells(tid, vec![(cell.0, cell.1, if s as f64 == n { Value::Empty } else { Value::Number(s as f64) })]));
+                        v.set_cells(vec![(cell.0, cell.1, if s as f64 == n { Value::Empty } else { Value::Number(s as f64) })], cx);
                     }))
             })).into_any_element()
         }

@@ -1,9 +1,13 @@
 pub mod style;
 
+mod calendar;
 mod cell;
 mod editors;
 mod fields;
+mod form;
+mod gantt;
 mod grid;
+mod kanban;
 mod keys;
 mod menus;
 mod notes;
@@ -351,6 +355,8 @@ pub(crate) enum Popup {
     Files { rec: RecId, field: FieldId },
     NotePick { rec: RecId, field: FieldId, new: bool },
     Panel(panels::Panel),
+    ViewMenu(ViewId),
+    ViewAdd,
     More,
     Fill,
 }
@@ -377,7 +383,7 @@ impl DropItem {
     pub fn tag(mut self, slot: u8) -> Self { self.tag = Some(slot); self }
 }
 
-pub(crate) enum Rename { Table(TableId), Field(FieldId) }
+pub(crate) enum Rename { Table(TableId), Field(FieldId), View(ViewId) }
 
 #[derive(Default)]
 pub(crate) struct SlideFx { pub rows: HashMap<RecId, crate::sidebar_drag::Spring<1>>, pub cols: HashMap<FieldId, crate::sidebar_drag::Spring<1>>, pub gap: Option<crate::sidebar_drag::Spring<1>>, pub last: Option<web_time::Instant> }
@@ -412,6 +418,10 @@ pub struct TableView {
     pub(crate) expanded: Option<RecId>,
     pub(crate) record: record::RecordUi,
     pub(crate) notes: notes::NotesUi,
+    pub(in crate::table) kanban: kanban::KanbanUi,
+    pub(in crate::table) calendar: calendar::CalendarUi,
+    pub(in crate::table) gantt: gantt::GanttUi,
+    pub(in crate::table) form: form::FormUi,
     pub(crate) find: Option<Find>,
     pub(crate) find_input: Entity<TextField>,
     pub(crate) grip_hover: Option<FieldId>,
@@ -447,7 +457,7 @@ impl TableView {
         let mut subs = vec![
             cx.observe(&state, |v, s, cx| {
                 let base = &s.read(cx).doc.base;
-                if base.table(v.table).is_none() && let Some(t) = base.tables.first() { v.table = t.id; v.view = t.views.first().map_or(0, |x| x.id); }
+                if base.table(v.table).is_none() && let Some(t) = base.tables.first() { v.table = t.id; v.view = t.views.first().map_or(0, |x| x.id); v.reset_view_ui(); }
                 cx.notify()
             }),
             cx.subscribe_in(&input, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
@@ -482,7 +492,7 @@ impl TableView {
             result: Default::default(), tops: Default::default(), order: Default::default(), row_of: Default::default(), result_key: (u64::MAX, 0, 0, 0, 0),
             sel: None, rows_sel: HashSet::new(), col_sel: vec![], editing: None, input, aux, scroll: point(0., 0.),
             body: Rc::new(Cell::new(Bounds::default())), lanes: Cell::new((0., 0.)), drag: None, filled: None, popup: None, dropdown: None, rename: None,
-            expanded: None, record: Default::default(), notes: Default::default(), find: None, find_input,
+            expanded: None, record: Default::default(), notes: Default::default(), kanban: Default::default(), calendar: Default::default(), gantt: Default::default(), form: Default::default(), find: None, find_input,
             grip_hover: None, slide: Default::default(), fit_lines: HashMap::new(), anchors: Default::default(), popup_corner: None, popup_from: None, bar_thumbs: Default::default(), pages_ask: None, _refresh: refresh, _subs: subs,
         }
     }
@@ -495,13 +505,177 @@ impl TableView {
         (t.map(|t| t.name.clone()), t.and_then(|t| t.view(self.view)).map(|v| v.name.clone()))
     }
 
-    pub(crate) fn edit<R>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Doc) -> R) -> R {
+    pub(super) fn view_kind(&self, cx: &App) -> ViewKind {
+        self.state.read(cx).doc.base.table(self.table).and_then(|t| t.view(self.view)).map_or(ViewKind::Grid, |v| v.kind)
+    }
+
+    pub(super) fn commit_doc<R>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Doc) -> R) -> R {
         self.state.update(cx, |s, cx| s.edit(cx, f))
+    }
+
+    pub(crate) fn edit<R>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Doc) -> R) -> R {
+        self.commit_doc(cx, f)
     }
 
     pub(crate) fn edit_view(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut View)) {
         let (t, v) = (self.table, self.view);
-        self.edit(cx, |d| d.edit_view(t, v, f));
+        self.commit_doc(cx, |d| d.edit_view(t, v, f));
+    }
+
+    pub(super) fn set_cells(&mut self, cells: Vec<(RecId, FieldId, Value)>, cx: &mut Context<Self>) -> bool {
+        let tid = self.table;
+        self.commit_doc(cx, |d| d.set_cells(tid, cells))
+    }
+
+    pub(super) fn defaults_for(&self, group: Option<&query::Group>, cx: &App) -> Vec<(FieldId, Value)> {
+        let st = self.state.read(cx);
+        st.doc.base.table(self.table)
+            .and_then(|t| t.view(self.view).map(|v| query::defaults_for(t, v, group)))
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn add_record_with(&mut self, extra: Vec<(FieldId, Value)>, open: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<RecId> {
+        self.commit_edit(true, window, cx);
+        let mut with = self.defaults_for(None, cx);
+        for (fid, val) in extra {
+            with.retain(|(id, _)| *id != fid);
+            if !val.is_empty() { with.push((fid, val)); }
+        }
+        let tid = self.table;
+        let id = self.commit_doc(cx, |d| d.add_records(tid, None, 1, &with)).into_iter().next()?;
+        self.sync_now(cx);
+        if open { self.open_record(id, window, cx); }
+        Some(id)
+    }
+
+    pub(super) fn open_record(&mut self, rec: RecId, window: &mut Window, cx: &mut Context<Self>) {
+        record::open(self, rec, window, cx);
+    }
+
+    pub(super) fn close_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        record::close(self, window, cx);
+    }
+
+    pub(super) fn open_cell_menu(&mut self, rec: RecId, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_popup(pos, Popup::CellMenu(rec), cx);
+    }
+
+    pub(super) fn toast(&self, msg: &'static str, cx: &mut Context<Self>) {
+        cx.emit(TableEvent::Toast(msg));
+    }
+
+    pub(super) fn open_view_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.anchors.borrow().contains_key("tb-t-view") {
+            self.hang_popup("tb-t-view", crate::design::Align::End, |v, pos| panels::open(v, panels::Kind::ViewConfig, pos, window, cx));
+        } else {
+            let b = self.body.get();
+            panels::open(self, panels::Kind::ViewConfig, point(b.origin.x + px(crate::design::space::S4), b.origin.y + px(crate::design::space::S4)), window, cx);
+        }
+    }
+
+    pub(super) fn create_kanban_stack_field(&mut self, cx: &mut Context<Self>) -> Option<FieldId> {
+        let (tid, vid) = (self.table, self.view);
+        let name = style::label("状态");
+        let defaults = [(style::label("待办"), 9u8), (style::label("进行中"), 0u8), (style::label("已完成"), 1u8)];
+        self.commit_doc(cx, |d| {
+            let mut opts = field::default_opts(FieldType::SingleSelect);
+            opts.options = defaults.iter().map(|(n, c)| SelectOption { id: d.base.new_id(), name: n.clone(), color: *c }).collect();
+            let fid = d.add_field(tid, None, &name, FieldType::SingleSelect, opts)?;
+            d.edit_view(tid, vid, |v| { v.opts.stack = Some(fid); v.opts.folded.clear(); });
+            Some(fid)
+        })
+    }
+
+    pub(super) fn create_date_field(&mut self, cx: &mut Context<Self>) -> Option<FieldId> {
+        let (tid, vid) = (self.table, self.view);
+        let name = crate::settings::label("日期");
+        self.commit_doc(cx, |d| {
+            let fid = d.add_field(tid, None, &name, FieldType::Date, field::default_opts(FieldType::Date))?;
+            d.edit_view(tid, vid, |v| {
+                if v.opts.date.is_none() { v.opts.date = Some(fid); }
+                else if v.opts.end.is_none() { v.opts.end = Some(fid); }
+            });
+            Some(fid)
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn add_select_option(&mut self, fid: FieldId, name: &str, cx: &mut Context<Self>) -> Option<OptId> {
+        editors::ensure_option(self, fid, name, cx)
+    }
+
+    pub(super) fn reset_view_ui(&mut self) {
+        self.kanban.reset();
+        self.calendar.reset();
+        self.gantt.reset();
+        self.form.reset();
+    }
+
+    pub(super) fn has_view_overlay(&self) -> bool {
+        self.kanban.has_overlay() || self.calendar.has_overlay() || self.gantt.has_overlay() || self.form.has_overlay()
+    }
+
+    pub(super) fn close_view_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.has_view_overlay() { return false; }
+        self.kanban.close_overlay();
+        self.calendar.close_overlay();
+        self.gantt.close_overlay();
+        self.form.close_overlay();
+        window.focus(&self.focus, cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn switch_view(&mut self, vid: ViewId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view == vid { return; }
+        let exists = self.state.read(cx).doc.base.table(self.table).and_then(|t| t.view(vid)).is_some();
+        if !exists { return; }
+        self.commit_edit(true, window, cx);
+        self.finish_rename(true, cx);
+        self.close_popup(window, cx);
+        self.find = None;
+        if self.expanded.is_some() { self.close_record(window, cx); }
+        self.clear_selection();
+        self.drag = None;
+        self.scroll = point(0., 0.);
+        self.reset_view_ui();
+        self.view = vid;
+        self.sync_now(cx);
+        cx.emit(TableEvent::Shown);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn add_view(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) -> Option<ViewId> {
+        let tid = self.table;
+        let name = crate::settings::label(kind.label());
+        let id = self.commit_doc(cx, |d| d.add_view(tid, kind, &name))?;
+        self.switch_view(id, window, cx);
+        Some(id)
+    }
+
+    pub(super) fn duplicate_view(&mut self, vid: ViewId, window: &mut Window, cx: &mut Context<Self>) -> Option<ViewId> {
+        let tid = self.table;
+        let id = self.commit_doc(cx, |d| d.duplicate_view(tid, vid))?;
+        self.switch_view(id, window, cx);
+        Some(id)
+    }
+
+    pub(super) fn remove_view(&mut self, vid: ViewId, window: &mut Window, cx: &mut Context<Self>) {
+        let tid = self.table;
+        let fallback = {
+            let st = self.state.read(cx);
+            st.doc.base.table(tid).and_then(|t| {
+                if t.views.len() <= 1 { return None; }
+                let pos = t.views.iter().position(|v| v.id == vid)?;
+                t.views.get(if pos > 0 { pos - 1 } else { 1 }).map(|v| v.id)
+            })
+        };
+        let Some(fallback) = fallback else { return };
+        if self.commit_doc(cx, |d| d.run_in(tid, vec![Op::RemoveView(vid)])) {
+            if self.view == vid { self.switch_view(fallback, window, cx); } else { cx.notify(); }
+        }
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
@@ -514,22 +688,29 @@ impl TableView {
         if t.view(self.view).is_none() { self.view = t.views.first().map_or(0, |v| v.id); }
         let Some(v) = t.view(self.view) else { return };
         let today = field::today();
-        let fit = v.opts.row_height == RowHeight::Fit;
+        let is_grid = v.kind == ViewKind::Grid;
+        let fit = is_grid && v.opts.row_height == RowHeight::Fit;
         let widths = if fit { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); for f in t.visible_fields(v) { f.id.hash(&mut h); t.width(v, f.id).to_bits().hash(&mut h); } h.finish() | 1 } else { 0 };
         let key = (st.doc.rev, self.table, self.view, today, widths);
         if key != self.result_key {
             let result = query::run(base, t, v);
-            let mut tops = Vec::with_capacity(result.rows.len() + 1);
-            let (mut y, h) = (0., row_px(v.opts.row_height));
-            let fitted = fit.then(|| grid::fit_heights(&mut self.fit_lines, base, t, v, &result, cx));
-            for (ri, r) in result.rows.iter().enumerate() {
+            let mut tops = Vec::new();
+            let mut row_of = Vec::new();
+            if is_grid {
+                tops.reserve(result.rows.len() + 1);
+                let (mut y, h) = (0., row_px(v.opts.row_height));
+                let fitted = fit.then(|| grid::fit_heights(&mut self.fit_lines, base, t, v, &result, cx));
+                for (ri, r) in result.rows.iter().enumerate() {
+                    tops.push(y);
+                    y += match r { query::Row::Group(_) => group_h(), query::Row::Record(_) => fitted.as_ref().map_or(h, |f| f[ri]) };
+                }
                 tops.push(y);
-                y += match r { query::Row::Group(_) => group_h(), query::Row::Record(_) => fitted.as_ref().map_or(h, |f| f[ri]) };
             }
-            tops.push(y);
             let order: HashMap<RecId, usize> = result.records.iter().enumerate().map(|(p, i)| (t.records[*i].id, p)).collect();
-            let mut row_of = vec![usize::MAX; result.records.len()];
-            for (ri, r) in result.rows.iter().enumerate() { if let query::Row::Record(i) = r && let Some(p) = order.get(&t.records[*i].id) { row_of[*p] = ri; } }
+            if is_grid {
+                row_of = vec![usize::MAX; result.records.len()];
+                for (ri, r) in result.rows.iter().enumerate() { if let query::Row::Record(i) = r && let Some(p) = order.get(&t.records[*i].id) { row_of[*p] = ri; } }
+            }
             self.order = Rc::new(order);
             self.row_of = Rc::new(row_of);
             self.result = Rc::new(result);
@@ -541,7 +722,13 @@ impl TableView {
             self.col_sel.retain(|f| t.field(*f).is_some());
             if self.expanded.is_some_and(|r| t.record(r).is_none()) { self.expanded = None; }
         }
-        if before != (self.table, self.view) { cx.emit(TableEvent::Shown); }
+        if before != (self.table, self.view) {
+            self.reset_view_ui();
+            self.clear_selection();
+            self.drag = None;
+            self.scroll = point(0., 0.);
+            cx.emit(TableEvent::Shown);
+        }
     }
 
     pub(crate) fn sync_now(&mut self, cx: &mut Context<Self>) { self.sync(cx); }
@@ -656,12 +843,15 @@ impl TableView {
     }
 
     pub(crate) fn find_step(&mut self, by: i32, cx: &mut Context<Self>) {
+        let is_grid = self.view_kind(cx) == ViewKind::Grid;
         let Some(f) = self.find.as_mut() else { return };
         if !f.hits.is_empty() {
             f.at = (f.at as i32 + by).rem_euclid(f.hits.len() as i32) as usize;
             let c = f.hits[f.at];
-            self.sel = Some(Sel { anchor: c, head: c });
-            self.reveal(c, cx);
+            if is_grid {
+                self.sel = Some(Sel { anchor: c, head: c });
+                self.reveal(c, cx);
+            }
         }
         cx.notify();
     }
@@ -685,6 +875,7 @@ impl TableView {
         if save && !name.is_empty() {
             match r {
                 Rename::Table(t) => { self.edit(cx, |d| d.rename_table(t, &name)); }
+                Rename::View(vid) => { let tid = self.table; self.edit(cx, |d| d.rename_view(tid, vid, &name)); }
                 Rename::Field(f) => {
                     let tid = self.table;
                     let field = self.state.read(cx).doc.base.table(tid).and_then(|t| t.field(f)).cloned();
@@ -718,12 +909,13 @@ impl TableView {
             match r {
                 Rename::Table(t) => base.table(t).map(|t| t.name.clone()),
                 Rename::Field(f) => base.table(self.table).and_then(|t| t.field(f)).map(|f| f.name.clone()),
+                Rename::View(vid) => base.table(self.table).and_then(|t| t.view(vid)).map(|v| v.name.clone()),
             }
         };
         let Some(name) = name else { return };
         self.popup = None;
-        let size = if matches!(r, Rename::Field(_)) { text_sm() } else { 14. };
-        self.aux.update(cx, |t, cx| { t.size = size; t.font = matches!(r, Rename::Field(_)).then_some(crate::theme::DOC_UI_FONT); t.line_height = 20.; t.set_placeholder("", cx); t.set_text(&name, cx); t.select_all_text(cx); });
+        let size = if matches!(r, Rename::Field(_) | Rename::View(_)) { text_sm() } else { 14. };
+        self.aux.update(cx, |t, cx| { t.size = size; t.font = matches!(r, Rename::Field(_) | Rename::View(_)).then_some(crate::theme::DOC_UI_FONT); t.line_height = 20.; t.set_placeholder("", cx); t.set_text(&name, cx); t.select_all_text(cx); });
         window.focus(&self.aux.focus_handle(cx), cx);
         self.rename = Some(r);
         cx.notify();
@@ -734,12 +926,20 @@ impl Render for TableView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync(cx);
         if self.editing.is_none() && self.input.read(cx).is_focused(window) { window.focus(&self.focus, cx); }
+        match self.view_kind(cx) {
+            ViewKind::Kanban => kanban::prepare(self, window, cx),
+            ViewKind::Calendar => calendar::prepare(self, window, cx),
+            ViewKind::Gantt => gantt::prepare(self, window, cx),
+            ViewKind::Form => form::prepare(self, window, cx),
+            ViewKind::Grid => {}
+        }
         let state = self.state.clone();
         let st = state.read(cx);
+        let is_grid = st.doc.base.table(self.table).and_then(|t| t.view(self.view)).is_some_and(|v| v.kind == ViewKind::Grid);
         let root = div().id("table-view").key_context("Table").track_focus(&self.focus).relative().w_full().when(self.full, |d| d.h_full()).flex().flex_col()
             .bg(Theme::bg_body()).font_family(crate::theme::DOC_UI_FONT).text_size(px(text_sm())).text_color(Theme::text())
             .on_key_down(cx.listener(keys::key_down))
-            .when(self.sel.is_some() && self.editing.is_none() && self.focus.is_focused(window), |d| {
+            .when(is_grid && self.sel.is_some() && self.editing.is_none() && self.focus.is_focused(window), |d| {
                 let (focus, entity) = (self.focus.clone(), cx.entity());
                 d.child(canvas(|_, _, _| {}, move |bounds, _, window, cx| window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)).absolute().size_0())
             })
@@ -757,14 +957,27 @@ impl Render for TableView {
         let (Some(t), Some(v)) = (base.table(self.table), base.table(self.table).and_then(|t| t.view(self.view))) else {
             return root.into_any_element();
         };
-        if !self.full {
+        if !self.full && is_grid {
             let rows = self.tops.last().copied().unwrap_or(0.) + add_row_h();
             self.scroll.y = self.scroll.y.min((rows - rows.min(INLINE_MAX_ROWS_H)).max(0.));
         }
-        let main = grid::render(self, base, t, v, window, cx);
-        let side = self.expanded.and_then(|r| t.record(r)).map(|r| record::render(self, base, t, v, r, window, cx));
+        let main = match v.kind {
+            ViewKind::Grid => grid::render(self, base, t, v, window, cx),
+            ViewKind::Kanban => kanban::render(self, base, t, v, window, cx),
+            ViewKind::Calendar => calendar::render(self, base, t, v, window, cx),
+            ViewKind::Gantt => gantt::render(self, base, t, v, window, cx),
+            ViewKind::Form => form::render(self, base, t, v, window, cx),
+        };
+        let main = if !self.full && !is_grid {
+            div().relative().flex_1().min_h_0().flex().flex_col()
+                .rounded(px(frame_r())).overflow_hidden().bg(Theme::bg_body()).shadow(crate::design::shadow::frame())
+                .child(main).into_any_element()
+        } else { main };
+        let side = (v.kind != ViewKind::Form).then(|| self.expanded.and_then(|r| t.record(r)).map(|r| record::render(self, base, t, v, r, window, cx))).flatten();
         let body = div().flex_1().min_h_0().flex()
-            .child(div().relative().flex_1().min_w_0().h_full().flex().flex_col().child(main).children(menus::find_bar(self, cx)).children(menus::selection_bar(self, t, cx)))
+            .child(div().relative().flex_1().min_w_0().h_full().flex().flex_col()
+                .when(!is_grid, |d| { let b = self.body.clone(); d.child(canvas(move |bounds, _, _| b.set(bounds), |_, _, _, _| {}).absolute().size_full()) })
+                .child(main).children(menus::find_bar(self, cx)).children(menus::selection_bar(self, t, cx)))
             .children(side)
             .children(notes::ask(self, window, cx))
             .children(pages_ask::render(self, window, cx));
@@ -779,7 +992,8 @@ impl Render for TableView {
                 .child(crate::ui::squircle_outline(RADIUS, 0.5, crate::theme::Theme::line_sheet())))
         } else {
             let rows = self.tops.last().copied().unwrap_or(0.) + add_row_h();
-            let h = INLINE_HEAD_H + header_h() + rows.min(INLINE_MAX_ROWS_H) + 2. + self.lanes.get().1;
+            let grid_h = header_h() + rows.min(INLINE_MAX_ROWS_H) + 2. + self.lanes.get().1;
+            let h = INLINE_HEAD_H + inline_body_h(v.kind, grid_h, self.result.records.len());
             self.height = h;
             root.group("tb-block").h(px(h))
                 .child(menus::inline_header(self, t, v, cx))
