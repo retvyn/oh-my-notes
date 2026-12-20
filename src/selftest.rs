@@ -373,6 +373,28 @@ impl Run {
         self.until("final escape returns to empty pane", 5, |w, _, _| {
             w.view == View::Default && w.folder_current.is_none() && w.current.is_none()
         }).await?;
+
+        self.ws(|w, window, cx| {
+            w.show_view(View::Settings, cx);
+            w.start_recording("search", window, cx);
+            w.theme_menu = Some("paper".into());
+            w.lang_menu = Some(crate::settings::Lang::En);
+            w.trash_days_menu = true;
+            w.clear_active_pane(window, cx);
+        })?;
+        self.settle().await?;
+        let leaked = self.ws(|w, _, _| {
+            w.view != View::Default
+                || w.shortcut_recording.is_some()
+                || w.theme_menu.is_some()
+                || w.lang_menu.is_some()
+                || w.trash_days_menu
+                || w.tabs.menu.is_some()
+                || w.font_menu.is_some()
+        })?;
+        if leaked {
+            return Err("clear_active_pane leaked shortcut recording or settings/trash menus".into());
+        }
         Ok(())
     }
 

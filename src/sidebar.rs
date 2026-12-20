@@ -248,6 +248,7 @@ impl Workspace {
             cx.notify();
             return;
         }
+        self.finish_active_board_pending(window, cx);
         let target = target_key.to_string();
         if !self.save_before(cx, move |w, window, cx| w.switch_space_in(&target, window, cx)) {
             return;

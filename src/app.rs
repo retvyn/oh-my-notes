@@ -1405,7 +1405,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn clear_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn finish_active_board_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ed) = self.editor.clone() {
             ed.update(cx, |e, cx| {
                 if let Some(bv) = e.board_view() {
@@ -1413,10 +1413,18 @@ impl Workspace {
                 }
             });
         }
+    }
+
+    pub(crate) fn clear_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_active_board_pending(window, cx);
         if let Some(cur) = self.current.clone()
             && self.entries.iter().any(|e| e.id == cur && e.meta.kind == crate::store::DocKind::Table)
         {
             let _ = self.store.snapshot_table(&cur, true);
+        }
+        self.cancel_shortcut_recording(cx);
+        if self.view == View::Settings {
+            crate::editor::text::sync_emoji_style();
         }
         if self.history.is_some() { self.close_history(cx); }
         self.remember_scroll(cx);
@@ -1441,12 +1449,22 @@ impl Workspace {
         self.row_menu = None;
         self.create_menu = None;
         self.crumb_menu = None;
+        self.tabs.menu = None;
+        self.folder_drag.fav_menu = None;
+        self.folder_drag.space_switcher = None;
+        self.folder_drag.space_editor = None;
         self.doc_menu = false;
         self.doc_sub = None;
         self.mode_menu = false;
         self.doc_info = None;
         self.folder_page.view_menu = false;
         self.folder_page.sort_sub = false;
+        self.trash_menu = None;
+        self.trash_days_menu = false;
+        self.theme_menu = None;
+        self.lang_menu = None;
+        self.pref_menu = None;
+        self.close_font_menu(cx);
         self.tree_cursor = None;
         window.focus(&self.focus, cx);
         self.tabs_changed(cx);
@@ -1462,13 +1480,7 @@ impl Workspace {
         {
             return false;
         }
-        if let Some(ed) = self.editor.clone() {
-            ed.update(cx, |e, cx| {
-                if let Some(bv) = e.board_view() {
-                    bv.update(cx, |v, cx| v.finish_pending(window, cx));
-                }
-            });
-        }
+        self.finish_active_board_pending(window, cx);
         if !self.save_before(cx, |w, window, cx| { w.dismiss_active_view(window, cx); }) {
             return false;
         }
@@ -1529,7 +1541,7 @@ impl Workspace {
         let dialog_focused = self.dialog_focus.handle.contains_focused(window, cx);
         let in_page_view = self.editor.as_ref().is_some_and(|e| {
             let e = e.read(cx);
-            e.focus.is_focused(window) || e.board_open() || e.table_block_open()
+            page_view_holds_escape(e.holds_focus(window, cx), e.board_open(), e.table_block_open())
         });
         let list_menu = (self.create_menu.is_some() && !self.create_nav.is_focused(window))
             || (self.row_menu.is_some() && !crate::design::menu_has_focus(window));
@@ -3429,6 +3441,10 @@ pub(crate) fn resolve_workspace_escape_capture(s: WorkspaceEscapeCapture) -> Wor
     }
 }
 
+pub(crate) fn page_view_holds_escape(editor_holds_focus: bool, board_open: bool, table_block_open: bool) -> bool {
+    editor_holds_focus || board_open || table_block_open
+}
+
 pub(crate) fn resolve_workspace_escape_bubble(s: WorkspaceEscapeBubble) -> WorkspaceEscapeAction {
     if (s.view == View::Settings && !s.settings_filter_focused) || s.view == View::Trash {
         WorkspaceEscapeAction::CloseSettings
@@ -3512,6 +3528,30 @@ mod empty_pane_and_escape_tests {
         assert_eq!(
             resolve_workspace_escape_bubble(B { view: View::Trash, settings_filter_focused: false, focus_mode: false, has_active_content: false }),
             A::CloseSettings
+        );
+    }
+
+    #[test]
+    fn inline_table_or_child_focus_inside_page_prevents_premature_focus_mode_capture() {
+        assert!(super::page_view_holds_escape(true, false, false));
+        assert!(super::page_view_holds_escape(false, true, false));
+        assert!(super::page_view_holds_escape(false, false, true));
+        assert!(!super::page_view_holds_escape(false, false, false));
+
+        let clean = C::default();
+        assert_eq!(
+            resolve_workspace_escape_capture(C {
+                focus_mode_outside_page: !super::page_view_holds_escape(true, false, false),
+                ..clean
+            }),
+            A::None
+        );
+        assert_eq!(
+            resolve_workspace_escape_capture(C {
+                focus_mode_outside_page: !super::page_view_holds_escape(false, false, false),
+                ..clean
+            }),
+            A::LeaveFocus
         );
     }
 }

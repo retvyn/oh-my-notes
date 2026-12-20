@@ -1452,6 +1452,8 @@ impl Editor {
         self.hide_link_card(cx);
         self.core.break_coalescing();
         self.core.caret_to_end_of(id);
+        self.vim_after_pointer();
+        self.time_which_key(cx);
         window.focus(&self.focus, cx);
         if self.core.equation_on_leave() {
             self.changed_preserving_viewport(window, cx);
@@ -1480,8 +1482,11 @@ impl Editor {
             && self.core.sel.head.block == block
             && self.is_previewable_md_code(block);
         self.md_preview_hold = hold_md.then_some(block);
-        if hold_md && !self.core.sel.is_collapsed() {
-            self.core.sel = Selection::caret(self.core.sel.head);
+        if hold_md {
+            if !self.core.sel.is_collapsed() {
+                self.core.sel = Selection::caret(self.core.sel.head);
+            }
+            self.vim_enter_normal_for_hold(cx);
         }
         self.close_menu_focus(window, cx);
         self.changed_with_scroll(intent, window, cx);
@@ -1768,6 +1773,7 @@ impl Editor {
             })
             .unwrap_or_default();
         if us[i].text
+            && !self.md_preview_held()
             && let Some(l) = cache.get(&h.block)
             && !l.rows.is_empty()
         {
@@ -2447,7 +2453,15 @@ impl Editor {
             return true;
         }
         if self.board_block_open() {
+            if let Some(bv) = self.board_view()
+                && bv.update(cx, |v, cx| crate::board::keys::dismiss_transient(v, window, cx))
+            {
+                return true;
+            }
             self.close_open_board(window, cx);
+            return true;
+        }
+        if self.dismiss_table_transient(window, cx) {
             return true;
         }
         if self.table_block_open() {
@@ -2513,10 +2527,18 @@ impl Editor {
                 return;
             }
             EditorEscapeAction::CloseBoardBlock => {
+                if let Some(bv) = self.board_view()
+                    && bv.update(cx, |v, cx| crate::board::keys::dismiss_transient(v, window, cx))
+                {
+                    return;
+                }
                 self.close_open_board(window, cx);
                 return;
             }
             EditorEscapeAction::CloseTableBlock => {
+                if self.dismiss_table_transient(window, cx) {
+                    return;
+                }
                 self.close_open_table(window, cx);
                 return;
             }
@@ -2582,6 +2604,9 @@ impl Editor {
                 }
             }
             EditorEscapeAction::DismissDoc => {
+                if self.dismiss_table_transient(window, cx) {
+                    return;
+                }
                 cx.emit(EditorEvent::Dismiss);
                 return;
             }

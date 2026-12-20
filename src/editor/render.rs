@@ -1490,6 +1490,7 @@ impl Editor {
             if !self.core.sel.is_collapsed() {
                 self.core.sel = core::Selection::caret(self.core.sel.head);
             }
+            self.vim_enter_normal_for_hold(cx);
         }
         if plan.checkpoint {
             self.core.checkpoint(core::EditKind::Other);

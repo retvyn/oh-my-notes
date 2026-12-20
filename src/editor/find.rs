@@ -397,9 +397,7 @@ impl Editor {
 
     pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(f) = self.find.take() else { return };
-        if let Some((id, r)) = f.current.and_then(|i| f.matches.get(i).cloned()) {
-            self.core.block_sel = None;
-            self.core.sel = Selection { anchor: Pos::new(id, r.start), head: Pos::new(id, r.end) };
+        if apply_find_selection(&mut self.core, &mut self.md_preview_hold, f.current.and_then(|i| f.matches.get(i).cloned())) {
             self.toolbar_hidden = true;
         }
         window.focus(&self.focus, cx);
@@ -416,10 +414,7 @@ impl Editor {
 
     fn reveal_hit(&mut self, hit: Option<(BlockId, Range<usize>)>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((id, r)) = hit else { return false };
-        self.md_preview_hold = None;
-        self.core.block_sel = None;
-        self.core.cell_sel = None;
-        self.core.sel = Selection { anchor: Pos::new(id, r.start), head: Pos::new(id, r.end) };
+        apply_find_selection(&mut self.core, &mut self.md_preview_hold, Some((id, r.clone())));
         self.toolbar_hidden = true;
         self.restore_top = None;
         self.reveal = Some((super::render::Reveal::Find(Pos::new(id, r.start)), 0));
@@ -690,6 +685,19 @@ impl Editor {
             .child(body);
         Some(el.into_any_element())
     }
+}
+
+fn apply_find_selection(
+    core: &mut super::core::Core,
+    md_preview_hold: &mut Option<BlockId>,
+    hit: Option<(BlockId, Range<usize>)>,
+) -> bool {
+    let Some((id, r)) = hit else { return false };
+    *md_preview_hold = None;
+    core.block_sel = None;
+    core.cell_sel = None;
+    core.sel = Selection { anchor: Pos::new(id, r.start), head: Pos::new(id, r.end) };
+    true
 }
 
 #[cfg(test)]
@@ -986,5 +994,30 @@ mod tests {
         assert_eq!(fc.capped, fresh.capped);
         assert_eq!(fc.matches, fresh.matches);
         assert!(!fc.capped);
+    }
+
+    #[test]
+    fn close_find_selection_clears_md_preview_hold_and_cell_sel_only_on_match() {
+        let doc = crate::docxml::parse("<title>T</title>\n<pre lang=\"markdown\"><code># Heading\n\nneedle</code></pre>\n").unwrap();
+        let mut core = crate::editor::core::Core::new(doc);
+        let md_id = core.doc.blocks[0].id;
+        let mut hold = Some(md_id);
+
+        assert!(!super::apply_find_selection(&mut core, &mut hold, None));
+        assert_eq!(hold, Some(md_id));
+
+        core.select_block(md_id);
+        core.cell_sel = Some(crate::editor::table::CellSel {
+            table: md_id,
+            anchor: (0, 0),
+            head: (0, 0),
+            kind: crate::editor::table::CellSelKind::Range,
+        });
+        assert!(super::apply_find_selection(&mut core, &mut hold, Some((md_id, 11..17))));
+        assert_eq!(hold, None);
+        assert!(core.block_sel.is_none());
+        assert!(core.cell_sel.is_none());
+        assert_eq!(core.sel.anchor, crate::editor::core::Pos::new(md_id, 11));
+        assert_eq!(core.sel.head, crate::editor::core::Pos::new(md_id, 17));
     }
 }

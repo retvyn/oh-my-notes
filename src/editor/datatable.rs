@@ -206,8 +206,18 @@ impl Editor {
     pub fn table_open(&self) -> bool { self.datatables.open.is_some() }
 
     pub(super) fn dismiss_table_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(view) = self.datatables.open.and_then(|id| self.datatables.views.get(&id)).map(|v| v.0.clone()) else { return false };
-        view.update(cx, |v, cx| crate::table::keys::dismiss_transient(v, window, cx))
+        let open_id = self.datatables.open;
+        if let Some(view) = open_id.and_then(|id| self.datatables.views.get(&id)).map(|v| v.0.clone())
+            && view.update(cx, |v, cx| crate::table::keys::dismiss_transient(v, window, cx))
+        {
+            return true;
+        }
+        let mut views: Vec<_> = self.datatables.views.iter()
+            .filter(|(id, _)| Some(**id) != open_id)
+            .map(|(id, (v, _))| (id.0, v.clone()))
+            .collect();
+        views.sort_by_key(|(id, _)| *id);
+        views.into_iter().any(|(_, view)| view.update(cx, |v, cx| crate::table::keys::dismiss_transient(v, window, cx)))
     }
 
     pub fn commit_tables(&mut self, cx: &mut Context<Self>) {

@@ -55,12 +55,12 @@ impl Editor {
     }
 
     pub(super) fn vim_after_pointer(&mut self) {
-        if !self.vim_enabled() { return }
-        if self.vim.mode == VimMode::Insert { return self.vim.insert_moved(&mut self.core) }
-        if !self.core.sel.is_collapsed() && !self.core.in_block_mode() {
-            if self.vim.mode == VimMode::Normal { self.vim.mode = VimMode::VisualChar; }
-        } else {
-            self.vim.enter_normal(&mut self.core);
+        sync_vim_after_pointer(self.vim_enabled(), &mut self.vim, &mut self.core);
+    }
+
+    pub(super) fn vim_enter_normal_for_hold(&mut self, cx: &mut Context<Self>) {
+        if sync_vim_enter_normal(self.vim_enabled(), &mut self.vim, &mut self.core) {
+            self.time_which_key(cx);
         }
     }
 
@@ -79,19 +79,60 @@ impl Editor {
         if !self.vim_enabled() || !self.focus.is_focused(window) || self.vim_overlay_busy() || self.core.in_block_mode() || self.core.cell_sel.is_some() { return }
         let ks = &ev.keystroke;
         let esc = ks.key == "escape" || (ks.modifiers.control && ks.key == "[");
-        if self.md_preview_held() {
-            if esc && self.vim.mode == VimMode::Insert {
-                if self.core.is_composing() {
-                    self.cancel_marked();
-                } else {
-                    self.discard_marked();
+        if let Some(id) = self.md_preview_held_id() {
+            match classify_held_preview_vim_key(
+                self.vim.mode,
+                self.vim.flash.active,
+                self.vim.flash.op.is_some(),
+                self.vim.pending_op,
+                self.vim.pending_prefix,
+                self.vim.count.is_some(),
+                ks,
+            ) {
+                HeldPreviewVimAction::Ignore => {
+                    if self.vim.mode == VimMode::Normal && self.vim.pending_prefix.is_none() && self.vim.count.take().is_some() {
+                        self.time_which_key(cx);
+                        cx.notify();
+                    }
+                    return;
                 }
-                self.vim.enter_normal(&mut self.core);
-                cx.stop_propagation();
-                self.time_which_key(cx);
-                return self.changed_preserving_viewport(window, cx);
+                HeldPreviewVimAction::ExitInsertPreservePreview => {
+                    if self.core.is_composing() {
+                        self.cancel_marked();
+                    } else {
+                        self.discard_marked();
+                    }
+                    self.vim.enter_normal(&mut self.core);
+                    cx.stop_propagation();
+                    self.time_which_key(cx);
+                    return self.changed_preserving_viewport(window, cx);
+                }
+                HeldPreviewVimAction::EnterCodePreview => {
+                    if self.marked.is_some() { return }
+                    self.enter_code_preview(id, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                HeldPreviewVimAction::RunClearingHold => {
+                    if self.marked.is_some() { return }
+                    let Some(vk) = to_vim_key(ks) else { return };
+                    self.md_preview_hold = None;
+                    if self.run_vim_key(vk, window, cx) {
+                        cx.stop_propagation();
+                        self.time_which_key(cx);
+                    }
+                    return;
+                }
+                HeldPreviewVimAction::RunKeepingHold => {
+                    if self.marked.is_some() { return }
+                    let Some(vk) = to_vim_key(ks) else { return };
+                    if self.run_vim_key(vk, window, cx) {
+                        cx.stop_propagation();
+                        self.time_which_key(cx);
+                    }
+                    return;
+                }
             }
-            return;
         }
         if self.marked.is_some() && self.vim.mode == VimMode::Insert && esc {
             self.discard_marked();
@@ -106,7 +147,31 @@ impl Editor {
     }
 
     pub(super) fn vim_ctrl(&mut self, c: char, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.vim_enabled() || self.vim_overlay_busy() || self.md_preview_held() || !self.run_vim_key(VimKey::ctrl_char(c), window, cx) { cx.propagate(); } else { self.time_which_key(cx); }
+        match decide_vim_ctrl(
+            self.vim_enabled(),
+            self.vim_overlay_busy(),
+            self.md_preview_held(),
+            self.vim.mode,
+            self.vim.flash.active,
+            self.vim.pending_op,
+            self.vim.pending_prefix,
+            c,
+        ) {
+            VimCtrlDecision::Propagate => cx.propagate(),
+            VimCtrlDecision::ConsumeBlocked => {
+                if self.vim.mode == VimMode::Normal && self.vim.pending_prefix.is_none() && self.vim.count.take().is_some() {
+                    self.time_which_key(cx);
+                    cx.notify();
+                }
+            }
+            VimCtrlDecision::Run => {
+                if !self.run_vim_key(VimKey::ctrl_char(c), window, cx) {
+                    cx.propagate();
+                } else {
+                    self.time_which_key(cx);
+                }
+            }
+        }
     }
 
     fn run_vim_key(&mut self, vk: VimKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -119,6 +184,7 @@ impl Editor {
             }
             return true;
         }
+        let held_before = self.md_preview_held_id();
         let (before, dollar) = (self.core.sel.head, vk.ch == Some('$') && !vk.ctrl);
         let outcome = self.vim.handle_key(&mut self.core, vk);
         if !outcome.consumed { return false }
@@ -128,7 +194,11 @@ impl Editor {
         let Some(cmd) = outcome.view_cmd else {
             if outcome.changed {
                 self.toolbar_hidden = true;
-                self.changed(window, cx);
+                if held_before.is_some_and(|id| self.core.sel.head.block == id) {
+                    self.changed_preserving_viewport(window, cx);
+                } else {
+                    self.changed(window, cx);
+                }
             } else {
                 cx.notify();
             }
@@ -162,10 +232,15 @@ impl Editor {
     }
 
     fn vim_rows(&mut self, rows: usize, down: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let held = self.md_preview_held_id();
         for _ in 0..rows { self.move_v_vim(down, extend); }
         self.vim.post_vertical_move(&mut self.core);
         self.toolbar_hidden = true;
-        self.changed(window, cx);
+        if held.is_some_and(|id| self.core.sel.head.block == id) {
+            self.changed_preserving_viewport(window, cx);
+        } else {
+            self.changed(window, cx);
+        }
     }
 
     fn find_last_query(&self, forward: bool, cx: &App) -> Option<(BlockId, Range<usize>)> {
@@ -189,7 +264,8 @@ impl Editor {
         let viewport = self.list.viewport_bounds();
         let cache = self.cache.borrow();
         let mut visible: Vec<(BlockId, &RichText, Range<usize>)> = vec![];
-        for u in self.core.units().into_iter().filter(|u| u.text) {
+        let held = self.md_preview_held_id();
+        for u in self.core.units().into_iter().filter(|u| u.text && Some(u.id) != held) {
             let (Some(rt), Some(l)) = (self.core.text_of(u.id), cache.get(&u.id)) else { continue };
             if l.bounds.bottom() < viewport.top() || l.bounds.top() > viewport.bottom() { continue }
             let (mut a, mut b) = (usize::MAX, 0);
@@ -310,6 +386,146 @@ impl Editor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldPreviewVimAction {
+    Ignore,
+    ExitInsertPreservePreview,
+    EnterCodePreview,
+    RunClearingHold,
+    RunKeepingHold,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_held_preview_vim_key(
+    mode: VimMode,
+    flash_active: bool,
+    flash_has_op: bool,
+    pending_op: Option<Operator>,
+    pending_prefix: Option<PendingPrefix>,
+    has_count: bool,
+    ks: &Keystroke,
+) -> HeldPreviewVimAction {
+    if ks.modifiers.platform || ks.modifiers.alt || ks.modifiers.function {
+        return HeldPreviewVimAction::Ignore;
+    }
+    let esc = (ks.key == "escape" && !ks.modifiers.control && !ks.modifiers.shift)
+        || (ks.modifiers.control && !ks.modifiers.shift && ks.key == "[");
+    if mode == VimMode::Insert {
+        return if esc { HeldPreviewVimAction::ExitInsertPreservePreview } else { HeldPreviewVimAction::Ignore };
+    }
+    if mode != VimMode::Normal || pending_op.is_some() {
+        return HeldPreviewVimAction::Ignore;
+    }
+    if flash_active {
+        if ks.modifiers.control && ks.key != "[" {
+            return HeldPreviewVimAction::Ignore;
+        }
+        return if flash_has_op { HeldPreviewVimAction::Ignore } else { HeldPreviewVimAction::RunKeepingHold };
+    }
+    if let Some(prefix) = pending_prefix {
+        if ks.modifiers.control {
+            return HeldPreviewVimAction::Ignore;
+        }
+        return match prefix {
+            PendingPrefix::G | PendingPrefix::Bracket { .. } | PendingPrefix::Space => HeldPreviewVimAction::RunKeepingHold,
+            PendingPrefix::Find(_) | PendingPrefix::Replace | PendingPrefix::TextObj { .. } => HeldPreviewVimAction::Ignore,
+        };
+    }
+    if !ks.modifiers.control && !ks.modifiers.shift && ks.key == "enter" {
+        return HeldPreviewVimAction::EnterCodePreview;
+    }
+    let Some(vk) = to_vim_key(ks) else {
+        return HeldPreviewVimAction::Ignore;
+    };
+    if vk.ctrl {
+        return if !ks.modifiers.shift && matches!(vk.key.as_str(), "d" | "u" | "o" | "i") {
+            HeldPreviewVimAction::RunKeepingHold
+        } else {
+            HeldPreviewVimAction::Ignore
+        };
+    }
+    if vk.key == "space" {
+        return HeldPreviewVimAction::RunKeepingHold;
+    }
+    let Some(ch) = vk.ch else {
+        return HeldPreviewVimAction::Ignore;
+    };
+    match ch {
+        'i' | 'a' | 'I' | 'A' => HeldPreviewVimAction::RunClearingHold,
+        'j' | 'k' | 'G' | 'g' | '[' | ']' | ' ' | '/' | 'n' | 'N' | 's' => HeldPreviewVimAction::RunKeepingHold,
+        '1'..='9' => HeldPreviewVimAction::RunKeepingHold,
+        '0' if has_count => HeldPreviewVimAction::RunKeepingHold,
+        _ => HeldPreviewVimAction::Ignore,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VimCtrlDecision {
+    Propagate,
+    ConsumeBlocked,
+    Run,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_vim_ctrl(
+    vim_enabled: bool,
+    overlay_busy: bool,
+    md_preview_held: bool,
+    mode: VimMode,
+    flash_active: bool,
+    pending_op: Option<Operator>,
+    pending_prefix: Option<PendingPrefix>,
+    c: char,
+) -> VimCtrlDecision {
+    if !vim_enabled || overlay_busy {
+        return VimCtrlDecision::Propagate;
+    }
+    if md_preview_held && !held_preview_allows_vim_ctrl(mode, flash_active, pending_op, pending_prefix, c) {
+        return VimCtrlDecision::ConsumeBlocked;
+    }
+    VimCtrlDecision::Run
+}
+
+fn held_preview_allows_vim_ctrl(
+    mode: VimMode,
+    flash_active: bool,
+    pending_op: Option<Operator>,
+    pending_prefix: Option<PendingPrefix>,
+    c: char,
+) -> bool {
+    mode == VimMode::Normal
+        && !flash_active
+        && pending_op.is_none()
+        && pending_prefix.is_none()
+        && matches!(c, 'd' | 'u' | 'o' | 'i')
+}
+
+pub(super) fn sync_vim_enter_normal(
+    vim_enabled: bool,
+    vim: &mut fdl_core::editor::vim::VimState,
+    core: &mut super::core::Core,
+) -> bool {
+    if !vim_enabled {
+        return false;
+    }
+    vim.enter_normal(core);
+    true
+}
+
+pub(super) fn sync_vim_after_pointer(
+    vim_enabled: bool,
+    vim: &mut fdl_core::editor::vim::VimState,
+    core: &mut super::core::Core,
+) {
+    if !vim_enabled { return }
+    if vim.mode == VimMode::Insert { return vim.insert_moved(core) }
+    if !core.sel.is_collapsed() && !core.in_block_mode() {
+        if vim.mode == VimMode::Normal { vim.mode = VimMode::VisualChar; }
+    } else {
+        vim.enter_normal(core);
+    }
+}
+
 fn op_line(op: Operator) -> &'static str {
     match op { Operator::Delete => "dd", Operator::Change => "cc", Operator::Yank => "yy", Operator::Indent => ">>", Operator::Outdent => "<<" }
 }
@@ -360,6 +576,135 @@ mod tests {
         let ctrl_r = to_vim_key(&ks("r", Some("\u{12}"), Modifiers { control: true, ..Default::default() })).unwrap();
         assert!(ctrl_r.ctrl && ctrl_r.ch == Some('r'));
         assert_eq!(to_vim_key(&ks("escape", None, Modifiers::default())).unwrap().ch, None);
+    }
+
+    #[test]
+    fn held_markdown_preview_vim_keys_allow_entry_and_navigation_while_blocking_edits() {
+        use super::{
+            HeldPreviewVimAction as A, VimCtrlDecision as C, VimMode, classify_held_preview_vim_key, decide_vim_ctrl,
+            held_preview_allows_vim_ctrl, sync_vim_after_pointer, sync_vim_enter_normal,
+        };
+        let plain = Modifiers::default();
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        let cmd = Modifiers { platform: true, ..Default::default() };
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let ctrl_shift = Modifiers { control: true, shift: true, ..Default::default() };
+
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, false, &ks("enter", None, plain)), A::EnterCodePreview);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, false, &ks("enter", None, shift)), A::Ignore);
+
+        for (k, ch, m) in [("i", "i", plain), ("a", "a", plain), ("i", "I", shift), ("a", "A", shift)] {
+            assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, false, &ks(k, Some(ch), m)), A::RunClearingHold, "{ch}");
+        }
+
+        for (k, ch, m) in [
+            ("j", Some("j"), plain),
+            ("k", Some("k"), plain),
+            ("g", Some("g"), plain),
+            ("g", Some("G"), shift),
+            ("[", Some("["), plain),
+            ("]", Some("]"), plain),
+            ("space", Some(" "), plain),
+            ("/", Some("/"), plain),
+            ("n", Some("n"), plain),
+            ("n", Some("N"), shift),
+            ("s", Some("s"), plain),
+            ("2", Some("2"), plain),
+        ] {
+            assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, false, &ks(k, ch, m)), A::RunKeepingHold, "{k}");
+        }
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, false, &ks("0", Some("0"), plain)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, true, &ks("0", Some("0"), plain)), A::RunKeepingHold);
+
+        for (k, ch, m) in [
+            ("d", "d", plain), ("c", "c", plain), ("y", "y", plain), ("x", "x", plain),
+            ("p", "p", plain), ("r", "r", plain), ("o", "o", plain), ("o", "O", shift),
+            ("u", "u", plain), (".", ".", plain), ("v", "v", plain), ("v", "V", shift),
+            ("h", "h", plain), ("l", "l", plain), ("w", "w", plain), ("f", "f", plain),
+        ] {
+            assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, false, &ks(k, Some(ch), m)), A::Ignore, "{ch}");
+        }
+
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, Some(PendingPrefix::G), false, &ks("g", Some("g"), plain)), A::RunKeepingHold);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, Some(PendingPrefix::G), false, &ks("d", Some("d"), plain)), A::RunKeepingHold);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, Some(PendingPrefix::Bracket { next: true }), false, &ks("h", Some("h"), plain)), A::RunKeepingHold);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, Some(PendingPrefix::Space), false, &ks("b", Some("b"), plain)), A::RunKeepingHold);
+        for prefix in [PendingPrefix::G, PendingPrefix::Bracket { next: true }, PendingPrefix::Bracket { next: false }, PendingPrefix::Space] {
+            for ctrl_key in ["r", "d", "u", "o", "i"] {
+                assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, Some(prefix), false, &ks(ctrl_key, None, ctrl)), A::Ignore, "{prefix:?} ctrl-{ctrl_key}");
+            }
+        }
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, false, &ks("r", None, ctrl)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, false, &ks("d", None, ctrl_shift)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, false, &ks("i", Some("i"), cmd)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, None, None, false, &ks("j", Some("j"), alt)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, false, false, Some(Operator::Delete), None, false, &ks("d", Some("d"), plain)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::VisualChar, false, false, None, None, false, &ks("j", Some("j"), plain)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Insert, false, false, None, None, false, &ks("escape", None, plain)), A::ExitInsertPreservePreview);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Insert, false, false, None, None, false, &ks("[", None, ctrl)), A::ExitInsertPreservePreview);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Insert, false, false, None, None, false, &ks("escape", None, cmd)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Insert, false, false, None, None, false, &ks("[", None, ctrl_shift)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Insert, false, false, None, None, false, &ks("a", Some("a"), plain)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, true, false, None, None, false, &ks("a", Some("a"), plain)), A::RunKeepingHold);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, true, false, None, None, false, &ks("r", None, ctrl)), A::Ignore);
+        assert_eq!(classify_held_preview_vim_key(VimMode::Normal, true, true, None, None, false, &ks("a", Some("a"), plain)), A::Ignore);
+
+        for c in ['d', 'u', 'o', 'i'] {
+            assert!(held_preview_allows_vim_ctrl(VimMode::Normal, false, None, None, c));
+            assert_eq!(decide_vim_ctrl(true, false, true, VimMode::Normal, false, None, None, c), C::Run);
+            assert_eq!(decide_vim_ctrl(true, false, true, VimMode::Normal, false, None, Some(PendingPrefix::G), c), C::ConsumeBlocked);
+            assert_eq!(decide_vim_ctrl(true, false, true, VimMode::Normal, true, None, None, c), C::ConsumeBlocked);
+        }
+        assert!(!held_preview_allows_vim_ctrl(VimMode::Normal, false, None, None, 'r'));
+        assert!(!held_preview_allows_vim_ctrl(VimMode::Normal, false, Some(Operator::Delete), None, 'd'));
+        assert!(!held_preview_allows_vim_ctrl(VimMode::Insert, false, None, None, 'd'));
+        assert_eq!(decide_vim_ctrl(true, false, true, VimMode::Normal, false, None, None, 'r'), C::ConsumeBlocked);
+        assert_eq!(decide_vim_ctrl(true, false, true, VimMode::Normal, false, None, Some(PendingPrefix::G), 'r'), C::ConsumeBlocked);
+        assert_eq!(decide_vim_ctrl(true, false, false, VimMode::Normal, false, None, None, 'r'), C::Run);
+        assert_eq!(decide_vim_ctrl(false, false, true, VimMode::Normal, false, None, None, 'o'), C::Propagate);
+        assert_eq!(decide_vim_ctrl(true, true, true, VimMode::Normal, false, None, None, 'o'), C::Propagate);
+
+        let doc = crate::docxml::parse("<title>T</title>\n<p>first</p>\n<pre lang=\"markdown\"><code># Heading\n\nBody</code></pre>\n<p>last</p>\n").unwrap();
+        let mut core = crate::editor::core::Core::new(doc);
+        let p0 = core.doc.blocks[0].id;
+        let md_id = core.doc.blocks[1].id;
+        let last_id = core.doc.blocks[2].id;
+        let mut vim = fdl_core::editor::vim::VimState::default();
+
+        core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(md_id, 0));
+        vim.handle_key(&mut core, to_vim_key(&ks("g", Some("g"), plain)).unwrap());
+        assert_eq!(vim.pending_prefix, Some(PendingPrefix::G));
+        let bad = vim.handle_key(&mut core, to_vim_key(&ks("d", Some("d"), plain)).unwrap());
+        assert!(!bad.changed);
+        assert_eq!(vim.pending_prefix, None);
+        assert_eq!(vim.pending_op, None);
+        assert_eq!(core.text_of(md_id).unwrap().text, "# Heading\n\nBody");
+
+        vim.handle_key(&mut core, to_vim_key(&ks("g", Some("g"), plain)).unwrap());
+        let top = vim.handle_key(&mut core, to_vim_key(&ks("g", Some("g"), plain)).unwrap());
+        assert!(top.changed);
+        assert_ne!(core.sel.head.block, md_id);
+
+        core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(md_id, 0));
+        let end = vim.handle_key(&mut core, to_vim_key(&ks("g", Some("G"), shift)).unwrap());
+        assert!(end.changed);
+        assert_eq!(core.sel.head.block, last_id);
+
+        core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(md_id, 0));
+        vim.handle_key(&mut core, to_vim_key(&ks("v", Some("v"), plain)).unwrap());
+        assert_eq!(vim.mode, VimMode::VisualChar);
+        assert!(sync_vim_enter_normal(true, &mut vim, &mut core));
+        assert_eq!(vim.mode, VimMode::Normal);
+        assert!(core.sel.is_collapsed());
+
+        core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(p0, 0));
+        vim.handle_key(&mut core, to_vim_key(&ks("v", Some("V"), shift)).unwrap());
+        assert_eq!(vim.mode, VimMode::VisualLine);
+        core.caret_to_end_of(md_id);
+        sync_vim_after_pointer(true, &mut vim, &mut core);
+        assert_eq!(vim.mode, VimMode::Normal);
+        assert_eq!(core.sel.head.block, md_id);
     }
 
     #[test]
