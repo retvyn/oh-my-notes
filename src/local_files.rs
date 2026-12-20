@@ -122,7 +122,7 @@ impl Workspace {
                 if let Some(link) = connect { crate::cloud::Cloud::offer(&link, cx) }
                 self.open_settings(crate::settings::Page::Sync, cx);
             }
-            Ok(Target::App) => {}
+            Ok(Target::App) | Ok(Target::Clip { .. }) => {}
         }
     }
 
