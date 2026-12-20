@@ -33,7 +33,7 @@ fn tool_icons(v: &TableView, t: &Table, view: &View, add: bool, cx: &Context<Tab
             if n > 0 { b.font_features(crate::design::text::tabular_nums()) } else { b }
         } else { tool_btn(id, glyph, n).tip_above(crate::settings::text(tip), None) };
         let was = v.popup_open_from(id);
-        row = row.child(b.relative().child(v.anchor(id))
+        row = row.child(b.overlay_child(v.anchor(id))
             .on_click(cx.listener(move |v, _, window, cx| if was { v.close_popup(window, cx) } else if kind == panels::Kind::ViewConfig { v.open_view_config(window, cx) } else { v.hang_popup(id, crate::design::Align::End, |v, pos| panels::open(v, kind, pos, window, cx)) })));
     }
     row
@@ -70,7 +70,7 @@ fn view_tabs(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>) -> 
                 if ev.click_count() >= 2 { v.begin_rename(Rename::View(vid), window, cx); return; }
                 if !active { v.switch_view(vid, window, cx); return; }
                 if was { v.close_popup(window, cx); }
-                else { v.hang_popup(&key, crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewMenu(vid), cx)); }
+                else { v.hang_popup(&key, crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewMenu(vid), cx)); window.focus(&v.focus, cx); }
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
                 v.commit_edit(true, window, cx);
@@ -98,13 +98,14 @@ fn view_picker(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>) -
     let (mk, at) = TableView::mark();
     crate::design::Button::ghost("tb-view-pick").has_popup().selected(true)
         .icon(view_glyph(view.kind)).label(view.name.clone()).icon_end("chevron-down")
-        .relative().child(mk).child(v.anchor("tb-view-pick"))
-        .on_click(cx.listener(move |v, _, _, cx| {
+        .overlay_child(mk).overlay_child(v.anchor("tb-view-pick"))
+        .on_click(cx.listener(move |v, _, window, cx| {
             let items: Vec<DropItem> = views.iter().map(|(id, n, k)| DropItem::new(n.clone()).glyph(view_glyph(*k)).on(*id == vid)).collect();
             let ids: Vec<ViewId> = views.iter().map(|(id, ..)| *id).collect();
             v.open_dropdown(at.get(), 220., items, move |v, k, window, cx| {
                 if let Some(&next) = ids.get(k) { v.switch_view(next, window, cx); }
             }, cx);
+            window.focus(&v.focus, cx);
         }))
         .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
             v.commit_edit(true, window, cx);
@@ -126,9 +127,9 @@ pub(crate) fn bar(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>
     };
     let left = div().flex_1().min_w_0().flex().items_center().gap(px(crate::design::space::S1))
         .child(view_ctrl)
-        .child(crate::design::Button::ghost("tb-view-add").icon("plus").has_popup().relative().child(v.anchor("tb-view-add"))
+        .child(crate::design::Button::ghost("tb-view-add").icon("plus").has_popup().overlay_child(v.anchor("tb-view-add"))
             .tip_above(crate::settings::text("新建视图"), None)
-            .on_click(cx.listener(move |v, _, window, cx| if add_open { v.close_popup(window, cx) } else { v.hang_popup("tb-view-add", crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewAdd, cx)) })))
+            .on_click(cx.listener(move |v, _, window, cx| if add_open { v.close_popup(window, cx) } else { v.hang_popup("tb-view-add", crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewAdd, cx)); window.focus(&v.focus, cx); })))
         .when(view.kind != ViewKind::Form, |d| d
             .child(divider())
             .child(crate::design::Button::ghost("tb-add").icon("plus").label(crate::settings::label("添加记录")).on_click(cx.listener(|v, _, window, cx| v.add_record(None, window, cx)))));
@@ -138,8 +139,8 @@ pub(crate) fn bar(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>
         .child(divider())
         .child(tool_icons(v, t, view, named_tools, cx))
         .child(divider())
-        .when(view.kind != ViewKind::Form, |d| d.child(icon_button("tb-find", "search", false).on_click(cx.listener(|v, _, window, cx| v.open_find(window, cx)))))
-        .child(icon_button("tb-more", "ellipsis", false).has_popup().relative().child(v.anchor("tb-more")).on_click(cx.listener(move |v, _, window, cx| if more_open { v.close_popup(window, cx) } else { v.hang_popup("tb-more", crate::design::Align::End, |v, pos| v.open_popup(pos, Popup::More, cx)) })))
+        .when(view.kind == ViewKind::Grid, |d| d.child(icon_button("tb-find", "search", false).on_click(cx.listener(|v, _, window, cx| v.open_find(window, cx)))))
+        .child(icon_button("tb-more", "ellipsis", false).has_popup().overlay_child(v.anchor("tb-more")).on_click(cx.listener(move |v, _, window, cx| if more_open { v.close_popup(window, cx) } else { v.hang_popup("tb-more", crate::design::Align::End, |v, pos| v.open_popup(pos, Popup::More, cx)); window.focus(&v.focus, cx); })))
         .when(!v.standalone, |d| d.child(icon_button("tb-collapse", "x", false).tip_above(crate::settings::text("退出全屏"), None).on_click(cx.listener(|_, _, _, cx| cx.emit(TableEvent::Close)))));
     div().id("tb-bar").flex_none().h(px(BAR_H)).flex().items_center().justify_between().gap(px(crate::design::space::S2)).px(px(crate::design::space::S3)).border_b_1().border_color(line())
         .child(left).child(right)
@@ -156,16 +157,17 @@ pub(crate) fn inline_header(v: &TableView, t: &Table, view: &View, cx: &Context<
     let (in_mk, in_at) = TableView::mark();
     let view_pill = crate::design::Button::ghost("tb-in-view").sized(crate::design::ButtonSize::Xs).has_popup()
         .icon(view_glyph(view.kind)).label(view.name.clone()).icon_end("chevron-down")
-        .relative().child(in_mk).child(v.anchor("tb-in-view"))
-        .on_click(cx.listener(move |v, _, _, cx| {
+        .overlay_child(in_mk).overlay_child(v.anchor("tb-in-view"))
+        .on_click(cx.listener(move |v, _, window, cx| {
             let mut items: Vec<DropItem> = view_ids.iter().map(|(id, n, k)| DropItem::new(n.clone()).glyph(view_glyph(*k)).on(*id == cur_vid)).collect();
             let count = items.len();
             items.push(DropItem::new(label("新建视图")).glyph("plus"));
             let ids: Vec<ViewId> = view_ids.iter().map(|(id, ..)| *id).collect();
             v.open_dropdown(in_at.get(), 200., items, move |v, k, window, cx| {
                 if k < count { if let Some(&vid) = ids.get(k) { v.switch_view(vid, window, cx); } }
-                else { v.hang_popup("tb-in-view", crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewAdd, cx)); }
+                else { v.hang_popup("tb-in-view", crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewAdd, cx)); window.focus(&v.focus, cx); }
             }, cx);
+            window.focus(&v.focus, cx);
         }));
     let left = div().flex_none().flex().items_center().gap(px(6.)).px(px(4.)).group("tb-in-name")
         .child(img("illus/kinds/datatable.svg").flex_none().size(px(16.)))

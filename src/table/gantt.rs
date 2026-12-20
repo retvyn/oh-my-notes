@@ -18,6 +18,7 @@ const BAR_R: f32 = 6.;
 const HANDLE_W: f32 = 8.;
 const INSIDE_LABEL_MIN_W: f32 = 72.;
 const MIN_SPAN_DAYS: i64 = 180;
+const MAX_SPAN_DAYS: i64 = 36_500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DragMode {
@@ -50,6 +51,9 @@ pub(super) struct GanttUi {
     origin_day: i64,
     span_days: i64,
     initialized_view: Option<ViewId>,
+    cache_key: Option<((u64, TableId, ViewId, i64, u64), GanttScale, i64)>,
+    last_scale: Option<GanttScale>,
+    span_map: HashMap<usize, query::DateSpan>,
     drag: Option<GanttDrag>,
     thumb: Option<ThumbDrag>,
     mounted_at: Option<Instant>,
@@ -61,6 +65,9 @@ impl GanttUi {
         self.origin_day = 0;
         self.span_days = 0;
         self.initialized_view = None;
+        self.cache_key = None;
+        self.last_scale = None;
+        self.span_map.clear();
         self.drag = None;
         self.thumb = None;
         self.mounted_at = None;
@@ -82,17 +89,17 @@ fn px_per_day(scale: GanttScale) -> f32 {
     }
 }
 
-fn day_to_x(day: i64, origin_day: i64, px_day: f32) -> f32 { (day - origin_day) as f32 * px_day }
+fn day_to_x(day: i64, origin_day: i64, px_day: f32) -> f32 { day.saturating_sub(origin_day) as f32 * px_day }
 
-fn x_to_day(x: f32, origin_day: i64, px_day: f32) -> i64 { origin_day + (x / px_day).floor() as i64 }
+fn x_to_day(x: f32, origin_day: i64, px_day: f32) -> i64 { origin_day.saturating_add((x / px_day).floor() as i64) }
 
 fn delta_px_to_days(dx: f32, px_day: f32) -> i64 { (dx / px_day).round() as i64 }
 
 fn apply_drag(mode: DragMode, orig_start: i64, orig_end: i64, delta_days: i64) -> (i64, i64) {
     match mode {
-        DragMode::Move => (orig_start + delta_days, orig_end + delta_days),
-        DragMode::ResizeStart => ((orig_start + delta_days).min(orig_end), orig_end),
-        DragMode::ResizeEnd => (orig_start, (orig_end + delta_days).max(orig_start)),
+        DragMode::Move => (orig_start.saturating_add(delta_days), orig_end.saturating_add(delta_days)),
+        DragMode::ResizeStart => (orig_start.saturating_add(delta_days).min(orig_end), orig_end),
+        DragMode::ResizeEnd => (orig_start, orig_end.saturating_add(delta_days).max(orig_start)),
     }
 }
 
@@ -106,20 +113,65 @@ fn pad_for(scale: GanttScale) -> i64 {
 
 fn compute_window(spans: &[query::DateSpan], today_day: i64, scale: GanttScale) -> (i64, i64) {
     let pad = pad_for(scale);
-    let min_d = spans.iter().map(|s| s.start_day).min().unwrap_or(today_day).min(today_day);
-    let max_d = spans.iter().map(|s| s.end_day).max().unwrap_or(today_day).max(today_day);
-    let origin = min_d - pad;
-    let span = ((max_d + pad) - origin).max(MIN_SPAN_DAYS);
+    let half = MAX_SPAN_DAYS / 2 - pad;
+    let lo = today_day.saturating_sub(half);
+    let hi = today_day.saturating_add(half);
+    let mut min_d = today_day;
+    let mut max_d = today_day;
+    for s in spans {
+        min_d = min_d.min(s.start_day.clamp(lo, hi));
+        max_d = max_d.max(s.end_day.clamp(lo, hi));
+    }
+    let origin = min_d.saturating_sub(pad);
+    let span = max_d.saturating_add(pad).saturating_sub(origin).clamp(MIN_SPAN_DAYS, MAX_SPAN_DAYS);
     (origin, span)
 }
 
+fn shift_scroll_for_origin(scroll_x: f32, old_origin: i64, new_origin: i64, px_day: f32, viewport_w: f32, span_days: i64) -> f32 {
+    let total_w = span_days as f32 * px_day;
+    (scroll_x + old_origin.saturating_sub(new_origin) as f32 * px_day).clamp(0., (total_w - viewport_w).max(0.))
+}
+
+fn shift_scroll_for_scale(scroll_x: f32, old_origin: i64, old_scale: GanttScale, new_origin: i64, new_scale: GanttScale, viewport_w: f32, span_days: i64) -> f32 {
+    let old_px = px_per_day(old_scale);
+    let new_px = px_per_day(new_scale);
+    let center_day = old_origin as f64 + ((scroll_x + viewport_w * 0.5) / old_px) as f64;
+    let total_w = span_days as f32 * new_px;
+    (((center_day - new_origin as f64) as f32) * new_px - viewport_w * 0.5).clamp(0., (total_w - viewport_w).max(0.))
+}
+
+fn spans_from_records(t: &Table, view: &View, records: &[usize]) -> Vec<query::DateSpan> {
+    let start_f = view.opts.date.and_then(|id| t.field(id)).filter(|f| f.ty.is_date()).map(|f| f.id);
+    let end_f = view.opts.end.and_then(|id| t.field(id)).filter(|f| f.ty.is_date() && Some(f.id) != start_f).map(|f| f.id);
+    if start_f.is_none() && end_f.is_none() { return vec![]; }
+    let day_of = |r: &Record, fid: Option<FieldId>| fid.and_then(|id| match r.get(id) { Value::Date(ms) => Some(ms.div_euclid(DAY_MS)), _ => None });
+    let mut spans = Vec::new();
+    for &i in records {
+        let Some(r) = t.records.get(i) else { continue };
+        match (day_of(r, start_f), day_of(r, end_f)) {
+            (Some(s), Some(e)) => spans.push(query::DateSpan { rec_idx: i, start_day: s, end_day: e.max(s) }),
+            (Some(s), None) => spans.push(query::DateSpan { rec_idx: i, start_day: s, end_day: s }),
+            (None, Some(e)) => spans.push(query::DateSpan { rec_idx: i, start_day: e, end_day: e }),
+            (None, None) => {}
+        }
+    }
+    spans
+}
+
+fn bar_capabilities(editable_start: bool, editable_end: bool, has_end_field: bool, has_end_val: bool, bar_w: f32) -> (bool, bool, bool) {
+    let can_move = editable_start && (!has_end_val || editable_end);
+    let can_resize_start = editable_start && has_end_field && (has_end_val || editable_end) && bar_w >= 20.;
+    let can_resize_end = editable_end && bar_w >= 20.;
+    (can_move, can_resize_start, can_resize_end)
+}
+
 fn today_scroll_x(today_day: i64, origin_day: i64, px_day: f32, viewport_w: f32, total_w: f32) -> f32 {
-    ((today_day - origin_day) as f32 * px_day - viewport_w * 0.35).clamp(0., (total_w - viewport_w).max(0.))
+    (today_day.saturating_sub(origin_day) as f32 * px_day - viewport_w * 0.35).clamp(0., (total_w - viewport_w).max(0.))
 }
 
 fn today_day() -> i64 { field::today().div_euclid(DAY_MS) }
 
-fn day_weekday(day: i64) -> u32 { (day + 3).rem_euclid(7) as u32 }
+fn day_weekday(day: i64) -> u32 { day.saturating_add(3).rem_euclid(7) as u32 }
 
 fn month_start_day(y: i64, m: u32) -> i64 { fdl_core::time::days_from_civil(y, m, 1) }
 
@@ -154,26 +206,40 @@ fn timeline_viewport_h(v: &TableView) -> f32 {
 }
 
 pub(super) fn prepare(v: &mut TableView, _window: &mut Window, cx: &mut Context<TableView>) {
-    let info = {
+    let td = today_day();
+    let meta = {
         let st = v.state.read(cx);
-        let base = &st.doc.base;
-        base.table(v.table).and_then(|t| {
-            let view = t.view(v.view)?;
-            let (spans, _) = query::date_spans(base, t, view);
-            let td = today_day();
-            Some((view.id, view.opts.scale, compute_window(&spans, td, view.opts.scale), td))
-        })
+        st.doc.base.table(v.table).and_then(|t| t.view(v.view).map(|vw| (vw.id, vw.opts.scale)))
     };
-    let Some((vid, scale, (origin, span), td)) = info else { return };
+    let Some((vid, scale)) = meta else { return };
+    let key = (v.result_key, scale, td);
+    if v.gantt.initialized_view == Some(vid) && v.gantt.cache_key == Some(key) { return; }
+    let (spans, origin, span) = {
+        let st = v.state.read(cx);
+        let Some(t) = st.doc.base.table(v.table) else { return };
+        let Some(view) = t.view(v.view) else { return };
+        let spans = spans_from_records(t, view, &v.result.records);
+        let (origin, span) = compute_window(&spans, td, scale);
+        (spans, origin, span)
+    };
+    let vw = timeline_viewport_w(v);
+    let old_origin = v.gantt.origin_day;
+    let old_scale = v.gantt.last_scale;
+    v.gantt.span_map = spans.into_iter().map(|s| (s.rec_idx, s)).collect();
     v.gantt.origin_day = origin;
     v.gantt.span_days = span;
+    v.gantt.last_scale = Some(scale);
+    v.gantt.cache_key = Some(key);
     if v.gantt.initialized_view != Some(vid) {
         v.gantt.initialized_view = Some(vid);
         v.gantt.mounted_at = Some(Instant::now());
         let px_day = px_per_day(scale);
-        let vw = timeline_viewport_w(v);
         v.scroll.x = today_scroll_x(td, origin, px_day, vw, span as f32 * px_day);
         v.scroll.y = 0.;
+    } else if let Some(prev) = old_scale && prev != scale {
+        v.scroll.x = shift_scroll_for_scale(v.scroll.x, old_origin, prev, origin, scale, vw, span);
+    } else if old_origin != origin {
+        v.scroll.x = shift_scroll_for_origin(v.scroll.x, old_origin, origin, px_per_day(scale), vw, span);
     }
 }
 
@@ -193,6 +259,8 @@ struct Layout {
     today: i64,
     date_fid: FieldId,
     end_fid: Option<FieldId>,
+    editable_start: bool,
+    editable_end: bool,
 }
 
 fn sub_header(view: &View, lay: &Layout, cx: &Context<TableView>) -> Stateful<Div> {
@@ -213,30 +281,13 @@ fn sub_header(view: &View, lay: &Layout, cx: &Context<TableView>) -> Stateful<Di
         .child(div().flex().items_center().gap(px(space::S2)).child(seg).child(today_btn))
 }
 
-fn switch_scale(v: &mut TableView, next: GanttScale, cx: &mut Context<TableView>) {
+pub(super) fn switch_scale(v: &mut TableView, next: GanttScale, cx: &mut Context<TableView>) {
     let old = {
         let st = v.state.read(cx);
         st.doc.base.table(v.table).and_then(|t| t.view(v.view)).map(|vw| vw.opts.scale).unwrap_or(GanttScale::Week)
     };
     if old == next { return; }
-    let old_px = px_per_day(old);
-    let new_px = px_per_day(next);
-    let vw = timeline_viewport_w(v);
-    let center_day = v.gantt.origin_day as f32 + (v.scroll.x + vw * 0.5) / old_px;
     v.edit_view(cx, |view| view.opts.scale = next);
-    let (origin, span) = {
-        let st = v.state.read(cx);
-        let base = &st.doc.base;
-        base.table(v.table).and_then(|t| t.view(v.view).map(|vw| {
-            let (spans, _) = query::date_spans(base, t, vw);
-            compute_window(&spans, today_day(), next)
-        })).unwrap_or((v.gantt.origin_day, v.gantt.span_days))
-    };
-    v.gantt.origin_day = origin;
-    v.gantt.span_days = span;
-    let total_w = span as f32 * new_px;
-    v.scroll.x = ((center_day - origin as f32) * new_px - vw * 0.5).clamp(0., (total_w - vw).max(0.));
-    cx.notify();
 }
 
 fn left_column(v: &TableView, t: &Table, spans: &HashMap<usize, query::DateSpan>, lay: &Layout, cx: &Context<TableView>) -> Div {
@@ -432,13 +483,14 @@ fn bar_element(v: &TableView, base: &Base, t: &Table, view: &View, row_i: usize,
         None => (span.start_day, span.end_day),
     };
     let bar_x = day_to_x(s_day, lay.origin, lay.px_day) - lay.sx;
-    let bar_w = (((e_day - s_day + 1).max(1)) as f32 * lay.px_day).max(12.);
+    let bar_w = ((e_day.saturating_sub(s_day).saturating_add(1).max(1)) as f32 * lay.px_day).max(12.);
     if bar_x + bar_w < -240. || bar_x > lay.vw + 40. { return vec![]; }
     let bar_top = row_i as f32 * ROW_H - lay.sy + BAR_Y;
     let (bar_bg, bar_fg) = bar_colors(base, t, rec, view, lay.today * DAY_MS, false);
     let title = { let s = t.title(rec); if s.is_empty() { label("未命名记录") } else { s } };
     let inside = bar_w >= INSIDE_LABEL_MIN_W;
-    let resizable = lay.end_fid.is_some() && bar_w >= 20.;
+    let has_end_val = lay.end_fid.is_some_and(|ef| matches!(rec.get(ef), Value::Date(_)));
+    let (can_move, can_resize_start, can_resize_end) = bar_capabilities(lay.editable_start, lay.editable_end, lay.end_fid.is_some(), has_end_val, bar_w);
     let dragging = active_drag.is_some_and(|d| d.moved);
     let start_drag = move |mode: DragMode| cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
         cx.stop_propagation();
@@ -448,20 +500,29 @@ fn bar_element(v: &TableView, base: &Base, t: &Table, view: &View, row_i: usize,
     let mut bar = div().id(("tb-gantt-bar", rid)).absolute().left(px(bar_x)).top(px(bar_top)).w(px(bar_w)).h(px(BAR_H))
         .rounded(px(BAR_R)).bg(bar_bg).opacity(op).flex().items_center().overflow_hidden()
         .shadow(if dragging { shadow::picked() } else { vec![shadow::ring(alpha(bar_fg, 0.22), 0.5)] })
-        .cursor(if dragging { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
         .when(inside, |d| d.px(px(space::S2)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
             .text_size(px(text_xs())).text_color(bar_fg).child(ui_text(title.clone()).optical())))
-        .on_mouse_down(MouseButton::Left, start_drag(DragMode::Move))
         .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
             cx.stop_propagation();
             v.open_cell_menu(rid, ev.position, cx);
         }));
-    if resizable {
-        bar = bar
-            .child(div().id(("tb-gantt-l", rid)).absolute().left_0().top_0().bottom_0().w(px(HANDLE_W))
-                .cursor(CursorStyle::ResizeLeftRight).on_mouse_down(MouseButton::Left, start_drag(DragMode::ResizeStart)))
-            .child(div().id(("tb-gantt-r", rid)).absolute().right_0().top_0().bottom_0().w(px(HANDLE_W))
-                .cursor(CursorStyle::ResizeLeftRight).on_mouse_down(MouseButton::Left, start_drag(DragMode::ResizeEnd)));
+    bar = if can_move {
+        bar.cursor(if dragging { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
+            .on_mouse_down(MouseButton::Left, start_drag(DragMode::Move))
+    } else {
+        bar.cursor_control()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
+                cx.stop_propagation();
+                v.open_record(rid, window, cx);
+            }))
+    };
+    if can_resize_start {
+        bar = bar.child(div().id(("tb-gantt-l", rid)).absolute().left_0().top_0().bottom_0().w(px(HANDLE_W))
+            .cursor(CursorStyle::ResizeLeftRight).on_mouse_down(MouseButton::Left, start_drag(DragMode::ResizeStart)));
+    }
+    if can_resize_end {
+        bar = bar.child(div().id(("tb-gantt-r", rid)).absolute().right_0().top_0().bottom_0().w(px(HANDLE_W))
+            .cursor(CursorStyle::ResizeLeftRight).on_mouse_down(MouseButton::Left, start_drag(DragMode::ResizeEnd)));
     }
     let mut out = vec![bar.into_any_element()];
     if !inside {
@@ -481,13 +542,13 @@ fn bar_element(v: &TableView, base: &Base, t: &Table, view: &View, row_i: usize,
 }
 
 fn unscheduled_row(rid: RecId, top: f32, lay: &Layout, bounds_cell: Rc<Cell<Bounds<Pixels>>>, cx: &Context<TableView>) -> AnyElement {
-    let (origin, px_day, sx, date_fid, end_fid) = (lay.origin, lay.px_day, lay.sx, lay.date_fid, lay.end_fid);
+    let (origin, px_day, sx, date_fid, end_fid) = (lay.origin, lay.px_day, lay.sx, lay.date_fid, lay.end_fid.filter(|_| lay.editable_end));
     div().id(("tb-gantt-sched", rid)).absolute().left_0().right_0().top(px(top)).h(px(ROW_H))
         .cursor_control().hover(|s| s.bg(alpha(color::muted(), 0.45)))
         .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
             let lx = f32::from(ev.position.x - bounds_cell.get().origin.x);
             let day = x_to_day(lx + sx, origin, px_day);
-            let ms = Value::Date(day * DAY_MS);
+            let ms = Value::Date(day.saturating_mul(DAY_MS));
             let mut cells = vec![(rid, date_fid, ms.clone())];
             if let Some(ef) = end_fid { cells.push((rid, ef, ms)); }
             v.set_cells(cells, cx);
@@ -503,15 +564,18 @@ fn drag_capture(lay: &Layout, cx: &Context<TableView>) -> AnyElement {
             if phase != DispatchPhase::Capture { return; }
             let _ = a.update(cx, |v, cx| on_drag_move(v, ev, px_day, max_x, max_y, cx));
         });
-        window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture { return; }
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture || ev.button != MouseButton::Left { return; }
             let _ = b.update(cx, |v, cx| on_drag_up(v, date_fid, end_fid, window, cx));
         });
     }).absolute().size_full().into_any_element()
 }
 
 fn on_drag_move(v: &mut TableView, ev: &MouseMoveEvent, px_day: f32, max_x: f32, max_y: f32, cx: &mut Context<TableView>) {
-    if ev.pressed_button != Some(MouseButton::Left) { return; }
+    if ev.pressed_button != Some(MouseButton::Left) {
+        if v.gantt.drag.take().is_some() || v.gantt.thumb.take().is_some() { cx.notify(); }
+        return;
+    }
     if let Some(th) = v.gantt.thumb {
         if th.across { v.scroll.x = (th.s0 + (f32::from(ev.position.x) - th.p0) * th.per).clamp(0., max_x); }
         else { v.scroll.y = (th.s0 + (f32::from(ev.position.y) - th.p0) * th.per).clamp(0., max_y); }
@@ -530,7 +594,7 @@ fn on_drag_move(v: &mut TableView, ev: &MouseMoveEvent, px_day: f32, max_x: f32,
 
 fn preserve_tod(existing: Option<&Value>, day: i64) -> Value {
     let rem = match existing { Some(Value::Date(ms)) => ms.rem_euclid(DAY_MS), _ => 0 };
-    Value::Date(day * DAY_MS + rem)
+    Value::Date(day.saturating_mul(DAY_MS).saturating_add(rem))
 }
 
 fn on_drag_up(v: &mut TableView, date_fid: FieldId, end_fid: Option<FieldId>, window: &mut Window, cx: &mut Context<TableView>) {
@@ -544,22 +608,28 @@ fn on_drag_up(v: &mut TableView, date_fid: FieldId, end_fid: Option<FieldId>, wi
     let (ns, ne) = apply_drag(d.mode, d.orig_start_day, d.orig_end_day, d.delta_days);
     let cells = {
         let st = v.state.read(cx);
-        let rec = st.doc.base.table(v.table).and_then(|t| t.record(d.rec_id));
+        let Some(t) = st.doc.base.table(v.table) else { return };
+        let rec = t.record(d.rec_id);
+        let start_ok = t.field(date_fid).is_some_and(|f| f.ty.is_date() && !f.ty.computed());
+        let end_ok = end_fid.filter(|&ef| ef != date_fid)
+            .and_then(|ef| t.field(ef))
+            .filter(|f| f.ty.is_date() && !f.ty.computed())
+            .map(|f| f.id);
         let mut out = Vec::new();
-        if matches!(d.mode, DragMode::Move | DragMode::ResizeStart) {
+        if matches!(d.mode, DragMode::Move | DragMode::ResizeStart) && start_ok {
             out.push((d.rec_id, date_fid, preserve_tod(rec.map(|r| r.get(date_fid)), ns)));
         }
-        if let Some(ef) = end_fid {
+        if let Some(ef) = end_ok {
             let had_end = rec.is_some_and(|r| !r.get(ef).is_empty());
             if d.mode == DragMode::ResizeEnd || (d.mode == DragMode::Move && had_end) {
                 out.push((d.rec_id, ef, preserve_tod(rec.map(|r| r.get(ef)), ne)));
             } else if d.mode == DragMode::ResizeStart && !had_end {
-                out.push((d.rec_id, ef, Value::Date(ne * DAY_MS)));
+                out.push((d.rec_id, ef, Value::Date(ne.saturating_mul(DAY_MS))));
             }
         }
         out
     };
-    v.set_cells(cells, cx);
+    if !cells.is_empty() { v.set_cells(cells, cx); }
     cx.notify();
 }
 
@@ -611,15 +681,18 @@ fn scrollbars(v: &TableView, lay: &Layout, cx: &Context<TableView>) -> Vec<AnyEl
 }
 
 pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window: &mut Window, cx: &Context<TableView>) -> AnyElement {
-    let Some(date_fid) = view.opts.date.and_then(|id| t.field(id)).filter(|f| f.ty.is_date()).map(|f| f.id) else {
+    let Some(start_f) = view.opts.date.and_then(|id| t.field(id)).filter(|f| f.ty.is_date()) else {
         return TableView::date_empty_state("tb-gantt-empty", ViewKind::Gantt, t, view, cx);
     };
-    let end_fid = view.opts.end.and_then(|id| t.field(id)).filter(|f| f.ty.is_date()).map(|f| f.id);
-    let (spans_vec, _) = query::date_spans(base, t, view);
-    let span_map: HashMap<usize, query::DateSpan> = spans_vec.iter().map(|s| (s.rec_idx, *s)).collect();
+    let date_fid = start_f.id;
+    let end_f = view.opts.end.and_then(|id| t.field(id)).filter(|f| f.ty.is_date() && f.id != date_fid);
+    let end_fid = end_f.map(|f| f.id);
+    let editable_start = !start_f.ty.computed();
+    let editable_end = end_f.is_some_and(|f| !f.ty.computed());
+    let span_map = &v.gantt.span_map;
     let td = today_day();
     let px_day = px_per_day(view.opts.scale);
-    let (origin, span) = if v.gantt.span_days > 0 { (v.gantt.origin_day, v.gantt.span_days) } else { compute_window(&spans_vec, td, view.opts.scale) };
+    let (origin, span) = if v.gantt.span_days > 0 { (v.gantt.origin_day, v.gantt.span_days) } else { compute_window(&[], td, view.opts.scale) };
     let vw = timeline_viewport_w(v);
     let vh = timeline_viewport_h(v);
     let total_w = span as f32 * px_day;
@@ -631,7 +704,7 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window:
     let sy = v.scroll.y.clamp(0., max_y);
     let first_row = ((sy / ROW_H).floor() as usize).saturating_sub(1).min(n_rows);
     let last_row = (((sy + vh) / ROW_H).ceil() as usize + 1).min(n_rows);
-    let lay = Layout { origin, span, px_day, total_w, vw, vh, sx, sy, max_x, max_y, first_row, last_row, today: td, date_fid, end_fid };
+    let lay = Layout { origin, span, px_day, total_w, vw, vh, sx, sy, max_x, max_y, first_row, last_row, today: td, date_fid, end_fid, editable_start, editable_end };
 
     let reduced = motion::reduced(cx);
     let elapsed = v.gantt.mounted_at.map_or(Duration::from_secs(1), |at| at.elapsed());
@@ -648,10 +721,11 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window:
                 let op = motion::stagger_opacity(elapsed, row_i - first_row, reduced);
                 tl_body = tl_body.children(bar_element(v, base, t, view, row_i, sp, &lay, op, cx));
             }
-            None => {
+            None if editable_start => {
                 let top = row_i as f32 * ROW_H - sy;
                 tl_body = tl_body.child(unscheduled_row(rid, top, &lay, v.gantt.timeline_bounds.clone(), cx));
             }
+            None => {}
         }
     }
     tl_body = tl_body.children(scrollbars(v, &lay, cx));
@@ -659,7 +733,7 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window:
         .child(timeline_header(view.opts.scale, &lay))
         .child(tl_body);
     let split = div().id("tb-gantt-split").relative().flex_1().min_h_0().flex().overflow_hidden()
-        .child(left_column(v, t, &span_map, &lay, cx))
+        .child(left_column(v, t, span_map, &lay, cx))
         .child(right)
         .on_scroll(cx.listener(move |v, ev: &ScrollEvent, _, cx| {
             let d = ev.delta.pixel_delta(px(20.));
@@ -680,7 +754,11 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window:
 
 #[cfg(test)]
 mod tests {
-    use super::{DragMode, apply_drag, compute_window, day_to_x, delta_px_to_days, px_per_day, today_scroll_x, x_to_day};
+    use super::{
+        DragMode, MAX_SPAN_DAYS, apply_drag, bar_capabilities, compute_window, day_to_x,
+        delta_px_to_days, px_per_day, shift_scroll_for_origin, shift_scroll_for_scale,
+        today_scroll_x, x_to_day,
+    };
     use fdl_core::table::{GanttScale, query::DateSpan};
 
     #[test]
@@ -716,5 +794,32 @@ mod tests {
         let px = px_per_day(GanttScale::Week);
         let sx = today_scroll_x(20_110, origin, px, 800., span as f32 * px);
         assert!(sx > 0. && sx <= (span as f32 * px - 800.).max(0.));
+    }
+
+    #[test]
+    fn gantt_clamps_extreme_dates_and_preserves_scroll_and_computed_guards() {
+        let extreme = [
+            DateSpan { rec_idx: 0, start_day: i64::MIN, end_day: i64::MAX },
+            DateSpan { rec_idx: 1, start_day: -700_000, end_day: 3_000_000 },
+        ];
+        let (origin, span) = compute_window(&extreme, 20_100, GanttScale::Day);
+        assert!(span <= MAX_SPAN_DAYS);
+        assert!(origin >= 20_100 - MAX_SPAN_DAYS);
+
+        let px = px_per_day(GanttScale::Week);
+        let s1 = shift_scroll_for_origin(800., 20_000, 19_990, px, 600., 400);
+        assert_eq!(s1, 800. + 10. * px);
+
+        let s2 = shift_scroll_for_scale(1000., 20_000, GanttScale::Week, 19_925, GanttScale::Month, 600., 600);
+        let center_before = 20_000. + ((1000. + 300.) / px_per_day(GanttScale::Week)) as f64;
+        let center_after = 19_925. + ((s2 + 300.) / px_per_day(GanttScale::Month)) as f64;
+        assert!((center_before - center_after).abs() < 0.5);
+
+        assert_eq!(bar_capabilities(false, false, false, false, 100.), (false, false, false));
+        assert_eq!(bar_capabilities(false, true, true, true, 100.), (false, false, true));
+        assert_eq!(bar_capabilities(true, false, true, true, 100.), (false, true, false));
+        assert_eq!(bar_capabilities(true, false, true, false, 100.), (true, false, false));
+        assert_eq!(bar_capabilities(true, true, true, true, 100.), (true, true, true));
+        assert_eq!(bar_capabilities(true, true, true, true, 16.), (true, false, false));
     }
 }

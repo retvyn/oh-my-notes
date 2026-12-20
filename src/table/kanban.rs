@@ -96,9 +96,17 @@ fn stack_field<'a>(t: &'a Table, view: &View) -> Option<&'a Field> {
 }
 
 fn drop_target_pos(table_len: usize, col_indices: &[usize], dragged_idx: Option<usize>, slot: Option<usize>) -> Option<usize> {
+    let old_pos = dragged_idx.and_then(|d| col_indices.iter().position(|&i| i == d));
     let rest: Vec<usize> = col_indices.iter().copied().filter(|i| Some(*i) != dragged_idx).collect();
     if rest.is_empty() { return None; }
-    let s = slot.unwrap_or(rest.len()).min(rest.len());
+    let s = match slot {
+        Some(s) => {
+            if old_pos.is_some_and(|p| s == p || s == p + 1) { return None; }
+            let adj = if old_pos.is_some_and(|p| p < s) { s - 1 } else { s };
+            adj.min(rest.len())
+        }
+        None => rest.len(),
+    };
     Some(match rest.get(s) { Some(&idx) => idx, None => (rest[rest.len() - 1] + 1).min(table_len) })
 }
 
@@ -135,6 +143,13 @@ fn begin_quick_add(v: &mut TableView, col: Option<OptId>, window: &mut Window, c
     cx.notify();
 }
 
+fn quick_add_cells(t: &Table, stack_fid: FieldId, text: &str, col: Option<OptId>) -> Vec<(FieldId, Value)> {
+    let mut out = vec![];
+    if let Some(p) = t.primary().filter(|f| !f.ty.computed()) { out.push((p.id, field::parse(p, text))); }
+    out.push((stack_fid, match col { Some(oid) => Value::Select(vec![oid]), None => Value::Empty }));
+    out
+}
+
 fn submit_quick_add(v: &mut TableView, col: Option<OptId>, input: Entity<TextField>, keep_open: bool, window: &mut Window, cx: &mut Context<TableView>) {
     let text = input.read(cx).text.trim().to_string();
     if text.is_empty() {
@@ -146,12 +161,9 @@ fn submit_quick_add(v: &mut TableView, col: Option<OptId>, input: Entity<TextFie
         let Some(t) = st.doc.base.table(v.table) else { return };
         let Some(view) = t.view(v.view) else { return };
         let Some(sf) = stack_field(t, view) else { return };
-        let mut out = vec![];
-        if let Some(p) = t.primary().filter(|f| !f.ty.computed()) { out.push((p.id, field::parse(p, &text))); }
-        out.push((sf.id, match col { Some(oid) => Value::Select(vec![oid]), None => Value::Empty }));
-        out
+        quick_add_cells(t, sf.id, &text, col)
     };
-    v.add_record_with(extra, false, window, cx);
+    v.add_record_with(extra, true, false, window, cx);
     if keep_open {
         input.update(cx, |t, cx| t.set_text("", cx));
         window.focus(&input.focus_handle(cx), cx);
@@ -355,6 +367,12 @@ fn render_column(ctx: &BoardCtx<'_>, opt: Option<OptId>, recs: &[usize], seq_bas
         let opacity = motion::stagger_opacity(ctx.elapsed, seq_base + i, ctx.reduced);
         list = list.child(render_card(ctx, opt, (i, total), &ctx.t.records[ri], opacity, cx));
     }
+    list = list.child(div().flex_1().min_h(px(space::S6)).w_full()
+        .on_drag_move(cx.listener(move |v, ev: &DragMoveEvent<CardDrag>, _, cx| {
+            if !ev.bounds.contains(&ev.event.position) { return; }
+            let next = Some(DropTarget { col: opt, slot: Some(total) });
+            if v.kanban.drop_target != next { v.kanban.drop_target = next; cx.notify(); }
+        })));
     list = list.child(sb.render(&handle));
     div().id(("tb-kb-col", cid)).flex_none().w(px(COL_W)).h_full().p(px(COL_PAD))
         .rounded(px(COL_R)).bg(header_bg()).border_1().border_color(color::border())
@@ -413,7 +431,8 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window:
 
 #[cfg(test)]
 mod tests {
-    use super::{col_fold_key, drop_target_pos};
+    use super::{col_fold_key, drop_target_pos, quick_add_cells};
+    use fdl_core::table::{Base, Doc, FieldOpts, FieldType, SelectOption, Value, ViewKind, query};
 
     #[test]
     fn fold_keys_are_distinct_and_stable() {
@@ -428,8 +447,37 @@ mod tests {
         assert_eq!(drop_target_pos(10, &[2, 5, 8], None, Some(0)), Some(2));
         assert_eq!(drop_target_pos(10, &[2, 5, 8], None, Some(1)), Some(5));
         assert_eq!(drop_target_pos(10, &[2, 5, 8], None, Some(3)), Some(9));
-        assert_eq!(drop_target_pos(10, &[2, 5, 8], Some(2), Some(1)), Some(8));
+        assert_eq!(drop_target_pos(10, &[2, 5, 8], Some(2), Some(0)), None);
+        assert_eq!(drop_target_pos(10, &[2, 5, 8], Some(2), Some(1)), None);
+        assert_eq!(drop_target_pos(10, &[2, 5, 8], Some(2), Some(2)), Some(8));
+        assert_eq!(drop_target_pos(10, &[2, 5, 8], Some(2), Some(3)), Some(9));
+        assert_eq!(drop_target_pos(10, &[2, 5, 8], Some(8), Some(0)), Some(2));
+        assert_eq!(drop_target_pos(10, &[2, 5, 8], Some(8), Some(1)), Some(5));
+        assert_eq!(drop_target_pos(10, &[2, 5, 8], Some(8), Some(2)), None);
         assert_eq!(drop_target_pos(10, &[2, 5, 8], Some(5), None), Some(9));
         assert_eq!(drop_target_pos(9, &[2, 5, 8], None, None), Some(9));
+    }
+
+    #[test]
+    fn kanban_quick_add_uncategorized_overrides_default_stack_option() {
+        let mut doc = Doc::new(Base::blank_seeded(0, 1));
+        let tid = doc.base.tables[0].id;
+        let opt_todo = doc.base.new_id();
+        let stack_fid = doc.add_field(tid, None, "状态", FieldType::SingleSelect, FieldOpts {
+            options: vec![SelectOption { id: opt_todo, name: "待办".into(), color: 0 }],
+            default: "待办".into(),
+            ..Default::default()
+        }).unwrap();
+        let kb_vid = doc.add_view(tid, ViewKind::Kanban, "看板").unwrap();
+        let default_rid = doc.add_records(tid, None, 1, &[])[0];
+        assert_eq!(doc.base.table(tid).unwrap().record(default_rid).unwrap().get(stack_fid), &Value::Select(vec![opt_todo]));
+        let extra = quick_add_cells(doc.base.table(tid).unwrap(), stack_fid, "未分类任务", None);
+        let rid = doc.add_records(tid, None, 1, &extra)[0];
+        let t = doc.base.table(tid).unwrap();
+        assert_eq!(t.record(rid).unwrap().get(stack_fid), &Value::Empty);
+        let cols = query::kanban(&doc.base, t, t.view(kb_vid).unwrap());
+        let uncat = cols.iter().find(|(o, _)| o.is_none()).map(|(_, r)| r.as_slice()).unwrap_or(&[]);
+        assert!(uncat.iter().any(|&i| t.records[i].id == rid));
+        assert!(!uncat.iter().any(|&i| t.records[i].id == default_rid));
     }
 }

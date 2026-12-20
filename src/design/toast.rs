@@ -118,7 +118,9 @@ impl Clock {
         1. - motion::fast_out(1. - rem)
     }
     fn fading(&self, reduced: bool) -> bool { !reduced && self.since.is_some() && self.elapsed() > self.life - FADE }
-    fn until_fade(&self) -> Option<Duration> { self.since.map(|_| Duration::from_secs_f32((self.life - FADE - self.elapsed()).max(0.))) }
+    fn until_fade(&self) -> Option<Duration> {
+        self.since.map(|_| Duration::from_secs_f32((self.life - FADE - self.elapsed()).max(0.)) + Duration::from_millis(2))
+    }
     fn stop(&mut self) { if let Some(t) = self.since.take() { self.ran += t.elapsed(); } }
     fn go(&mut self) { if self.since.is_none() { self.since = Some(Instant::now()); } }
     fn close(&mut self) { self.ran = Duration::from_secs_f32((self.life - FADE).max(self.elapsed().min(self.life))); self.since = Some(Instant::now()); self.closing = true; }
@@ -208,15 +210,17 @@ fn hover(window: AnyWindowHandle, on: bool, cx: &mut App) {
     wake(window, cx);
 }
 
+fn schedule_wake(window: AnyWindowHandle, wait: Duration, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(wait).await;
+        let _ = window.update(cx, |_, w, _| w.refresh());
+    }).detach();
+}
+
 fn wake(window: AnyWindowHandle, cx: &mut App) {
     cx.defer(move |cx| { let _ = window.update(cx, |_, w, _| w.refresh()); });
     let next = cx.try_global::<Toaster>().and_then(|t| t.stacks.get(&window.window_id())).and_then(|s| s.live.iter().filter_map(|l| l.clock.until_fade()).min());
-    if let Some(wait) = next {
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = window.update(cx, |_, w, _| w.refresh());
-        }).detach();
-    }
+    if let Some(wait) = next { schedule_wake(window, wait, cx); }
 }
 
 pub fn toaster(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
@@ -234,8 +238,14 @@ pub fn toaster(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     if s.focus.is_none() { let f = cx.focus_handle(); cx.default_global::<Toaster>().stacks.get_mut(&id)?.focus = Some(f); }
     let s = cx.default_global::<Toaster>().stacks.get_mut(&id)?;
     let (over, focus) = (s.over, s.focus.clone()?);
-    if s.live.iter().any(|l| l.clock.fading(reduced)) { window.request_animation_frame(); }
+    let mut rearm = None;
+    if s.live.iter().any(|l| l.clock.fading(reduced)) {
+        window.request_animation_frame();
+    } else if !over {
+        rearm = s.live.iter().filter_map(|l| l.clock.until_fade()).min().filter(|d| *d <= Duration::from_millis(50));
+    }
     let shown: Vec<_> = s.live.iter().take(SHOWN).map(|l| (l.id, l.toast.clone(), l.clock.opacity(reduced))).collect();
+    if let Some(wait) = rearm { schedule_wake(handle, wait, cx); }
     let closer = |id: u64| -> Run { Rc::new(move |window, cx| close(window, id, cx)) };
     let stack_el = if over {
         div().flex().flex_col_reverse().gap(px(GAP))
@@ -260,4 +270,21 @@ pub fn toaster(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let at = anchored().anchor(Anchor::BottomLeft).position(point(px(0.), window.viewport_size().height - px(BOTTOM)));
     Some(deferred(at.position_mode(AnchoredPositionMode::Window)
         .child(div().w(vw).flex().justify_center().child(area))).with_priority(20).into_any_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Clock, FADE, LIFE};
+    use std::time::Duration;
+    use web_time::Instant;
+
+    #[test]
+    fn reduced_motion_toast_wake_clears_over_threshold() {
+        let mut c = Clock { life: LIFE, ran: Duration::ZERO, since: Some(Instant::now()), closing: false };
+        let wait = c.until_fade().unwrap();
+        assert!(wait.as_secs_f32() > LIFE - FADE);
+        c.ran = wait;
+        assert!(c.over(true));
+        assert!(!c.fading(true));
+    }
 }

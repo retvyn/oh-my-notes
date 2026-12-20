@@ -20,7 +20,7 @@ enum FormPicker {
 pub(super) struct FormUi {
     view_id: Option<ViewId>,
     draft: HashMap<FieldId, Value>,
-    inputs: HashMap<FieldId, (Entity<TextField>, Subscription)>,
+    inputs: HashMap<FieldId, (FieldType, bool, Entity<TextField>, Subscription)>,
     errors: HashMap<FieldId, &'static str>,
     picker: Option<FormPicker>,
     picker_input: Option<(Entity<TextField>, Subscription)>,
@@ -115,27 +115,94 @@ fn ensure_picker_input(v: &mut TableView, hint: String, window: &mut Window, cx:
     }
 }
 
+fn sanitize_value(base: Option<&Base>, f: &Field, val: Value) -> Value {
+    match f.ty {
+        FieldType::Checkbox => match val { Value::Bool(true) => Value::Bool(true), _ => Value::Empty },
+        FieldType::Rating => match val {
+            Value::Number(n) if n.is_finite() => {
+                let s = n.round() as i64;
+                if s >= 1 { Value::Number(s.min(f.stars() as i64) as f64) } else { Value::Empty }
+            }
+            _ => Value::Empty,
+        },
+        FieldType::SingleSelect => match val {
+            Value::Select(ids) => {
+                let live: Vec<OptId> = ids.into_iter().filter(|id| f.option(*id).is_some()).take(1).collect();
+                if live.is_empty() { Value::Empty } else { Value::Select(live) }
+            }
+            _ => Value::Empty,
+        },
+        FieldType::MultiSelect | FieldType::Person => match val {
+            Value::Select(ids) => {
+                let mut seen = HashSet::new();
+                let live: Vec<OptId> = ids.into_iter().filter(|id| f.option(*id).is_some() && seen.insert(*id)).collect();
+                if live.is_empty() { Value::Empty } else { Value::Select(live) }
+            }
+            _ => Value::Empty,
+        },
+        FieldType::Date => match val { Value::Date(ms) => Value::Date(ms), _ => Value::Empty },
+        FieldType::Link => match val {
+            Value::Links(ids) => {
+                let mut seen = HashSet::new();
+                let mut live: Vec<RecId> = ids.into_iter().filter(|id| {
+                    seen.insert(*id) && match base {
+                        Some(b) => f.opts.link_table.and_then(|tid| b.table(tid)).is_some_and(|ot| ot.record(*id).is_some()),
+                        None => true,
+                    }
+                }).collect();
+                if f.opts.single && live.len() > 1 { live.truncate(1); }
+                if live.is_empty() { Value::Empty } else { Value::Links(live) }
+            }
+            _ => Value::Empty,
+        },
+        FieldType::Attachment => match val { Value::Files(fs) if !fs.is_empty() => Value::Files(fs), _ => Value::Empty },
+        ty if is_numeric_input(ty) => match val { Value::Number(n) if n.is_finite() => Value::Number(n), _ => Value::Empty },
+        ty if is_text_input(ty) => match val { Value::Text(s) if !s.is_empty() => Value::Text(s), _ => Value::Empty },
+        _ => Value::Empty,
+    }
+}
+
 pub(super) fn prepare(v: &mut TableView, window: &mut Window, cx: &mut Context<TableView>) {
     if v.form.view_id != Some(v.view) {
         v.form.reset();
         v.form.view_id = Some(v.view);
         v.form.draft = seed_defaults(v, cx);
     }
-    let specs: Vec<(FieldId, FieldType, bool, String)> = {
+    let (cleaned, live_editable, live_required, picker_ok, specs) = {
         let st = v.state.read(cx);
-        let Some(t) = st.doc.base.table(v.table) else { return };
+        let base = &st.doc.base;
+        let Some(t) = base.table(v.table) else { return };
         let Some(view) = t.view(v.view) else { return };
         let primary = t.fields.first().map(|f| f.id);
-        editable_fields(t, view).into_iter()
+        let fields = editable_fields(t, view);
+        let live_editable: HashSet<FieldId> = fields.iter().map(|f| f.id).collect();
+        let mut cleaned = HashMap::new();
+        for f in &fields {
+            if let Some(val) = v.form.draft.get(&f.id) {
+                let next = sanitize_value(Some(base), f, val.clone());
+                if !next.is_empty() { cleaned.insert(f.id, next); }
+            }
+        }
+        let picker_ok = match &v.form.picker {
+            Some(FormPicker::Select { field, .. }) => live_editable.contains(field) && t.field(*field).is_some_and(|f| matches!(f.ty, FieldType::SingleSelect | FieldType::MultiSelect | FieldType::Person)),
+            Some(FormPicker::Date { field, .. }) => live_editable.contains(field) && t.field(*field).is_some_and(|f| f.ty == FieldType::Date),
+            Some(FormPicker::Links { field, .. }) => live_editable.contains(field) && t.field(*field).is_some_and(|f| f.ty == FieldType::Link),
+            None => true,
+        };
+        let specs: Vec<(FieldId, FieldType, bool, String)> = fields.into_iter()
             .filter(|f| is_text_input(f.ty))
             .map(|f| {
-                let init = v.form.draft.get(&f.id).map(|val| editors::edit_text(f, val)).unwrap_or_default();
+                let init = cleaned.get(&f.id).map(|val| editors::edit_text(f, val)).unwrap_or_default();
                 (f.id, f.ty, Some(f.id) == primary, init)
             })
-            .collect()
+            .collect();
+        (cleaned, live_editable, view.opts.required.clone(), picker_ok, specs)
     };
-    let live: HashSet<FieldId> = specs.iter().map(|(id, ..)| *id).collect();
-    v.form.inputs.retain(|id, _| live.contains(id));
+    v.form.draft = cleaned;
+    if !picker_ok { v.form.picker = None; }
+    v.form.errors.retain(|fid, err| live_editable.contains(fid) && (*err != "必填" || live_required.contains(fid)));
+    let live_text: HashMap<FieldId, (FieldType, bool)> = specs.iter().map(|(id, ty, pri, _)| (*id, (*ty, *pri))).collect();
+    v.form.inputs.retain(|id, (ty, pri, ..)| live_text.get(id) == Some(&(*ty, *pri)));
     for (fid, ty, is_primary, init) in specs {
         if v.form.inputs.contains_key(&fid) { continue; }
         let input = cx.new(|cx| {
@@ -152,11 +219,12 @@ pub(super) fn prepare(v: &mut TableView, window: &mut Window, cx: &mut Context<T
             TextFieldEvent::Cancel if v.form.picker.take().is_some() => cx.notify(),
             _ => {}
         });
-        v.form.inputs.insert(fid, (input, sub));
+        v.form.inputs.insert(fid, (ty, is_primary, input, sub));
     }
 }
 
 fn validate_submission(
+    base: Option<&Base>,
     fields: &[&Field],
     required: &HashSet<FieldId>,
     texts: &HashMap<FieldId, String>,
@@ -181,11 +249,11 @@ fn validate_submission(
                 Value::Text(raw.to_string())
             }
         } else {
-            draft.get(&f.id).cloned().unwrap_or(Value::Empty).normal()
+            sanitize_value(base, f, draft.get(&f.id).cloned().unwrap_or(Value::Empty))
         };
         if required.contains(&f.id) && val.is_empty() {
             errors.insert(f.id, "必填");
-        } else if !val.is_empty() {
+        } else {
             cells.push((f.id, val));
         }
     }
@@ -206,7 +274,7 @@ fn reset_draft(v: &mut TableView, cx: &mut Context<TableView>) {
         }).collect()
     };
     for (fid, s) in texts {
-        if let Some((input, _)) = v.form.inputs.get(&fid) {
+        if let Some((_, _, input, _)) = v.form.inputs.get(&fid) {
             input.update(cx, |t, cx| t.set_text(&s, cx));
         }
     }
@@ -214,26 +282,28 @@ fn reset_draft(v: &mut TableView, cx: &mut Context<TableView>) {
 }
 
 fn submit_form(v: &mut TableView, window: &mut Window, cx: &mut Context<TableView>) {
-    let texts: HashMap<FieldId, String> = v.form.inputs.iter().map(|(id, (e, _))| (*id, e.read(cx).text.clone())).collect();
+    let texts: HashMap<FieldId, String> = v.form.inputs.iter().map(|(id, (_, _, e, _))| (*id, e.read(cx).text.clone())).collect();
     let (res, order): (_, Vec<FieldId>) = {
         let st = v.state.read(cx);
-        let Some(t) = st.doc.base.table(v.table) else { return };
+        let base = &st.doc.base;
+        let Some(t) = base.table(v.table) else { return };
         let Some(view) = t.view(v.view) else { return };
         let fields = editable_fields(t, view);
+        if fields.is_empty() { return; }
         let ids = fields.iter().map(|f| f.id).collect();
-        (validate_submission(&fields, &view.opts.required, &texts, &v.form.draft), ids)
+        (validate_submission(Some(base), &fields, &view.opts.required, &texts, &v.form.draft), ids)
     };
     match res {
         Err(errs) => {
             let first = order.into_iter().find(|id| errs.contains_key(id));
             v.form.errors = errs;
-            if let Some(fid) = first && let Some((input, _)) = v.form.inputs.get(&fid) {
+            if let Some(fid) = first && let Some((_, _, input, _)) = v.form.inputs.get(&fid) {
                 window.focus(&input.focus_handle(cx), cx);
             }
             cx.notify();
         }
         Ok(cells) => {
-            v.add_record_with(cells, false, window, cx);
+            if v.add_record_with(cells, false, false, window, cx).is_none() { return; }
             reset_draft(v, cx);
             let now = Instant::now();
             v.form.submitted_at = Some(now);
@@ -267,7 +337,8 @@ fn toggle_select_option(v: &mut TableView, fid: FieldId, oid: OptId, cx: &mut Co
     cx.notify();
 }
 
-fn pick_attachments(fid: FieldId, window: &mut Window, cx: &mut Context<TableView>) {
+fn pick_attachments(v: &TableView, fid: FieldId, window: &mut Window, cx: &mut Context<TableView>) {
+    let (tid, vid) = (v.table, v.view);
     let picked = crate::devtools::take_pick();
     let prompt = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions {
         files: true,
@@ -280,6 +351,10 @@ fn pick_attachments(fid: FieldId, window: &mut Window, cx: &mut Context<TableVie
         let paths = match prompt { Some(p) => p.await.ok().and_then(Result::ok).flatten(), None => picked };
         let Some(paths) = paths else { return };
         let _ = this.update(cx, |v, cx| {
+            let valid = v.table == tid && v.view == vid && v.state.read(cx).doc.base.table(tid)
+                .and_then(|t| t.field(fid))
+                .is_some_and(|f| f.ty == FieldType::Attachment);
+            if !valid { return; }
             let root = crate::store::Store::active_dir();
             let mut added = vec![];
             for p in paths {
@@ -316,9 +391,9 @@ fn field_control(v: &TableView, base: &Base, f: &Field, is_primary: bool, has_er
             .bg(color::field()).shadow(shadow::xs()).flex().when(!multiline, |d| d.items_center()).cursor_text()
             .when(uses_tabular_nums(f.ty), |d| d.font_features(tabular_nums()))
             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
-                if let Some((e, _)) = v.form.inputs.get(&fid) { window.focus(&e.focus_handle(cx), cx); }
+                if let Some((_, _, e, _)) = v.form.inputs.get(&fid) { window.focus(&e.focus_handle(cx), cx); }
             }))
-            .children(v.form.inputs.get(&fid).map(|(e, _)| div().flex_1().min_w_0().child(e.clone())))
+            .children(v.form.inputs.get(&fid).map(|(_, _, e, _)| div().flex_1().min_w_0().child(e.clone())))
             .into_any_element();
     }
     match f.ty {
@@ -412,11 +487,12 @@ fn date_control(f: &Field, val: &Value, border_c: Hsla, cx: &Context<TableView>)
             None => div().flex_1().min_w_0().text_color(Theme::text_placeholder()).child(ui_text(label("请选择日期")).optical()),
         })
         .child(icon("calendar", 14., Theme::text_caption()))
-        .on_click(cx.listener(move |v, _, _, cx| {
+        .on_click(cx.listener(move |v, _, window, cx| {
             let same = matches!(v.form.picker, Some(FormPicker::Date { field, .. }) if field == fid);
             if same { v.form.picker = None; cx.notify(); return; }
             let (y, m, ..) = field::date_parts(cur.unwrap_or_else(field::today));
             v.form.picker = Some(FormPicker::Date { field: fid, year: y, month: m, bounds: at.get() });
+            window.focus(&v.focus, cx);
             cx.notify();
         }))
         .into_any_element()
@@ -473,7 +549,7 @@ fn attach_control(fid: FieldId, val: &Value, cx: &Context<TableView>) -> AnyElem
         col = col.child(chips);
     }
     col.child(div().flex().child(Button::outline(("tb-form-fadd", fid)).sized(ButtonSize::Sm).icon("plus").label(label("添加附件"))
-        .on_click(cx.listener(move |_, _, window, cx| pick_attachments(fid, window, cx)))))
+        .on_click(cx.listener(move |v, _, window, cx| pick_attachments(v, fid, window, cx)))))
         .into_any_element()
 }
 
@@ -611,6 +687,14 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, _window
                 .child(ui_text(view.name.clone()).optical()))
             .when(!desc.is_empty(), |d| d.child(div().text_size(px(text_sm())).line_height(px(20.)).text_color(Theme::text_caption()).child(SharedString::from(desc.to_string())))));
 
+    let no_fields = fields.is_empty();
+    if no_fields {
+        card = card.child(div().py(px(space::S6)).flex().flex_col().items_center().gap(px(space::S3))
+            .child(icon("view-settings", 20., Theme::text_placeholder()))
+            .child(Button::outline("tb-form-cfg").icon("settings-gear").label(label("视图设置"))
+                .on_click(cx.listener(|v, _, window, cx| v.open_view_config(window, cx)))));
+    }
+
     for f in fields {
         let req = view.opts.required.contains(&f.id);
         let err = v.form.errors.get(&f.id).copied();
@@ -627,13 +711,13 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, _window
         card = card.child(field_block);
     }
 
-    let submit_btn = Button::primary("tb-form-submit").min_w(px(96.))
+    let submit_btn = Button::primary("tb-form-submit").min_w(px(96.)).disabled(no_fields)
         .child(IconMorph::new("tb-form-submit-morph", if just_submitted { "check" } else { "plus" }, 14., color::primary_foreground()))
         .child(ui_text(label("提交")).optical())
         .on_click(cx.listener(|v, _, window, cx| submit_form(v, window, cx)));
 
     let actions = div().pt(px(space::S2)).flex().items_center().justify_end().gap(px(space::S2))
-        .child(plain_btn("tb-form-reset", label("重置")).on_click(cx.listener(|v, _, _, cx| reset_draft(v, cx))))
+        .child(plain_btn("tb-form-reset", label("重置")).disabled(no_fields).on_click(cx.listener(|v, _, _, cx| reset_draft(v, cx))))
         .child(submit_btn);
     card = card.child(actions);
 
@@ -654,8 +738,8 @@ pub(super) fn render(v: &TableView, base: &Base, t: &Table, view: &View, _window
 
 #[cfg(test)]
 mod tests {
-    use super::validate_submission;
-    use fdl_core::table::{Field, FieldOpts, FieldType, Value, field};
+    use super::{sanitize_value, validate_submission};
+    use fdl_core::table::{Doc, Field, FieldOpts, FieldType, SelectOption, Value, field};
     use std::collections::{HashMap, HashSet};
 
     fn mk(id: u64, ty: FieldType) -> Field {
@@ -673,7 +757,7 @@ mod tests {
 
         let texts = HashMap::from([(1, "  ".into()), (2, "not-a-num".into()), (3, "75".into())]);
         let draft = HashMap::new();
-        let errs = validate_submission(&fields, &required, &texts, &draft).unwrap_err();
+        let errs = validate_submission(None, &fields, &required, &texts, &draft).unwrap_err();
         assert_eq!(errs.get(&1), Some(&"必填"));
         assert_eq!(errs.get(&2), Some(&"无效数字"));
         assert_eq!(errs.get(&4), Some(&"必填"));
@@ -681,7 +765,7 @@ mod tests {
 
         let ok_texts = HashMap::from([(1, "任务 A".into()), (2, "42.5".into()), (3, "80%".into())]);
         let ok_draft = HashMap::from([(4, Value::Bool(true))]);
-        let cells = validate_submission(&fields, &required, &ok_texts, &ok_draft).unwrap();
+        let cells = validate_submission(None, &fields, &required, &ok_texts, &ok_draft).unwrap();
         assert_eq!(cells, vec![(1, Value::Text("任务 A".into())), (2, Value::Number(42.5)), (3, Value::Number(0.8)), (4, Value::Bool(true))]);
     }
 
@@ -692,7 +776,68 @@ mod tests {
         let fields = [&f_cur, &f_prog];
         let required = HashSet::new();
         let texts = HashMap::from([(10, "".into()), (11, "50".into())]);
-        let cells = validate_submission(&fields, &required, &texts, &HashMap::new()).unwrap();
-        assert_eq!(cells, vec![(11, Value::Number(0.5))]);
+        let cells = validate_submission(None, &fields, &required, &texts, &HashMap::new()).unwrap();
+        assert_eq!(cells, vec![(10, Value::Empty), (11, Value::Number(0.5))]);
+    }
+
+    #[test]
+    fn form_validation_clears_prefilled_defaults_via_explicit_empty() {
+        let mut doc = Doc::new(fdl_core::table::Base::blank_seeded(0, 1));
+        let tid = doc.base.tables[0].id;
+        let mut opts = field::default_opts(FieldType::SingleSelect);
+        let opt_id = doc.base.new_id();
+        opts.options = vec![SelectOption { id: opt_id, name: "High".into(), color: 0 }];
+        opts.default = "High".into();
+        let pri_fid = doc.add_field(tid, None, "Priority", FieldType::SingleSelect, opts).unwrap();
+        let title_fid = doc.base.table(tid).unwrap().fields[0].id;
+        let fields: Vec<Field> = doc.base.table(tid).unwrap().fields.iter()
+            .filter(|f| f.id == title_fid || f.id == pri_fid).cloned().collect();
+        let refs: Vec<&Field> = fields.iter().collect();
+
+        let cells = validate_submission(
+            Some(&doc.base),
+            &refs,
+            &HashSet::new(),
+            &HashMap::from([(title_fid, "Cleared".into())]),
+            &HashMap::new(),
+        ).unwrap();
+        assert!(cells.contains(&(pri_fid, Value::Empty)));
+        let rid = doc.add_records(tid, None, 1, &cells)[0];
+        let rec = doc.base.table(tid).unwrap().record(rid).unwrap();
+        assert_eq!(rec.get(title_fid), &Value::Text("Cleared".into()));
+        assert_eq!(rec.get(pri_fid), &Value::Empty);
+    }
+
+    #[test]
+    fn form_validation_prunes_dangling_select_link_and_mismatched_types() {
+        let mut doc = Doc::new(fdl_core::table::Base::blank_seeded(0, 1));
+        let tid_a = doc.base.tables[0].id;
+        let tid_b = doc.add_table("B");
+        let live_rec = doc.base.table(tid_b).unwrap().records[0].id;
+        let dead_rec = 999_999;
+
+        let mut sel = mk(20, FieldType::SingleSelect);
+        sel.opts.options = vec![SelectOption { id: 101, name: "A".into(), color: 0 }];
+        let mut lnk = mk(21, FieldType::Link);
+        lnk.opts.link_table = Some(tid_b);
+        lnk.opts.single = true;
+        let due = mk(22, FieldType::Date);
+        let rate = mk(23, FieldType::Rating);
+
+        let fields = [&sel, &lnk, &due, &rate];
+        let required: HashSet<u64> = [20, 22].into_iter().collect();
+        let draft = HashMap::from([
+            (20, Value::Select(vec![888])),
+            (21, Value::Links(vec![dead_rec, live_rec])),
+            (22, Value::Select(vec![101])),
+            (23, Value::Number(99.)),
+        ]);
+        let errs = validate_submission(Some(&doc.base), &fields, &required, &HashMap::new(), &draft).unwrap_err();
+        assert_eq!(errs.get(&20), Some(&"必填"));
+        assert_eq!(errs.get(&22), Some(&"必填"));
+        assert_eq!(sanitize_value(Some(&doc.base), &lnk, Value::Links(vec![dead_rec, live_rec])), Value::Links(vec![live_rec]));
+        assert_eq!(sanitize_value(Some(&doc.base), &rate, Value::Number(99.)), Value::Number(5.));
+        assert_eq!(sanitize_value(Some(&doc.base), &due, Value::Select(vec![101])), Value::Empty);
+        let _ = tid_a;
     }
 }

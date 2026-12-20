@@ -400,7 +400,7 @@ pub struct TableView {
     pub(crate) tops: Rc<Vec<f32>>,
     pub(crate) order: Rc<HashMap<RecId, usize>>,
     pub(crate) row_of: Rc<Vec<usize>>,
-    result_key: (u64, TableId, ViewId, i64, u64),
+    pub(in crate::table) result_key: (u64, TableId, ViewId, i64, u64),
     pub(crate) sel: Option<Sel>,
     pub(crate) rows_sel: HashSet<RecId>,
     pub(crate) col_sel: Vec<FieldId>,
@@ -457,7 +457,16 @@ impl TableView {
         let mut subs = vec![
             cx.observe(&state, |v, s, cx| {
                 let base = &s.read(cx).doc.base;
-                if base.table(v.table).is_none() && let Some(t) = base.tables.first() { v.table = t.id; v.view = t.views.first().map_or(0, |x| x.id); v.reset_view_ui(); }
+                if base.table(v.table).is_none() && let Some(t) = base.tables.first() {
+                    v.table = t.id;
+                    v.view = t.views.first().map_or(0, |x| x.id);
+                    v.reset_view_ui();
+                    v.popup = None;
+                    v.dropdown = None;
+                    (v.popup_corner, v.popup_from) = (None, None);
+                    v.rename = None;
+                    v.find = None;
+                }
                 cx.notify()
             }),
             cx.subscribe_in(&input, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
@@ -522,6 +531,11 @@ impl TableView {
         self.commit_doc(cx, |d| d.edit_view(t, v, f));
     }
 
+    pub(super) fn edit_view_joined(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut View)) {
+        let (t, v) = (self.table, self.view);
+        self.commit_doc(cx, |d| d.edit_view_joined(t, v, f));
+    }
+
     pub(super) fn set_cells(&mut self, cells: Vec<(RecId, FieldId, Value)>, cx: &mut Context<Self>) -> bool {
         let tid = self.table;
         self.commit_doc(cx, |d| d.set_cells(tid, cells))
@@ -534,12 +548,12 @@ impl TableView {
             .unwrap_or_default()
     }
 
-    pub(super) fn add_record_with(&mut self, extra: Vec<(FieldId, Value)>, open: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<RecId> {
+    pub(super) fn add_record_with(&mut self, extra: Vec<(FieldId, Value)>, apply_defaults: bool, open: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<RecId> {
         self.commit_edit(true, window, cx);
-        let mut with = self.defaults_for(None, cx);
+        let mut with = if apply_defaults { self.defaults_for(None, cx) } else { vec![] };
         for (fid, val) in extra {
             with.retain(|(id, _)| *id != fid);
-            if !val.is_empty() { with.push((fid, val)); }
+            with.push((fid, val));
         }
         let tid = self.table;
         let id = self.commit_doc(cx, |d| d.add_records(tid, None, 1, &with)).into_iter().next()?;
@@ -749,6 +763,11 @@ impl TableView {
         if before != (self.table, self.view) {
             self.reset_view_ui();
             self.clear_selection();
+            self.popup = None;
+            self.dropdown = None;
+            (self.popup_corner, self.popup_from) = (None, None);
+            self.rename = None;
+            self.find = None;
             self.drag = None;
             self.scroll = point(0., 0.);
             cx.emit(TableEvent::Shown);
@@ -949,6 +968,7 @@ impl TableView {
 impl Render for TableView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync(cx);
+        panels::sync_desc(self, cx);
         if self.editing.is_none() && self.input.read(cx).is_focused(window) { window.focus(&self.focus, cx); }
         match self.view_kind(cx) {
             ViewKind::Kanban => kanban::prepare(self, window, cx),

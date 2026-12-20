@@ -46,6 +46,7 @@ struct TooltipWarmup {
     warm_until: Option<web_time::Instant>,
     touch_suppressed: bool,
     reset_gen: u64,
+    hooked: bool,
 }
 
 impl TooltipWarmup {
@@ -68,6 +69,12 @@ impl TooltipWarmup {
     fn reset(&mut self) {
         self.warm_until = None;
         self.reset_gen = self.reset_gen.wrapping_add(1);
+    }
+    fn clear_hook(&mut self) { self.hooked = false; }
+    fn claim_hook(&mut self) -> bool {
+        if self.hooked { return false; }
+        self.hooked = true;
+        true
     }
 }
 
@@ -345,16 +352,22 @@ fn tip_with(el: Stateful<Div>, side: TipSide, label: impl Fn(&mut Window) -> Opt
         el.child(canvas(move |b, window, _| {
             record.set(Some(b));
             if TIP_PRESSED.get() == Some(b) && !b.contains(&window.mouse_position()) { TIP_PRESSED.set(None); }
-            (b, window.window_handle().window_id())
-        }, move |_, (b, wid), window, _| {
-            window.on_mouse_event(move |ev: &LongPressEvent, phase, _, _| {
-                if phase == DispatchPhase::Capture && b.contains(&ev.position) {
+            let wid = window.window_handle().window_id();
+            TIP_WARMUP.with(|m| { if let Some(w) = m.borrow_mut().get_mut(&wid) { w.clear_hook(); } });
+            wid
+        }, move |_, wid, window, _| {
+            let install = TIP_WARMUP.with(|m| m.borrow_mut().entry(wid).or_default().claim_hook());
+            if !install { return; }
+            window.on_mouse_event(move |_: &LongPressEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture {
                     TIP_WARMUP.with(|m| { m.borrow_mut().entry(wid).or_default().touch_suppressed = true; });
                 }
             });
-            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, _| {
-                if phase == DispatchPhase::Capture && b.contains(&ev.position) {
-                    TIP_WARMUP.with(|m| { m.borrow_mut().entry(wid).or_default().touch_suppressed = false; });
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture {
+                    TIP_WARMUP.with(|m| {
+                        if let Some(w) = m.borrow_mut().get_mut(&wid) && w.touch_suppressed { w.touch_suppressed = false; }
+                    });
                 }
             });
             window.on_mouse_event(move |_: &ScrollEvent, phase, _, _| {
@@ -889,6 +902,10 @@ mod tooltip_warmup_tests {
         assert!(!w.is_warm(t0 + Duration::from_millis(20)));
         w.touch_suppressed = false;
         assert!(w.is_warm(t0 + Duration::from_millis(20)));
+        assert!(w.claim_hook());
+        assert!(!w.claim_hook());
+        w.clear_hook();
+        assert!(w.claim_hook());
     }
 }
 

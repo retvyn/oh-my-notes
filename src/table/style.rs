@@ -102,9 +102,10 @@ pub fn scale_label(s: GanttScale) -> String {
 }
 
 pub(crate) const DAY_MS: i64 = 86_400_000;
+const DAY_CLAMP: i64 = 36_524_250;
 
 pub(crate) fn day_civil(day: i64) -> (i64, u32, u32) {
-    let (y, m, d, ..) = fdl_core::table::field::date_parts(day * DAY_MS);
+    let (y, m, d, ..) = fdl_core::table::field::date_parts(day.clamp(-DAY_CLAMP, DAY_CLAMP) * DAY_MS);
     (y, m, d)
 }
 
@@ -235,5 +236,7 @@ mod tests {
         assert_eq!(inline_body_h(ViewKind::Gantt, 320., 0), 188.);
         assert_eq!(inline_body_h(ViewKind::Gantt, 320., 5), 260.);
         assert_eq!(inline_body_h(ViewKind::Gantt, 320., 100), 584.);
+        let _ = super::day_civil(i64::MAX);
+        let _ = super::day_civil(i64::MIN);
     }
 }

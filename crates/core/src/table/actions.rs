@@ -24,11 +24,40 @@ impl Doc {
         let at = at.unwrap_or(t.records.len()).min(t.records.len());
         let recs: Vec<(usize, Record)> = (0..n).map(|i| {
             let mut r = self.blank_record(t, new[i], i as u64);
-            for (f, v) in with { if t.field(*f).is_some_and(|f| !f.ty.computed()) { r.set(*f, v.clone()); } }
+            for (f, v) in with {
+                if let Some(fl) = t.field(*f).filter(|f| !f.ty.computed()) {
+                    let v = match v {
+                        Value::Links(l) if fl.opts.single && l.len() > 1 => Value::Links(vec![l[l.len() - 1]]),
+                        _ => v.clone(),
+                    };
+                    r.set(*f, v);
+                }
+            }
             (at + i, r)
         }).collect();
-        let ids = recs.iter().map(|r| r.1.id).collect();
-        self.run_in(tid, vec![Op::InsertRecords(recs)]);
+        let mut mirror: HashMap<(TableId, FieldId), HashMap<RecId, Vec<RecId>>> = HashMap::new();
+        for (_, r) in &recs {
+            for (fid, v) in &r.cells {
+                let Some(f) = t.field(*fid).filter(|f| f.ty == FieldType::Link) else { continue };
+                let (Some(other), Some(back)) = (f.opts.link_table, f.opts.back) else { continue };
+                let Value::Links(l) = v else { continue };
+                let m = mirror.entry((other, back)).or_default();
+                for &target in l { m.entry(target).or_default().push(r.id); }
+            }
+        }
+        let ids: Vec<RecId> = recs.iter().map(|r| r.1.id).collect();
+        let mut ops = vec![BaseOp::Table(tid, Op::InsertRecords(recs))];
+        for ((other, back), changes) in mirror {
+            let Some(ot) = self.base.table(other) else { continue };
+            let set: Vec<(RecId, FieldId, Value)> = changes.into_iter().filter_map(|(rid, add)| {
+                let r = ot.record(rid)?;
+                let mut l: Vec<RecId> = match r.get(back) { Value::Links(l) => l.clone(), _ => vec![] };
+                for id in add { if !l.contains(&id) { l.push(id); } }
+                Some((rid, back, Value::Links(l)))
+            }).collect();
+            if !set.is_empty() { ops.push(BaseOp::Table(other, Op::SetCells(set))); }
+        }
+        self.run(ops);
         ids
     }
 
@@ -250,6 +279,12 @@ impl Doc {
         self.set_view(tid, v)
     }
 
+    pub fn edit_view_joined(&mut self, tid: TableId, vid: ViewId, f: impl FnOnce(&mut View)) -> bool {
+        let Some(mut v) = self.base.table(tid).and_then(|t| t.view(vid)).cloned() else { return false };
+        f(&mut v);
+        self.run_joined(vec![BaseOp::Table(tid, Op::SetView(v))])
+    }
+
     pub fn add_view(&mut self, tid: TableId, kind: ViewKind, name: &str) -> Option<ViewId> {
         let t = self.base.table(tid)?;
         let name = t.free_view_name(if name.is_empty() { kind.label() } else { name });
@@ -417,5 +452,51 @@ mod tests {
         assert!(d.change_field(tid, pf));
         assert!(d.move_kanban_card(tid, person, ids[2], Some(extra), None));
         assert_eq!(d.base.table(tid).unwrap().record(ids[2]).unwrap().get(person), &Value::Select(vec![extra, 12]));
+    }
+
+    #[test]
+    fn add_records_syncs_two_way_back_links_and_honors_empty_overrides() {
+        let mut d = Doc::new(Base::blank_seeded(0, 19));
+        let tasks = d.base.tables[0].id;
+        let projects = d.add_table("项目");
+        let p_rec = d.base.table(projects).unwrap().records[0].id;
+        let link = d.add_field(tasks, None, "所属项目", FieldType::Link, FieldOpts {
+            link_table: Some(projects),
+            back: Some(0),
+            ..Default::default()
+        }).unwrap();
+        let back = d.base.table(tasks).unwrap().field(link).unwrap().opts.back.unwrap();
+        let status = d.add_field(tasks, None, "状态", FieldType::SingleSelect, FieldOpts {
+            options: vec![SelectOption { id: 31, name: "待办".into(), color: 0 }],
+            default: "待办".into(),
+            ..Default::default()
+        }).unwrap();
+        let note = d.add_field(tasks, None, "备注", FieldType::Text, FieldOpts {
+            default: "默认备注".into(),
+            ..Default::default()
+        }).unwrap();
+
+        let before = d.base.clone();
+        let added = d.add_records(tasks, None, 1, &[
+            (link, Value::Links(vec![p_rec])),
+            (status, Value::Empty),
+            (note, Value::Empty),
+        ]);
+        assert_eq!(added.len(), 1);
+        let new_id = added[0];
+        let t_tasks = d.base.table(tasks).unwrap();
+        let rec = t_tasks.record(new_id).unwrap();
+        assert_eq!(rec.get(link), &Value::Links(vec![p_rec]));
+        assert_eq!(rec.get(status), &Value::Empty);
+        assert_eq!(rec.get(note), &Value::Empty);
+        assert_eq!(d.base.table(projects).unwrap().record(p_rec).unwrap().get(back), &Value::Links(vec![new_id]));
+
+        assert!(d.undo());
+        assert_eq!(d.base.table(tasks).unwrap().records, before.table(tasks).unwrap().records);
+        assert_eq!(d.base.table(projects).unwrap().records, before.table(projects).unwrap().records);
+        assert_eq!(d.base.table(projects).unwrap().record(p_rec).unwrap().get(back), &Value::Empty);
+        assert!(d.redo());
+        assert_eq!(d.base.table(projects).unwrap().record(p_rec).unwrap().get(back), &Value::Links(vec![new_id]));
+        assert_eq!(d.base.table(tasks).unwrap().record(new_id).unwrap().get(status), &Value::Empty);
     }
 }

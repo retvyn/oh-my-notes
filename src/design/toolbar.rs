@@ -9,22 +9,26 @@ pub const TOOLBAR_GAP: f32 = space::S1;
 pub const TOOLBAR_H: f32 = 32. + 2. * TOOLBAR_PAD;
 
 thread_local! {
-    static IN_TOOLBAR: Cell<u32> = const { Cell::new(0) };
+    static IN_TOOLBAR: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(crate) fn in_toolbar() -> bool { IN_TOOLBAR.with(|c| c.get()) > 0 }
+pub(crate) fn in_toolbar() -> bool { IN_TOOLBAR.with(|c| c.get()) }
 
-struct ToolbarScope(AnyElement);
+fn with_toolbar_scope<R>(active: bool, f: impl FnOnce() -> R) -> R {
+    let prev = IN_TOOLBAR.with(|c| c.replace(active));
+    let out = f();
+    IN_TOOLBAR.with(|c| c.set(prev));
+    out
+}
+
+struct ToolbarScope(AnyElement, bool);
 impl Element for ToolbarScope {
     type RequestLayoutState = ();
     type PrepaintState = ();
     fn id(&self) -> Option<ElementId> { None }
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> { None }
     fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
-        IN_TOOLBAR.with(|c| c.set(c.get() + 1));
-        let l = self.0.request_layout(window, cx);
-        IN_TOOLBAR.with(|c| c.set(c.get() - 1));
-        (l, ())
+        (with_toolbar_scope(self.1, || self.0.request_layout(window, cx)), ())
     }
     fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) { self.0.prepaint(window, cx); }
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) { self.0.paint(window, cx) }
@@ -187,7 +191,8 @@ impl RenderOnce for ToggleGroup {
             t.into_any_element()
         }).collect();
         let row = under(base, |d| d.flex().flex_none().when(joined, |d| d.items_stretch()).when(!joined, |d| d.items_center()).children(kids));
-        let group = super::focus::Roving::new((id, "roving"), row);
+        let inner: AnyElement = if joined { ToolbarScope(row.into_any_element(), false).into_any_element() } else { row.into_any_element() };
+        let group = super::focus::Roving::new((id, "roving"), inner);
         if picks { group.picks() } else { group }
     }
 }
@@ -217,7 +222,7 @@ impl RenderOnce for ButtonGroup {
         let caller = std::mem::take(d.style());
         let mut d = d.flex().flex_none().items_stretch();
         d.style().refine(&caller);
-        d.children(self.items.into_iter().enumerate().map(|(i, f)| f(i == 0, i + 1 == n)))
+        ToolbarScope(d.children(self.items.into_iter().enumerate().map(|(i, f)| f(i == 0, i + 1 == n))).into_any_element(), false)
     }
 }
 
@@ -250,10 +255,11 @@ impl StatefulInteractiveElement for Toolbar {}
 
 impl RenderOnce for Toolbar {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let el = self.pop.relative().p(px(TOOLBAR_PAD))
-            .child(div().h(px(TOOLBAR_H - 2. * TOOLBAR_PAD)).flex().items_center().gap(px(TOOLBAR_GAP)).children(self.items))
-            .children(self.over);
-        ToolbarScope(el.into_any_element())
+        let row = ToolbarScope(
+            div().h(px(TOOLBAR_H - 2. * TOOLBAR_PAD)).flex().items_center().gap(px(TOOLBAR_GAP)).children(self.items).into_any_element(),
+            true,
+        );
+        self.pop.relative().p(px(TOOLBAR_PAD)).child(row).children(self.over)
     }
 }
 
@@ -283,3 +289,19 @@ pub fn block_handle(key: u64, glyph: Option<Svg>, w: f32, open: bool) -> Statefu
 pub const HANDLE_H: f32 = 26.;
 pub const HANDLE_NARROW_W: f32 = 20.;
 const HANDLE_GLYPH_W: f32 = 24.;
+
+#[cfg(test)]
+mod tests {
+    use super::{in_toolbar, with_toolbar_scope};
+
+    #[test]
+    fn toolbar_scope_suppresses_inside_nested_groups_and_restores() {
+        assert!(!in_toolbar());
+        with_toolbar_scope(true, || {
+            assert!(in_toolbar());
+            with_toolbar_scope(false, || assert!(!in_toolbar()));
+            assert!(in_toolbar());
+        });
+        assert!(!in_toolbar());
+    }
+}

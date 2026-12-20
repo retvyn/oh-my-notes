@@ -9,6 +9,8 @@ pub(crate) struct Panel {
     pub kind: Kind,
     search: Option<(Entity<TextField>, Subscription)>,
     desc: Option<(Entity<TextField>, Subscription)>,
+    desc_rev: u64,
+    desc_joined: bool,
     inputs: Vec<(Entity<TextField>, Subscription)>,
     palette: Option<usize>,
     drop_at: Option<(FieldId, usize)>,
@@ -37,6 +39,7 @@ pub(crate) fn open(v: &mut TableView, kind: Kind, pos: Point<Pixels>, window: &m
         window.focus(&input.focus_handle(cx), cx);
         (input, sub)
     });
+    let desc_rev = v.state.read(cx).doc.rev;
     let desc = (kind == Kind::ViewConfig && peek(v, cx, |_, view| view.kind == ViewKind::Form) == Some(true)).then(|| {
         let cur = peek(v, cx, |_, view| view.opts.form_desc.clone()).unwrap_or_default();
         let input = cx.new(|cx| { let mut t = TextField::new("", cx); t.size = text_sm(); t.set_text(&cur, cx); t });
@@ -45,16 +48,40 @@ pub(crate) fn open(v: &mut TableView, kind: Kind, pos: Point<Pixels>, window: &m
             TextFieldEvent::Changed => {
                 let text = input.read(cx).text.clone();
                 if peek(v, cx, |_, view| view.opts.form_desc != text) == Some(true) {
-                    v.edit_view(cx, |view| view.opts.form_desc = text);
+                    let cur_rev = v.state.read(cx).doc.rev;
+                    let join = panel_mut(v).is_some_and(|p| p.desc_joined && p.desc_rev == cur_rev);
+                    if join { v.edit_view_joined(cx, |view| view.opts.form_desc = text); }
+                    else { v.edit_view(cx, |view| view.opts.form_desc = text); }
+                    let rev = v.state.read(cx).doc.rev;
+                    if let Some(p) = panel_mut(v) { p.desc_rev = rev; p.desc_joined = true; }
                 }
             }
             _ => {}
         });
         (input, sub)
     });
-    v.open_popup(pos, Popup::Panel(Panel { kind, search, desc, inputs: vec![], palette: None, drop_at: None }), cx);
+    let focus_table = search.is_none();
+    v.open_popup(pos, Popup::Panel(Panel { kind, search, desc, desc_rev, desc_joined: false, inputs: vec![], palette: None, drop_at: None }), cx);
+    if focus_table { window.focus(&v.focus, cx); }
     sync_inputs(v, window, cx);
     if kind == Kind::Color && peek(v, cx, |_, view| view.opts.colors.is_empty()).unwrap_or(false) { add_color_rule(v, window, cx); }
+}
+
+pub(super) fn sync_desc(v: &mut TableView, cx: &mut Context<TableView>) {
+    let rev = v.state.read(cx).doc.rev;
+    let input = match v.popup.as_mut() {
+        Some((_, Popup::Panel(p))) if p.desc_rev != rev => {
+            p.desc_rev = rev;
+            p.desc_joined = false;
+            p.desc.as_ref().map(|(e, _)| e.clone())
+        }
+        _ => None,
+    };
+    let Some(input) = input else { return };
+    let cur = peek(v, cx, |_, view| view.opts.form_desc.clone()).unwrap_or_default();
+    if input.read(cx).text != cur {
+        input.update(cx, |t, cx| t.set_text(&cur, cx));
+    }
 }
 
 fn add_color_rule(v: &mut TableView, window: &mut Window, cx: &mut Context<TableView>) {
@@ -515,37 +542,44 @@ fn kanban_config(t: &Table, view: &View, room: f32, cx: &Context<TableView>) -> 
 }
 
 fn timeline_config(t: &Table, view: &View, room: f32, cx: &Context<TableView>) -> AnyElement {
-    let dates: Vec<(FieldId, String)> = t.ordered_fields(view).into_iter().filter(|f| f.ty == FieldType::Date).map(|f| (f.id, f.name.clone())).collect();
-    let cur_start = view.opts.date.and_then(|id| t.field(id)).filter(|f| f.ty == FieldType::Date);
-    let cur_end = view.opts.end.and_then(|id| t.field(id)).filter(|f| f.ty == FieldType::Date);
+    let dates: Vec<(FieldId, String, FieldType)> = t.ordered_fields(view).into_iter().filter(|f| f.ty == FieldType::Date).map(|f| (f.id, f.name.clone(), f.ty)).collect();
+    let cur_start = view.opts.date.and_then(|id| t.field(id)).filter(|f| f.ty.is_date());
+    let cur_end = view.opts.end.and_then(|id| t.field(id)).filter(|f| f.ty.is_date() && Some(f.id) != cur_start.map(|s| s.id));
     let mut p = shell("tb-panel-view-config", 288., room, cx).p(px(crate::design::space::S4)).gap(px(crate::design::space::S3))
         .child(title("视图设置"));
-    if dates.is_empty() {
+    if dates.is_empty() && cur_start.is_none() && cur_end.is_none() {
         p = p.child(crate::design::Button::outline("tb-vc-add-date").icon("plus").label(label("新建日期字段"))
             .on_click(cx.listener(|v, _, _, cx| { v.create_date_field(cx); })));
     } else {
         let start_id = cur_start.map(|f| f.id);
         let end_id = cur_end.map(|f| f.id);
         let (smk, sat) = TableView::mark();
-        let start_dates = dates.clone();
+        let mut start_dates = dates.clone();
+        if let Some(f) = cur_start && !start_dates.iter().any(|(id, ..)| *id == f.id) {
+            start_dates.insert(0, (f.id, f.name.clone(), f.ty));
+        }
         p = p.child(div().flex().flex_col().gap(px(crate::design::space::S1))
             .child(field_label(label("开始日期")))
             .child(pick_box("tb-vc-date", field_body(cur_start)).child(smk).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                let items: Vec<DropItem> = start_dates.iter().map(|(id, name)| DropItem::new(name.clone()).glyph(field_glyph(FieldType::Date)).on(Some(*id) == start_id)).collect();
-                let ids: Vec<FieldId> = start_dates.iter().map(|(id, _)| *id).collect();
+                if start_dates.is_empty() { return; }
+                let items: Vec<DropItem> = start_dates.iter().map(|(id, name, ty)| DropItem::new(name.clone()).glyph(field_glyph(*ty)).on(Some(*id) == start_id)).collect();
+                let ids: Vec<FieldId> = start_dates.iter().map(|(id, ..)| *id).collect();
                 v.open_dropdown(sat.get(), 240., items, move |v, k, _, cx| if let Some(&fid) = ids.get(k) {
                     v.edit_view(cx, |view| { view.opts.date = Some(fid); if view.opts.end == Some(fid) { view.opts.end = None; } });
                 }, cx);
             }))));
         let (emk, eat) = TableView::mark();
         let end_body = match cur_end { Some(f) => field_body(Some(f)), None => div().text_color(Theme::text_placeholder()).child(label("不展示")) };
-        let end_dates: Vec<(FieldId, String)> = dates.iter().filter(|(id, _)| Some(*id) != start_id).cloned().collect();
+        let mut end_dates: Vec<(FieldId, String, FieldType)> = dates.iter().filter(|(id, ..)| Some(*id) != start_id).cloned().collect();
+        if let Some(f) = cur_end && !end_dates.iter().any(|(id, ..)| *id == f.id) {
+            end_dates.insert(0, (f.id, f.name.clone(), f.ty));
+        }
         p = p.child(div().flex().flex_col().gap(px(crate::design::space::S1))
             .child(field_label(label("结束日期")))
             .child(pick_box("tb-vc-end", end_body).child(emk).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                 let mut items = vec![DropItem::new(label("不展示")).on(end_id.is_none())];
-                items.extend(end_dates.iter().map(|(id, name)| DropItem::new(name.clone()).glyph(field_glyph(FieldType::Date)).on(Some(*id) == end_id)));
-                let ids: Vec<FieldId> = end_dates.iter().map(|(id, _)| *id).collect();
+                items.extend(end_dates.iter().map(|(id, name, ty)| DropItem::new(name.clone()).glyph(field_glyph(*ty)).on(Some(*id) == end_id)));
+                let ids: Vec<FieldId> = end_dates.iter().map(|(id, ..)| *id).collect();
                 v.open_dropdown(eat.get(), 240., items, move |v, k, _, cx| {
                     let next = if k == 0 { None } else { ids.get(k - 1).copied() };
                     v.edit_view(cx, |view| view.opts.end = next);
@@ -559,7 +593,7 @@ fn timeline_config(t: &Table, view: &View, room: f32, cx: &Context<TableView>) -
         let mut seg = seg_track();
         for (i, sc) in GanttScale::ALL.iter().copied().enumerate() {
             seg = seg.child(segment(("tb-vc-scale", i), view.opts.scale == sc, scale_label(sc))
-                .on_click(cx.listener(move |v, _, _, cx| v.edit_view(cx, |view| view.opts.scale = sc))));
+                .on_click(cx.listener(move |v, _, _, cx| gantt::switch_scale(v, sc, cx))));
         }
         p = p.child(div().flex().flex_col().gap(px(crate::design::space::S1))
             .child(field_label(label("时间粒度")))
@@ -606,7 +640,8 @@ fn form_config(t: &Table, view: &View, panel: &Panel, room: f32, cx: &Context<Ta
                 .cursor_control().when(hidden, |d| d.opacity(0.45))
                 .child(checkbox(req && !hidden))
                 .on_click(cx.listener(move |v, _, _, cx| v.edit_view(cx, |view| {
-                    if !view.opts.required.remove(&fid) { view.opts.required.insert(fid); view.opts.hidden.remove(&fid); }
+                    if req && !hidden { view.opts.required.remove(&fid); }
+                    else { view.opts.required.insert(fid); view.opts.hidden.remove(&fid); }
                 }))))
             .child(div().id(("tb-vc-show", fid)).flex_none().w(px(crate::design::space::S10)).h(px(crate::design::space::S8)).flex().items_center().justify_center()
                 .when(!first, |d| d.cursor_control())

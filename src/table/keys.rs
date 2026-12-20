@@ -24,7 +24,7 @@ pub(crate) fn key_down(v: &mut TableView, ev: &KeyDownEvent, window: &mut Window
         "z" if cmd && m.shift => v.redo(cx),
         "z" if cmd => v.undo(cx),
         "y" if cmd => v.redo(cx),
-        "f" if cmd && kind != ViewKind::Form => v.open_find(window, cx),
+        "f" if cmd && is_grid => v.open_find(window, cx),
         "escape" if v.dropdown.is_some() => { v.dropdown = None; cx.notify(); }
         "escape" if v.close_view_overlays(window, cx) => {}
         "escape" if v.popup.is_some() => v.close_popup(window, cx),

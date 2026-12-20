@@ -431,19 +431,11 @@ impl TextField {
     }
 
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
-        match (self.tab_events, self.multiline) {
-            (true, _) => cx.emit(TextFieldEvent::Tab),
-            (false, false) => cx.propagate(),
-            _ => {}
-        }
+        if self.tab_events { cx.emit(TextFieldEvent::Tab); } else { cx.propagate(); }
     }
 
     fn shift_tab(&mut self, _: &ShiftTab, _: &mut Window, cx: &mut Context<Self>) {
-        match (self.tab_events, self.multiline) {
-            (true, _) => cx.emit(TextFieldEvent::ShiftTab),
-            (false, false) => cx.propagate(),
-            _ => {}
-        }
+        if self.tab_events { cx.emit(TextFieldEvent::ShiftTab); } else { cx.propagate(); }
     }
 
     fn move_line(&mut self, dir: f32, cx: &mut Context<Self>) {
