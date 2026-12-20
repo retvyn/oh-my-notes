@@ -293,24 +293,11 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center()
-            .cursor_control()
+            .cursor_default()
             .child(match cur_emoji {
                 Some(em) => div().text_size(px(14.)).line_height(px(17.)).child(em.to_string()).into_any_element(),
                 None => icon(cur_symbol, 14., badge_fg).into_any_element(),
-            })
-            .on_click(cx.listener(|w, _, window, cx| {
-                if let Some(ed) = w.folder_drag.space_editor.as_mut() {
-                    ed.tab = match ed.tab {
-                        SpaceIconTab::Icons => SpaceIconTab::Emoji,
-                        SpaceIconTab::Emoji => SpaceIconTab::Icons,
-                    };
-                    if ed.tab == SpaceIconTab::Emoji {
-                        let fh = ed.emoji_field.read(cx).focus_handle(cx);
-                        window.focus(&fh, cx);
-                    }
-                }
-                cx.notify();
-            }));
+            });
 
         let name_section = div()
             .flex()
