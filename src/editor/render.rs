@@ -865,22 +865,41 @@ impl R<'_> {
         if !lang.trim().is_empty() && !lang.eq_ignore_ascii_case(fdl_core::lang::PLAIN) {
             el.highlight = Some(SharedString::from(lang.to_string()));
         }
-        let editing = self.focused && self.ed.core.sel.head.block == id;
         let lang_open = matches!(&self.ed.menu, Some(Menu::Lang { block, .. }) if *block == id);
         let folded = b.folded;
         let show_code = matches!(b.kind, BlockKind::Code { show_code: true, .. });
         let mermaid = !folded && lang == crate::mermaid::LANG;
         let md_lang = !folded && is_markdown_lang(lang);
-        let reveal = (editing || (lang_open && self.ed.core.sel.head.block == id)) && !self.ed.read_only;
-        let (d_top, d_side) = if feishu { (40., 20.) } else { (36., 16.) };
-        let preview = if mermaid && !show_code {
-            self.diagram(b, reveal, d_top, d_side, cx)
-        } else if md_lang && !show_code {
-            self.markdown_preview(b, reveal, d_top, d_side, cx)
+        let caret_in = !self.ed.core.in_block_mode() && self.ed.core.cell_sel.is_none() && self.ed.core.sel.head.block == id;
+        let reveal = code_source_revealed_state(
+            self.ed.read_only,
+            self.ed.core.in_block_mode(),
+            self.ed.core.cell_sel.is_some(),
+            self.ed.core.sel.head.block,
+            id,
+            self.focused,
+            lang_open,
+            md_lang,
+            self.ed.md_preview_hold,
+        );
+        let md_blocks = (md_lang && !show_code && !reveal).then(|| markdown_preview_blocks(&b.text.text)).flatten();
+        let has_md_preview = if !md_lang {
+            false
+        } else if !show_code && !reveal {
+            md_blocks.is_some()
         } else {
-            None
+            !b.text.text.trim().is_empty()
+        };
+        let pres = code_presentation(folded, mermaid, md_lang, show_code, reveal, has_md_preview);
+        let editing = self.focused && caret_in && !pres.show_markdown;
+        let (d_top, d_side) = if feishu { (40., 20.) } else { (36., 16.) };
+        let preview = if pres.show_mermaid {
+            self.diagram(b, pres.mermaid_below, d_top, d_side, cx)
+        } else {
+            md_blocks.filter(|_| pres.show_markdown).map(|blocks| (self.markdown_preview(id, &blocks, d_top, d_side, cx), false))
         };
         let (diagram, code_too) = preview.map_or((None, false), |(d, c)| (Some(d), c));
+        let show_source = !folded && (pres.show_source || diagram.is_none() || code_too);
         let menu_on = matches!(&self.ed.menu, Some(Menu::Block { block, .. }) | Some(Menu::Add { block, .. }) if *block == id);
         let selected = !menu_on && self.selected.contains(&id);
         let header_btn = |id_s: &'static str| {
@@ -1052,7 +1071,7 @@ impl R<'_> {
                 d.hover(|s| s.border_color(if feishu { Theme::primary_500() } else { theme::c(craft::N400) }))
             })
             .when(folded, |d| d.child(div().h(px(if feishu { 38. } else { 36. }))))
-            .when(!folded && (diagram.is_none() || reveal || code_too), |d| {
+            .when(show_source, |d| {
                 let body_pl = if feishu {
                     if code_lines(b) { 20. } else { 28. }
                 } else if code_lines(b) {
@@ -1146,15 +1165,15 @@ impl R<'_> {
                             })
                             .when(mermaid || md_lang, |d| {
                                 let label = if mermaid {
-                                    if show_code { crate::settings::tr("显示图表", "Show diagram") } else { crate::settings::tr("隐藏图表", "Hide diagram") }
-                                } else if show_code {
+                                    if pres.view_btn_shows_preview { crate::settings::tr("显示图表", "Show diagram") } else { crate::settings::tr("隐藏图表", "Hide diagram") }
+                                } else if pres.view_btn_shows_preview {
                                     crate::settings::tr("显示预览", "Show preview")
                                 } else {
                                     crate::settings::tr("隐藏预览", "Hide preview")
                                 };
                                 d.child(
                                     header_btn("code-view")
-                                        .child(icon(if show_code { "view-preview" } else { "code" }, btn_icon, Theme::icon()))
+                                        .child(icon(if pres.view_btn_shows_preview { "view-preview" } else { "code" }, btn_icon, Theme::icon()))
                                         .child(label)
                                         .child(sep(btn_sep))
                                         .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
@@ -1188,47 +1207,159 @@ fn code_lines(b: &Block) -> bool {
     !matches!(b.kind, BlockKind::Code { lines: false, .. })
 }
 
-fn is_markdown_lang(lang: &str) -> bool {
+pub(super) fn is_markdown_lang(lang: &str) -> bool {
     fdl_core::lang::exact(lang) == Some("Markdown")
 }
 
+fn markdown_preview_blocks(source: &str) -> Option<std::sync::Arc<Vec<Block>>> {
+    if source.trim().is_empty() {
+        return None;
+    }
+    let blocks = super::md_preview::parsed_blocks(source);
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+pub(super) fn has_markdown_preview(source: &str) -> bool {
+    markdown_preview_blocks(source).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodePresentation {
+    show_source: bool,
+    show_mermaid: bool,
+    mermaid_below: bool,
+    show_markdown: bool,
+    view_btn_shows_preview: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn code_source_revealed_state(
+    read_only: bool,
+    in_block_mode: bool,
+    cell_sel: bool,
+    head_block: BlockId,
+    block_id: BlockId,
+    focused: bool,
+    lang_open: bool,
+    md_lang: bool,
+    md_preview_hold: Option<BlockId>,
+) -> bool {
+    if read_only || in_block_mode || cell_sel || head_block != block_id {
+        return false;
+    }
+    if md_lang && md_preview_hold == Some(block_id) {
+        return false;
+    }
+    focused || lang_open
+}
+
+fn code_presentation(
+    folded: bool,
+    mermaid: bool,
+    md_lang: bool,
+    show_code: bool,
+    reveal: bool,
+    has_md_preview: bool,
+) -> CodePresentation {
+    if folded {
+        return CodePresentation {
+            show_source: false,
+            show_mermaid: false,
+            mermaid_below: false,
+            show_markdown: false,
+            view_btn_shows_preview: show_code,
+        };
+    }
+    if mermaid {
+        return CodePresentation {
+            show_source: show_code || reveal,
+            show_mermaid: !show_code,
+            mermaid_below: reveal,
+            show_markdown: false,
+            view_btn_shows_preview: show_code,
+        };
+    }
+    if md_lang {
+        let show_markdown = !show_code && !reveal && has_md_preview;
+        return CodePresentation {
+            show_source: !show_markdown,
+            show_mermaid: false,
+            mermaid_below: false,
+            show_markdown,
+            view_btn_shows_preview: if has_md_preview { !show_markdown } else { show_code },
+        };
+    }
+    CodePresentation {
+        show_source: true,
+        show_mermaid: false,
+        mermaid_below: false,
+        show_markdown: false,
+        view_btn_shows_preview: false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeViewToggle {
+    next_show_code: bool,
+    hold_preview: bool,
+    checkpoint: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_code_view_toggle(
+    is_md: bool,
+    non_empty: bool,
+    has_md_preview: bool,
+    show_code: bool,
+    reveal: bool,
+    caret_in: bool,
+    read_only: bool,
+) -> CodeViewToggle {
+    if !is_md {
+        return CodeViewToggle { next_show_code: !show_code, hold_preview: false, checkpoint: true };
+    }
+    if !has_md_preview {
+        if non_empty && reveal {
+            return CodeViewToggle { next_show_code: false, hold_preview: false, checkpoint: show_code };
+        }
+        return CodeViewToggle { next_show_code: !show_code, hold_preview: false, checkpoint: true };
+    }
+    let showing_preview = !show_code && !reveal;
+    if showing_preview {
+        CodeViewToggle { next_show_code: true, hold_preview: false, checkpoint: true }
+    } else {
+        CodeViewToggle {
+            next_show_code: false,
+            hold_preview: !read_only && caret_in,
+            checkpoint: show_code,
+        }
+    }
+}
+
 impl R<'_> {
-    fn markdown_preview(&self, b: &Block, below: bool, top: f32, side: f32, cx: &mut Context<Editor>) -> Option<(AnyElement, bool)> {
-        if b.text.text.trim().is_empty() {
-            return None;
-        }
-        let blocks = super::md_preview::parsed_blocks(&b.text.text);
-        if blocks.is_empty() {
-            return None;
-        }
-        let id = b.id;
+    fn markdown_preview(&self, id: BlockId, blocks: &[Block], top: f32, side: f32, cx: &mut Context<Editor>) -> AnyElement {
         let body = div()
             .w_full()
-            .when(below, |d| d.pt(px(12.)).border_t_1().border_color(Theme::line_divider()))
             .pb(px(16.))
             .px(px(side))
-            .child(super::md_preview::render_blocks(&blocks))
-            .when(!below && !self.ed.read_only, |d| d.cursor_text())
+            .child(super::md_preview::render_blocks(blocks))
+            .when(!self.ed.read_only, |d| d.cursor_text())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |e, _, window, cx| {
                     cx.stop_propagation();
-                    if !below && !e.read_only {
+                    if !e.read_only {
                         e.enter_code_preview(id, window, cx);
-                    } else if below && !e.read_only {
-                        e.keep_code_preview_focus(window, cx);
                     }
                 }),
             )
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-        let el = div()
+        div()
             .id(("code-markdown", id.0))
             .relative()
-            .when(below, |d| d.mt(px(-4.)))
-            .when(!below, |d| d.pt(px(top)))
+            .pt(px(top))
             .child(body)
-            .into_any_element();
-        Some((el, false))
+            .into_any_element()
     }
     fn diagram(&self, b: &Block, below: bool, top: f32, side: f32, cx: &mut Context<Editor>) -> Option<(AnyElement, bool)> {
         if b.text.text.trim().is_empty() { return None; }
@@ -1319,20 +1450,84 @@ impl R<'_> {
 
 impl Editor {
     fn toggle_diagram(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
-        self.core.checkpoint(core::EditKind::Other);
-        if let Some(b) = self.core.block_mut(id)
-            && let BlockKind::Code { show_code, .. } = &mut b.kind
-        {
-            *show_code = !*show_code;
+        let Some((is_md, show_code, non_empty, has_md_preview)) = self.core.block(id).and_then(|b| match &b.kind {
+            BlockKind::Code { lang, show_code, .. } => {
+                let is_md = is_markdown_lang(lang);
+                let non_empty = !b.text.text.trim().is_empty();
+                let has_md = is_md && non_empty && has_markdown_preview(&b.text.text);
+                Some((is_md, *show_code, non_empty, has_md))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        let focused = self.focus.is_focused(window);
+        let lang_open = matches!(&self.menu, Some(Menu::Lang { block, .. }) if *block == id);
+        let caret_in = !self.core.in_block_mode() && self.core.cell_sel.is_none() && self.core.sel.head.block == id;
+        let reveal = code_source_revealed_state(
+            self.read_only,
+            self.core.in_block_mode(),
+            self.core.cell_sel.is_some(),
+            self.core.sel.head.block,
+            id,
+            focused,
+            lang_open,
+            is_md,
+            self.md_preview_hold,
+        );
+        let plan = plan_code_view_toggle(is_md, non_empty, has_md_preview, show_code, reveal, caret_in, self.read_only);
+        let dismiss_menu = self.menu.is_some();
+        if dismiss_menu {
+            self.menu = None;
+            self.menu_hovered = false;
+            window.focus(&self.focus, cx);
         }
-        self.changed_preserving_viewport(window, cx);
+        self.md_preview_hold = plan.hold_preview.then_some(id);
+        if plan.hold_preview {
+            self.finish_marked();
+            self.dismiss_mark_bar();
+            self.slash = None;
+            if !self.core.sel.is_collapsed() {
+                self.core.sel = core::Selection::caret(self.core.sel.head);
+            }
+        }
+        if plan.checkpoint {
+            self.core.checkpoint(core::EditKind::Other);
+            if let Some(b) = self.core.block_mut(id)
+                && let BlockKind::Code { show_code, .. } = &mut b.kind
+            {
+                *show_code = plan.next_show_code;
+            }
+        }
+        if plan.checkpoint || self.core.dirty {
+            self.changed_preserving_viewport(window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn diagram_nonce(&self, focused: bool) -> Option<(BlockId, u64)> {
         let id = self.core.sel.head.block;
-        let active = focused || matches!(&self.menu, Some(Menu::Lang { block, .. }) if *block == id);
-        let on = active && !self.read_only
-            && matches!(self.core.kind_of(id), Some(BlockKind::Code { lang, show_code: false, .. }) if lang == crate::mermaid::LANG || is_markdown_lang(lang));
+        let lang_open = matches!(&self.menu, Some(Menu::Lang { block, .. }) if *block == id);
+        let Some(BlockKind::Code { lang, show_code: false, .. }) = self.core.kind_of(id) else {
+            return None;
+        };
+        let mermaid = lang == crate::mermaid::LANG;
+        let md_lang = is_markdown_lang(lang);
+        if !mermaid && !md_lang {
+            return None;
+        }
+        let on = code_source_revealed_state(
+            self.read_only,
+            self.core.in_block_mode(),
+            self.core.cell_sel.is_some(),
+            id,
+            id,
+            focused,
+            lang_open,
+            md_lang,
+            self.md_preview_hold,
+        );
         on.then(|| (id, 0x6d65_726d_u64.wrapping_mul(id.0 | 1)))
     }
 }
@@ -2809,5 +3004,123 @@ mod rtl_tests {
         }
         let h_named = hash_of(&block);
         assert_ne!(h_rust, h_named, "changing code block caption must invalidate code block render hash");
+    }
+
+    #[test]
+    fn markdown_code_block_never_splits_source_and_preview() {
+        for folded in [false, true] {
+            for show_code in [false, true] {
+                for reveal in [false, true] {
+                    for has_md_preview in [false, true] {
+                        let p = super::code_presentation(folded, false, true, show_code, reveal, has_md_preview);
+                        assert!(
+                            !(p.show_source && p.show_markdown),
+                            "markdown code block must never render raw source and preview simultaneously (folded={folded}, show_code={show_code}, reveal={reveal}, has_md_preview={has_md_preview})"
+                        );
+                        assert!(!p.show_mermaid && !p.mermaid_below);
+                    }
+                }
+            }
+        }
+
+        let unfocused = super::code_presentation(false, false, true, false, false, true);
+        assert!(!unfocused.show_source);
+        assert!(unfocused.show_markdown);
+        assert!(!unfocused.view_btn_shows_preview);
+
+        let clicked = super::code_presentation(false, false, true, false, true, true);
+        assert!(clicked.show_source);
+        assert!(!clicked.show_markdown);
+        assert!(clicked.view_btn_shows_preview);
+
+        let hidden_preview = super::code_presentation(false, false, true, true, false, true);
+        assert!(hidden_preview.show_source);
+        assert!(!hidden_preview.show_markdown);
+        assert!(hidden_preview.view_btn_shows_preview);
+
+        let empty_md = super::code_presentation(false, false, true, false, false, false);
+        assert!(empty_md.show_source);
+        assert!(!empty_md.show_markdown);
+        assert!(!empty_md.view_btn_shows_preview);
+
+        let mermaid_editing = super::code_presentation(false, true, false, false, true, false);
+        assert!(mermaid_editing.show_source);
+        assert!(mermaid_editing.show_mermaid);
+        assert!(mermaid_editing.mermaid_below);
+        assert!(!mermaid_editing.view_btn_shows_preview);
+
+        let mermaid_unfocused = super::code_presentation(false, true, false, false, false, false);
+        assert!(!mermaid_unfocused.show_source);
+        assert!(mermaid_unfocused.show_mermaid);
+        assert!(!mermaid_unfocused.mermaid_below);
+    }
+
+    #[test]
+    fn markdown_code_view_toggle_and_reveal_state_transitions() {
+        let id = crate::model::BlockId(42);
+        let other = crate::model::BlockId(99);
+
+        assert!(super::is_markdown_lang("Markdown"));
+        assert!(super::is_markdown_lang("markdown"));
+        assert!(super::is_markdown_lang("md"));
+        assert!(!super::is_markdown_lang("Rust"));
+        assert!(super::has_markdown_preview("# Heading\n\nBody"));
+        assert!(!super::has_markdown_preview("   \n\t "));
+        assert!(!super::has_markdown_preview("[ref]: https://example.com"));
+
+        assert!(super::code_source_revealed_state(false, false, false, id, id, true, false, true, None));
+        assert!(super::code_source_revealed_state(false, false, false, id, id, false, true, true, None));
+        assert!(!super::code_source_revealed_state(false, false, false, id, id, true, false, true, Some(id)));
+        assert!(!super::code_source_revealed_state(false, false, false, id, id, false, true, true, Some(id)));
+        assert!(super::code_source_revealed_state(false, false, false, id, id, true, false, false, Some(id)));
+        assert!(!super::code_source_revealed_state(false, true, false, id, id, true, false, true, None));
+        assert!(!super::code_source_revealed_state(false, false, true, id, id, true, false, true, None));
+        assert!(!super::code_source_revealed_state(true, false, false, id, id, true, false, true, None));
+        assert!(!super::code_source_revealed_state(false, false, false, other, id, true, false, true, None));
+
+        assert_eq!(
+            super::plan_code_view_toggle(true, true, true, false, false, false, false),
+            super::CodeViewToggle { next_show_code: true, hold_preview: false, checkpoint: true }
+        );
+        assert_eq!(
+            super::plan_code_view_toggle(true, true, true, true, false, false, false),
+            super::CodeViewToggle { next_show_code: false, hold_preview: false, checkpoint: true }
+        );
+        assert_eq!(
+            super::plan_code_view_toggle(true, true, true, false, true, true, false),
+            super::CodeViewToggle { next_show_code: false, hold_preview: true, checkpoint: false }
+        );
+        assert_eq!(
+            super::plan_code_view_toggle(true, true, true, true, true, true, false),
+            super::CodeViewToggle { next_show_code: false, hold_preview: true, checkpoint: true }
+        );
+        assert_eq!(
+            super::plan_code_view_toggle(true, true, true, false, false, true, false),
+            super::CodeViewToggle { next_show_code: true, hold_preview: false, checkpoint: true }
+        );
+        assert_eq!(
+            super::plan_code_view_toggle(true, true, true, false, false, true, true),
+            super::CodeViewToggle { next_show_code: true, hold_preview: false, checkpoint: true }
+        );
+        assert_eq!(
+            super::plan_code_view_toggle(true, false, false, false, true, true, false),
+            super::CodeViewToggle { next_show_code: true, hold_preview: false, checkpoint: true }
+        );
+        assert_eq!(
+            super::plan_code_view_toggle(true, true, false, false, true, true, false),
+            super::CodeViewToggle { next_show_code: false, hold_preview: false, checkpoint: false }
+        );
+        assert_eq!(
+            super::plan_code_view_toggle(true, true, false, true, true, true, false),
+            super::CodeViewToggle { next_show_code: false, hold_preview: false, checkpoint: true }
+        );
+        assert_eq!(
+            super::plan_code_view_toggle(true, true, false, false, false, false, false),
+            super::CodeViewToggle { next_show_code: true, hold_preview: false, checkpoint: true }
+        );
+        assert_eq!(
+            super::plan_code_view_toggle(false, true, false, false, true, true, false),
+            super::CodeViewToggle { next_show_code: true, hold_preview: false, checkpoint: true }
+        );
     }
 }

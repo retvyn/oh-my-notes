@@ -416,6 +416,7 @@ impl Editor {
 
     fn reveal_hit(&mut self, hit: Option<(BlockId, Range<usize>)>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((id, r)) = hit else { return false };
+        self.md_preview_hold = None;
         self.core.block_sel = None;
         self.core.cell_sel = None;
         self.core.sel = Selection { anchor: Pos::new(id, r.start), head: Pos::new(id, r.end) };

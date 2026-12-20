@@ -79,6 +79,20 @@ impl Editor {
         if !self.vim_enabled() || !self.focus.is_focused(window) || self.vim_overlay_busy() || self.core.in_block_mode() || self.core.cell_sel.is_some() { return }
         let ks = &ev.keystroke;
         let esc = ks.key == "escape" || (ks.modifiers.control && ks.key == "[");
+        if self.md_preview_held() {
+            if esc && self.vim.mode == VimMode::Insert {
+                if self.core.is_composing() {
+                    self.cancel_marked();
+                } else {
+                    self.discard_marked();
+                }
+                self.vim.enter_normal(&mut self.core);
+                cx.stop_propagation();
+                self.time_which_key(cx);
+                return self.changed_preserving_viewport(window, cx);
+            }
+            return;
+        }
         if self.marked.is_some() && self.vim.mode == VimMode::Insert && esc {
             self.discard_marked();
             self.vim.enter_normal(&mut self.core);
@@ -92,7 +106,7 @@ impl Editor {
     }
 
     pub(super) fn vim_ctrl(&mut self, c: char, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.vim_enabled() || self.vim_overlay_busy() || !self.run_vim_key(VimKey::ctrl_char(c), window, cx) { cx.propagate(); } else { self.time_which_key(cx); }
+        if !self.vim_enabled() || self.vim_overlay_busy() || self.md_preview_held() || !self.run_vim_key(VimKey::ctrl_char(c), window, cx) { cx.propagate(); } else { self.time_which_key(cx); }
     }
 
     fn run_vim_key(&mut self, vk: VimKey, window: &mut Window, cx: &mut Context<Self>) -> bool {

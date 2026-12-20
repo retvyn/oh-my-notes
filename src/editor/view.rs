@@ -181,6 +181,7 @@ pub struct Editor {
     pub(super) color_field: Entity<TextField>,
     pub last_lang: String,
     explicit_code_lang: rustc_hash::FxHashSet<BlockId>,
+    pub(super) md_preview_hold: Option<BlockId>,
     pub link_field: Entity<TextField>,
     pub link_text_field: Entity<TextField>,
     pub(super) link_ui: super::link::LinkUi,
@@ -510,6 +511,7 @@ impl Editor {
             color_field,
             last_lang: crate::settings::last_code_lang(),
             explicit_code_lang: Default::default(),
+            md_preview_hold: None,
             link_field,
             link_text_field,
             link_ui: Default::default(),
@@ -704,7 +706,7 @@ impl Editor {
         self.marked = self.core.composition_range();
     }
 
-    fn finish_marked(&mut self) {
+    pub(super) fn finish_marked(&mut self) {
         self.core.finish_composition();
         self.sync_marked();
     }
@@ -736,6 +738,7 @@ impl Editor {
         self.menu = None;
         self.slash = None;
         self.explicit_code_lang.clear();
+        self.md_preview_hold = None;
         self.items_key = None;
         self.items_synced = None;
         self.item_by_block.clear();
@@ -762,6 +765,9 @@ impl Editor {
     fn changed_with_scroll(&mut self, intent: ScrollIntent, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_explicit_code_fence();
         let reveal = intent == ScrollIntent::RevealCaret;
+        if reveal {
+            self.md_preview_hold = None;
+        }
         self.core.equation_on_leave();
         self.sync_marked();
         if reveal { self.core.reveal_caret(); }
@@ -839,13 +845,14 @@ impl Editor {
 
     fn menu_holds_keys(&self) -> bool { matches!(self.menu, Some(Menu::Ctx { .. } | Menu::Block { .. })) }
 
-    fn dismiss_mark_bar(&mut self) {
+    pub(super) fn dismiss_mark_bar(&mut self) {
         if matches!(self.menu, Some(Menu::MarkBar { .. })) {
             self.menu = None;
         }
     }
 
     pub(super) fn set_caret(&mut self, p: Pos, extend: bool) {
+        self.md_preview_hold = None;
         if self.core.is_composing() {
             self.core.finish_composition();
         }
@@ -1409,20 +1416,49 @@ impl Editor {
         }
     }
 
+    fn is_previewable_md_code(&self, id: BlockId) -> bool {
+        is_previewable_md_code_in(&self.core, id)
+    }
+
+    pub(super) fn md_preview_held_id(&self) -> Option<BlockId> {
+        let id = self.md_preview_hold?;
+        if self.read_only
+            || self.core.in_block_mode()
+            || self.core.cell_sel.is_some()
+            || self.core.sel.head.block != id
+        {
+            return None;
+        }
+        self.is_previewable_md_code(id).then_some(id)
+    }
+
+    pub(super) fn md_preview_held(&self) -> bool {
+        self.md_preview_held_id().is_some()
+    }
+
+    fn md_preview_escape_target(&self) -> Option<BlockId> {
+        md_preview_escape_target_in(&self.core, self.read_only, self.md_preview_hold)
+    }
+
     pub(super) fn enter_code_preview(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+        self.md_preview_hold = None;
         self.finish_marked();
         self.core.clear_block_sel();
+        self.core.cell_sel = None;
         self.menu = None;
         self.menu_hovered = false;
         self.slash = None;
         self.dismiss_mark_bar();
         self.hide_link_card(cx);
-        self.core.equation_on_leave();
         self.core.break_coalescing();
         self.core.caret_to_end_of(id);
         window.focus(&self.focus, cx);
-        self.restart_blink(window, cx);
-        cx.notify();
+        if self.core.equation_on_leave() {
+            self.changed_preserving_viewport(window, cx);
+        } else {
+            self.restart_blink(window, cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn keep_code_preview_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1433,7 +1469,20 @@ impl Editor {
     }
 
     pub fn set_lang(&mut self, block: BlockId, lang: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let was_md = matches!(self.core.kind_of(block), Some(BlockKind::Code { lang: prev, .. }) if super::render::is_markdown_lang(prev));
+        let keep_hold = self.md_preview_hold == Some(block);
         let intent = apply_set_lang(&mut self.core, &mut self.explicit_code_lang, &mut self.last_lang, block, lang);
+        let hold_md = !self.read_only
+            && (!was_md || keep_hold)
+            && super::render::is_markdown_lang(lang)
+            && !self.core.in_block_mode()
+            && self.core.cell_sel.is_none()
+            && self.core.sel.head.block == block
+            && self.is_previewable_md_code(block);
+        self.md_preview_hold = hold_md.then_some(block);
+        if hold_md && !self.core.sel.is_collapsed() {
+            self.core.sel = Selection::caret(self.core.sel.head);
+        }
         self.close_menu_focus(window, cx);
         self.changed_with_scroll(intent, window, cx);
     }
@@ -2092,7 +2141,7 @@ impl Editor {
 
     fn on_backspace(&mut self, _: &k::Backspace, window: &mut Window, cx: &mut Context<Self>) {
         self.pointer_hidden = true;
-        if !self.guard(window, cx) {
+        if !self.guard(window, cx) || self.md_preview_held() {
             return;
         }
         self.finish_marked();
@@ -2122,7 +2171,7 @@ impl Editor {
     }
 
     fn on_delete(&mut self, _: &k::Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) {
+        if !self.guard(window, cx) || self.md_preview_held() {
             return;
         }
         self.finish_marked();
@@ -2141,7 +2190,7 @@ impl Editor {
     }
 
     fn on_delete_word_back(&mut self, _: &k::DeleteWordBack, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) {
+        if !self.guard(window, cx) || self.md_preview_held() {
             return;
         }
         self.finish_marked();
@@ -2158,7 +2207,7 @@ impl Editor {
     }
 
     fn on_delete_word_forward(&mut self, _: &k::DeleteWordForward, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) {
+        if !self.guard(window, cx) || self.md_preview_held() {
             return;
         }
         self.finish_marked();
@@ -2184,7 +2233,7 @@ impl Editor {
     }
 
     fn on_delete_to_line_start(&mut self, _: &k::DeleteToLineStart, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) {
+        if !self.guard(window, cx) || self.md_preview_held() {
             return;
         }
         self.finish_marked();
@@ -2208,6 +2257,9 @@ impl Editor {
         if self.cropping() {
             return self.save_crop(true, window, cx);
         }
+        if let Some(id) = self.md_preview_held_id() {
+            return self.enter_code_preview(id, window, cx);
+        }
         if self.core.in_block_mode() {
             self.core.enter_from_block_sel();
         } else if self.core.is_code(self.core.sel.head.block) && self.core.sel.is_collapsed() {
@@ -2228,7 +2280,7 @@ impl Editor {
     }
 
     fn on_soft_break(&mut self, _: &k::SoftBreak, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) || self.core.in_block_mode() || self.core.sel.head.block == TITLE {
+        if !self.guard(window, cx) || self.core.in_block_mode() || self.core.sel.head.block == TITLE || self.md_preview_held() {
             return;
         }
         self.core.break_coalescing();
@@ -2266,7 +2318,7 @@ impl Editor {
     }
 
     fn on_tab(&mut self, _: &k::Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) {
+        if !self.guard(window, cx) || self.md_preview_held() {
             return;
         }
         if !self.core.in_block_mode() && self.core.is_code(self.core.sel.head.block) {
@@ -2280,7 +2332,7 @@ impl Editor {
     }
 
     fn on_shift_tab(&mut self, _: &k::ShiftTab, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) {
+        if !self.guard(window, cx) || self.md_preview_held() {
             return;
         }
         if !self.core.in_block_mode() && self.core.is_code(self.core.sel.head.block) {
@@ -2376,6 +2428,7 @@ impl Editor {
             composing,
             has_selection,
             focus_mode: self.focus_mode,
+            md_code_previewable: self.md_preview_escape_target().is_some(),
         }
     }
 
@@ -2444,7 +2497,9 @@ impl Editor {
             cx.propagate();
             return;
         }
-        match resolve_editor_escape(self.escape_state()) {
+        let keep_md_preview = self.md_preview_held();
+        let action = resolve_editor_escape(self.escape_state());
+        match action {
             EditorEscapeAction::CloseMenu => {
                 self.menu = None;
                 return cx.notify();
@@ -2515,13 +2570,25 @@ impl Editor {
                 cx.emit(EditorEvent::FocusEscape);
                 return;
             }
+            EditorEscapeAction::HoldMarkdownPreview => {
+                if let Some(id) = self.md_preview_escape_target() {
+                    self.finish_marked();
+                    self.dismiss_mark_bar();
+                    self.slash = None;
+                    if !self.core.sel.is_collapsed() {
+                        self.core.sel = Selection::caret(self.core.sel.head);
+                    }
+                    self.md_preview_hold = Some(id);
+                }
+            }
             EditorEscapeAction::DismissDoc => {
                 cx.emit(EditorEvent::Dismiss);
                 return;
             }
         }
         self.toolbar_hidden = true;
-        self.changed(window, cx);
+        let intent = escape_scroll_intent(action, keep_md_preview, self.md_preview_held());
+        self.changed_with_scroll(intent, window, cx);
     }
 
     fn on_select_all(&mut self, _: &k::SelectAll, window: &mut Window, cx: &mut Context<Self>) {
@@ -2611,7 +2678,7 @@ impl Editor {
     }
 
     fn on_cut(&mut self, _: &k::Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) || !self.copy_selection(cx) {
+        if !self.guard(window, cx) || self.md_preview_held() || !self.copy_selection(cx) {
             return;
         }
         self.finish_marked();
@@ -2644,7 +2711,7 @@ impl Editor {
     }
 
     fn paste_with(&mut self, plain: bool, text_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) {
+        if !self.guard(window, cx) || self.md_preview_held() {
             return;
         }
         self.finish_marked();
@@ -3808,7 +3875,7 @@ impl EntityInputHandler for Editor {
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.pointer_hidden = true;
-        if self.read_only || self.core.in_block_mode() || self.menu_holds_keys() {
+        if self.read_only || self.core.in_block_mode() || self.menu_holds_keys() || self.md_preview_held() {
             return;
         }
         let head = self.core.sel.head.block;
@@ -3839,7 +3906,7 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         self.pointer_hidden = true;
-        if self.read_only || self.core.in_block_mode() || self.menu_holds_keys() {
+        if self.read_only || self.core.in_block_mode() || self.menu_holds_keys() || self.md_preview_held() {
             return;
         }
         self.dismiss_mark_bar();
@@ -3972,6 +4039,33 @@ fn apply_scroll_intent(intent: ScrollIntent, autoscroll: &mut bool, reveal: &mut
     *autoscroll = reveal_caret;
     if !reveal_caret && matches!(reveal, Some((super::render::Reveal::Caret, _))) {
         *reveal = None;
+    }
+}
+
+fn is_previewable_md_code_in(core: &Core, id: BlockId) -> bool {
+    core.block(id).is_some_and(|b| {
+        !b.folded
+            && matches!(&b.kind, BlockKind::Code { lang, show_code: false, .. } if super::render::is_markdown_lang(lang))
+            && super::render::has_markdown_preview(&b.text.text)
+    })
+}
+
+fn md_preview_escape_target_in(core: &Core, read_only: bool, md_preview_hold: Option<BlockId>) -> Option<BlockId> {
+    if read_only || core.in_block_mode() || core.cell_sel.is_some() {
+        return None;
+    }
+    let id = core.sel.head.block;
+    if md_preview_hold == Some(id) {
+        return None;
+    }
+    is_previewable_md_code_in(core, id).then_some(id)
+}
+
+fn escape_scroll_intent(action: EditorEscapeAction, keep_md_preview: bool, still_held: bool) -> ScrollIntent {
+    if (keep_md_preview || action == EditorEscapeAction::HoldMarkdownPreview) && still_held {
+        ScrollIntent::PreserveViewport
+    } else {
+        ScrollIntent::RevealCaret
     }
 }
 
@@ -4362,12 +4456,16 @@ mod marquee_tests {
         let clean = S::default();
         assert_eq!(resolve_editor_escape(clean), A::DismissDoc);
 
+        assert_eq!(resolve_editor_escape(S { md_code_previewable: true, ..clean }), A::HoldMarkdownPreview);
+        assert_eq!(resolve_editor_escape(S { focus_mode: true, md_code_previewable: true, ..clean }), A::LeaveFocus);
         assert_eq!(resolve_editor_escape(S { focus_mode: true, ..clean }), A::LeaveFocus);
         assert_eq!(resolve_editor_escape(S { focus_mode: true, has_selection: true, ..clean }), A::CollapseSelection);
         assert_eq!(resolve_editor_escape(S { focus_mode: true, find: true, ..clean }), A::CloseFind);
         assert_eq!(resolve_editor_escape(S { focus_mode: true, composing: true, ..clean }), A::CancelComposing);
 
         assert_eq!(resolve_editor_escape(S { vim_enabled: true, vim_transient: true, focus_mode: true, ..clean }), A::VimNormal);
+        assert_eq!(resolve_editor_escape(S { vim_enabled: true, vim_transient: true, md_code_previewable: true, ..clean }), A::VimNormal);
+        assert_eq!(resolve_editor_escape(S { vim_enabled: true, vim_transient: false, md_code_previewable: true, ..clean }), A::HoldMarkdownPreview);
         assert_eq!(resolve_editor_escape(S { vim_enabled: true, vim_transient: false, focus_mode: true, ..clean }), A::LeaveFocus);
         assert_eq!(resolve_editor_escape(S { vim_enabled: true, vim_transient: false, ..clean }), A::DismissDoc);
 
@@ -4384,6 +4482,109 @@ mod marquee_tests {
         assert_eq!(resolve_editor_escape(S { lightbox: true, board_block_open: true, ..clean }), A::CloseLightbox);
         assert_eq!(resolve_editor_escape(S { history_or_preview: true, lightbox: true, ..clean }), A::HistoryEscape);
         assert_eq!(resolve_editor_escape(S { menu_holds_keys: true, history_or_preview: true, ..clean }), A::CloseMenu);
+    }
+
+    #[test]
+    fn escape_markdown_preview_hold_vim_and_menu_transitions() {
+        use super::{EditorEscapeAction as A, EditorEscapeState as S, ScrollIntent, escape_scroll_intent, md_preview_escape_target_in, resolve_editor_escape};
+
+        let doc = crate::docxml::parse(
+            "<title>Doc</title>\n\
+             <pre lang=\"markdown\"><code># Heading\n\nBody</code></pre>\n\
+             <pre lang=\"markdown\" view=\"code\"><code># Forced Source</code></pre>\n\
+             <pre lang=\"markdown\"><code>[ref]: https://example.com</code></pre>\n\
+             <pre lang=\"rust\"><code>fn main() {}</code></pre>\n",
+        )
+        .unwrap();
+        let mut core = super::Core::new(doc);
+        let md_id = core.doc.blocks[0].id;
+        let forced_source_id = core.doc.blocks[1].id;
+        let unparseable_id = core.doc.blocks[2].id;
+        let rust_id = core.doc.blocks[3].id;
+        assert!(matches!(core.kind_of(forced_source_id), Some(crate::model::BlockKind::Code { show_code: true, .. })));
+
+        core.sel = super::Selection::caret(super::Pos::new(md_id, 0));
+        let mut hold = None;
+        let clean = S::default();
+
+        assert_eq!(md_preview_escape_target_in(&core, false, hold), Some(md_id));
+        let first = resolve_editor_escape(S { md_code_previewable: md_preview_escape_target_in(&core, false, hold).is_some(), ..clean });
+        assert_eq!(first, A::HoldMarkdownPreview);
+        hold = Some(md_id);
+        assert_eq!(escape_scroll_intent(first, false, true), ScrollIntent::PreserveViewport);
+
+        let menu_while_held = resolve_editor_escape(S {
+            slash_or_menu: true,
+            md_code_previewable: md_preview_escape_target_in(&core, false, hold).is_some(),
+            ..clean
+        });
+        assert_eq!(menu_while_held, A::CloseSlashOrMenu);
+        assert_eq!(escape_scroll_intent(menu_while_held, true, true), ScrollIntent::PreserveViewport);
+
+        let second = resolve_editor_escape(S { md_code_previewable: md_preview_escape_target_in(&core, false, hold).is_some(), ..clean });
+        assert_eq!(second, A::DismissDoc);
+
+        let vim_hold_insert = resolve_editor_escape(S {
+            vim_enabled: true,
+            vim_transient: true,
+            md_code_previewable: md_preview_escape_target_in(&core, false, hold).is_some(),
+            ..clean
+        });
+        assert_eq!(vim_hold_insert, A::VimNormal);
+        assert_eq!(escape_scroll_intent(vim_hold_insert, true, true), ScrollIntent::PreserveViewport);
+
+        let vim_hold_normal = resolve_editor_escape(S {
+            vim_enabled: true,
+            vim_transient: false,
+            md_code_previewable: md_preview_escape_target_in(&core, false, hold).is_some(),
+            ..clean
+        });
+        assert_eq!(vim_hold_normal, A::DismissDoc);
+
+        hold = None;
+        let vim_edit_insert = resolve_editor_escape(S {
+            vim_enabled: true,
+            vim_transient: true,
+            md_code_previewable: md_preview_escape_target_in(&core, false, hold).is_some(),
+            ..clean
+        });
+        assert_eq!(vim_edit_insert, A::VimNormal);
+        assert_eq!(escape_scroll_intent(vim_edit_insert, false, false), ScrollIntent::RevealCaret);
+
+        let vim_edit_normal = resolve_editor_escape(S {
+            vim_enabled: true,
+            vim_transient: false,
+            md_code_previewable: md_preview_escape_target_in(&core, false, hold).is_some(),
+            ..clean
+        });
+        assert_eq!(vim_edit_normal, A::HoldMarkdownPreview);
+        hold = Some(md_id);
+        assert_eq!(escape_scroll_intent(vim_edit_normal, false, true), ScrollIntent::PreserveViewport);
+
+        let vim_after_hold = resolve_editor_escape(S {
+            vim_enabled: true,
+            vim_transient: false,
+            md_code_previewable: md_preview_escape_target_in(&core, false, hold).is_some(),
+            ..clean
+        });
+        assert_eq!(vim_after_hold, A::DismissDoc);
+
+        assert_eq!(md_preview_escape_target_in(&core, true, None), None);
+        core.select_block(md_id);
+        assert_eq!(md_preview_escape_target_in(&core, false, None), None);
+        core.clear_block_sel();
+        assert_eq!(md_preview_escape_target_in(&core, false, None), Some(md_id));
+        core.set_code_folded(md_id, true);
+        assert_eq!(md_preview_escape_target_in(&core, false, None), None);
+        core.set_code_folded(md_id, false);
+        for non_previewable in [forced_source_id, unparseable_id, rust_id] {
+            core.sel = super::Selection::caret(super::Pos::new(non_previewable, 0));
+            assert_eq!(md_preview_escape_target_in(&core, false, None), None);
+            assert_eq!(resolve_editor_escape(S { md_code_previewable: false, ..clean }), A::DismissDoc);
+        }
+
+        assert_eq!(escape_scroll_intent(A::CloseMention, true, false), ScrollIntent::RevealCaret);
+        assert_eq!(escape_scroll_intent(A::CollapseSelection, false, true), ScrollIntent::RevealCaret);
     }
 }
 
@@ -4407,6 +4608,7 @@ pub(crate) struct EditorEscapeState {
     pub composing: bool,
     pub has_selection: bool,
     pub focus_mode: bool,
+    pub md_code_previewable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4428,6 +4630,7 @@ pub(crate) enum EditorEscapeAction {
     CancelComposing,
     CollapseSelection,
     LeaveFocus,
+    HoldMarkdownPreview,
     DismissDoc,
 }
 
@@ -4466,6 +4669,8 @@ pub(crate) fn resolve_editor_escape(state: EditorEscapeState) -> EditorEscapeAct
         EditorEscapeAction::CollapseSelection
     } else if state.focus_mode {
         EditorEscapeAction::LeaveFocus
+    } else if state.md_code_previewable {
+        EditorEscapeAction::HoldMarkdownPreview
     } else {
         EditorEscapeAction::DismissDoc
     }
