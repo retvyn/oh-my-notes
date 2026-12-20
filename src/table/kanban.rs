@@ -210,6 +210,30 @@ fn empty_board(t: &Table, view: &View, cx: &Context<TableView>) -> AnyElement {
     box_.into_any_element()
 }
 
+fn render_card_field(base: &Base, f: &Field, val: &Value) -> AnyElement {
+    let icon_cell = || div().flex_none().h(px(20.)).flex().items_center().child(icon(field_glyph(f.ty), 12., Theme::text_placeholder()));
+    match val {
+        Value::Bool(b) => div().w_full().flex().items_center().gap(px(space::S2)).text_size(px(text_xs()))
+            .child(div().flex_none().h(px(20.)).flex().items_center().child(checkbox(*b)))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                .text_color(if *b { Theme::text() } else { Theme::text_caption() })
+                .child(ui_text(f.name.clone()).optical()))
+            .into_any_element(),
+        Value::Number(n) if !matches!(f.ty, FieldType::Rating | FieldType::Progress) => div().w_full().flex().items_center().gap(px(space::S2)).text_size(px(text_xs()))
+            .child(icon_cell())
+            .child(div().flex_none().max_w(px(96.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                .text_color(Theme::text_caption()).child(ui_text(f.name.clone()).optical()))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                .font_features(text::tabular_nums()).text_color(Theme::text())
+                .child(ui_text(field::format_number(*n, f)).optical()))
+            .into_any_element(),
+        _ => div().w_full().flex().items_start().gap(px(space::S2)).text_size(px(text_xs()))
+            .child(icon_cell())
+            .child(div().flex_1().min_w_0().child(cell::value_view(base, f, val, true)))
+            .into_any_element(),
+    }
+}
+
 fn render_card(ctx: &BoardCtx<'_>, opt: Option<OptId>, pos: (usize, usize), r: &Record, opacity: f32, cx: &Context<TableView>) -> AnyElement {
     let (pos_in_col, total_in_col) = pos;
     let (rid, stack_fid) = (r.id, ctx.sf.id);
@@ -226,9 +250,7 @@ fn render_card(ctx: &BoardCtx<'_>, opt: Option<OptId>, pos: (usize, usize), r: &
     for f in &ctx.card_fields {
         let val = r.get(f.id);
         if val.is_empty() { continue; }
-        body = body.child(div().w_full().flex().items_start().gap(px(space::S1)).text_size(px(text_xs()))
-            .child(div().flex_none().h(px(20.)).flex().items_center().child(icon(field_glyph(f.ty), 12., Theme::text_placeholder())))
-            .child(div().flex_1().min_w_0().child(cell::value_view(ctx.base, f, val, true))));
+        body = body.child(render_card_field(ctx.base, f, val));
     }
     let card = div().id(("tb-kb-card", rid as usize)).relative().w_full().rounded(px(CARD_R))
         .bg(color::card()).shadow(shadow::frame()).hover(|s| s.shadow(shadow::picked())).cursor_control().overflow_hidden()

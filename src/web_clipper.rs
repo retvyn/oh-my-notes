@@ -579,6 +579,8 @@ impl Workspace {
 
         let popover = dlg.folder_menu.then(|| self.render_clip_dest_popover(dlg, effective_dest, &options, cx)).flatten();
         let layer = div()
+            .absolute()
+            .inset_0()
             .child(
                 deferred(
                     scrim()

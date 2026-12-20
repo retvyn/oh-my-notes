@@ -80,12 +80,52 @@ fn view_tabs(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>) -> 
     tabs
 }
 
+fn tabs_fit_inline(views: &[View], bar_w: f32, form: bool) -> bool {
+    if views.len() <= 1 { return true; }
+    let est_w: f32 = views.iter().map(|vw| {
+        let text_w: f32 = vw.name.chars().map(|c| if c.is_ascii() { 7.5 } else { 13.5 }).sum::<f32>().min(140.);
+        text_w + 40.
+    }).sum();
+    let right_est = 360.;
+    let add_est = if form { 56. } else { 184. };
+    let avail_w = if bar_w > 0. { (bar_w - right_est - add_est).max(160.) } else { 520. };
+    est_w <= avail_w
+}
+
+fn view_picker(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>) -> AnyElement {
+    let vid = view.id;
+    let views: Vec<(ViewId, String, ViewKind)> = t.views.iter().map(|vw| (vw.id, vw.name.clone(), vw.kind)).collect();
+    let (mk, at) = TableView::mark();
+    crate::design::Button::ghost("tb-view-pick").has_popup().selected(true)
+        .icon(view_glyph(view.kind)).label(view.name.clone()).icon_end("chevron-down")
+        .relative().child(mk).child(v.anchor("tb-view-pick"))
+        .on_click(cx.listener(move |v, _, _, cx| {
+            let items: Vec<DropItem> = views.iter().map(|(id, n, k)| DropItem::new(n.clone()).glyph(view_glyph(*k)).on(*id == vid)).collect();
+            let ids: Vec<ViewId> = views.iter().map(|(id, ..)| *id).collect();
+            v.open_dropdown(at.get(), 220., items, move |v, k, window, cx| {
+                if let Some(&next) = ids.get(k) { v.switch_view(next, window, cx); }
+            }, cx);
+        }))
+        .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+            v.commit_edit(true, window, cx);
+            v.open_popup(ev.position, Popup::ViewMenu(vid), cx);
+        }))
+        .into_any_element()
+}
+
 pub(crate) fn bar(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>) -> AnyElement {
     let (can_undo, can_redo) = { let d = &v.state.read(cx).doc; (d.can_undo(), d.can_redo()) };
     let divider = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(crate::design::space::S1)).bg(line());
     let (more_open, add_open) = (v.popup_open_from("tb-more"), v.popup_open_from("tb-view-add"));
+    let named_tools = t.views.len() <= 1;
+    let bar_w = f32::from(v.body.get().size.width);
+    let view_ctrl: AnyElement = if matches!(v.rename, Some(Rename::View(_))) || tabs_fit_inline(&t.views, bar_w, view.kind == ViewKind::Form) {
+        view_tabs(v, t, view, cx).into_any_element()
+    } else {
+        view_picker(v, t, view, cx)
+    };
     let left = div().flex_1().min_w_0().flex().items_center().gap(px(crate::design::space::S1))
-        .child(view_tabs(v, t, view, cx))
+        .child(view_ctrl)
         .child(crate::design::Button::ghost("tb-view-add").icon("plus").has_popup().relative().child(v.anchor("tb-view-add"))
             .tip_above(crate::settings::text("新建视图"), None)
             .on_click(cx.listener(move |v, _, window, cx| if add_open { v.close_popup(window, cx) } else { v.hang_popup("tb-view-add", crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewAdd, cx)) })))
@@ -96,7 +136,7 @@ pub(crate) fn bar(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>
         .child(icon_button("tb-undo", "undo", !can_undo).on_click(cx.listener(|v, _, _, cx| v.undo(cx))))
         .child(icon_button("tb-redo", "redo", !can_redo).on_click(cx.listener(|v, _, _, cx| v.redo(cx))))
         .child(divider())
-        .child(tool_icons(v, t, view, true, cx))
+        .child(tool_icons(v, t, view, named_tools, cx))
         .child(divider())
         .when(view.kind != ViewKind::Form, |d| d.child(icon_button("tb-find", "search", false).on_click(cx.listener(|v, _, window, cx| v.open_find(window, cx)))))
         .child(icon_button("tb-more", "ellipsis", false).has_popup().relative().child(v.anchor("tb-more")).on_click(cx.listener(move |v, _, window, cx| if more_open { v.close_popup(window, cx) } else { v.hang_popup("tb-more", crate::design::Align::End, |v, pos| v.open_popup(pos, Popup::More, cx)) })))
@@ -410,8 +450,8 @@ fn more_menu(v: &TableView, cx: &Context<TableView>) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::tool_spec;
-    use crate::table::{Base, ViewKind, ViewOpts, panels};
+    use super::{tabs_fit_inline, tool_spec};
+    use crate::table::{Base, View, ViewKind, ViewOpts, panels};
 
     #[test]
     fn tool_icons_match_view_kind_contract() {
@@ -425,5 +465,20 @@ mod tests {
         assert_eq!(kinds(ViewKind::Calendar), [ViewConfig, Filter, Color]);
         assert_eq!(kinds(ViewKind::Gantt), [ViewConfig, Filter, Sort, Color]);
         assert_eq!(kinds(ViewKind::Form), [ViewConfig]);
+    }
+
+    #[test]
+    fn view_tabs_fit_five_views_at_desktop_and_collapse_when_narrow() {
+        let mk = |id, name: &str, kind| View { id, name: name.into(), kind, opts: ViewOpts::default() };
+        let five = vec![
+            mk(1, "Grid", ViewKind::Grid),
+            mk(2, "Kanban", ViewKind::Kanban),
+            mk(3, "Calendar", ViewKind::Calendar),
+            mk(4, "Gantt", ViewKind::Gantt),
+            mk(5, "Form", ViewKind::Form),
+        ];
+        assert!(tabs_fit_inline(&five, 1020., false));
+        assert!(!tabs_fit_inline(&five, 720., false));
+        assert!(tabs_fit_inline(&five[..1], 500., false));
     }
 }
