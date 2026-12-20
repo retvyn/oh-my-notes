@@ -10,9 +10,25 @@ use crate::ui::{ToastKind, ui_text};
 use fdl_core::clipper::{ClipError, ClipMode, ClipOptions, ClippedNote};
 use gpui::{prelude::FluentBuilder, *};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_CLIP_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClipId {
+    pub instance: u64,
+    pub seq: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ClipTarget {
+    dest: Option<String>,
+    top_key: String,
+    vault_root: PathBuf,
+}
 
 const DIALOG_W: f32 = 448.;
 const PRIMARY_BTN_W: f32 = 104.;
@@ -34,6 +50,7 @@ pub(crate) struct DestOption {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClipFormState {
+    pub instance_id: u64,
     pub mode: ClipMode,
     pub dest: Option<String>,
     pub localize_images: bool,
@@ -41,6 +58,7 @@ pub(crate) struct ClipFormState {
     pub source_clipboard: bool,
     pub initial_url: Option<String>,
     pub busy: bool,
+    pub waiting_save: bool,
     pub error: Option<String>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub seq: u64,
@@ -49,6 +67,7 @@ pub(crate) struct ClipFormState {
 impl ClipFormState {
     pub(crate) fn manual(default_dest: Option<String>, clipboard_url: Option<String>) -> Self {
         Self {
+            instance_id: NEXT_CLIP_INSTANCE.fetch_add(1, Ordering::Relaxed),
             mode: ClipMode::Article,
             dest: default_dest,
             localize_images: true,
@@ -56,6 +75,7 @@ impl ClipFormState {
             source_clipboard: false,
             initial_url: clipboard_url,
             busy: false,
+            waiting_save: false,
             error: None,
             cancel: None,
             seq: 0,
@@ -76,6 +96,7 @@ impl ClipFormState {
             .and_then(|hint| resolve_folder_hint(hint, options))
             .or(default_dest);
         Self {
+            instance_id: NEXT_CLIP_INSTANCE.fetch_add(1, Ordering::Relaxed),
             mode: mode.unwrap_or(ClipMode::Article),
             dest,
             localize_images: true,
@@ -83,6 +104,7 @@ impl ClipFormState {
             source_clipboard,
             initial_url: Some(url),
             busy: false,
+            waiting_save: false,
             error: None,
             cancel: None,
             seq: 0,
@@ -97,12 +119,21 @@ impl ClipFormState {
         }
     }
 
+    pub(crate) fn active_id(&self) -> ClipId {
+        ClipId { instance: self.instance_id, seq: self.seq }
+    }
+
+    pub(crate) fn matches_id(&self, id: ClipId) -> bool {
+        self.instance_id == id.instance && self.seq == id.seq
+    }
+
     pub(crate) fn begin_clip(&mut self) -> (u64, Arc<AtomicBool>) {
         self.abort();
         self.seq = self.seq.wrapping_add(1);
         let flag = Arc::new(AtomicBool::new(false));
         self.cancel = Some(flag.clone());
         self.busy = true;
+        self.waiting_save = false;
         self.error = None;
         (self.seq, flag)
     }
@@ -112,6 +143,7 @@ impl ClipFormState {
             flag.store(true, Ordering::SeqCst);
         }
         self.busy = false;
+        self.waiting_save = false;
     }
 
     pub(crate) fn finish_error(&mut self, seq: u64, msg: String) -> bool {
@@ -119,8 +151,23 @@ impl ClipFormState {
             return false;
         }
         self.busy = false;
+        self.waiting_save = false;
         self.cancel = None;
         self.error = Some(msg);
+        true
+    }
+
+    pub(crate) fn finish_error_id(&mut self, id: ClipId, msg: String) -> bool {
+        self.matches_id(id) && self.finish_error(id.seq, msg)
+    }
+
+    pub(crate) fn recover_from_save_cancel(&mut self) -> bool {
+        if !self.waiting_save {
+            return false;
+        }
+        self.busy = false;
+        self.waiting_save = false;
+        self.cancel = None;
         true
     }
 
@@ -274,6 +321,20 @@ impl Workspace {
         self.row_menu = None;
         self.create_menu = None;
         self.mode_menu = false;
+        self.export_md = None;
+        self.import_apps = None;
+        self.doc_info = None;
+        self.move_dlg = None;
+        self.vault_switch = None;
+        self.app_import = None;
+        self.comments_page = None;
+        self.assets_page = None;
+    }
+
+    pub(crate) fn recover_clipper_after_save_cancel(&mut self) {
+        if let Some(c) = self.web_clipper.as_mut() {
+            c.state.recover_from_save_cancel();
+        }
     }
 
     pub(crate) fn open_web_clipper(&mut self, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -309,7 +370,7 @@ impl Workspace {
     }
 
     fn install_web_clipper(&mut self, state: ClipFormState, window: &mut Window, cx: &mut Context<Self>) {
-        let was_open = self.web_clipper.is_some();
+        let keep_focus = self.web_clipper.is_some() || self.dialog_focus.is_open();
         self.web_clipper = None;
         let initial = state.initial_url.clone();
         let url = cx.new(|cx| {
@@ -326,16 +387,18 @@ impl Workspace {
         let subs = vec![cx.subscribe_in(&url, window, |w, f, ev: &TextFieldEvent, window, cx| match ev {
             TextFieldEvent::Changed => {
                 let text = f.read(cx).text.clone();
-                if let Some(c) = w.web_clipper.as_mut() {
+                if let Some(c) = w.web_clipper.as_mut()
+                    && !c.state.busy
+                {
                     c.state.on_url_edited(&text);
+                    cx.notify();
                 }
-                cx.notify();
             }
             TextFieldEvent::Submit => w.submit_web_clipper(window, cx),
             TextFieldEvent::Cancel => w.web_clipper_escape(cx),
             _ => {}
         })];
-        if was_open {
+        if keep_focus {
             let fh = url.focus_handle(cx);
             window.focus(&fh, cx);
         }
@@ -371,10 +434,20 @@ impl Workspace {
         if let Some(c) = self.web_clipper.as_mut() {
             c.folder_menu = false;
             c.state.busy = false;
+            c.state.waiting_save = false;
             c.state.cancel = None;
             c.state.error = Some(msg);
         }
         cx.notify();
+    }
+
+    fn set_clip_error_for(&mut self, clip_id: ClipId, msg: String, cx: &mut Context<Self>) {
+        if let Some(c) = self.web_clipper.as_mut()
+            && c.state.finish_error_id(clip_id, msg)
+        {
+            c.folder_menu = false;
+            cx.notify();
+        }
     }
 
     fn submit_web_clipper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -390,12 +463,17 @@ impl Workspace {
             Ok(p) => p,
             Err(err) => return self.set_clip_error(format_clip_error(&ClipError::InvalidUrl(err)), cx),
         };
-        let top_key = dest.as_deref().and_then(|d| self.store.top_of(d)).or_else(|| self.store.active_top());
-        let Some(vault_root) = top_key.as_deref().and_then(|k| self.store.top_path(k)) else {
+        let Some(top_key) = dest.as_deref().and_then(|d| self.store.top_of(d)).or_else(|| self.store.active_top()) else {
+            return self.set_clip_error(crate::shared_store::no_folder().to_string(), cx);
+        };
+        let Some(vault_root) = self.store.top_path(&top_key) else {
             return self.set_clip_error(crate::shared_store::no_folder().to_string(), cx);
         };
         let clip_html_input = if source_clipboard {
             match read_clipboard_html(cx) {
+                Some(html) if html.len() as u64 > fdl_core::clipper::fetch::MAX_HTML_BYTES => {
+                    return self.set_clip_error(format_clip_error(&ClipError::TooLarge(fdl_core::clipper::fetch::MAX_HTML_BYTES)), cx);
+                }
                 Some(html) => Some(html),
                 None => {
                     if let Some(c) = self.web_clipper.as_mut() {
@@ -409,8 +487,11 @@ impl Workspace {
         };
         let Some(c) = self.web_clipper.as_mut() else { return };
         c.folder_menu = false;
-        let (seq, cancel) = c.state.begin_clip();
+        let (_, cancel) = c.state.begin_clip();
+        let clip_id = c.state.active_id();
         let opts = c.state.clip_options();
+        window.focus(&self.dialog_focus.handle, cx);
+        let target = ClipTarget { dest, top_key, vault_root: vault_root.clone() };
         let url = parsed.to_url();
         let cancel_bg = cancel.clone();
         let fetch_task = cx.background_executor().spawn(async move {
@@ -435,19 +516,13 @@ impl Workspace {
                 return;
             }
             let _ = this.update_in(cx, |w, window, cx| {
-                if !w.web_clipper.as_ref().is_some_and(|c| c.state.seq == seq) {
+                if !w.web_clipper.as_ref().is_some_and(|c| c.state.matches_id(clip_id)) {
                     return;
                 }
                 match res {
-                    Ok(note) => w.commit_clipped_note(note, dest, seq, window, cx),
+                    Ok(note) => w.commit_clipped_note(note, target, clip_id, window, cx),
                     Err(ClipError::Cancelled) => {}
-                    Err(err) => {
-                        if let Some(c) = w.web_clipper.as_mut()
-                            && c.state.finish_error(seq, format_clip_error(&err))
-                        {
-                            cx.notify();
-                        }
-                    }
+                    Err(err) => w.set_clip_error_for(clip_id, format_clip_error(&err), cx),
                 }
             });
         })
@@ -455,39 +530,66 @@ impl Workspace {
         cx.notify();
     }
 
-    fn commit_clipped_note(&mut self, note: ClippedNote, dest: Option<String>, seq: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn commit_clipped_note(&mut self, note: ClippedNote, target: ClipTarget, clip_id: ClipId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.web_clipper.as_ref().is_some_and(|c| c.state.matches_id(clip_id)) {
+            return;
+        }
+        if let Some(c) = self.web_clipper.as_mut() {
+            c.state.waiting_save = false;
+        }
         if self.store.file_task_busy() || self.file_history.busy {
-            return self.set_clip_error(tr("当前有正在进行的文件操作，请稍后再试", "Another file operation is in progress; try again shortly").to_string(), cx);
+            return self.set_clip_error_for(clip_id, tr("当前有正在进行的文件操作，请稍后再试", "Another file operation is in progress; try again shortly").to_string(), cx);
         }
         if self.tree_writes_pending() {
             let held = Rc::new(RefCell::new(Some(note)));
-            let dest_later = dest.clone();
+            let target_later = target.clone();
             self.after_tree_writes(move |w, window, cx| {
                 if let Some(note) = held.borrow_mut().take() {
-                    w.commit_clipped_note(note, dest_later, seq, window, cx);
+                    w.commit_clipped_note(note, target_later, clip_id, window, cx);
                 }
             });
             return;
         }
         let held = Rc::new(RefCell::new(Some(note)));
-        let (again, retry_dest) = (held.clone(), dest.clone());
+        let (again, retry_target) = (held.clone(), target.clone());
         if !self.save_before(cx, move |w, window, cx| {
             if let Some(note) = again.borrow_mut().take() {
-                w.commit_clipped_note(note, retry_dest.clone(), seq, window, cx);
+                w.commit_clipped_note(note, retry_target.clone(), clip_id, window, cx);
             }
         }) {
+            if matches!(self.confirm, Some(crate::app::Confirm::SaveFailed)) {
+                if let Some(c) = self.web_clipper.as_mut()
+                    && c.state.matches_id(clip_id)
+                {
+                    c.state.waiting_save = true;
+                }
+            } else {
+                self.set_clip_error_for(clip_id, tr("当前有正在进行的文件操作，请稍后再试", "Another file operation is in progress; try again shortly").to_string(), cx);
+            }
             return;
         }
         let Some(note) = held.borrow_mut().take() else { return };
-        let Some((key, mut writer)) = self.store.tree_writer(dest.as_deref()) else {
-            return self.set_clip_error(crate::shared_store::no_folder().to_string(), cx);
+        let vault_ok = self.store.top_path(&target.top_key).as_ref() == Some(&target.vault_root)
+            && target.dest.as_deref().is_none_or(|d| self.store.top_of(d).as_deref() == Some(target.top_key.as_str()));
+        if !vault_ok {
+            return self.set_clip_error_for(clip_id, crate::shared_store::no_folder().to_string(), cx);
+        }
+        let dest_key = target.dest.clone().unwrap_or_else(|| crate::shared_store::top_row(&target.top_key));
+        let Some((key, mut writer)) = self.store.tree_writer(Some(&dest_key)).filter(|(k, _)| *k == target.top_key) else {
+            return self.set_clip_error_for(clip_id, crate::shared_store::no_folder().to_string(), cx);
         };
         let Some(task_guard) = self.store.begin_file_task() else {
-            return self.set_clip_error(tr("当前有正在进行的文件操作，请稍后再试", "Another file operation is in progress; try again shortly").to_string(), cx);
+            return self.set_clip_error_for(clip_id, tr("当前有正在进行的文件操作，请稍后再试", "Another file operation is in progress; try again shortly").to_string(), cx);
         };
-        let markdown = self.quick_markdown(dest.as_deref());
-        let parent = self.store.real_parent(dest.as_deref()).map(str::to_string);
-        let place = self.place_name(dest.as_deref());
+        let markdown = self.quick_markdown(Some(&dest_key));
+        let parent = self.store.real_parent(Some(&dest_key)).map(str::to_string);
+        let place = match target.dest.as_deref() {
+            Some(d) => self.place_name(Some(d)),
+            None => {
+                let n = self.folder_name(&target.top_key);
+                if n.is_empty() { self.place_name(None) } else { n }
+            }
+        };
         let report = note.images;
         let title = display_title(&note.doc.title.text);
         let write_task = cx.background_executor().spawn(async move {
@@ -503,7 +605,9 @@ impl Workspace {
                 w.take_import(listed, cx);
                 match saved {
                     Ok(id) => {
-                        w.web_clipper = None;
+                        if w.web_clipper.as_ref().is_some_and(|c| c.state.matches_id(clip_id)) {
+                            w.web_clipper = None;
+                        }
                         w.remember_file_changes(changes, tr("剪藏网页", "Clip web page"));
                         if let Some(top) = w.entries.iter().find(|e| e.id == id).map(|e| e.top.clone())
                             && !top.is_empty()
@@ -532,7 +636,7 @@ impl Workspace {
                     Err(err) => {
                         let msg = crate::settings::diagnostic(&err.to_string());
                         if let Some(c) = w.web_clipper.as_mut()
-                            && c.state.finish_error(seq, msg.clone())
+                            && c.state.finish_error_id(clip_id, msg.clone())
                         {
                         } else {
                             w.show_toast_kind(ToastKind::Error, &msg, cx);
@@ -602,14 +706,26 @@ impl Workspace {
         let src_icon = if dlg.state.source_clipboard { "copy" } else { "globe" };
 
         let url_focus = dlg.url.focus_handle(cx);
+        let url_body: AnyElement = if busy {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(dlg.url.read(cx).text.clone())
+                .into_any_element()
+        } else {
+            div().flex_1().min_w_0().child(dlg.url.clone()).into_any_element()
+        };
         let url_field = Field::new("web-clipper-url")
-            .focused(url_focused)
+            .focused(!busy && url_focused)
             .invalid(has_error)
             .disabled(busy)
             .relative()
             .when(!busy, |d| d.on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&url_focus, cx)))
             .child(IconMorph::new("web-clipper-src-icon", src_icon, 16., color::muted_foreground()))
-            .child(div().flex_1().min_w_0().child(dlg.url.clone()))
+            .child(url_body)
             .when(busy, |d| d.child(div().absolute().inset_0().occlude()));
 
         let mode_bar = Segmented::new()
@@ -995,5 +1111,19 @@ mod tests {
         assert_eq!(dest_display_label(Some("f-tech"), &opts, "Fallback".into(), false), "Reading / Tech");
         assert_eq!(dest_display_label(Some("f-tech"), &opts, "Fallback".into(), true), "Personal / Reading / Tech");
         assert_eq!(dest_display_label(Some("__top__:personal"), &opts, "Fallback".into(), true), "Personal");
+
+        let mut first = ClipFormState::manual(None, Some("https://a.example/".into()));
+        let mut second = ClipFormState::manual(None, Some("https://b.example/".into()));
+        first.begin_clip();
+        second.begin_clip();
+        let id1 = first.active_id();
+        let id2 = second.active_id();
+        assert_ne!(id1, id2);
+        assert!(!second.matches_id(id1));
+        assert!(!second.finish_error_id(id1, "stale".into()));
+        assert!(second.busy);
+        second.waiting_save = true;
+        assert!(second.recover_from_save_cancel());
+        assert!(!second.busy && !second.waiting_save);
     }
 }

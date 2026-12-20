@@ -1,6 +1,39 @@
 use markup5ever_rcdom::{Handle, NodeData};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+pub(crate) const MAX_DOM_DEPTH: usize = 160;
+
+pub(crate) struct DomGuard(pub(crate) Handle);
+
+impl Drop for DomGuard {
+    fn drop(&mut self) {
+        clear_dom_iter(&self.0);
+    }
+}
+
+pub(crate) fn clear_dom_iter(root: &Handle) {
+    let mut stack: Vec<Handle> = std::mem::take(&mut *root.children.borrow_mut());
+    while let Some(node) = stack.pop() {
+        node.parent.take();
+        let kids = std::mem::take(&mut *node.children.borrow_mut());
+        stack.extend(kids);
+    }
+}
+
+pub(crate) fn prune_deep_dom(root: &Handle, max_depth: usize) {
+    let mut stack: Vec<(Handle, usize)> = vec![(root.clone(), 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth >= max_depth {
+            clear_dom_iter(&node);
+            continue;
+        }
+        let kids = node.children.borrow().clone();
+        for c in kids.into_iter().rev() {
+            stack.push((c, depth + 1));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedUrl {
     pub scheme: String,
@@ -219,7 +252,7 @@ pub fn resolve_url(base: &str, rel: &str) -> Option<String> {
     Some(out)
 }
 
-pub fn resolve_srcset(base: &str, srcset: &str) -> String {
+pub(crate) fn srcset_candidates(srcset: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     let bytes = srcset.as_bytes();
     let mut i = 0;
@@ -258,6 +291,16 @@ pub fn resolve_srcset(base: &str, srcset: &str) -> String {
                 i += 1;
             }
         }
+        if !raw_url.is_empty() {
+            out.push((raw_url, desc));
+        }
+    }
+    out
+}
+
+pub fn resolve_srcset(base: &str, srcset: &str) -> String {
+    let mut out = Vec::new();
+    for (raw_url, desc) in srcset_candidates(srcset) {
         if let Some(resolved) = resolve_url(base, raw_url) {
             if desc.is_empty() {
                 out.push(resolved);
@@ -270,17 +313,26 @@ pub fn resolve_srcset(base: &str, srcset: &str) -> String {
 }
 
 pub fn effective_base(dom: &Handle, page_url: &str) -> String {
-    fn find_base(n: &Handle) -> Option<String> {
+    let mut stack: Vec<(Handle, usize)> = vec![(dom.clone(), 0)];
+    let mut found = None;
+    while let Some((n, depth)) = stack.pop() {
         if let NodeData::Element { name, attrs, .. } = &n.data
             && str::eq_ignore_ascii_case(&name.local, "base")
             && let Some(h) = attrs.borrow().iter().find(|a| str::eq_ignore_ascii_case(&a.name.local, "href")).map(|a| a.value.to_string())
             && !h.trim().is_empty()
         {
-            return Some(h);
+            found = Some(h);
+            break;
         }
-        n.children.borrow().iter().find_map(find_base)
+        if depth >= MAX_DOM_DEPTH {
+            continue;
+        }
+        let kids = n.children.borrow().clone();
+        for c in kids.into_iter().rev() {
+            stack.push((c, depth + 1));
+        }
     }
-    find_base(dom)
+    found
         .and_then(|href| resolve_url(page_url, &href))
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
         .unwrap_or_else(|| page_url.to_string())
@@ -320,6 +372,15 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
         let v4 = Ipv4Addr::new((segs[6] >> 8) as u8, segs[6] as u8, (segs[7] >> 8) as u8, segs[7] as u8);
         return is_forbidden_v4(v4);
+    }
+    if (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+        || (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0xffff && segs[5] == 0)
+        || segs[0] == 0x2002
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
+    {
+        return true;
     }
     ip.is_loopback()
         || ip.is_unspecified()
@@ -395,6 +456,21 @@ pub fn resolve_and_check_host(parsed: &ParsedUrl, allow_private: bool) -> Result
     Ok(addrs)
 }
 
+#[cfg(not(any(target_family = "wasm", target_os = "ios")))]
+pub fn check_host_dns_if_resolvable(parsed: &ParsedUrl) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    let host = parsed.host_for_connect();
+    let Ok(addrs) = (host, parsed.effective_port()).to_socket_addrs() else {
+        return Ok(());
+    };
+    for addr in addrs {
+        if is_forbidden_ip(addr.ip()) {
+            return Err(format!("blocked resolved address {} for {host}", addr.ip()));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,6 +524,14 @@ mod tests {
             "http://[::ffff:127.0.0.1]/",
             "http://[::ffff:169.254.169.254]/",
             "http://[64:ff9b::127.0.0.1]/",
+            "http://[64:ff9b:1::127.0.0.1]/",
+            "http://[64:ff9b:1::93.184.216.34]/",
+            "http://[::ffff:0:127.0.0.1]/",
+            "http://[2002:7f00:0001::]/",
+            "http://[2002:a9fe:a9fe::1]/",
+            "http://[2001::1]/",
+            "http://[100::1]/",
+            "http://[2001:2::1]/",
             "http://2130706433/",
             "http://0x7f000001/",
             "http://0177.0.0.1/",

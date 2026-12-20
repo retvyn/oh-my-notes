@@ -7,6 +7,12 @@ const fullLabelEl = document.getElementById("full-mode-label");
 const fullTipEl = document.getElementById("full-mode-tip");
 const errorSlotEl = document.getElementById("error-slot");
 const clipBtn = document.getElementById("clip-btn");
+const clipLabelA = clipBtn.querySelector(".label-a");
+const clipLabelB = clipBtn.querySelector(".label-b");
+
+const MAX_URL_LEN = 2048;
+const MAX_DEEP_LINK_LEN = 4096;
+const MAX_TITLE_CHARS = 180;
 
 const state = {
   tabId: null,
@@ -17,30 +23,63 @@ const state = {
   selectionChars: 0,
   renderedHtml: "",
   valid: false,
+  ready: false,
+  busy: false,
 };
 
-function setMode(mode) {
+function setMode(mode, focusButton = false) {
   state.mode = mode;
   for (const btn of modeButtons) {
-    btn.setAttribute("aria-checked", String(btn.dataset.mode === mode));
+    const active = btn.dataset.mode === mode;
+    btn.setAttribute("aria-checked", String(active));
+    btn.tabIndex = active ? 0 : -1;
+    if (active && focusButton) {
+      btn.focus();
+    }
   }
+}
+
+function setClipButtonState(nextState) {
+  clipBtn.dataset.state = nextState;
+  const sent = nextState === "sent";
+  if (clipLabelA) clipLabelA.setAttribute("aria-hidden", String(sent));
+  if (clipLabelB) clipLabelB.setAttribute("aria-hidden", String(!sent));
 }
 
 function setError(msg) {
   errorSlotEl.textContent = msg;
 }
 
+function sanitizeTitle(raw) {
+  const cleaned = String(raw || "")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  return Array.from(cleaned).slice(0, MAX_TITLE_CHARS).join("").trim();
+}
+
 function setupTooltipWarmup() {
   let warmTimer = null;
   let coolTimer = null;
+
+  const clearAll = () => {
+    clearTimeout(warmTimer);
+    clearTimeout(coolTimer);
+    warmTimer = null;
+    coolTimer = null;
+    delete modeGroupEl.dataset.warm;
+  };
 
   for (const btn of modeButtons) {
     btn.addEventListener("pointerenter", (ev) => {
       if (ev.pointerType !== "mouse") return;
       clearTimeout(coolTimer);
+      coolTimer = null;
       if (modeGroupEl.dataset.warm === "true") return;
       clearTimeout(warmTimer);
       warmTimer = setTimeout(() => {
+        warmTimer = null;
         modeGroupEl.dataset.warm = "true";
       }, 300);
     });
@@ -48,15 +87,37 @@ function setupTooltipWarmup() {
 
   modeGroupEl.addEventListener("pointerleave", () => {
     clearTimeout(warmTimer);
+    warmTimer = null;
     clearTimeout(coolTimer);
     coolTimer = setTimeout(() => {
+      coolTimer = null;
       delete modeGroupEl.dataset.warm;
     }, 350);
   });
 
-  modeGroupEl.addEventListener("pointerdown", () => {
-    clearTimeout(warmTimer);
-    delete modeGroupEl.dataset.warm;
+  modeGroupEl.addEventListener("pointerdown", clearAll);
+  window.addEventListener("blur", clearAll);
+  window.addEventListener("pagehide", clearAll);
+}
+
+function setupModeKeyboard() {
+  modeGroupEl.addEventListener("keydown", (ev) => {
+    const idx = modeButtons.findIndex((b) => b.dataset.mode === state.mode);
+    if (idx < 0) return;
+    let next = -1;
+    if (ev.key === "ArrowRight" || ev.key === "ArrowDown") {
+      next = (idx + 1) % modeButtons.length;
+    } else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
+      next = (idx - 1 + modeButtons.length) % modeButtons.length;
+    } else if (ev.key === "Home") {
+      next = 0;
+    } else if (ev.key === "End") {
+      next = modeButtons.length - 1;
+    } else {
+      return;
+    }
+    ev.preventDefault();
+    setMode(modeButtons[next].dataset.mode, true);
   });
 }
 
@@ -98,49 +159,76 @@ async function copyHtmlToClipboard(html, plain) {
 }
 
 function buildAppUrl(useClipboard) {
-  const params = new URLSearchParams();
-  params.set("url", state.url);
-  params.set("mode", state.mode);
-  if (state.title) {
-    params.set("title", state.title.slice(0, 180));
+  const make = (includeTitle) => {
+    const params = new URLSearchParams();
+    params.set("url", state.url);
+    params.set("mode", state.mode);
+    if (includeTitle && state.title) {
+      params.set("title", state.title);
+    }
+    if (useClipboard) {
+      params.set("source", "clipboard");
+    }
+    return `ohmynotes://clip?${params.toString()}`;
+  };
+  let target = make(true);
+  if (target.length > MAX_DEEP_LINK_LEN) {
+    target = make(false);
   }
-  if (useClipboard) {
-    params.set("source", "clipboard");
-  }
-  return `ohmynotes://clip?${params.toString()}`;
+  return target.length <= MAX_DEEP_LINK_LEN ? target : null;
 }
 
 async function triggerClip() {
-  if (!state.valid) return;
+  if (!state.valid || !state.ready || state.busy) return;
+  state.busy = true;
   setError("");
   let useClipboard = false;
-  if (state.mode === "full" && (state.selectionHtml || state.renderedHtml)) {
-    const html = state.selectionHtml || state.renderedHtml;
-    try {
-      useClipboard = await copyHtmlToClipboard(html, state.url);
-    } catch {
-      useClipboard = false;
+  const clippingSelection = state.mode === "full" && state.selectionChars > 0;
+  try {
+    if (state.mode === "full" && (state.selectionHtml || state.renderedHtml)) {
+      const html = state.selectionHtml || state.renderedHtml;
+      try {
+        useClipboard = await copyHtmlToClipboard(html, state.url);
+      } catch {
+        useClipboard = false;
+      }
+      if (clippingSelection && !useClipboard) {
+        setError("Could not copy selection to clipboard.");
+        return;
+      }
+    }
+    const target = buildAppUrl(useClipboard);
+    if (!target) {
+      setError("This page URL is too long to clip.");
+      return;
+    }
+    setClipButtonState("sent");
+    window.location.href = target;
+    setTimeout(() => {
+      setClipButtonState("idle");
+      state.busy = false;
+    }, 1400);
+    return;
+  } finally {
+    if (clipBtn.dataset.state !== "sent") {
+      state.busy = false;
     }
   }
-  const target = buildAppUrl(useClipboard);
-  clipBtn.dataset.state = "sent";
-  window.location.href = target;
-  setTimeout(() => {
-    clipBtn.dataset.state = "idle";
-  }, 1400);
 }
 
 async function init() {
+  clipBtn.disabled = true;
   setupTooltipWarmup();
+  setupModeKeyboard();
   for (const btn of modeButtons) {
     btn.addEventListener("click", () => setMode(btn.dataset.mode));
   }
   clipBtn.addEventListener("click", triggerClip);
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" && !ev.isComposing) {
-      ev.preventDefault();
-      triggerClip();
-    }
+    if (ev.key !== "Enter" || ev.isComposing) return;
+    if (ev.target instanceof Element && ev.target.closest(".mode-btn")) return;
+    ev.preventDefault();
+    triggerClip();
   });
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -154,16 +242,34 @@ async function init() {
 
   if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
     state.valid = false;
-    pageTitleEl.textContent = tab?.title || "Unsupported page";
+    pageTitleEl.textContent = sanitizeTitle(tab?.title) || "Unsupported page";
     pageHostEl.textContent = rawUrl || "—";
     clipBtn.disabled = true;
     setError("Only http:// and https:// pages can be clipped.");
     return;
   }
 
+  if (parsed.username || parsed.password) {
+    state.valid = false;
+    pageTitleEl.textContent = sanitizeTitle(tab?.title) || parsed.host;
+    pageHostEl.textContent = parsed.host;
+    clipBtn.disabled = true;
+    setError("URLs with embedded credentials cannot be clipped.");
+    return;
+  }
+
+  if (parsed.href.length > MAX_URL_LEN) {
+    state.valid = false;
+    pageTitleEl.textContent = sanitizeTitle(tab?.title) || parsed.host;
+    pageHostEl.textContent = parsed.host;
+    clipBtn.disabled = true;
+    setError("This page URL is too long to clip.");
+    return;
+  }
+
   state.tabId = tab.id ?? null;
   state.url = parsed.href;
-  state.title = (tab.title || "").trim();
+  state.title = sanitizeTitle(tab.title);
   state.valid = true;
   pageTitleEl.textContent = state.title || parsed.host;
   pageHostEl.textContent = parsed.host;
@@ -183,6 +289,9 @@ async function init() {
       }
     }
   }
+
+  state.ready = true;
+  clipBtn.disabled = false;
 }
 
 init();

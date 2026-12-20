@@ -2577,6 +2577,9 @@ impl Workspace {
         let move_dlg = self.render_move_dialog(cx);
         let export_md = self.render_export_md(cx);
         let import_apps = self.render_import_apps(cx);
+        if !matches!(self.confirm, Some(Confirm::SaveFailed)) && self.after_save.is_none() {
+            self.recover_clipper_after_save_cancel();
+        }
         let web_clipper = self.render_web_clipper(window, cx);
         let whole_glass = crate::theme::note_glass_active();
         let paned = self.tabs.strip() || self.tabs.split();
@@ -2759,14 +2762,20 @@ impl Workspace {
                     w.end_folder_drag(true, cx); cx.stop_propagation(); return;
                 }
                 if w.record_shortcut(ev, cx) { return; }
+                if ev.keystroke.key == "escape" && w.confirm.is_some() {
+                    w.confirm = None;
+                    w.after_save = None;
+                    w.recover_clipper_after_save_cancel();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if ev.keystroke.key == "escape" && w.web_clipper.is_some() {
                     w.web_clipper_escape(cx);
                     cx.stop_propagation();
                     return;
                 }
-                if ev.keystroke.key == "escape" && (w.confirm.is_some() || w.export_md.is_some() || w.import_apps.is_some() || w.vault_switch.is_some() || w.app_import.is_some()) {
-                    w.confirm = None;
-                    w.after_save = None;
+                if ev.keystroke.key == "escape" && (w.export_md.is_some() || w.import_apps.is_some() || w.vault_switch.is_some() || w.app_import.is_some()) {
                     w.export_md = None;
                     w.import_apps = None;
                     w.vault_switch = None;

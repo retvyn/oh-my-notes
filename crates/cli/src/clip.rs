@@ -62,37 +62,48 @@ pub fn clip(s: &mut Session, a: &Args, input: &mut Input, out: &mut String) -> R
         .unwrap_or_else(|| preview_path(s, &top, folder.as_deref(), &note.doc.title.text, markdown));
     let kind = if markdown { "md" } else { "doc" };
     if json_out {
-        *out += &format!(
-            "{}\n",
-            json!({
-                "path": path,
-                "id": id,
-                "title": note.doc.title.text,
-                "source": note.meta.canonical_url,
-                "mode": note.mode.as_str(),
-                "kind": kind,
-                "blocks": note.doc.blocks.len(),
-                "images_saved": report.saved,
-                "images_failed": report.failed,
-                "images_skipped": report.skipped,
-                "committed": true,
-            })
-        );
+        let mut payload = json!({
+            "path": path,
+            "id": id,
+            "title": note.doc.title.text,
+            "source": note.meta.canonical_url,
+            "mode": note.mode.as_str(),
+            "kind": kind,
+            "blocks": note.doc.blocks.len(),
+            "images_saved": report.saved,
+            "images_failed": report.failed,
+            "images_skipped": report.skipped,
+            "committed": true,
+        });
+        if a.has("open") {
+            let mut open_session = Session::open(a.get("library"))?;
+            let mut how = crate::parse(vec!["--".into(), path])?;
+            how.flags.push("json".into());
+            let mut open_out = String::new();
+            crate::app_control::open(&mut open_session, &how, &mut open_out)?;
+            merge_open_json(&mut payload, &open_out);
+        }
+        *out += &format!("{payload}\n");
     } else {
         *out += &format!("clipped {} ({})\n", path, note.meta.canonical_url);
         if report.saved > 0 || report.failed > 0 || report.skipped > 0 {
             *out += &format!("images: {} saved, {} remote fallback, {} skipped\n", report.saved, report.failed, report.skipped);
         }
-    }
-    if a.has("open") {
-        let mut open_session = Session::open(a.get("library"))?;
-        let mut how = crate::parse(vec![path])?;
-        if json_out {
-            how.flags.push("json".into());
+        if a.has("open") {
+            let mut open_session = Session::open(a.get("library"))?;
+            let how = crate::parse(vec!["--".into(), path])?;
+            crate::app_control::open(&mut open_session, &how, out)?;
         }
-        crate::app_control::open(&mut open_session, &how, out)?;
     }
     Ok(())
+}
+
+fn merge_open_json(payload: &mut serde_json::Value, open_out: &str) {
+    if let (Some(dst), Ok(serde_json::Value::Object(src))) = (payload.as_object_mut(), serde_json::from_str::<serde_json::Value>(open_out)) {
+        for (k, v) in src {
+            dst.insert(k, v);
+        }
+    }
 }
 
 fn resolve_markdown(s: &Session, top: &str, folder: Option<&str>, a: &Args) -> R<bool> {
@@ -272,6 +283,14 @@ mod tests {
             &mut sandbox_out,
         );
         assert!(sandbox_err.is_err());
+
+        let dash_args = crate::parse(vec!["--".into(), "--dash-title.md".into()]).unwrap();
+        assert_eq!(dash_args.pos, vec!["--dash-title.md"]);
+        let mut merged = serde_json::json!({ "path": "--dash-title.md", "committed": true });
+        super::merge_open_json(&mut merged, r#"{"open":"--dash-title","url":"ohmynotes://open?doc=1","launched":true}"#);
+        assert_eq!(merged["committed"], true);
+        assert_eq!(merged["launched"], true);
+        assert_eq!(merged["url"], "ohmynotes://open?doc=1");
 
         let _ = std::fs::remove_dir_all(&lib);
     }

@@ -29,7 +29,7 @@
     </section>
 
     <div id="mode-group" class="mode-group stagger-item" role="radiogroup" aria-label="Clip mode">
-      <button type="button" class="mode-btn" role="radio" aria-checked="true" data-mode="article">
+      <button type="button" class="mode-btn" role="radio" aria-checked="true" tabindex="0" data-mode="article">
         <svg class="mode-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>
           <path d="M14 2v4a2 2 0 0 0 2 2h4"/>
@@ -41,7 +41,7 @@
         <span class="tip" role="tooltip">Main content</span>
       </button>
 
-      <button type="button" class="mode-btn" role="radio" aria-checked="false" data-mode="full">
+      <button type="button" class="mode-btn" role="radio" aria-checked="false" tabindex="-1" data-mode="full">
         <svg class="mode-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="10"/>
           <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/>
@@ -51,7 +51,7 @@
         <span id="full-mode-tip" class="tip" role="tooltip">Entire page</span>
       </button>
 
-      <button type="button" class="mode-btn" role="radio" aria-checked="false" data-mode="bookmark">
+      <button type="button" class="mode-btn" role="radio" aria-checked="false" tabindex="-1" data-mode="bookmark">
         <svg class="mode-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>
         </svg>
@@ -61,7 +61,7 @@
     </div>
 
     <div class="actions stagger-item">
-      <button id="clip-btn" type="button" class="clip-btn" data-state="idle">
+      <button id="clip-btn" type="button" class="clip-btn" data-state="idle" disabled>
         <span class="icon-morph" aria-hidden="true">
           <svg class="morph-a" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="6" cy="6" r="3"/>

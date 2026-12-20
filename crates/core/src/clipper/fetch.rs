@@ -1,5 +1,5 @@
 use crate::clipper::extract::decode_html;
-use crate::clipper::url::{parse_http_url, resolve_and_check_host, resolve_url, validate_fetch_url};
+use crate::clipper::url::{ParsedUrl, check_host_dns_if_resolvable, is_forbidden_ip, parse_http_url, resolve_url, validate_fetch_url};
 use crate::clipper::{ClipError, ImageReport};
 use crate::model::{Block, BlockKind};
 use crate::remote::proxy;
@@ -8,9 +8,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 pub const MAX_HTML_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -31,21 +33,106 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::SeqCst))
 }
 
-fn build_agent(way: &Option<String>, connect: u64, read: u64, total: u64) -> Result<ureq::Agent, ClipError> {
+#[derive(Debug)]
+struct SafeResolver {
+    allow_private: bool,
+    blocked: Arc<Mutex<Option<String>>>,
+}
+
+impl Resolver for SafeResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
+        if !self.allow_private {
+            let host = uri.host().unwrap_or("");
+            for addr in &addrs {
+                if is_forbidden_ip(addr.ip()) {
+                    let msg = format!("blocked resolved address {} for {host}", addr.ip());
+                    if let Ok(mut b) = self.blocked.lock() {
+                        *b = Some(msg);
+                    }
+                    return Err(ureq::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "blocked private or local IP",
+                    )));
+                }
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+fn build_agent(
+    way: &Option<String>,
+    allow_private: bool,
+    connect: u64,
+    read: u64,
+    total: u64,
+) -> Result<(ureq::Agent, Arc<Mutex<Option<String>>>), ClipError> {
     let proxy = match way {
         Some(p) => Some(ureq::Proxy::new(p).map_err(|e| ClipError::Network(format!("{p}: {e}")))?),
         None => None,
     };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .proxy(proxy)
         .timeout_connect(Some(Duration::from_secs(connect)))
         .timeout_per_read(Some(Duration::from_secs(read)))
         .timeout_global(Some(Duration::from_secs(total)))
-        .build()
-        .into();
-    Ok(agent)
+        .build();
+    let blocked = Arc::new(Mutex::new(None));
+    let agent = if way.is_none() {
+        ureq::Agent::with_parts(
+            config,
+            DefaultConnector::default(),
+            SafeResolver { allow_private, blocked: blocked.clone() },
+        )
+    } else {
+        config.into()
+    };
+    Ok((agent, blocked))
+}
+
+fn take_blocked(blocked: &Mutex<Option<String>>) -> Option<String> {
+    blocked.lock().ok().and_then(|mut b| b.take())
+}
+
+fn percent_encode_ascii_url(s: &str) -> String {
+    if s.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if (0x21..=0x7E).contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn same_origin(a: &ParsedUrl, b: &ParsedUrl) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.effective_port() == b.effective_port()
+}
+
+fn referer_for_hop(page: Option<&ParsedUrl>, target: &ParsedUrl, origin_only: bool) -> Option<String> {
+    let page = page?;
+    if page.scheme == "https" && target.scheme == "http" {
+        return None;
+    }
+    let raw = if !origin_only && same_origin(page, target) {
+        page.without_fragment()
+    } else {
+        format!("{}/", page.origin())
+    };
+    let encoded = percent_encode_ascii_url(&raw);
+    ureq::http::HeaderValue::from_str(&encoded).is_ok().then_some(encoded)
 }
 
 fn ways_for(allow_private: bool) -> Vec<Option<String>> {
@@ -76,7 +163,7 @@ pub fn fetch_html_page(url: &str, allow_private: bool, cancel: Option<&AtomicBoo
 }
 
 fn fetch_page_via(way: &Option<String>, start_url: &str, allow_private: bool, cancel: Option<&AtomicBool>) -> Result<FetchedPage, (ClipError, bool)> {
-    let agent = build_agent(way, 10, 15, 25).map_err(|e| (e, true))?;
+    let (agent, blocked) = build_agent(way, allow_private, 10, 15, 25).map_err(|e| (e, true))?;
     let mut cur_url = start_url.trim().to_string();
     for hop in 0..=MAX_PAGE_REDIRECTS {
         if cancelled(cancel) {
@@ -84,16 +171,25 @@ fn fetch_page_via(way: &Option<String>, start_url: &str, allow_private: bool, ca
         }
         let parsed = validate_hop(&cur_url, way.is_none(), allow_private).map_err(|e| (e, false))?;
         cur_url = parsed.to_url();
+        let req_uri = percent_encode_ascii_url(&parsed.without_fragment());
         let req = ureq::http::Request::builder()
             .method("GET")
-            .uri(&cur_url)
+            .uri(&req_uri)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "text/html,application/xhtml+xml;q=0.9,text/plain;q=0.5,*/*;q=0.1")
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .header("Accept-Encoding", "gzip, identity")
             .body(())
             .map_err(|e| (ClipError::InvalidUrl(e.to_string()), false))?;
-        let mut resp = agent.run(req).map_err(|e| (ClipError::Network(e.to_string()), is_connect_err(&e)))?;
+        let mut resp = match agent.run(req) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(msg) = take_blocked(&blocked) {
+                    return Err((ClipError::BlockedUrl(msg), false));
+                }
+                return Err((ClipError::Network(e.to_string()), is_connect_err(&e)));
+            }
+        };
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_PAGE_REDIRECTS {
@@ -114,21 +210,19 @@ fn fetch_page_via(way: &Option<String>, start_url: &str, allow_private: bool, ca
         let gzip = resp.headers().get("content-encoding").and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
         let mut reader = resp.body_mut().with_config().limit(MAX_HTML_BYTES + 2).reader();
         let raw = read_bounded_body(&mut reader, MAX_HTML_BYTES, cancel).map_err(|e| (e, false))?;
-        let decoded = if gzip { gunzip_bounded(&raw, MAX_HTML_BYTES).map_err(|e| (e, false))? } else { raw };
+        let decoded = if gzip { gunzip_bounded(&raw, MAX_HTML_BYTES, cancel).map_err(|e| (e, false))? } else { raw };
         let html = decode_html(&decoded, ct.as_deref());
         return Ok(FetchedPage { final_url: cur_url, html });
     }
     Err((ClipError::Network("too many redirects".into()), false))
 }
 
-fn validate_hop(url: &str, direct: bool, allow_private: bool) -> Result<crate::clipper::url::ParsedUrl, ClipError> {
+fn validate_hop(url: &str, direct: bool, allow_private: bool) -> Result<ParsedUrl, ClipError> {
     let parsed = validate_fetch_url(url, allow_private).map_err(|m| {
         if m.starts_with("blocked") { ClipError::BlockedUrl(m) } else { ClipError::InvalidUrl(m) }
     })?;
-    if direct {
-        resolve_and_check_host(&parsed, allow_private).map_err(|m| {
-            if m.starts_with("blocked") { ClipError::BlockedUrl(m) } else { ClipError::Network(m) }
-        })?;
+    if !direct && !allow_private {
+        check_host_dns_if_resolvable(&parsed).map_err(ClipError::BlockedUrl)?;
     }
     Ok(parsed)
 }
@@ -162,9 +256,9 @@ fn read_bounded_body(reader: &mut dyn Read, limit: u64, cancel: Option<&AtomicBo
     Ok(out)
 }
 
-fn gunzip_bounded(raw: &[u8], limit: u64) -> Result<Vec<u8>, ClipError> {
-    let mut dec = flate2::read::GzDecoder::new(raw);
-    read_bounded_body(&mut dec, limit, None)
+fn gunzip_bounded(raw: &[u8], limit: u64, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, ClipError> {
+    let mut dec = flate2::read::MultiGzDecoder::new(raw);
+    read_bounded_body(&mut dec, limit, cancel)
 }
 
 pub fn localize_images(blocks: &mut [Block], page_url: &str, vault_root: &Path, allow_private: bool, cancel: Option<&AtomicBool>) -> ImageReport {
@@ -184,7 +278,7 @@ pub fn localize_images(blocks: &mut [Block], page_url: &str, vault_root: &Path, 
     }
     let assets_name = assets_dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let ways = ways_for(allow_private);
-    let origin = parse_http_url(page_url).ok().map(|p| format!("{}/", p.origin()));
+    let page_parsed = parse_http_url(page_url).ok();
     let next = AtomicUsize::new(0);
     let total_bytes = AtomicU64::new(0);
     let deadline = Instant::now() + TOTAL_IMAGE_BUDGET;
@@ -203,7 +297,7 @@ pub fn localize_images(blocks: &mut [Block], page_url: &str, vault_root: &Path, 
                 let failed_ref = &failed;
                 let next_ref = &next;
                 let total_ref = &total_bytes;
-                let origin_ref = origin.as_deref();
+                let page_ref = page_parsed.as_ref();
                 loop {
                     let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                     if idx >= remote_ref.len() {
@@ -214,10 +308,15 @@ pub fn localize_images(blocks: &mut [Block], page_url: &str, vault_root: &Path, 
                         continue;
                     }
                     let url = &remote_ref[idx];
-                    match download_image_bytes(url, page_url, origin_ref, ways_ref, allow_private, cancel) {
+                    match download_image_bytes(url, page_ref, ways_ref, allow_private, cancel) {
                         Some((bytes, ext)) => {
-                            let prev = total_ref.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                            if prev + bytes.len() as u64 > MAX_TOTAL_IMAGE_BYTES {
+                            let reserved = total_ref
+                                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                                    let next = cur.checked_add(bytes.len() as u64)?;
+                                    (next <= MAX_TOTAL_IMAGE_BYTES).then_some(next)
+                                })
+                                .is_ok();
+                            if !reserved {
                                 failed_ref.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
@@ -284,21 +383,37 @@ fn rewrite_image_blocks(blocks: &mut [Block], map: &FxHashMap<String, String>) {
     }
 }
 
-fn download_image_bytes(url: &str, page_url: &str, origin: Option<&str>, ways: &[Option<String>], allow_private: bool, cancel: Option<&AtomicBool>) -> Option<(Vec<u8>, &'static str)> {
-    let mut referers: Vec<Option<&str>> = Vec::new();
-    if page_url.starts_with("http://") || page_url.starts_with("https://") {
-        referers.push(Some(page_url));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefererMode {
+    SameOriginFull,
+    OriginOnly,
+    None,
+}
+
+fn download_image_bytes(
+    url: &str,
+    page: Option<&ParsedUrl>,
+    ways: &[Option<String>],
+    allow_private: bool,
+    cancel: Option<&AtomicBool>,
+) -> Option<(Vec<u8>, &'static str)> {
+    let target = parse_http_url(url).ok();
+    let mut modes = Vec::with_capacity(3);
+    if let (Some(p), Some(t)) = (page, target.as_ref())
+        && !(p.scheme == "https" && t.scheme == "http")
+    {
+        if same_origin(p, t) {
+            modes.push(RefererMode::SameOriginFull);
+        }
+        modes.push(RefererMode::OriginOnly);
     }
-    if let Some(o) = origin && Some(o) != Some(page_url) {
-        referers.push(Some(o));
-    }
-    referers.push(None);
-    for referer in referers {
+    modes.push(RefererMode::None);
+    for mode in modes {
         for way in ways {
             if cancelled(cancel) {
                 return None;
             }
-            match fetch_image_once(way, url, referer, allow_private, cancel) {
+            match fetch_image_once(way, url, page, mode, allow_private, cancel) {
                 ImageAttempt::Ok(bytes, ext) => return Some((bytes, ext)),
                 ImageAttempt::RetryReferer => break,
                 ImageAttempt::RetryWay => continue,
@@ -316,8 +431,15 @@ enum ImageAttempt {
     Stop,
 }
 
-fn fetch_image_once(way: &Option<String>, start_url: &str, referer: Option<&str>, allow_private: bool, cancel: Option<&AtomicBool>) -> ImageAttempt {
-    let Ok(agent) = build_agent(way, 8, 10, 12) else {
+fn fetch_image_once(
+    way: &Option<String>,
+    start_url: &str,
+    page: Option<&ParsedUrl>,
+    referer_mode: RefererMode,
+    allow_private: bool,
+    cancel: Option<&AtomicBool>,
+) -> ImageAttempt {
+    let Ok((agent, blocked)) = build_agent(way, allow_private, 8, 10, 12) else {
         return ImageAttempt::RetryWay;
     };
     let mut cur_url = start_url.to_string();
@@ -329,12 +451,15 @@ fn fetch_image_once(way: &Option<String>, start_url: &str, referer: Option<&str>
             return ImageAttempt::Stop;
         };
         cur_url = parsed.to_url();
+        let req_uri = percent_encode_ascii_url(&parsed.without_fragment());
         let mut builder = ureq::http::Request::builder()
             .method("GET")
-            .uri(&cur_url)
+            .uri(&req_uri)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "image/webp,image/png,image/jpeg,image/gif,image/bmp,image/*;q=0.8");
-        if let Some(r) = referer {
+        if referer_mode != RefererMode::None
+            && let Some(r) = referer_for_hop(page, &parsed, referer_mode == RefererMode::OriginOnly)
+        {
             builder = builder.header("Referer", r);
         }
         let Ok(req) = builder.body(()) else {
@@ -342,6 +467,7 @@ fn fetch_image_once(way: &Option<String>, start_url: &str, referer: Option<&str>
         };
         let mut resp = match agent.run(req) {
             Ok(r) => r,
+            Err(_) if take_blocked(&blocked).is_some() => return ImageAttempt::Stop,
             Err(e) if is_connect_err(&e) => return ImageAttempt::RetryWay,
             Err(_) => return ImageAttempt::Stop,
         };
@@ -525,5 +651,56 @@ mod tests {
         let report = localize_clipped_images(&mut note, &dir, &opts, None);
         assert_eq!((report.saved, report.failed), (0, 2), "{report:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_strict_referer_policy_and_localizes_images_on_cjk_urls() {
+        let https_page = parse_http_url("https://docs.example.com/private/文章?token=secret#frag").unwrap();
+        let same_img = parse_http_url("https://docs.example.com/img/a.png").unwrap();
+        let cross_img = parse_http_url("https://cdn.other.net/img/a.png").unwrap();
+        let http_img = parse_http_url("http://docs.example.com/img/a.png").unwrap();
+
+        let same_ref = referer_for_hop(Some(&https_page), &same_img, false).unwrap();
+        assert!(!same_ref.contains("#frag") && same_ref.contains("%E6%96%87%E7%AB%A0") && same_ref.is_ascii(), "{same_ref}");
+        assert_eq!(referer_for_hop(Some(&https_page), &cross_img, false).as_deref(), Some("https://docs.example.com/"));
+        assert_eq!(referer_for_hop(Some(&https_page), &http_img, false), None);
+
+        let base = spawn_server(|path, headers| match path {
+            "/img/cjk.png" => {
+                let ref_ok = headers.iter().any(|(k, v)| k == "referer" && v.contains("%E4%BA%BA%E5%B7%A5") && !v.contains('#'));
+                if ref_ok {
+                    (200, vec![("Content-Type", "image/png".into())], PNG_BYTES.to_vec())
+                } else {
+                    (403, vec![("Content-Type", "text/plain".into())], b"bad referer".to_vec())
+                }
+            }
+            _ => (404, vec![], vec![]),
+        });
+        let html = format!("<html><body><article><p>CJK page with image and plenty of body words so extraction keeps everything cleanly.</p><img src=\"{base}/img/cjk.png\"></article></body></html>");
+        let opts = ClipOptions { allow_private: true, ..Default::default() };
+        let mut note = crate::clipper::clip_html(&html, &format!("{base}/文章/人工智能#section"), &opts).unwrap();
+        let dir = crate::vfs::TestDir::new("clip-cjk-ref");
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = localize_clipped_images(&mut note, &dir, &opts, None);
+        assert_eq!((report.saved, report.failed), (1, 0), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_multi_member_gzip_and_blocks_proxy_loopback_dns() {
+        let mut gz = Vec::new();
+        for part in ["<html><body><article><p>First member ", "and second member of a multi-member gzip document with plenty of prose.</p></article></body></html>"] {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(part.as_bytes()).unwrap();
+            gz.extend_from_slice(&enc.finish().unwrap());
+        }
+        let decoded = gunzip_bounded(&gz, MAX_HTML_BYTES, None).unwrap();
+        let text = String::from_utf8(decoded).unwrap();
+        assert!(text.contains("First member and second member"), "{text}");
+
+        let loopback = parse_http_url("http://127.0.0.1/test").unwrap();
+        assert!(check_host_dns_if_resolvable(&loopback).is_err());
+        let bad_proxy_target = validate_hop("http://127.0.0.1/test", false, false);
+        assert!(matches!(bad_proxy_target, Err(ClipError::BlockedUrl(_))));
     }
 }

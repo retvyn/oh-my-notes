@@ -80,7 +80,7 @@ html,
 body {
   margin: 0;
   padding: 0;
-  width: 312px;
+  width: 328px;
   background: var(--bg);
   color: var(--fg);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", sans-serif;
@@ -106,6 +106,22 @@ body {
     opacity: 1;
     transform: translateY(0);
   }
+}
+
+:where(.stagger-item:nth-child(1)) {
+  animation-delay: 0ms;
+}
+
+:where(.stagger-item:nth-child(2)) {
+  animation-delay: 40ms;
+}
+
+:where(.stagger-item:nth-child(3)) {
+  animation-delay: 80ms;
+}
+
+:where(.stagger-item:nth-child(4)) {
+  animation-delay: 120ms;
 }
 
 .stagger-item {
@@ -215,7 +231,7 @@ body {
 
 .mode-group {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--s-1);
   padding: var(--pad-seg);
   border-radius: var(--r-seg);
@@ -235,9 +251,9 @@ body {
   align-items: center;
   justify-content: center;
   gap: var(--s-1);
+  min-width: 0;
   min-height: 32px;
-  min-width: 32px;
-  padding: 0 var(--s-2);
+  padding: 0 var(--s-1);
   border-radius: var(--r-seg-item);
   border: 1px solid transparent;
   background: transparent;
@@ -454,6 +470,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .stagger-item {
     animation: none;
+    animation-delay: 0ms;
   }
   .mode-btn,
   .clip-btn,
@@ -464,7 +481,7 @@ body {
     transition-delay: 0ms;
   }
   .mode-btn:active,
-  .clip-btn:active {
+  .clip-btn:active:not(:disabled) {
     transform: none;
   }
   .icon-morph .morph-b,

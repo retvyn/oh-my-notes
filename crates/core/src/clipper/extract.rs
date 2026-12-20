@@ -1,4 +1,4 @@
-use crate::clipper::url::{effective_base, parse_http_url, resolve_srcset, resolve_url};
+use crate::clipper::url::{DomGuard, MAX_DOM_DEPTH, effective_base, parse_http_url, prune_deep_dom, resolve_url, srcset_candidates};
 use crate::clipper::{ClipMeta, ClipMode, ClipOptions};
 use crate::model::{Align, Block, BlockKind, Document, Marks, RichText};
 use html5ever::tendril::TendrilSink;
@@ -105,6 +105,8 @@ pub fn extract_document(html: &str, page_url: &str, opts: &ClipOptions, clipped_
         .from_utf8()
         .read_from(&mut html.as_bytes())
         .unwrap_or_default();
+    let _dom_guard = DomGuard(dom.document.clone());
+    prune_deep_dom(&dom.document, MAX_DOM_DEPTH);
     let base = effective_base(&dom.document, page_url);
     let mut meta = extract_meta(&dom.document, page_url, &base);
     if let Some(t) = opts.title_override.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -116,6 +118,7 @@ pub fn extract_document(html: &str, page_url: &str, opts: &ClipOptions, clipped_
         ClipMode::FullPage => extract_full_blocks(&dom.document, &base, is_lark),
         ClipMode::Bookmark => build_bookmark_blocks(&meta),
     };
+    sanitize_clipped_blocks(&mut blocks);
     if meta.excerpt.is_none() {
         meta.excerpt = first_excerpt(&blocks);
     }
@@ -139,6 +142,36 @@ pub fn extract_document(html: &str, page_url: &str, opts: &ClipOptions, clipped_
         ..Default::default()
     };
     (doc, meta)
+}
+
+fn is_safe_clipped_image_src(src: &str) -> bool {
+    let s = src.trim();
+    let l = s.to_ascii_lowercase();
+    l.starts_with("http://")
+        || l.starts_with("https://")
+        || l.starts_with("data:image/png;")
+        || l.starts_with("data:image/jpeg;")
+        || l.starts_with("data:image/jpg;")
+        || l.starts_with("data:image/gif;")
+        || l.starts_with("data:image/webp;")
+        || l.starts_with("data:image/bmp;")
+}
+
+fn sanitize_clipped_blocks(blocks: &mut Vec<Block>) {
+    blocks.retain_mut(|b| {
+        if let BlockKind::Image { src, .. } = &b.kind
+            && !is_safe_clipped_image_src(src)
+        {
+            return false;
+        }
+        sanitize_clipped_blocks(&mut b.children);
+        if let BlockKind::Table(t) = &mut b.kind {
+            for cell in t.rows.iter_mut().flatten() {
+                sanitize_clipped_blocks(&mut cell.blocks);
+            }
+        }
+        true
+    });
 }
 
 fn fallback_title(url: &str) -> String {
@@ -252,7 +285,7 @@ struct MetaBag {
 
 fn extract_meta(root: &Handle, page_url: &str, base: &str) -> ClipMeta {
     let mut bag = MetaBag::default();
-    collect_meta(root, &mut bag);
+    collect_meta(root, false, &mut bag);
     let site_name = bag.site_name.or(bag.ld_site).map(|s| collapse_ws(&s)).filter(|s| !s.is_empty());
     let host = parse_http_url(page_url).ok().map(|p| p.host).unwrap_or_default();
     let raw_title = bag.og_title
@@ -278,11 +311,19 @@ fn extract_meta(root: &Handle, page_url: &str, base: &str) -> ClipMeta {
     ClipMeta { title, author, site_name, published, excerpt, canonical_url, lead_image }
 }
 
-fn collect_meta(n: &Handle, bag: &mut MetaBag) {
+fn collect_meta(n: &Handle, in_head: bool, bag: &mut MetaBag) {
+    let mut next_in_head = in_head;
     if let NodeData::Element { .. } = &n.data {
         let t = tag_of(n).unwrap_or_default();
         match t.as_str() {
-            "title" if bag.doc_title.is_none() => {
+            "head" => {
+                next_in_head = true;
+            }
+            "body" => {
+                next_in_head = false;
+            }
+            "svg" => return,
+            "title" if in_head && bag.doc_title.is_none() => {
                 let txt = collapse_ws(&plain_text(n));
                 if !txt.is_empty() {
                     bag.doc_title = Some(txt);
@@ -335,7 +376,7 @@ fn collect_meta(n: &Handle, bag: &mut MetaBag) {
     }
     let kids = n.children.borrow().clone();
     for c in kids {
-        collect_meta(&c, bag);
+        collect_meta(&c, next_in_head, bag);
     }
 }
 
@@ -912,6 +953,14 @@ fn strip_duplicate_h1(n: &Handle, title: &str) -> bool {
     false
 }
 
+fn supported_picture_source(n: &Handle) -> bool {
+    let Some(ty) = attr_of(n, "type") else {
+        return true;
+    };
+    let mime = ty.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime.is_empty() || matches!(mime.as_str(), "image/webp" | "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/bmp")
+}
+
 fn unwrap_pictures(n: &Handle) {
     let kids = n.children.borrow().clone();
     for c in &kids {
@@ -922,7 +971,9 @@ fn unwrap_pictures(n: &Handle) {
     }
     let Some(img) = find_tag(n, "img") else { return };
     let source_srcset = kids.iter().find_map(|c| {
-        (tag_of(c).as_deref() == Some("source")).then(|| attr_of(c, "srcset").or_else(|| attr_of(c, "data-srcset"))).flatten()
+        (tag_of(c).as_deref() == Some("source") && supported_picture_source(c))
+            .then(|| attr_of(c, "srcset").or_else(|| attr_of(c, "data-srcset")))
+            .flatten()
     });
     if let Some(ss) = source_srcset
         && attr_of(&img, "src").is_none_or(|s| s.trim().is_empty() || s.starts_with("data:image/svg") || s.starts_with("data:image/gif"))
@@ -930,6 +981,20 @@ fn unwrap_pictures(n: &Handle) {
         set_attr(&img, "srcset", &ss);
     }
     *n.children.borrow_mut() = vec![img];
+}
+
+fn resolve_img_srcset(base: &str, srcset: &str) -> String {
+    let mut out = Vec::new();
+    for (raw_url, desc) in srcset_candidates(srcset) {
+        if let Some(resolved) = resolve_url(base, raw_url).filter(|u| is_safe_clipped_image_src(u)) {
+            if desc.is_empty() {
+                out.push(resolved);
+            } else {
+                out.push(format!("{resolved} {desc}"));
+            }
+        }
+    }
+    out.join(", ")
 }
 
 fn rewrite_urls(n: &Handle, base: &str) {
@@ -940,20 +1005,11 @@ fn rewrite_urls(n: &Handle, base: &str) {
             let k = a.name.local.to_string().to_ascii_lowercase();
             let v = a.value.to_string();
             if t == "a" && k == "href" {
-                if let Some(r) = resolve_url(base, &v) {
-                    a.value = r.into();
-                } else {
-                    a.value = "".into();
-                }
+                a.value = resolve_url(base, &v).unwrap_or_default().into();
             } else if t == "img" && (k == "src" || LAZY_ATTRS.contains(&k.as_str())) {
-                if let Some(r) = resolve_url(base, &v) {
-                    a.value = r.into();
-                }
+                a.value = resolve_url(base, &v).filter(|u| is_safe_clipped_image_src(u)).unwrap_or_default().into();
             } else if matches!(t.as_str(), "img" | "source") && matches!(k.as_str(), "srcset" | "data-srcset") {
-                let r = resolve_srcset(base, &v);
-                if !r.is_empty() {
-                    a.value = r.into();
-                }
+                a.value = resolve_img_srcset(base, &v).into();
             }
         }
     }
@@ -1158,5 +1214,61 @@ mod tests {
         assert!(all.contains("First substantive section") && all.contains("sibling follow-up"), "{all}");
         let (full, _) = extract_document(html, "https://daily.example.org/p/1", &ClipOptions { mode: ClipMode::FullPage, ..Default::default() }, 1_780_000_000);
         assert!(full.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Image { src, .. } if src == "https://daily.example.org/img/hi.webp")));
+    }
+
+    #[test]
+    fn deeply_nested_dom_does_not_overflow_stack() {
+        let html = format!(
+            "<!doctype html><html><head><title>Deep</title></head><body>{}<p>Leaf text</p>{}</body></html>",
+            "<div>".repeat(5000),
+            "</div>".repeat(5000)
+        );
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let (doc, meta) = extract_document(&html, "https://example.com/deep", &ClipOptions::default(), 1_780_000_000);
+                assert_eq!(meta.title, "Deep");
+                assert!(!doc.blocks.is_empty());
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn strips_file_urls_and_svg_title_and_unsupported_picture_sources() {
+        let html = r#"<!doctype html><html><head></head><body>
+          <svg><title>Icon Title</title></svg>
+          <article>
+            <h1>Real Heading</h1>
+            <p>Enough article prose content with commas, details, and real explanation so extraction selects this article container cleanly.</p>
+            <img src="file:///Users/victim/Desktop/secret.png">
+            <img data-src="file:///etc/passwd" src="file:///etc/shadow">
+            <img srcset="file:///tmp/a.png 2x">
+            <table><tr><td><img src="file:///tmp/in-table.png"><p>Cell</p></td></tr></table>
+            <picture>
+              <source type="image/avif" srcset="/hero.avif 2x">
+              <source type="image/webp" srcset="https://cdn.example.com/w_400,f_auto/hero.webp 400w">
+              <img src="data:image/svg+xml;base64,PHN2Zz4=">
+            </picture>
+          </article>
+        </body></html>"#;
+        let (doc, meta) = extract_document(html, "https://example.com/post", &ClipOptions::default(), 1_780_000_000);
+        assert_eq!(meta.title, "Real Heading");
+        let mut imgs = Vec::new();
+        fn collect(blocks: &[Block], out: &mut Vec<String>) {
+            for b in blocks {
+                if let BlockKind::Image { src, .. } = &b.kind {
+                    out.push(src.clone());
+                }
+                collect(&b.children, out);
+                if let BlockKind::Table(t) = &b.kind {
+                    for cell in t.rows.iter().flatten() {
+                        collect(&cell.blocks, out);
+                    }
+                }
+            }
+        }
+        collect(&doc.blocks, &mut imgs);
+        assert_eq!(imgs, vec!["https://cdn.example.com/w_400,f_auto/hero.webp"]);
     }
 }

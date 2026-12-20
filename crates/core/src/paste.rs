@@ -6,16 +6,23 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
     let Ok(dom) = html5ever::parse_document(RcDom::default(), Default::default()).from_utf8().read_from(&mut html.as_bytes()) else {
         return vec![];
     };
+    let _guard = crate::clipper::url::DomGuard(dom.document.clone());
+    crate::clipper::url::prune_deep_dom(&dom.document, crate::clipper::url::MAX_DOM_DEPTH);
     let root = find(&dom.document, "body").unwrap_or_else(|| dom.document.clone());
     dom_to_blocks(&root, has_class(&dom.document, "lark-doc"))
 }
 
 pub fn html_code_lang(html: &str) -> Option<String> {
     let dom = html5ever::parse_document(RcDom::default(), Default::default()).from_utf8().read_from(&mut html.as_bytes()).ok()?;
+    let _guard = crate::clipper::url::DomGuard(dom.document.clone());
+    crate::clipper::url::prune_deep_dom(&dom.document, crate::clipper::url::MAX_DOM_DEPTH);
     let root = find(&dom.document, "body").unwrap_or_else(|| dom.document.clone());
     let target = find(&root, "pre").or_else(|| find(&root, "code"))?;
     let raw = code_lang(&target).or_else(|| find(&target, "code").and_then(|c| code_lang(&c)))?;
-    let resolved = crate::lang::resolve(&raw);
+    let resolved = match crate::lang::exact(&raw)? {
+        "Shell" => "Bash",
+        other => other,
+    };
     (resolved != crate::lang::PLAIN).then(|| resolved.to_string())
 }
 
@@ -1332,7 +1339,10 @@ fn image_src(n: &Handle) -> Option<String> {
     let src = attr(n, "src").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let placeholder = src.as_deref().is_none_or(|s| { let l = s.to_ascii_lowercase(); l.starts_with("data:image/svg") || l.starts_with("data:image/gif") });
     let set = || attr(n, "srcset").or_else(|| attr(n, "data-srcset")).and_then(|v| {
-        v.split(',').filter_map(|c| c.split_whitespace().next().and_then(web_url)).next_back()
+        crate::clipper::url::srcset_candidates(&v)
+            .into_iter()
+            .filter_map(|(u, _)| web_url(u))
+            .next_back()
     });
     match src {
         Some(_) if placeholder => set().or(src),
@@ -4211,5 +4221,28 @@ mod code_paste_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn image_src_preserves_commas_in_cdn_srcset_urls() {
+        let html = r#"<img srcset="https://cdn.example.com/w_400,f_auto/a.jpg 400w, https://cdn.example.com/w_800,f_auto,q_80/b.jpg 800w">"#;
+        let blocks = super::html_to_blocks(html);
+        let imgs: Vec<&str> = blocks.iter().filter_map(|b| match &b.kind {
+            BlockKind::Image { src, .. } => Some(src.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(imgs, vec!["https://cdn.example.com/w_800,f_auto,q_80/b.jpg"]);
+    }
+
+    #[test]
+    fn html_code_lang_uses_exact_match_and_ignores_unknown_classes() {
+        assert_eq!(super::html_code_lang("<pre><code class=\"language-rust\">fn main(){}</code></pre>").as_deref(), Some("Rust"));
+        assert_eq!(super::html_code_lang("<pre><code class=\"language-shell\">echo hi</code></pre>").as_deref(), Some("Bash"));
+        assert_eq!(super::html_code_lang("<pre><code class=\"language-sh\">echo hi</code></pre>").as_deref(), Some("Bash"));
+        assert_eq!(super::html_code_lang("<pre><code class=\"language-log\">ok</code></pre>"), None);
+        assert_eq!(super::html_code_lang("<pre><code class=\"language-nix\">{ a = 1; }</code></pre>"), None);
+        assert_eq!(super::html_code_lang("<pre><code class=\"hljs line\">x</code></pre>"), None);
+        assert_eq!(super::html_code_lang("<pre><code class=\"hljs pre\">x</code></pre>"), None);
+        assert_eq!(super::html_code_lang("<pre><code class=\"language-plaintext\">x</code></pre>"), None);
     }
 }
