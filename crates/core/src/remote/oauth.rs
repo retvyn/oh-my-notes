@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_DROPBOX_REDIRECT_PORT: u16 = 53682;
+pub const GOOGLE_DRIVE_SCOPE_FULL: &str = "https://www.googleapis.com/auth/drive";
+pub const GOOGLE_DRIVE_SCOPE_APPDATA: &str = "https://www.googleapis.com/auth/drive.appdata";
 const EXPIRY_SKEW_SECS: u64 = 60;
 const MAX_CALLBACK_BYTES: usize = 16 * 1024;
 const MAX_TRANSIENT_RETRIES: u32 = 3;
@@ -61,9 +63,9 @@ impl OAuthProvider {
         match self {
             Self::GoogleDrive => {
                 if app_folder {
-                    vec!["https://www.googleapis.com/auth/drive.appdata".to_string()]
+                    vec![GOOGLE_DRIVE_SCOPE_APPDATA.to_string()]
                 } else {
-                    vec!["https://www.googleapis.com/auth/drive.file".to_string()]
+                    vec![GOOGLE_DRIVE_SCOPE_FULL.to_string()]
                 }
             }
             Self::OneDrive => {
@@ -76,6 +78,14 @@ impl OAuthProvider {
             Self::Dropbox => Vec::new(),
         }
     }
+}
+
+pub fn google_drive_token_has_full_scope(scope: &str) -> bool {
+    scope.split_whitespace().any(|s| s == GOOGLE_DRIVE_SCOPE_FULL)
+}
+
+pub fn google_drive_token_has_appdata_scope(scope: &str) -> bool {
+    scope.split_whitespace().any(|s| s == GOOGLE_DRIVE_SCOPE_APPDATA)
 }
 
 fn effective_tenant(tenant: Option<&str>) -> &str {
@@ -1263,5 +1273,51 @@ mod tests {
         assert_eq!(tokens.refresh_token, "rt-fresh");
         assert_eq!(tokens.scope, "drive.file");
         assert!(tokens.expires_at > crate::time::now());
+    }
+
+    #[test]
+    fn google_drive_default_scopes_use_full_drive_and_appdata_appropriately() {
+        assert_eq!(
+            OAuthProvider::GoogleDrive.default_scopes(false),
+            vec![GOOGLE_DRIVE_SCOPE_FULL.to_string()]
+        );
+        assert_eq!(
+            OAuthProvider::GoogleDrive.default_scopes(true),
+            vec![GOOGLE_DRIVE_SCOPE_APPDATA.to_string()]
+        );
+
+        let my_cfg = GoogleDriveConfig {
+            client_id: "user-client-id".into(),
+            use_app_data: false,
+            ..Default::default()
+        };
+        let app_full = OAuthAppConfig::for_google_drive(&my_cfg, Some("user-secret".into()));
+        assert_eq!(app_full.client_id, "user-client-id");
+        assert_eq!(app_full.client_secret.as_deref(), Some("user-secret"));
+        assert_eq!(app_full.scopes, vec![GOOGLE_DRIVE_SCOPE_FULL.to_string()]);
+        let url_full = build_authorize_url(
+            OAuthProvider::GoogleDrive,
+            &app_full,
+            Some("http://127.0.0.1:41234/callback"),
+            "st",
+            "ch",
+        )
+        .unwrap();
+        assert!(url_full.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive&"), "{url_full}");
+
+        let appdata_cfg = GoogleDriveConfig {
+            client_id: "user-client-id".into(),
+            use_app_data: true,
+            ..Default::default()
+        };
+        let app_hidden = OAuthAppConfig::for_google_drive(&appdata_cfg, None);
+        assert_eq!(app_hidden.scopes, vec![GOOGLE_DRIVE_SCOPE_APPDATA.to_string()]);
+
+        assert!(google_drive_token_has_full_scope("https://www.googleapis.com/auth/drive"));
+        assert!(google_drive_token_has_full_scope("email https://www.googleapis.com/auth/drive openid"));
+        assert!(!google_drive_token_has_full_scope("https://www.googleapis.com/auth/drive.file"));
+        assert!(!google_drive_token_has_full_scope("https://www.googleapis.com/auth/drive.appdata"));
+        assert!(google_drive_token_has_appdata_scope("https://www.googleapis.com/auth/drive.appdata"));
+        assert!(!google_drive_token_has_appdata_scope("https://www.googleapis.com/auth/drive"));
     }
 }

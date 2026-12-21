@@ -82,6 +82,9 @@ pub struct GoogleDriveConfig {
     pub use_app_data: bool,
     pub account_email: String,
     pub root_folder_id: String,
+    pub drive_id: String,
+    pub drive_name: String,
+    pub folder_name: String,
 }
 
 impl GoogleDriveConfig {
@@ -97,13 +100,50 @@ impl GoogleDriveConfig {
             .to_string()
     }
 
+    pub fn effective_drive_id(&self) -> Option<&str> {
+        (!self.use_app_data)
+            .then(|| self.drive_id.trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn effective_root_folder_id(&self) -> Option<&str> {
+        (!self.use_app_data)
+            .then(|| self.root_folder_id.trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn is_shared_drive(&self) -> bool {
+        self.effective_drive_id().is_some()
+    }
+
+    pub fn has_explicit_folder(&self) -> bool {
+        self.effective_root_folder_id().is_some()
+    }
+
     pub fn normalized_remote_path(&self) -> String {
         let p = self.remote_path.trim().trim_matches('/');
-        if p.is_empty() { "OhMyNotes".to_string() } else { p.to_string() }
+        if p.is_empty() {
+            if self.effective_drive_id().is_none() && self.effective_root_folder_id().is_none() {
+                "OhMyNotes".to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            p.to_string()
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        validate_remote_rel_path(&self.remote_path, "Google Drive")
+        validate_remote_rel_path(&self.remote_path, "Google Drive")?;
+        let did = self.drive_id.trim();
+        if did.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#')) {
+            return Err("Google Drive Shared Drive ID contains invalid characters".to_string());
+        }
+        let rid = self.root_folder_id.trim();
+        if rid.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#')) {
+            return Err("Google Drive folder ID contains invalid characters".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -2049,7 +2089,13 @@ fn classify_backend_error(msg: String) -> SyncError {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("encryption mismatch") || lower.contains("wrong passphrase") || lower.contains("decryption failed") {
         SyncError::EncryptionMismatch(msg)
-    } else if lower.contains("http 401") || lower.contains("authentication") || lower.contains("not signed in") || lower.contains("oauth") && lower.contains("expired") {
+    } else if lower.contains("http 401")
+        || lower.contains("authentication")
+        || lower.contains("not signed in")
+        || lower.contains("insufficientpermissions")
+        || lower.contains("insufficient permission")
+        || (lower.contains("oauth") && lower.contains("expired"))
+    {
         SyncError::AuthRequired(msg)
     } else {
         SyncError::Backend(msg)
@@ -2500,7 +2546,12 @@ fn sanitize_backend_for_export(backend: &BackendConfig) -> BackendConfig {
             c.password.clear();
         }
         BackendConfig::GoogleDrive(c) => {
-            c.root_folder_id.clear();
+            if c.use_app_data {
+                c.root_folder_id.clear();
+                c.folder_name.clear();
+                c.drive_id.clear();
+                c.drive_name.clear();
+            }
         }
         BackendConfig::OneDrive(_) | BackendConfig::Dropbox(_) => {}
     }
@@ -4568,5 +4619,115 @@ mod tests {
         assert!(rep_v1.updated_global_settings);
         assert_eq!(dst_cfg.settings.direction, SyncDirection::IncrementalPullOnly);
         assert_eq!(dst_sec.get_global_passphrase().unwrap().as_deref(), Some("LEGACY_BUNDLE_PW"));
+    }
+
+    #[test]
+    fn gdrive_config_backward_compat_normalization_validation_and_export() {
+        let legacy_json = r#"{"client_id":"cid-1","remote_path":"","use_app_data":false,"account_email":"a@b.com","root_folder_id":""}"#;
+        let legacy: GoogleDriveConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.client_id, "cid-1");
+        assert!(legacy.drive_id.is_empty());
+        assert!(legacy.drive_name.is_empty());
+        assert!(legacy.folder_name.is_empty());
+        assert!(!legacy.is_shared_drive());
+        assert!(!legacy.has_explicit_folder());
+        assert_eq!(legacy.normalized_remote_path(), "OhMyNotes");
+        assert!(legacy.validate().is_ok());
+
+        let my_drive_custom = GoogleDriveConfig {
+            remote_path: "/Notes/Work/".into(),
+            ..Default::default()
+        };
+        assert_eq!(my_drive_custom.normalized_remote_path(), "Notes/Work");
+
+        let my_drive_folder = GoogleDriveConfig {
+            root_folder_id: "fld-123".into(),
+            folder_name: "Team Notes".into(),
+            remote_path: String::new(),
+            ..Default::default()
+        };
+        assert!(my_drive_folder.has_explicit_folder());
+        assert!(!my_drive_folder.is_shared_drive());
+        assert_eq!(my_drive_folder.normalized_remote_path(), "");
+
+        let my_drive_folder_sub = GoogleDriveConfig {
+            root_folder_id: "fld-123".into(),
+            remote_path: "Sub".into(),
+            ..Default::default()
+        };
+        assert_eq!(my_drive_folder_sub.normalized_remote_path(), "Sub");
+
+        let shared_root = GoogleDriveConfig {
+            drive_id: "0ADrive123".into(),
+            drive_name: "Company Wiki".into(),
+            remote_path: String::new(),
+            ..Default::default()
+        };
+        assert!(shared_root.is_shared_drive());
+        assert_eq!(shared_root.effective_drive_id(), Some("0ADrive123"));
+        assert_eq!(shared_root.normalized_remote_path(), "");
+        assert!(shared_root.validate().is_ok());
+
+        let shared_sub = GoogleDriveConfig {
+            drive_id: "0ADrive123".into(),
+            drive_name: "Company Wiki".into(),
+            root_folder_id: "fld-sub".into(),
+            folder_name: "Docs".into(),
+            remote_path: "OhMyNotes".into(),
+            ..Default::default()
+        };
+        assert_eq!(shared_sub.normalized_remote_path(), "OhMyNotes");
+
+        let bad_drive = GoogleDriveConfig {
+            drive_id: "bad/id".into(),
+            ..Default::default()
+        };
+        assert!(bad_drive.validate().is_err());
+        let bad_folder = GoogleDriveConfig {
+            root_folder_id: "bad id".into(),
+            ..Default::default()
+        };
+        assert!(bad_folder.validate().is_err());
+
+        let app_data = GoogleDriveConfig {
+            use_app_data: true,
+            drive_id: "0ADrive123".into(),
+            root_folder_id: "fld-sub".into(),
+            ..Default::default()
+        };
+        assert!(!app_data.is_shared_drive());
+        assert!(!app_data.has_explicit_folder());
+        assert_eq!(app_data.effective_drive_id(), None);
+        assert_eq!(app_data.effective_root_folder_id(), None);
+        assert_eq!(app_data.normalized_remote_path(), "OhMyNotes");
+
+        assert!(matches!(
+            classify_backend_error("Google Drive list shared drives failed (HTTP 403 insufficientPermissions): Insufficient Permission".into()),
+            SyncError::AuthRequired(_)
+        ));
+
+        let secrets = SecretStore::memory();
+        let mut src_cfg = MultiSyncConfig::default();
+        src_cfg.profiles.push(SyncProfile {
+            id: "gd-shared".into(),
+            name: "Team Drive".into(),
+            enabled: true,
+            backend: BackendConfig::GoogleDrive(shared_sub.clone()),
+        });
+        let exported = export_partial_json(&src_cfg, &secrets, &ExportSelection::default()).unwrap();
+        let pv = parse_import_payload(&exported, None).unwrap();
+        let mut dst_cfg = MultiSyncConfig::default();
+        apply_import(&mut dst_cfg, &secrets, &pv).unwrap();
+        assert_eq!(dst_cfg.profiles.len(), 1);
+        match &dst_cfg.profiles[0].backend {
+            BackendConfig::GoogleDrive(gd) => {
+                assert_eq!(gd.drive_id, "0ADrive123");
+                assert_eq!(gd.drive_name, "Company Wiki");
+                assert_eq!(gd.root_folder_id, "fld-sub");
+                assert_eq!(gd.folder_name, "Docs");
+                assert_eq!(gd.remote_path, "OhMyNotes");
+            }
+            other => panic!("expected GoogleDrive, got {other:?}"),
+        }
     }
 }

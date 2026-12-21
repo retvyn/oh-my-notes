@@ -1,12 +1,12 @@
 use crate::app::Workspace;
 use crate::design::{
-    Badge, Button, ButtonSize, Checkbox, Field, FieldSize, Notice, Pointer as _, Segment, Segmented, Spinner, StatusDot, color, geo,
+    Badge, Button, ButtonSize, Checkbox, Dialog, DialogFocus, Field, FieldSize, Notice, Pointer as _, Segment, Segmented, Spinner, StatusDot, color, geo, icon, scrim,
 };
 use crate::input::{TextField, TextFieldEvent};
 use crate::settings::{group, row, settings_primary_lh, settings_primary_px, settings_secondary_lh, settings_secondary_px, switch, tr};
 use crate::shared_store::{FileTaskGuard, SharedStore};
 use fdl_core::remote::dropbox::DropboxClient;
-use fdl_core::remote::gdrive::GoogleDriveClient;
+use fdl_core::remote::gdrive::{self, DriveFolderInfo, DriveTargetKind, GoogleDriveClient, SharedDriveInfo};
 use fdl_core::remote::oauth::{self, OAuthAppConfig, OAuthProvider};
 use fdl_core::remote::onedrive::OneDriveClient;
 use fdl_core::remote::s3::S3Config;
@@ -52,6 +52,100 @@ struct GlobalFields {
     _subs: Vec<Subscription>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GoogleDriveSpace {
+    MyDrive,
+    SharedDrive,
+    AppData,
+}
+
+fn gdrive_space_from_config(c: &GoogleDriveConfig) -> GoogleDriveSpace {
+    if c.use_app_data {
+        GoogleDriveSpace::AppData
+    } else if !c.drive_id.trim().is_empty() {
+        GoogleDriveSpace::SharedDrive
+    } else {
+        GoogleDriveSpace::MyDrive
+    }
+}
+
+fn gdrive_needs_reauth(space: GoogleDriveSpace, connected: bool, token_scope: &str) -> bool {
+    if !connected || token_scope.trim().is_empty() {
+        return false;
+    }
+    match space {
+        GoogleDriveSpace::AppData => !oauth::google_drive_token_has_appdata_scope(token_scope),
+        GoogleDriveSpace::MyDrive | GoogleDriveSpace::SharedDrive => !oauth::google_drive_token_has_full_scope(token_scope),
+    }
+}
+
+fn format_gdrive_target_summary(space: GoogleDriveSpace, c: &GoogleDriveConfig) -> String {
+    match space {
+        GoogleDriveSpace::AppData => tr("隐藏应用区 (appDataFolder)", "App Data (appDataFolder)").to_string(),
+        GoogleDriveSpace::MyDrive => {
+            let mut parts: Vec<String> = vec![tr("我的云端硬盘", "My Drive").to_string()];
+            if !c.root_folder_id.trim().is_empty() {
+                let folder = if !c.folder_name.trim().is_empty() {
+                    c.folder_name.trim()
+                } else {
+                    c.root_folder_id.trim()
+                };
+                parts.push(folder.to_string());
+            }
+            let sub = c.normalized_remote_path();
+            if !sub.is_empty() {
+                parts.push(sub);
+            }
+            parts.join(" / ")
+        }
+        GoogleDriveSpace::SharedDrive => {
+            let prefix = tr("共享盘", "Shared Drive");
+            if c.drive_id.trim().is_empty() {
+                return format!("{prefix} · {}", tr("尚未选择", "Not selected"));
+            }
+            let drive_label = if !c.drive_name.trim().is_empty() {
+                c.drive_name.trim()
+            } else {
+                c.drive_id.trim()
+            };
+            let mut parts: Vec<String> = vec![format!("{prefix} · {drive_label}")];
+            if !c.root_folder_id.trim().is_empty() {
+                let folder = if !c.folder_name.trim().is_empty() {
+                    c.folder_name.trim()
+                } else {
+                    c.root_folder_id.trim()
+                };
+                parts.push(folder.to_string());
+            }
+            let sub = c.normalized_remote_path();
+            if !sub.is_empty() {
+                parts.push(sub);
+            }
+            parts.join(" / ")
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BrowserCrumb {
+    id: String,
+    name: String,
+}
+
+struct FolderBrowserState {
+    backend_id: BackendId,
+    drive_id: Option<String>,
+    breadcrumbs: Vec<BrowserCrumb>,
+    folders: Vec<DriveFolderInfo>,
+    loading: bool,
+    error: Option<String>,
+    creating: bool,
+    creating_busy: bool,
+    new_folder_field: Option<Entity<TextField>>,
+    new_folder_sub: Option<Subscription>,
+    req_gen: u64,
+}
+
 struct EditorFields {
     name: Entity<TextField>,
     s3_endpoint: Entity<TextField>,
@@ -71,6 +165,7 @@ struct EditorFields {
     dropbox_port: Entity<TextField>,
     oauth_manual_code: Entity<TextField>,
     oauth_manual_token: Entity<TextField>,
+    gdrive_target_link: Entity<TextField>,
     _subs: Vec<Subscription>,
 }
 
@@ -79,11 +174,20 @@ struct EditorDraft {
     profile: SyncProfile,
     oauth_client_secret: String,
     oauth_connected: bool,
+    oauth_token_scope: String,
     oauth_busy: bool,
     oauth_cancel: Option<Arc<AtomicBool>>,
     oauth_manual_verifier: Option<String>,
     oauth_status: Option<Feedback>,
     show_manual_oauth: bool,
+    gdrive_space: GoogleDriveSpace,
+    gdrive_drives: Vec<SharedDriveInfo>,
+    gdrive_drives_loaded: bool,
+    gdrive_drives_loading: bool,
+    gdrive_drives_error: Option<String>,
+    gdrive_drives_gen: u64,
+    gdrive_link_busy: bool,
+    gdrive_link_status: Option<Feedback>,
     fields: Option<EditorFields>,
 }
 
@@ -142,6 +246,7 @@ struct State {
     backoff_until: BTreeMap<BackendId, u64>,
     consecutive_failures: BTreeMap<BackendId, u32>,
     editor: Option<EditorDraft>,
+    gdrive_browser: Option<FolderBrowserState>,
     transfer: TransferState,
 }
 
@@ -194,6 +299,7 @@ pub fn init(cx: &mut App) {
         backoff_until: BTreeMap::new(),
         consecutive_failures: BTreeMap::new(),
         editor: None,
+        gdrive_browser: None,
         transfer: TransferState::default(),
     });
     reschedule_auto_sync(cx);
@@ -929,6 +1035,9 @@ fn delete_profile(id: &str, cx: &mut App) {
         {
             c.store(true, Ordering::SeqCst);
         }
+        if s.gdrive_browser.as_ref().is_some_and(|b| b.backend_id == id) {
+            s.gdrive_browser = None;
+        }
     });
     if let Err(e) = persist_config(cx) {
         cx.update_global::<State, _>(|s, _| {
@@ -1000,21 +1109,35 @@ fn open_new_editor(kind: BackendConfig, cx: &mut App) {
         BackendConfig::OneDrive(_) => "OneDrive",
         BackendConfig::Dropbox(_) => "Dropbox",
     };
+    let gdrive_space = match &kind {
+        BackendConfig::GoogleDrive(c) => gdrive_space_from_config(c),
+        _ => GoogleDriveSpace::MyDrive,
+    };
     let profile = SyncProfile::new(default_name, kind);
     cx.update_global::<State, _>(|s, _| {
         if let Some(prev) = s.editor.take() && let Some(c) = prev.oauth_cancel {
             c.store(true, Ordering::SeqCst);
         }
+        s.gdrive_browser = None;
         s.editor = Some(EditorDraft {
             is_new: true,
             profile,
             oauth_client_secret: String::new(),
             oauth_connected: false,
+            oauth_token_scope: String::new(),
             oauth_busy: false,
             oauth_cancel: None,
             oauth_manual_verifier: None,
             oauth_status: None,
             show_manual_oauth: false,
+            gdrive_space,
+            gdrive_drives: Vec::new(),
+            gdrive_drives_loaded: false,
+            gdrive_drives_loading: false,
+            gdrive_drives_error: None,
+            gdrive_drives_gen: 0,
+            gdrive_link_busy: false,
+            gdrive_link_status: None,
             fields: None,
         });
         s.notice = None;
@@ -1027,31 +1150,55 @@ fn open_edit_editor(id: &str, cx: &mut App) {
     let Some(profile) = cx.global::<State>().config.profile(id).cloned() else { return };
     let sec = secrets();
     let oauth_client_secret = sec.get(id, SECRET_OAUTH_CLIENT_SECRET).ok().flatten().unwrap_or_default();
-    let oauth_connected = sec.get_oauth_tokens(id).ok().flatten().is_some();
+    let stored_tokens = sec.get_oauth_tokens(id).ok().flatten();
+    let oauth_connected = stored_tokens.is_some();
+    let oauth_token_scope = stored_tokens.map(|t| t.scope).unwrap_or_default();
+    let gdrive_space = match &profile.backend {
+        BackendConfig::GoogleDrive(c) => gdrive_space_from_config(c),
+        _ => GoogleDriveSpace::MyDrive,
+    };
+    let should_load_drives = oauth_connected
+        && !gdrive_needs_reauth(gdrive_space, oauth_connected, &oauth_token_scope)
+        && matches!(profile.backend, BackendConfig::GoogleDrive(_))
+        && gdrive_space == GoogleDriveSpace::SharedDrive;
     cx.update_global::<State, _>(|s, _| {
         if let Some(prev) = s.editor.take() && let Some(c) = prev.oauth_cancel {
             c.store(true, Ordering::SeqCst);
         }
+        s.gdrive_browser = None;
         s.editor = Some(EditorDraft {
             is_new: false,
             profile,
             oauth_client_secret,
             oauth_connected,
+            oauth_token_scope,
             oauth_busy: false,
             oauth_cancel: None,
             oauth_manual_verifier: None,
             oauth_status: None,
             show_manual_oauth: false,
+            gdrive_space,
+            gdrive_drives: Vec::new(),
+            gdrive_drives_loaded: false,
+            gdrive_drives_loading: false,
+            gdrive_drives_error: None,
+            gdrive_drives_gen: 0,
+            gdrive_link_busy: false,
+            gdrive_link_status: None,
             fields: None,
         });
         s.notice = None;
     });
+    if should_load_drives {
+        load_gdrive_shared_drives(cx);
+    }
     cx.refresh_windows();
 }
 
 fn close_editor(cx: &mut App) {
     if !cx.has_global::<State>() { return }
     let cleanup_id = cx.update_global::<State, _>(|s, _| {
+        s.gdrive_browser = None;
         let ed = s.editor.take()?;
         if let Some(c) = ed.oauth_cancel {
             c.store(true, Ordering::SeqCst);
@@ -1108,12 +1255,23 @@ fn ensure_editor_fields(cx: &mut Context<Workspace>) {
     let dav_pass = make_field("••••••••", &dav.password, false, true, cx);
     let oauth_client_id = make_field("Client ID / App Key", oauth_cid, true, false, cx);
     let oauth_client_secret = make_field("可选（仅机密客户端需要）", &cs, true, true, cx);
-    let oauth_remote_path = make_field("OhMyNotes", oauth_rpath, true, false, cx);
+    let oauth_remote_placeholder = match &p.backend {
+        BackendConfig::GoogleDrive(_) => tr("例如 OhMyNotes（共享盘/已选目录可留空）", "e.g. OhMyNotes (optional for Shared Drive)"),
+        _ => "OhMyNotes",
+    };
+    let oauth_remote_path = make_field(oauth_remote_placeholder, oauth_rpath, true, false, cx);
     let onedrive_tenant = make_field("common", &od.tenant, true, false, cx);
     let dropbox_port_str = if db.redirect_port == 0 { "0".to_string() } else { db.redirect_port.to_string() };
     let dropbox_port = make_field("53682", &dropbox_port_str, true, false, cx);
-    let oauth_manual_code = make_field("粘贴浏览器返回的授权码", "", true, false, cx);
-    let oauth_manual_token = make_field("粘贴 Refresh Token 或 Access Token", "", true, true, cx);
+    let oauth_manual_code = make_field(tr("粘贴浏览器返回的授权码", "Paste authorization code from browser"), "", true, false, cx);
+    let oauth_manual_token = make_field(tr("粘贴 Refresh Token 或 Access Token", "Paste Refresh Token or Access Token"), "", true, true, cx);
+    let gdrive_target_link = make_field(
+        tr("粘贴 Google Drive 共享盘或文件夹链接 / ID", "Paste Google Drive Shared Drive or folder URL / ID"),
+        "",
+        true,
+        false,
+        cx,
+    );
     let _ = gd;
     let all = [
         &name, &s3_endpoint, &s3_bucket, &s3_region, &s3_prefix, &s3_access_key, &s3_secret_key,
@@ -1121,7 +1279,7 @@ fn ensure_editor_fields(cx: &mut Context<Workspace>) {
         &oauth_client_id, &oauth_client_secret, &oauth_remote_path, &onedrive_tenant, &dropbox_port,
         &oauth_manual_code, &oauth_manual_token,
     ];
-    let subs: Vec<Subscription> = all.iter().map(|ent| {
+    let mut subs: Vec<Subscription> = all.iter().map(|ent| {
         App::subscribe(cx, *ent, |_, ev: &TextFieldEvent, cx| {
             if matches!(ev, TextFieldEvent::Changed) {
                 sync_editor_fields_to_draft(cx);
@@ -1129,13 +1287,27 @@ fn ensure_editor_fields(cx: &mut Context<Workspace>) {
             }
         })
     }).collect();
+    subs.push(App::subscribe(cx, &gdrive_target_link, |_, ev: &TextFieldEvent, cx| {
+        match ev {
+            TextFieldEvent::Changed => {
+                cx.update_global::<State, _>(|s, _| {
+                    if let Some(ed) = &mut s.editor {
+                        ed.gdrive_link_status = None;
+                    }
+                });
+                cx.refresh_windows();
+            }
+            TextFieldEvent::Submit => resolve_gdrive_target_link(cx),
+            _ => {}
+        }
+    }));
     cx.update_global::<State, _>(|s, _| {
         if let Some(ed) = &mut s.editor {
             ed.fields = Some(EditorFields {
                 name, s3_endpoint, s3_bucket, s3_region, s3_prefix, s3_access_key, s3_secret_key,
                 dav_url, dav_path, dav_user, dav_pass,
                 oauth_client_id, oauth_client_secret, oauth_remote_path, onedrive_tenant, dropbox_port,
-                oauth_manual_code, oauth_manual_token,
+                oauth_manual_code, oauth_manual_token, gdrive_target_link,
                 _subs: subs,
             });
         }
@@ -1206,12 +1378,36 @@ fn sync_editor_fields_to_draft(cx: &mut App) {
     });
 }
 
+fn validate_editor_gdrive_space(ed: &EditorDraft) -> Result<(), String> {
+    if let BackendConfig::GoogleDrive(c) = &ed.profile.backend
+        && ed.gdrive_space == GoogleDriveSpace::SharedDrive
+        && c.drive_id.trim().is_empty()
+        && c.root_folder_id.trim().is_empty()
+    {
+        return Err(tr(
+            "请先选择一个共享盘，或粘贴共享盘 / 文件夹链接",
+            "Select a Shared Drive or paste a Shared Drive / folder link first",
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
 fn save_editor(cx: &mut App) {
     ensure_state(cx);
     sync_editor_fields_to_draft(cx);
     let data = {
         let s = cx.global::<State>();
         let Some(ed) = &s.editor else { return };
+        if let Err(e) = validate_editor_gdrive_space(ed) {
+            cx.update_global::<State, _>(|s, _| {
+                if let Some(ed) = &mut s.editor {
+                    ed.oauth_status = Some(Feedback::Err(e));
+                }
+            });
+            cx.refresh_windows();
+            return;
+        }
         (ed.profile.clone(), ed.oauth_client_secret.clone())
     };
     let (mut profile, client_secret) = data;
@@ -1238,6 +1434,7 @@ fn save_editor(cx: &mut App) {
         return;
     }
     cx.update_global::<State, _>(|s, _| {
+        s.gdrive_browser = None;
         s.config.upsert_profile(profile);
         if let Some(ed) = s.editor.take() && let Some(c) = ed.oauth_cancel {
             c.store(true, Ordering::SeqCst);
@@ -1338,6 +1535,7 @@ fn start_oauth_connect(cx: &mut App) {
     open_browser_url(&auth_url, cx);
     let sec = secrets();
     let backend_id = profile.id.clone();
+    let backend_id_done = backend_id.clone();
     let task = cx.background_executor().spawn(async move {
         let code = session.wait_for_code(180, &cancel)?;
         let tokens = oauth::exchange_code(provider, &app, &code, &session.code_verifier, Some(&session.redirect_uri))?;
@@ -1350,7 +1548,7 @@ fn start_oauth_connect(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let res = task.await;
-        cx.update(|cx| finish_oauth_connect(res, cx));
+        cx.update(|cx| finish_oauth_connect(backend_id_done, res, cx));
     }).detach();
 }
 
@@ -1414,6 +1612,7 @@ fn exchange_manual_oauth_code(cx: &mut App) {
     cx.refresh_windows();
     let sec = secrets();
     let backend_id = profile.id.clone();
+    let backend_id_done = backend_id.clone();
     let task = cx.background_executor().spawn(async move {
         let tokens = oauth::exchange_code(provider, &app, &code, &verifier, None)?;
         if !client_secret.trim().is_empty() {
@@ -1425,7 +1624,7 @@ fn exchange_manual_oauth_code(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let res = task.await;
-        cx.update(|cx| finish_oauth_connect(res, cx));
+        cx.update(|cx| finish_oauth_connect(backend_id_done, res, cx));
     }).detach();
 }
 
@@ -1477,24 +1676,53 @@ fn save_manual_oauth_token(as_refresh: bool, cx: &mut App) {
         cx.refresh_windows();
         return;
     }
-    cx.update_global::<State, _>(|s, _| {
+    let should_load_drives = cx.update_global::<State, _>(|s, _| {
         if let Some(ed) = &mut s.editor {
             ed.oauth_connected = true;
+            ed.oauth_token_scope.clear();
+            ed.gdrive_drives_loaded = false;
+            ed.gdrive_drives_error = None;
             ed.oauth_status = Some(Feedback::Ok(tr("令牌已保存到系统钥匙串", "Token saved to keychain").to_string()));
+            return matches!(ed.profile.backend, BackendConfig::GoogleDrive(_))
+                && ed.gdrive_space == GoogleDriveSpace::SharedDrive;
         }
+        false
     });
+    if should_load_drives {
+        load_gdrive_shared_drives(cx);
+    }
     cx.refresh_windows();
 }
 
-fn finish_oauth_connect(res: Result<Option<String>, String>, cx: &mut App) {
+fn finish_oauth_connect(backend_id: BackendId, res: Result<Option<String>, String>, cx: &mut App) {
     if !cx.has_global::<State>() { return }
-    cx.update_global::<State, _>(|s, _| {
-        let Some(ed) = &mut s.editor else { return };
+    let matches_editor = cx
+        .global::<State>()
+        .editor
+        .as_ref()
+        .is_some_and(|ed| ed.profile.id == backend_id);
+    if !matches_editor {
+        return;
+    }
+    let token_scope = secrets()
+        .get_oauth_tokens(&backend_id)
+        .ok()
+        .flatten()
+        .map(|t| t.scope)
+        .unwrap_or_default();
+    let should_load_drives = cx.update_global::<State, _>(|s, _| {
+        let Some(ed) = &mut s.editor else { return false };
+        if ed.profile.id != backend_id {
+            return false;
+        }
         ed.oauth_busy = false;
         ed.oauth_cancel = None;
         match res {
             Ok(email) => {
                 ed.oauth_connected = true;
+                ed.oauth_token_scope = token_scope;
+                ed.gdrive_drives_loaded = false;
+                ed.gdrive_drives_error = None;
                 if let Some(em) = &email {
                     match &mut ed.profile.backend {
                         BackendConfig::GoogleDrive(c) => c.account_email = em.clone(),
@@ -1508,12 +1736,19 @@ fn finish_oauth_connect(res: Result<Option<String>, String>, cx: &mut App) {
                     None => tr("授权成功", "Connected").to_string(),
                 };
                 ed.oauth_status = Some(Feedback::Ok(msg));
+                matches!(ed.profile.backend, BackendConfig::GoogleDrive(_))
+                    && ed.gdrive_space == GoogleDriveSpace::SharedDrive
+                    && !gdrive_needs_reauth(ed.gdrive_space, true, &ed.oauth_token_scope)
             }
             Err(e) => {
                 ed.oauth_status = Some(Feedback::Err(e));
+                false
             }
         }
     });
+    if should_load_drives {
+        load_gdrive_shared_drives(cx);
+    }
     cx.refresh_windows();
 }
 
@@ -1536,10 +1771,25 @@ fn disconnect_oauth(cx: &mut App) {
     let Some(id) = id else { return };
     let _ = secrets().delete(&id, storage_sync::SECRET_OAUTH_TOKENS);
     cx.update_global::<State, _>(|s, _| {
+        s.gdrive_browser = None;
         if let Some(ed) = &mut s.editor {
             ed.oauth_connected = false;
+            ed.oauth_token_scope.clear();
+            ed.gdrive_drives.clear();
+            ed.gdrive_drives_loaded = false;
+            ed.gdrive_drives_loading = false;
+            ed.gdrive_drives_error = None;
+            ed.gdrive_drives_gen = ed.gdrive_drives_gen.wrapping_add(1);
+            ed.gdrive_link_busy = false;
+            ed.gdrive_link_status = None;
             match &mut ed.profile.backend {
-                BackendConfig::GoogleDrive(c) => { c.account_email.clear(); c.root_folder_id.clear(); }
+                BackendConfig::GoogleDrive(c) => {
+                    c.account_email.clear();
+                    c.root_folder_id.clear();
+                    c.folder_name.clear();
+                    c.drive_id.clear();
+                    c.drive_name.clear();
+                }
                 BackendConfig::OneDrive(c) => c.account_email.clear(),
                 BackendConfig::Dropbox(c) => c.account_email.clear(),
                 _ => {}
@@ -1547,6 +1797,686 @@ fn disconnect_oauth(cx: &mut App) {
             ed.oauth_status = Some(Feedback::Ok(tr("已断开授权", "Disconnected").to_string()));
         }
     });
+    cx.refresh_windows();
+}
+
+fn make_editor_gdrive_client(cx: &mut App) -> Result<(BackendId, GoogleDriveClient), String> {
+    sync_editor_fields_to_draft(cx);
+    let (profile, client_secret) = {
+        let s = cx.global::<State>();
+        let ed = s
+            .editor
+            .as_ref()
+            .ok_or_else(|| tr("编辑器未打开", "Editor is not open").to_string())?;
+        (ed.profile.clone(), ed.oauth_client_secret.clone())
+    };
+    let BackendConfig::GoogleDrive(cfg) = profile.backend else {
+        return Err("Active backend is not Google Drive".to_string());
+    };
+    let sec = secrets();
+    if !client_secret.trim().is_empty() {
+        let _ = sec.set(&profile.id, SECRET_OAUTH_CLIENT_SECRET, client_secret.trim());
+    }
+    let client = GoogleDriveClient::new(&profile.id, cfg, sec)?;
+    Ok((profile.id, client))
+}
+
+fn select_gdrive_space(next: GoogleDriveSpace, cx: &mut App) {
+    ensure_state(cx);
+    let should_load = cx.update_global::<State, _>(|s, _| {
+        let Some(ed) = &mut s.editor else { return false };
+        if ed.gdrive_space == next {
+            return false;
+        }
+        ed.gdrive_space = next;
+        ed.gdrive_link_status = None;
+        s.gdrive_browser = None;
+        if let BackendConfig::GoogleDrive(c) = &mut ed.profile.backend {
+            match next {
+                GoogleDriveSpace::MyDrive => {
+                    c.use_app_data = false;
+                    c.drive_id.clear();
+                    c.drive_name.clear();
+                    c.root_folder_id.clear();
+                    c.folder_name.clear();
+                }
+                GoogleDriveSpace::SharedDrive => {
+                    c.use_app_data = false;
+                    if c.drive_id.trim().is_empty() {
+                        c.root_folder_id.clear();
+                        c.folder_name.clear();
+                    }
+                }
+                GoogleDriveSpace::AppData => {
+                    c.use_app_data = true;
+                    c.drive_id.clear();
+                    c.drive_name.clear();
+                    c.root_folder_id.clear();
+                    c.folder_name.clear();
+                }
+            }
+        }
+        next == GoogleDriveSpace::SharedDrive
+            && ed.oauth_connected
+            && !gdrive_needs_reauth(next, ed.oauth_connected, &ed.oauth_token_scope)
+            && !ed.gdrive_drives_loaded
+            && !ed.gdrive_drives_loading
+    });
+    if should_load {
+        load_gdrive_shared_drives(cx);
+    }
+    cx.refresh_windows();
+}
+
+fn load_gdrive_shared_drives(cx: &mut App) {
+    ensure_state(cx);
+    let connected = cx
+        .global::<State>()
+        .editor
+        .as_ref()
+        .is_some_and(|ed| ed.oauth_connected);
+    if !connected {
+        return;
+    }
+    let (backend_id, client) = match make_editor_gdrive_client(cx) {
+        Ok(v) => v,
+        Err(e) => {
+            cx.update_global::<State, _>(|s, _| {
+                if let Some(ed) = &mut s.editor {
+                    ed.gdrive_drives_loading = false;
+                    ed.gdrive_drives_error = Some(e);
+                }
+            });
+            cx.refresh_windows();
+            return;
+        }
+    };
+    let req_seq = cx.update_global::<State, _>(|s, _| {
+        let Some(ed) = &mut s.editor else { return 0 };
+        ed.gdrive_drives_gen = ed.gdrive_drives_gen.wrapping_add(1);
+        ed.gdrive_drives_loading = true;
+        ed.gdrive_drives_error = None;
+        ed.gdrive_drives_gen
+    });
+    cx.refresh_windows();
+    let task = cx.background_executor().spawn(async move { client.list_shared_drives() });
+    cx.spawn(async move |cx| {
+        let res = task.await;
+        cx.update(|cx| {
+            if !cx.has_global::<State>() {
+                return;
+            }
+            cx.update_global::<State, _>(|s, _| {
+                let Some(ed) = &mut s.editor else { return };
+                if ed.profile.id != backend_id || ed.gdrive_drives_gen != req_seq {
+                    return;
+                }
+                ed.gdrive_drives_loading = false;
+                match res {
+                    Ok(drives) => {
+                        if let BackendConfig::GoogleDrive(c) = &mut ed.profile.backend
+                            && !c.drive_id.trim().is_empty()
+                            && let Some(matched) = drives.iter().find(|d| d.id == c.drive_id)
+                            && !matched.name.is_empty()
+                        {
+                            c.drive_name = matched.name.clone();
+                        }
+                        ed.gdrive_drives = drives;
+                        ed.gdrive_drives_loaded = true;
+                        ed.gdrive_drives_error = None;
+                    }
+                    Err(e) => {
+                        ed.gdrive_drives_error = Some(e);
+                    }
+                }
+            });
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+fn select_gdrive_shared_drive(id: String, name: String, cx: &mut App) {
+    ensure_state(cx);
+    cx.update_global::<State, _>(|s, _| {
+        s.gdrive_browser = None;
+        if let Some(ed) = &mut s.editor
+            && let BackendConfig::GoogleDrive(c) = &mut ed.profile.backend
+        {
+            let changed = c.drive_id != id;
+            ed.gdrive_space = GoogleDriveSpace::SharedDrive;
+            c.use_app_data = false;
+            c.drive_id = id;
+            c.drive_name = name;
+            if changed {
+                c.root_folder_id.clear();
+                c.folder_name.clear();
+            }
+            ed.gdrive_link_status = None;
+            ed.oauth_status = None;
+        }
+    });
+    cx.refresh_windows();
+}
+
+fn clear_gdrive_explicit_folder(cx: &mut App) {
+    ensure_state(cx);
+    cx.update_global::<State, _>(|s, _| {
+        if let Some(ed) = &mut s.editor
+            && let BackendConfig::GoogleDrive(c) = &mut ed.profile.backend
+        {
+            c.root_folder_id.clear();
+            c.folder_name.clear();
+        }
+    });
+    cx.refresh_windows();
+}
+
+fn resolve_gdrive_target_link(cx: &mut App) {
+    ensure_state(cx);
+    let (raw, connected, busy) = {
+        let s = cx.global::<State>();
+        let Some(ed) = &s.editor else { return };
+        let txt = ed
+            .fields
+            .as_ref()
+            .map(|f| f.gdrive_target_link.read(cx).text.trim().to_string())
+            .unwrap_or_default();
+        (txt, ed.oauth_connected, ed.gdrive_link_busy)
+    };
+    if busy {
+        return;
+    }
+    if !connected {
+        cx.update_global::<State, _>(|s, _| {
+            if let Some(ed) = &mut s.editor {
+                ed.gdrive_link_status = Some(Feedback::Err(
+                    tr("请先在上方连接 Google 账号", "Connect your Google account above first").to_string(),
+                ));
+            }
+        });
+        cx.refresh_windows();
+        return;
+    }
+    if raw.is_empty() {
+        cx.update_global::<State, _>(|s, _| {
+            if let Some(ed) = &mut s.editor {
+                ed.gdrive_link_status = Some(Feedback::Err(
+                    tr("请先粘贴共享盘或文件夹链接 / ID", "Paste a Shared Drive or folder link / ID first").to_string(),
+                ));
+            }
+        });
+        cx.refresh_windows();
+        return;
+    }
+    if gdrive::parse_drive_id_or_url(&raw).is_none() {
+        cx.update_global::<State, _>(|s, _| {
+            if let Some(ed) = &mut s.editor {
+                ed.gdrive_link_status = Some(Feedback::Err(
+                    tr("无法识别此链接或 ID，请粘贴 Google Drive 文件夹或共享盘链接", "Could not recognize this link or ID. Paste a Google Drive folder or Shared Drive URL.").to_string(),
+                ));
+            }
+        });
+        cx.refresh_windows();
+        return;
+    }
+    let (backend_id, client) = match make_editor_gdrive_client(cx) {
+        Ok(v) => v,
+        Err(e) => {
+            cx.update_global::<State, _>(|s, _| {
+                if let Some(ed) = &mut s.editor {
+                    ed.gdrive_link_status = Some(Feedback::Err(e));
+                }
+            });
+            cx.refresh_windows();
+            return;
+        }
+    };
+    cx.update_global::<State, _>(|s, _| {
+        if let Some(ed) = &mut s.editor {
+            ed.gdrive_link_busy = true;
+            ed.gdrive_link_status = None;
+        }
+    });
+    cx.refresh_windows();
+    let task = cx.background_executor().spawn(async move { client.inspect_target(&raw) });
+    cx.spawn(async move |cx| {
+        let res = task.await;
+        cx.update(|cx| {
+            if !cx.has_global::<State>() {
+                return;
+            }
+            let fields_to_clear = cx.update_global::<State, _>(|s, _| {
+                let Some(ed) = &mut s.editor else { return None };
+                if ed.profile.id != backend_id {
+                    return None;
+                }
+                ed.gdrive_link_busy = false;
+                match res {
+                    Ok(info) => {
+                        let msg = match info.kind {
+                            DriveTargetKind::SharedDrive => {
+                                ed.gdrive_space = GoogleDriveSpace::SharedDrive;
+                                if let BackendConfig::GoogleDrive(c) = &mut ed.profile.backend {
+                                    c.use_app_data = false;
+                                    c.drive_id = info.id.clone();
+                                    c.drive_name = info.name.clone();
+                                    c.root_folder_id.clear();
+                                    c.folder_name.clear();
+                                    c.remote_path.clear();
+                                }
+                                if !ed.gdrive_drives.iter().any(|d| d.id == info.id) {
+                                    ed.gdrive_drives.push(SharedDriveInfo {
+                                        id: info.id.clone(),
+                                        name: info.name.clone(),
+                                    });
+                                    ed.gdrive_drives.sort_by(|a, b| {
+                                        a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id))
+                                    });
+                                }
+                                crate::localized_format!("已定位共享盘：{}", "Resolved Shared Drive: {}", info.name)
+                            }
+                            DriveTargetKind::Folder => {
+                                let resolved_drive = info.drive_id.clone();
+                                let mut resolved_drive_name = info.drive_name.clone().unwrap_or_default();
+                                if let Some(ref did) = resolved_drive {
+                                    if let Some(existing) = ed.gdrive_drives.iter_mut().find(|d| d.id == *did) {
+                                        if resolved_drive_name.is_empty() && !existing.name.is_empty() {
+                                            resolved_drive_name = existing.name.clone();
+                                        } else if !resolved_drive_name.is_empty() && existing.name.is_empty() {
+                                            existing.name = resolved_drive_name.clone();
+                                        }
+                                    } else {
+                                        ed.gdrive_drives.push(SharedDriveInfo {
+                                            id: did.clone(),
+                                            name: resolved_drive_name.clone(),
+                                        });
+                                        ed.gdrive_drives.sort_by(|a, b| {
+                                            a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id))
+                                        });
+                                    }
+                                }
+                                if let BackendConfig::GoogleDrive(c) = &mut ed.profile.backend {
+                                    c.use_app_data = false;
+                                    if let Some(did) = resolved_drive {
+                                        ed.gdrive_space = GoogleDriveSpace::SharedDrive;
+                                        c.drive_id = did;
+                                        c.drive_name = resolved_drive_name;
+                                    } else {
+                                        ed.gdrive_space = GoogleDriveSpace::MyDrive;
+                                        c.drive_id.clear();
+                                        c.drive_name.clear();
+                                    }
+                                    c.root_folder_id = info.id.clone();
+                                    c.folder_name = info.name.clone();
+                                    c.remote_path.clear();
+                                }
+                                crate::localized_format!("已定位文件夹：{}", "Resolved folder: {}", info.name)
+                            }
+                        };
+                        ed.gdrive_link_status = Some(Feedback::Ok(msg));
+                        ed.fields.as_ref().map(|f| (f.oauth_remote_path.clone(), f.gdrive_target_link.clone()))
+                    }
+                    Err(e) => {
+                        ed.gdrive_link_status = Some(Feedback::Err(e));
+                        None
+                    }
+                }
+            });
+            if let Some((path_f, link_f)) = fields_to_clear {
+                path_f.update(cx, |tf, cx| tf.set_text("", cx));
+                link_f.update(cx, |tf, cx| tf.set_text("", cx));
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+pub fn folder_browser_open(cx: &App) -> bool {
+    cx.try_global::<State>().is_some_and(|s| s.gdrive_browser.is_some())
+}
+
+pub fn close_folder_browser(cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let changed = cx.update_global::<State, _>(|s, _| s.gdrive_browser.take().is_some());
+    if changed {
+        cx.refresh_windows();
+    }
+}
+
+pub fn dismiss_folder_browser_escape(cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let changed = cx.update_global::<State, _>(|s, _| {
+        let Some(b) = &mut s.gdrive_browser else { return false };
+        if b.creating {
+            b.creating = false;
+            b.creating_busy = false;
+            b.new_folder_field = None;
+            b.new_folder_sub = None;
+            return true;
+        }
+        s.gdrive_browser = None;
+        true
+    });
+    if changed {
+        cx.refresh_windows();
+    }
+}
+
+fn open_folder_browser(cx: &mut App) {
+    ensure_state(cx);
+    let init = {
+        let s = cx.global::<State>();
+        let Some(ed) = &s.editor else { return };
+        if !ed.oauth_connected {
+            return;
+        }
+        let BackendConfig::GoogleDrive(c) = &ed.profile.backend else { return };
+        if ed.gdrive_space == GoogleDriveSpace::AppData {
+            return;
+        }
+        if ed.gdrive_space == GoogleDriveSpace::SharedDrive {
+            let did = c.drive_id.trim();
+            if did.is_empty() {
+                return;
+            }
+            let dname = if !c.drive_name.trim().is_empty() {
+                c.drive_name.trim().to_string()
+            } else {
+                tr("共享盘", "Shared Drive").to_string()
+            };
+            (
+                ed.profile.id.clone(),
+                Some(did.to_string()),
+                BrowserCrumb { id: did.to_string(), name: dname },
+            )
+        } else {
+            (
+                ed.profile.id.clone(),
+                None,
+                BrowserCrumb {
+                    id: "root".to_string(),
+                    name: tr("我的云端硬盘", "My Drive").to_string(),
+                },
+            )
+        }
+    };
+    cx.update_global::<State, _>(|s, _| {
+        s.gdrive_browser = Some(FolderBrowserState {
+            backend_id: init.0,
+            drive_id: init.1,
+            breadcrumbs: vec![init.2],
+            folders: Vec::new(),
+            loading: true,
+            error: None,
+            creating: false,
+            creating_busy: false,
+            new_folder_field: None,
+            new_folder_sub: None,
+            req_gen: 0,
+        });
+    });
+    load_browser_folders(cx);
+}
+
+fn load_browser_folders(cx: &mut App) {
+    ensure_state(cx);
+    let Some((backend_id, parent_id, drive_id, req_seq)) = cx.update_global::<State, _>(|s, _| {
+        let b = s.gdrive_browser.as_mut()?;
+        let parent_id = b.breadcrumbs.last()?.id.clone();
+        b.req_gen = b.req_gen.wrapping_add(1);
+        b.loading = true;
+        b.error = None;
+        Some((b.backend_id.clone(), parent_id, b.drive_id.clone(), b.req_gen))
+    }) else {
+        return;
+    };
+    let client = match make_editor_gdrive_client(cx) {
+        Ok((id, cl)) if id == backend_id => cl,
+        Ok(_) => return,
+        Err(e) => {
+            cx.update_global::<State, _>(|s, _| {
+                if let Some(b) = &mut s.gdrive_browser
+                    && b.req_gen == req_seq
+                {
+                    b.loading = false;
+                    b.error = Some(e);
+                }
+            });
+            cx.refresh_windows();
+            return;
+        }
+    };
+    cx.refresh_windows();
+    let task = cx
+        .background_executor()
+        .spawn(async move { client.list_child_folders(&parent_id, drive_id.as_deref()) });
+    cx.spawn(async move |cx| {
+        let res = task.await;
+        cx.update(|cx| {
+            if !cx.has_global::<State>() {
+                return;
+            }
+            cx.update_global::<State, _>(|s, _| {
+                let Some(b) = &mut s.gdrive_browser else { return };
+                if b.backend_id != backend_id || b.req_gen != req_seq {
+                    return;
+                }
+                b.loading = false;
+                match res {
+                    Ok(folders) => {
+                        b.folders = folders;
+                        b.error = None;
+                    }
+                    Err(e) => {
+                        b.error = Some(e);
+                    }
+                }
+            });
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+fn browser_enter_folder(id: String, name: String, cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let ok = cx.update_global::<State, _>(|s, _| {
+        let Some(b) = &mut s.gdrive_browser else { return false };
+        b.creating = false;
+        b.creating_busy = false;
+        b.new_folder_field = None;
+        b.new_folder_sub = None;
+        b.breadcrumbs.push(BrowserCrumb { id, name });
+        true
+    });
+    if ok {
+        load_browser_folders(cx);
+    }
+}
+
+fn browser_navigate_crumb(idx: usize, cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let ok = cx.update_global::<State, _>(|s, _| {
+        let Some(b) = &mut s.gdrive_browser else { return false };
+        if idx >= b.breadcrumbs.len() || idx + 1 == b.breadcrumbs.len() {
+            return false;
+        }
+        b.breadcrumbs.truncate(idx + 1);
+        b.creating = false;
+        b.creating_busy = false;
+        b.new_folder_field = None;
+        b.new_folder_sub = None;
+        true
+    });
+    if ok {
+        load_browser_folders(cx);
+    }
+}
+
+fn ensure_browser_new_folder_field(cx: &mut Context<Workspace>) {
+    let needs = cx
+        .global::<State>()
+        .gdrive_browser
+        .as_ref()
+        .is_some_and(|b| b.creating && b.new_folder_field.is_none());
+    if !needs {
+        return;
+    }
+    let field = make_field(tr("输入新文件夹名称", "Enter new folder name"), "", false, false, cx);
+    let sub = App::subscribe(cx, &field, |_, ev: &TextFieldEvent, cx| match ev {
+        TextFieldEvent::Changed => cx.refresh_windows(),
+        TextFieldEvent::Submit => submit_browser_new_folder(cx),
+        _ => {}
+    });
+    cx.update_global::<State, _>(|s, _| {
+        if let Some(b) = &mut s.gdrive_browser {
+            b.new_folder_field = Some(field);
+            b.new_folder_sub = Some(sub);
+        }
+    });
+}
+
+fn submit_browser_new_folder(cx: &mut App) {
+    ensure_state(cx);
+    let info = {
+        let s = cx.global::<State>();
+        let Some(b) = &s.gdrive_browser else { return };
+        if b.creating_busy {
+            return;
+        }
+        let Some(parent_id) = b.breadcrumbs.last().map(|c| c.id.clone()) else { return };
+        let name = b
+            .new_folder_field
+            .as_ref()
+            .map(|f| f.read(cx).text.trim().to_string())
+            .unwrap_or_default();
+        (b.backend_id.clone(), parent_id, name, b.req_gen)
+    };
+    let (backend_id, parent_id, name, req_gen) = info;
+    if name.is_empty() {
+        cx.update_global::<State, _>(|s, _| {
+            if let Some(b) = &mut s.gdrive_browser {
+                b.error = Some(tr("请输入文件夹名称", "Enter a folder name").to_string());
+            }
+        });
+        cx.refresh_windows();
+        return;
+    }
+    let client = match make_editor_gdrive_client(cx) {
+        Ok((id, cl)) if id == backend_id => cl,
+        Ok(_) => return,
+        Err(e) => {
+            cx.update_global::<State, _>(|s, _| {
+                if let Some(b) = &mut s.gdrive_browser {
+                    b.error = Some(e);
+                }
+            });
+            cx.refresh_windows();
+            return;
+        }
+    };
+    cx.update_global::<State, _>(|s, _| {
+        if let Some(b) = &mut s.gdrive_browser {
+            b.creating_busy = true;
+            b.error = None;
+        }
+    });
+    cx.refresh_windows();
+    let task = cx
+        .background_executor()
+        .spawn(async move { client.create_child_folder(&parent_id, &name) });
+    cx.spawn(async move |cx| {
+        let res = task.await;
+        cx.update(|cx| {
+            if !cx.has_global::<State>() {
+                return;
+            }
+            let entered = cx.update_global::<State, _>(|s, _| {
+                let Some(b) = &mut s.gdrive_browser else { return false };
+                if b.backend_id != backend_id || b.req_gen != req_gen {
+                    return false;
+                }
+                b.creating_busy = false;
+                match res {
+                    Ok(folder) => {
+                        b.creating = false;
+                        b.new_folder_field = None;
+                        b.new_folder_sub = None;
+                        b.breadcrumbs.push(BrowserCrumb {
+                            id: folder.id,
+                            name: folder.name,
+                        });
+                        b.folders.clear();
+                        b.error = None;
+                        true
+                    }
+                    Err(e) => {
+                        b.error = Some(e);
+                        false
+                    }
+                }
+            });
+            if entered {
+                load_browser_folders(cx);
+            } else {
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+}
+
+fn confirm_folder_browser_selection(cx: &mut App) {
+    ensure_state(cx);
+    let path_field_to_clear = cx.update_global::<State, _>(|s, _| {
+        let browser = s.gdrive_browser.take()?;
+        let ed = s.editor.as_mut()?;
+        if ed.profile.id != browser.backend_id {
+            return None;
+        }
+        let mut clear_remote_path = false;
+        if let BackendConfig::GoogleDrive(c) = &mut ed.profile.backend {
+            if browser.breadcrumbs.len() <= 1 {
+                c.root_folder_id.clear();
+                c.folder_name.clear();
+                if browser.drive_id.is_some() {
+                    c.remote_path.clear();
+                    clear_remote_path = true;
+                }
+            } else {
+                let leaf = browser.breadcrumbs.last().unwrap();
+                let display = browser.breadcrumbs[1..]
+                    .iter()
+                    .map(|b| b.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                c.root_folder_id = leaf.id.clone();
+                c.folder_name = display;
+                c.remote_path.clear();
+                clear_remote_path = true;
+            }
+            ed.gdrive_link_status = None;
+            ed.oauth_status = None;
+        }
+        if clear_remote_path {
+            ed.fields.as_ref().map(|f| f.oauth_remote_path.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(f) = path_field_to_clear {
+        f.update(cx, |tf, cx| tf.set_text("", cx));
+    }
     cx.refresh_windows();
 }
 
@@ -1784,6 +2714,17 @@ fn render_profile_row(
     let id = profile.id.clone();
     let name = display_profile_name(profile);
     let kind_badge = provider_badge_label(&profile.backend);
+    let sub_badge: Option<String> = match &profile.backend {
+        BackendConfig::GoogleDrive(c) if c.use_app_data => Some(tr("隐藏应用区", "App Data").to_string()),
+        BackendConfig::GoogleDrive(c) if c.is_shared_drive() => {
+            if !c.drive_name.trim().is_empty() {
+                Some(format!("{} · {}", tr("共享盘", "Shared Drive"), c.drive_name.trim()))
+            } else {
+                Some(tr("共享盘", "Shared Drive").to_string())
+            }
+        }
+        _ => None,
+    };
     let protect_aborted = matches!(last_outcome, Some(Err(SyncError::ProtectAborted { .. })));
 
     let (lead, status_text, is_err): (Option<AnyElement>, String, bool) = if syncing {
@@ -1864,7 +2805,8 @@ fn render_profile_row(
                                         .text_color(color::foreground())
                                         .child(crate::ui::ui_text(name)),
                                 )
-                                .child(Badge::new(kind_badge)),
+                                .child(Badge::new(kind_badge))
+                                .when_some(sub_badge, |d, sb| d.child(Badge::outline(sb))),
                         )
                         .child(
                             div()
@@ -1941,14 +2883,23 @@ fn render_editor(cx: &mut Context<Workspace>) -> Option<Div> {
         is_new,
         profile,
         oauth_connected,
+        oauth_token_scope,
         oauth_busy,
         oauth_status,
         show_manual_oauth,
+        gdrive_space,
+        gdrive_drives,
+        gdrive_drives_loaded,
+        gdrive_drives_loading,
+        gdrive_drives_error,
+        gdrive_link_busy,
+        gdrive_link_status,
         testing,
         f_name,
         f_s3,
         f_dav,
         f_oauth,
+        f_gd_link,
     ) = {
         let s = cx.global::<State>();
         let ed = s.editor.as_ref().unwrap();
@@ -1957,9 +2908,17 @@ fn render_editor(cx: &mut Context<Workspace>) -> Option<Div> {
             ed.is_new,
             ed.profile.clone(),
             ed.oauth_connected,
+            ed.oauth_token_scope.clone(),
             ed.oauth_busy,
             ed.oauth_status.clone(),
             ed.show_manual_oauth,
+            ed.gdrive_space,
+            ed.gdrive_drives.clone(),
+            ed.gdrive_drives_loaded,
+            ed.gdrive_drives_loading,
+            ed.gdrive_drives_error.clone(),
+            ed.gdrive_link_busy,
+            ed.gdrive_link_status.clone(),
             s.busy_test.as_deref() == Some(ed.profile.id.as_str()),
             f.name.clone(),
             (
@@ -1972,6 +2931,7 @@ fn render_editor(cx: &mut Context<Workspace>) -> Option<Div> {
                 f.onedrive_tenant.clone(), f.dropbox_port.clone(),
                 f.oauth_manual_code.clone(), f.oauth_manual_token.clone(),
             ),
+            f.gdrive_target_link.clone(),
         )
     };
 
@@ -2016,21 +2976,26 @@ fn render_editor(cx: &mut Context<Workspace>) -> Option<Div> {
             ]);
         }
         BackendConfig::GoogleDrive(c) => {
-            let use_app_data = c.use_app_data;
-            let email = c.account_email.clone();
-            conn_rows.extend([
-                row("Google OAuth Client ID", Some(tr("使用你自己的 Google Cloud 桌面应用 Client ID（本地直连 OAuth2 + PKCE，无需中转服务器）。", "Your own Google Cloud Desktop OAuth Client ID (direct local OAuth2 + PKCE, no relay server).").into()),
-                    field_control("ed-oauth-cid", f_oauth.0, 260.)).into_any_element(),
-                row("Client Secret", Some(tr("Google 桌面应用 OAuth 客户端通常需要填写；保存于系统钥匙串。", "Usually required by Google Desktop OAuth clients; stored in keychain.").into()),
-                    field_control("ed-oauth-cs", f_oauth.1, 260.)).into_any_element(),
-                row(tr("远端目录", "Remote path"), None, field_control("ed-oauth-path", f_oauth.2, 260.)).into_any_element(),
-                row(tr("使用隐藏应用数据区 (appDataFolder)", "Use hidden appDataFolder"), Some(tr("开启后数据存放在 Google Drive 隐藏应用空间，不在“我的云端硬盘”显示。", "Stores files in Google Drive’s hidden appDataFolder instead of My Drive.").into()),
-                    switch("ed-gd-appdata", use_app_data).on_click(|_, _, cx| {
-                        cx.update_global::<State, _>(|s, _| if let Some(ed) = &mut s.editor && let BackendConfig::GoogleDrive(c) = &mut ed.profile.backend { c.use_app_data = !c.use_app_data; c.root_folder_id.clear(); });
-                        cx.refresh_windows();
-                    })).into_any_element(),
-                render_oauth_controls(oauth_connected, oauth_busy, &email, show_manual_oauth, f_oauth.5, f_oauth.6),
-            ]);
+            conn_rows.extend(render_gdrive_editor_rows(
+                c,
+                gdrive_space,
+                oauth_connected,
+                &oauth_token_scope,
+                oauth_busy,
+                show_manual_oauth,
+                &gdrive_drives,
+                gdrive_drives_loaded,
+                gdrive_drives_loading,
+                gdrive_drives_error.as_deref(),
+                gdrive_link_busy,
+                gdrive_link_status.as_ref(),
+                f_oauth.0,
+                f_oauth.1,
+                f_oauth.2,
+                f_oauth.5,
+                f_oauth.6,
+                f_gd_link,
+            ));
         }
         BackendConfig::OneDrive(c) => {
             let use_app_folder = c.use_app_folder;
@@ -2101,11 +3066,20 @@ fn render_editor(cx: &mut Context<Workspace>) -> Option<Div> {
                         .disabled(oauth_busy || testing)
                         .on_click(|_, _, cx| {
                             sync_editor_fields_to_draft(cx);
-                            let data = cx.global::<State>().editor.as_ref().map(|ed| {
-                                (ed.profile.clone(), ed.oauth_client_secret.clone())
+                            let check = cx.global::<State>().editor.as_ref().map(|ed| {
+                                validate_editor_gdrive_space(ed).map(|()| (ed.profile.clone(), ed.oauth_client_secret.clone()))
                             });
-                            if let Some((p, cs)) = data {
-                                run_profile_test(p, Some(cs), true, cx);
+                            match check {
+                                Some(Ok((p, cs))) => run_profile_test(p, Some(cs), true, cx),
+                                Some(Err(e)) => {
+                                    cx.update_global::<State, _>(|s, _| {
+                                        if let Some(ed) = &mut s.editor {
+                                            ed.oauth_status = Some(Feedback::Err(e));
+                                        }
+                                    });
+                                    cx.refresh_windows();
+                                }
+                                None => {}
                             }
                         }),
                 )
@@ -2357,6 +3331,844 @@ fn render_global_settings(cx: &mut Context<Workspace>) -> Div {
     );
 
     group("sync-storage-global-settings", Some(tr("通用同步设置", "Sync settings")), rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_gdrive_editor_rows(
+    c: &GoogleDriveConfig,
+    space: GoogleDriveSpace,
+    connected: bool,
+    token_scope: &str,
+    oauth_busy: bool,
+    show_manual: bool,
+    drives: &[SharedDriveInfo],
+    drives_loaded: bool,
+    drives_loading: bool,
+    drives_error: Option<&str>,
+    link_busy: bool,
+    link_status: Option<&Feedback>,
+    f_cid: Entity<TextField>,
+    f_cs: Entity<TextField>,
+    f_path: Entity<TextField>,
+    f_code: Entity<TextField>,
+    f_token: Entity<TextField>,
+    f_link: Entity<TextField>,
+) -> Vec<AnyElement> {
+    let g = geo();
+    let sec_lh = settings_secondary_lh();
+    let email = c.account_email.clone();
+    let needs_reauth = gdrive_needs_reauth(space, connected, token_scope);
+    let mut rows: Vec<AnyElement> = vec![
+        row(
+            "Google OAuth Client ID",
+            Some(
+                tr(
+                    "使用你自己的 Google Cloud 桌面应用 Client ID（本地直连 OAuth2 + PKCE，无需中转服务器）。",
+                    "Your own Google Cloud Desktop OAuth Client ID (direct local OAuth2 + PKCE, no relay server).",
+                )
+                .into(),
+            ),
+            field_control("ed-oauth-cid", f_cid, 260.),
+        )
+        .into_any_element(),
+        row(
+            "Client Secret",
+            Some(
+                tr(
+                    "Google 桌面应用 OAuth 客户端通常需要填写；保存于系统钥匙串。",
+                    "Usually required by Google Desktop OAuth clients; stored in keychain.",
+                )
+                .into(),
+            ),
+            field_control("ed-oauth-cs", f_cs, 260.),
+        )
+        .into_any_element(),
+        render_oauth_controls(connected, oauth_busy, &email, show_manual, f_code, f_token),
+    ];
+
+    if needs_reauth {
+        let msg = if space == GoogleDriveSpace::AppData {
+            tr(
+                "当前授权令牌未包含 appDataFolder 权限，请点击「重新授权」以访问隐藏应用区。",
+                "Current OAuth token does not include appDataFolder scope. Click Reconnect to authorize App Data access.",
+            )
+        } else {
+            tr(
+                "当前授权令牌权限不足（旧版 drive.file 或应用区令牌无法访问共享盘与浏览目录），请点击「重新授权」获取完整 Google Drive 权限。",
+                "Current OAuth token lacks full Drive scope (older drive.file or App Data tokens cannot list Shared Drives or browse folders). Click Reconnect to re-authorize.",
+            )
+        };
+        rows.push(
+            div()
+                .w_full()
+                .px(px(g.item_px))
+                .py(px(g.item_py))
+                .child(
+                    Notice::new(msg)
+                        .action(
+                            Button::primary("ed-gd-reauth-scope")
+                                .sized(ButtonSize::Xs)
+                                .icon("globe")
+                                .label(tr("重新授权", "Reconnect"))
+                                .disabled(oauth_busy)
+                                .on_click(|_, _, cx| start_oauth_connect(cx)),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+
+    let space_desc = match space {
+        GoogleDriveSpace::MyDrive => tr(
+            "同步到「我的云端硬盘」中的指定目录，可配合目录浏览器选择已有文件夹。",
+            "Syncs to a folder in My Drive. Use Browse to pick an existing folder.",
+        ),
+        GoogleDriveSpace::SharedDrive => tr(
+            "同步到 Google Workspace 共享盘（Shared Drives），支持选择共享盘及子目录。",
+            "Syncs to a Google Workspace Shared Drive, with optional subfolder selection.",
+        ),
+        GoogleDriveSpace::AppData => tr(
+            "开启后数据存放在 Google Drive 隐藏应用空间，不在“我的云端硬盘”显示。",
+            "Stores files in Google Drive’s hidden appDataFolder instead of My Drive.",
+        ),
+    };
+    let space_seg = Segmented::new().named("ed-gd-space").children([
+        Segment::new("ed-gd-space-my", tr("我的云端硬盘", "My Drive"))
+            .selected(space == GoogleDriveSpace::MyDrive)
+            .on_click(|_, _, cx| select_gdrive_space(GoogleDriveSpace::MyDrive, cx)),
+        Segment::new("ed-gd-space-shared", tr("共享盘", "Shared Drive"))
+            .selected(space == GoogleDriveSpace::SharedDrive)
+            .on_click(|_, _, cx| select_gdrive_space(GoogleDriveSpace::SharedDrive, cx)),
+        Segment::new("ed-gd-space-appdata", tr("隐藏应用区", "App Data"))
+            .selected(space == GoogleDriveSpace::AppData)
+            .on_click(|_, _, cx| select_gdrive_space(GoogleDriveSpace::AppData, cx)),
+    ]);
+    rows.push(row(tr("存储空间", "Storage location"), Some(space_desc.into()), space_seg).into_any_element());
+
+    if space == GoogleDriveSpace::SharedDrive {
+        let mut picker_col = div()
+            .w_full()
+            .px(px(g.item_px))
+            .py(px(g.item_py))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(settings_primary_px()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color::foreground())
+                                    .child(tr("选择共享盘", "Select Shared Drive")),
+                            )
+                            .when(drives_loaded && !drives.is_empty(), |d| {
+                                d.child(Badge::outline(drives.len().to_string()))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(drives_loading, |d| d.child(Spinner::new(13.).id("ed-gd-drives-spin")))
+                            .child(
+                                Button::outline("ed-gd-drives-refresh")
+                                    .sized(ButtonSize::Xs)
+                                    .label(if drives_loading { tr("加载中…", "Loading…") } else { tr("刷新", "Refresh") })
+                                    .disabled(!connected || drives_loading || needs_reauth)
+                                    .on_click(|_, _, cx| load_gdrive_shared_drives(cx)),
+                            ),
+                    ),
+            );
+
+        if !connected {
+            picker_col = picker_col.child(
+                div()
+                    .text_size(px(settings_secondary_px()))
+                    .line_height(px(sec_lh))
+                    .text_color(color::muted_foreground())
+                    .child(crate::ui::ui_para(SharedString::from(tr(
+                        "请先在上方连接 Google 账号，连接后会自动加载可用的共享盘列表。",
+                        "Connect your Google account above to automatically load available Shared Drives.",
+                    )))),
+            );
+        } else if needs_reauth && drives.is_empty() {
+            picker_col = picker_col.child(
+                div()
+                    .text_size(px(settings_secondary_px()))
+                    .line_height(px(sec_lh))
+                    .text_color(color::muted_foreground())
+                    .child(crate::ui::ui_para(SharedString::from(tr(
+                        "无法读取共享盘列表：当前授权令牌缺少完整的 Google Drive 访问权限。请点击「重新授权」后重试。",
+                        "Cannot list Shared Drives: your current OAuth token lacks full Google Drive scope. Reconnect to grant access.",
+                    )))),
+            );
+        } else if drives_loading && drives.is_empty() {
+            picker_col = picker_col.child(
+                div()
+                    .w_full()
+                    .py(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(settings_secondary_px()))
+                    .text_color(color::muted_foreground())
+                    .child(Spinner::new(14.).id("ed-gd-drives-load-spin"))
+                    .child(tr("正在获取共享盘列表…", "Loading Shared Drives…")),
+            );
+        } else if let Some(err) = drives_error {
+            if gdrive::is_insufficient_scope_error(err) {
+                if !needs_reauth {
+                    picker_col = picker_col.child(
+                        Notice::new(tr(
+                            "无法读取共享盘列表：当前授权令牌缺少完整的 Google Drive 访问权限。请点击「重新授权」后重试。",
+                            "Cannot list Shared Drives: your current OAuth token lacks full Google Drive scope. Reconnect to grant access.",
+                        ))
+                        .action(
+                            Button::primary("ed-gd-err-reauth")
+                                .sized(ButtonSize::Xs)
+                                .icon("globe")
+                                .label(tr("重新授权", "Reconnect"))
+                                .disabled(oauth_busy)
+                                .on_click(|_, _, cx| start_oauth_connect(cx)),
+                        ),
+                    );
+                }
+            } else {
+                picker_col = picker_col.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(div().h(px(sec_lh)).flex().items_center().child(StatusDot::new().color(color::destructive())))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(settings_secondary_px()))
+                                .line_height(px(sec_lh))
+                                .text_color(color::destructive())
+                                .child(crate::ui::ui_para(SharedString::from(err.to_string()))),
+                        ),
+                );
+            }
+        } else if drives.is_empty() {
+            picker_col = picker_col.child(Notice::new(tr(
+                "未找到任何共享盘。请确认当前 Google 账号已加入 Google Workspace 共享盘，或直接在下方粘贴共享盘 / 文件夹链接。",
+                "No Shared Drives found for this account. Make sure your account belongs to a Google Workspace Shared Drive, or paste a direct Shared Drive / folder link below.",
+            )));
+        } else {
+            let selected_id = c.drive_id.trim();
+            let list = div()
+                .id("ed-gd-drives-list")
+                .w_full()
+                .max_h(px(184.))
+                .overflow_y_scroll()
+                .rounded(px(g.field_r))
+                .border_1()
+                .border_color(color::border())
+                .bg(color::card())
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(drives.iter().enumerate().map(|(idx, d)| {
+                    let is_sel = selected_id == d.id;
+                    let did = d.id.clone();
+                    let dname = d.name.clone();
+                    let display = if d.name.trim().is_empty() { d.id.clone() } else { d.name.clone() };
+                    div()
+                        .id(("ed-gd-drive-item", idx))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(g.menu_row_r))
+                        .cursor_control()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(is_sel, |el| el.bg(color::accent()))
+                        .when(!is_sel, |el| el.hover(|s| s.bg(color::accent_hover())))
+                        .child(icon("server", 14., if is_sel { color::foreground() } else { color::muted_foreground() }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(settings_primary_px()))
+                                .font_weight(if is_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                .text_color(color::foreground())
+                                .child(crate::ui::ui_text(display)),
+                        )
+                        .when(is_sel, |el| el.child(icon("check", 14., color::primary())))
+                        .on_click(move |_, _, cx| select_gdrive_shared_drive(did.clone(), dname.clone(), cx))
+                }));
+            picker_col = picker_col.child(list);
+        }
+
+        rows.push(picker_col.into_any_element());
+    }
+
+    if space != GoogleDriveSpace::AppData {
+        let can_browse = connected
+            && !needs_reauth
+            && (space == GoogleDriveSpace::MyDrive || !c.drive_id.trim().is_empty());
+        let has_explicit_folder = !c.root_folder_id.trim().is_empty();
+
+        rows.push(
+            div()
+                .w_full()
+                .px(px(g.item_px))
+                .py(px(g.item_py))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(settings_secondary_px()))
+                        .line_height(px(sec_lh))
+                        .text_color(color::muted_foreground())
+                        .child(crate::ui::ui_para(SharedString::from(tr(
+                            "也可直接粘贴 Google Drive 共享盘或文件夹链接（drive.google.com/drive/folders/…）或原始 ID：",
+                            "Or paste a Google Drive Shared Drive / folder link (drive.google.com/drive/folders/…) or raw ID:",
+                        )))),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Field::new("ed-gd-link-field").sized(FieldSize::Sm).w_full().child(div().flex_1().min_w_0().child(f_link))),
+                        )
+                        .child(
+                            Button::outline("ed-gd-link-apply")
+                                .sized(ButtonSize::Sm)
+                                .icon("ft-link")
+                                .label(if link_busy { tr("解析中…", "Resolving…") } else { tr("解析并应用", "Resolve & Apply") })
+                                .disabled(!connected || link_busy || needs_reauth)
+                                .on_click(|_, _, cx| resolve_gdrive_target_link(cx)),
+                        )
+                        .when(link_busy, |d| d.child(Spinner::new(14.).id("ed-gd-link-spin"))),
+                )
+                .when_some(link_status, |d, fb| {
+                    let (dot_c, txt_c, msg) = match fb {
+                        Feedback::Ok(m) => (color::success(), color::foreground(), m.clone()),
+                        Feedback::Err(m) => (color::destructive(), color::destructive(), m.clone()),
+                    };
+                    d.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .child(div().h(px(sec_lh)).flex().items_center().child(StatusDot::new().color(dot_c)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(settings_secondary_px()))
+                                    .line_height(px(sec_lh))
+                                    .text_color(txt_c)
+                                    .child(crate::ui::ui_para(SharedString::from(msg))),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        );
+
+        if has_explicit_folder {
+            let folder_label = if !c.folder_name.trim().is_empty() {
+                c.folder_name.trim().to_string()
+            } else {
+                c.root_folder_id.trim().to_string()
+            };
+            let folder_controls = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(Badge::new(folder_label))
+                .child(
+                    Button::outline("ed-gd-browse-change")
+                        .sized(ButtonSize::Xs)
+                        .icon("folder-open")
+                        .label(tr("更改目录…", "Change…"))
+                        .disabled(!can_browse)
+                        .on_click(|_, _, cx| open_folder_browser(cx)),
+                )
+                .child(
+                    Button::ghost("ed-gd-clear-folder")
+                        .sized(ButtonSize::Xs)
+                        .label(tr("清除", "Clear"))
+                        .on_click(|_, _, cx| clear_gdrive_explicit_folder(cx)),
+                );
+            rows.push(
+                row(
+                    tr("已选目录", "Selected folder"),
+                    Some(
+                        tr(
+                            "直接同步到此云端文件夹；如需嵌套，可在下方填写可选子目录。",
+                            "Syncs directly into this folder; optionally add a subfolder path below.",
+                        )
+                        .into(),
+                    ),
+                    folder_controls,
+                )
+                .into_any_element(),
+            );
+        }
+
+        let (path_title, path_desc) = if has_explicit_folder {
+            (
+                tr("子目录（可选）", "Subfolder (optional)"),
+                tr("留空则直接同步到上方已选目录。", "Leave empty to sync directly into the selected folder above."),
+            )
+        } else if space == GoogleDriveSpace::SharedDrive {
+            (
+                tr("远端目录（可选）", "Remote path (optional)"),
+                tr(
+                    "留空将直接同步到所选共享盘根目录；也可填写子目录（如 OhMyNotes）或点击「选择目录…」浏览。",
+                    "Leave empty to sync directly into the Shared Drive root, enter a subpath (e.g. OhMyNotes), or click Browse…",
+                ),
+            )
+        } else {
+            (
+                tr("远端目录", "Remote path"),
+                tr(
+                    "留空默认同步到 OhMyNotes 目录；已连接时可点击「选择目录…」浏览已有文件夹。",
+                    "Defaults to OhMyNotes when empty; click Browse… when connected to choose an existing folder.",
+                ),
+            )
+        };
+        let path_control = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(field_control("ed-oauth-path", f_path, 220.))
+            .when(!has_explicit_folder, |d| {
+                d.child(
+                    Button::outline("ed-gd-browse")
+                        .sized(ButtonSize::Sm)
+                        .icon("folder-open")
+                        .label(tr("选择目录…", "Browse…"))
+                        .disabled(!can_browse)
+                        .on_click(|_, _, cx| open_folder_browser(cx)),
+                )
+            });
+        rows.push(row(path_title, Some(path_desc.into()), path_control).into_any_element());
+
+        let target_summary = format_gdrive_target_summary(space, c);
+        let missing_drive = space == GoogleDriveSpace::SharedDrive && c.drive_id.trim().is_empty();
+        rows.push(
+            div()
+                .w_full()
+                .px(px(g.item_px))
+                .py(px(g.item_py))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(g.field_r))
+                        .border_1()
+                        .border_color(color::border())
+                        .bg(color::muted_half())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon(
+                            if space == GoogleDriveSpace::SharedDrive { "server" } else { "folder" },
+                            14.,
+                            if missing_drive { color::warning() } else { color::muted_foreground() },
+                        ))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(settings_secondary_px()))
+                                .text_color(color::muted_foreground())
+                                .child(tr("同步目标", "Destination")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(settings_secondary_px()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if missing_drive { color::muted_foreground() } else { color::foreground() })
+                                .child(crate::ui::ui_text(target_summary)),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+
+    rows
+}
+
+pub fn render_folder_browser(dialog_focus: &DialogFocus, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+    if !cx.try_global::<State>().is_some_and(|s| s.gdrive_browser.is_some()) {
+        return None;
+    }
+    ensure_browser_new_folder_field(cx);
+    let g = geo();
+    let sec_lh = settings_secondary_lh();
+    let (drive_id, breadcrumbs, folders, loading, error, creating, creating_busy, new_field) = {
+        let s = cx.global::<State>();
+        let b = s.gdrive_browser.as_ref()?;
+        (
+            b.drive_id.clone(),
+            b.breadcrumbs.clone(),
+            b.folders.clone(),
+            b.loading,
+            b.error.clone(),
+            b.creating,
+            b.creating_busy,
+            b.new_folder_field.clone(),
+        )
+    };
+
+    let can_go_up = breadcrumbs.len() > 1;
+    let current_path_label = breadcrumbs
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let select_hint = if breadcrumbs.len() <= 1 && drive_id.is_none() {
+        tr("使用默认目录", "Use Default Root")
+    } else {
+        tr("选择当前目录", "Select Current Folder")
+    };
+
+    let crumb_bar = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .when(can_go_up, |d| {
+                    let parent_idx = breadcrumbs.len().saturating_sub(2);
+                    d.child(
+                        Button::ghost("gd-br-up")
+                            .sized(ButtonSize::Xs)
+                            .icon("arrow-left")
+                            .on_click(move |_, _, cx| browser_navigate_crumb(parent_idx, cx)),
+                    )
+                })
+                .children(breadcrumbs.iter().enumerate().map(|(i, c)| {
+                    let is_last = i + 1 == breadcrumbs.len();
+                    let label_s = c.name.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .when(i > 0, |d| d.child(icon("chevron-right", 12., color::muted_foreground())))
+                        .child(
+                            div()
+                                .id(("gd-br-crumb", i))
+                                .px(px(6.))
+                                .py(px(3.))
+                                .rounded(px(g.menu_row_r))
+                                .text_size(px(settings_secondary_px()))
+                                .font_weight(if is_last { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                .text_color(if is_last { color::foreground() } else { color::muted_foreground() })
+                                .when(!is_last, |d| {
+                                    d.cursor_control()
+                                        .hover(|s| s.bg(color::accent_hover()).text_color(color::foreground()))
+                                        .on_click(move |_, _, cx| browser_navigate_crumb(i, cx))
+                                })
+                                .child(crate::ui::ui_text(label_s)),
+                        )
+                })),
+        )
+        .child(
+            Button::outline("gd-br-refresh")
+                .sized(ButtonSize::Xs)
+                .label(tr("刷新", "Refresh"))
+                .disabled(loading)
+                .on_click(|_, _, cx| load_browser_folders(cx)),
+        );
+
+    let list_body = div()
+        .id("gd-br-list")
+        .w_full()
+        .h(px(260.))
+        .overflow_y_scroll()
+        .rounded(px(g.field_r))
+        .border_1()
+        .border_color(color::border())
+        .bg(color::card())
+        .p(px(6.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .when(loading, |d| {
+            d.child(
+                div()
+                    .w_full()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .text_size(px(settings_secondary_px()))
+                    .text_color(color::muted_foreground())
+                    .child(Spinner::new(14.).id("gd-br-spin"))
+                    .child(tr("正在加载文件夹…", "Loading folders…")),
+            )
+        })
+        .when(!loading && error.is_some(), |d| {
+            let err = error.clone().unwrap_or_default();
+            if gdrive::is_insufficient_scope_error(&err) {
+                d.child(
+                    div().p(px(8.)).child(
+                        Notice::new(tr(
+                            "无法浏览云端目录：当前授权令牌缺少完整的 Google Drive 权限，请关闭窗口后重新授权。",
+                            "Cannot browse folders: current OAuth token lacks full Drive scope. Close and reconnect to re-authorize.",
+                        ))
+                        .action(
+                            Button::primary("gd-br-reauth")
+                                .sized(ButtonSize::Xs)
+                                .label(tr("立即重新授权", "Reconnect Now"))
+                                .on_click(|_, _, cx| {
+                                    close_folder_browser(cx);
+                                    start_oauth_connect(cx);
+                                }),
+                        ),
+                    ),
+                )
+            } else {
+                d.child(
+                    div()
+                        .w_full()
+                        .p(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(settings_secondary_px()))
+                                .line_height(px(sec_lh))
+                                .text_color(color::destructive())
+                                .child(crate::ui::ui_para(SharedString::from(err))),
+                        )
+                        .child(
+                            div().child(
+                                Button::outline("gd-br-retry")
+                                    .sized(ButtonSize::Xs)
+                                    .label(tr("重试", "Retry"))
+                                    .on_click(|_, _, cx| load_browser_folders(cx)),
+                            ),
+                        ),
+                )
+            }
+        })
+        .when(!loading && error.is_none() && folders.is_empty(), |d| {
+            d.child(
+                div()
+                    .w_full()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .px(px(16.))
+                    .child(icon("folder", 22., color::muted_foreground()))
+                    .child(
+                        div()
+                            .text_size(px(settings_primary_px()))
+                            .text_color(color::muted_foreground())
+                            .child(tr("此目录下没有子文件夹", "No subfolders in this folder")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(settings_secondary_px()))
+                            .text_color(color::muted_foreground())
+                            .child(tr(
+                                "可直接选择当前目录，或点击下方「新建文件夹」。",
+                                "Select this folder now or create a new subfolder below.",
+                            )),
+                    ),
+            )
+        })
+        .when(!loading && error.is_none() && !folders.is_empty(), |d| {
+            d.children(folders.into_iter().enumerate().map(|(i, f)| {
+                let fid = f.id.clone();
+                let fname = f.name.clone();
+                div()
+                    .id(("gd-br-item", i))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(g.menu_row_r))
+                    .cursor_control()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .hover(|s| s.bg(color::accent_hover()))
+                    .child(icon("folder", 15., color::muted_foreground()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(settings_primary_px()))
+                            .text_color(color::foreground())
+                            .child(crate::ui::ui_text(f.name)),
+                    )
+                    .child(icon("chevron-right", 13., color::muted_foreground()))
+                    .on_click(move |_, _, cx| browser_enter_folder(fid.clone(), fname.clone(), cx))
+            }))
+        });
+
+    let new_folder_bar = creating.then(|| {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when_some(new_field, |d, f| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Field::new("gd-br-new-input").sized(FieldSize::Sm).w_full().child(div().flex_1().min_w_0().child(f))),
+                )
+            })
+            .child(
+                Button::primary("gd-br-new-ok")
+                    .sized(ButtonSize::Sm)
+                    .label(if creating_busy { tr("创建中…", "Creating…") } else { tr("创建", "Create") })
+                    .disabled(creating_busy)
+                    .on_click(|_, _, cx| submit_browser_new_folder(cx)),
+            )
+            .child(
+                Button::ghost("gd-br-new-cancel")
+                    .sized(ButtonSize::Sm)
+                    .label(tr("取消", "Cancel"))
+                    .disabled(creating_busy)
+                    .on_click(|_, _, cx| {
+                        cx.update_global::<State, _>(|s, _| {
+                            if let Some(b) = &mut s.gdrive_browser {
+                                b.creating = false;
+                                b.new_folder_field = None;
+                                b.new_folder_sub = None;
+                            }
+                        });
+                        cx.refresh_windows();
+                    }),
+            )
+            .when(creating_busy, |d| d.child(Spinner::new(14.).id("gd-br-new-spin")))
+    });
+
+    let footer = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            Button::outline("gd-br-new-btn")
+                .sized(ButtonSize::Sm)
+                .icon("folder-plus")
+                .label(tr("新建文件夹", "New Folder"))
+                .disabled(loading || creating || creating_busy)
+                .on_click(|_, _, cx| {
+                    cx.update_global::<State, _>(|s, _| {
+                        if let Some(b) = &mut s.gdrive_browser {
+                            b.creating = true;
+                            b.error = None;
+                        }
+                    });
+                    cx.refresh_windows();
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    Button::outline("gd-br-cancel")
+                        .sized(ButtonSize::Sm)
+                        .label(tr("取消", "Cancel"))
+                        .on_click(|_, _, cx| close_folder_browser(cx)),
+                )
+                .child(
+                    Button::primary("gd-br-select")
+                        .sized(ButtonSize::Sm)
+                        .label(select_hint)
+                        .autofocus()
+                        .disabled(loading || creating_busy)
+                        .on_click(|_, _, cx| confirm_folder_browser_selection(cx)),
+                ),
+        );
+
+    let dialog = Dialog::new("gdrive-folder-browser")
+        .keys(
+            dialog_focus,
+            |_, cx| dismiss_folder_browser_escape(cx),
+            None::<fn(&mut Window, &mut App)>,
+        )
+        .w(px(540.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .closable(|_, _, cx| close_folder_browser(cx))
+        .title(tr("选择 Google Drive 目录", "Choose Google Drive folder"))
+        .description(crate::localized_format!("当前位置：{}", "Current path: {}", current_path_label))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(crumb_bar)
+                .child(list_body)
+                .children(new_folder_bar),
+        )
+        .footer(footer);
+
+    Some(
+        deferred(
+            scrim()
+                .id("gdrive-folder-browser-mask")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                    close_folder_browser(cx);
+                })
+                .child(dialog),
+        )
+        .with_priority(3)
+        .into_any_element(),
+    )
 }
 
 fn render_oauth_controls(
@@ -2913,5 +4725,61 @@ mod tests {
         let next_day = fdl_core::time::local_to_unix(2026, 12, 6, 8, 0) as u64;
         assert_eq!(super::format_sync_time_at(t, same_day), "09:07");
         assert_eq!(super::format_sync_time_at(t, next_day), "12-05 09:07");
+    }
+
+    #[test]
+    fn gdrive_space_summary_and_reauth_helpers_cover_all_modes() {
+        use super::{GoogleDriveSpace, format_gdrive_target_summary, gdrive_needs_reauth, gdrive_space_from_config};
+        use fdl_core::remote::storage_sync::GoogleDriveConfig;
+
+        let default_my = GoogleDriveConfig::default();
+        assert_eq!(gdrive_space_from_config(&default_my), GoogleDriveSpace::MyDrive);
+        assert_eq!(format_gdrive_target_summary(GoogleDriveSpace::MyDrive, &default_my), "My Drive / OhMyNotes");
+
+        let my_picked = GoogleDriveConfig {
+            root_folder_id: "fld-1".into(),
+            folder_name: "Work / Notes".into(),
+            ..Default::default()
+        };
+        assert_eq!(format_gdrive_target_summary(GoogleDriveSpace::MyDrive, &my_picked), "My Drive / Work / Notes");
+
+        let shared_unselected = GoogleDriveConfig::default();
+        assert_eq!(
+            format_gdrive_target_summary(GoogleDriveSpace::SharedDrive, &shared_unselected),
+            "Shared Drive · Not selected"
+        );
+
+        let shared_root = GoogleDriveConfig {
+            drive_id: "0AD1".into(),
+            drive_name: "Team Wiki".into(),
+            ..Default::default()
+        };
+        assert_eq!(gdrive_space_from_config(&shared_root), GoogleDriveSpace::SharedDrive);
+        assert_eq!(format_gdrive_target_summary(GoogleDriveSpace::SharedDrive, &shared_root), "Shared Drive · Team Wiki");
+
+        let shared_sub = GoogleDriveConfig {
+            drive_id: "0AD1".into(),
+            drive_name: "Team Wiki".into(),
+            remote_path: "OhMyNotes".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_gdrive_target_summary(GoogleDriveSpace::SharedDrive, &shared_sub),
+            "Shared Drive · Team Wiki / OhMyNotes"
+        );
+
+        let app_data = GoogleDriveConfig {
+            use_app_data: true,
+            ..Default::default()
+        };
+        assert_eq!(gdrive_space_from_config(&app_data), GoogleDriveSpace::AppData);
+        assert_eq!(format_gdrive_target_summary(GoogleDriveSpace::AppData, &app_data), "App Data (appDataFolder)");
+
+        assert!(!gdrive_needs_reauth(GoogleDriveSpace::SharedDrive, false, "https://www.googleapis.com/auth/drive.file"));
+        assert!(!gdrive_needs_reauth(GoogleDriveSpace::SharedDrive, true, ""));
+        assert!(gdrive_needs_reauth(GoogleDriveSpace::SharedDrive, true, "https://www.googleapis.com/auth/drive.file"));
+        assert!(!gdrive_needs_reauth(GoogleDriveSpace::SharedDrive, true, "https://www.googleapis.com/auth/drive"));
+        assert!(gdrive_needs_reauth(GoogleDriveSpace::AppData, true, "https://www.googleapis.com/auth/drive"));
+        assert!(!gdrive_needs_reauth(GoogleDriveSpace::AppData, true, "https://www.googleapis.com/auth/drive.appdata"));
     }
 }

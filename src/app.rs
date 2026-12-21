@@ -1557,7 +1557,8 @@ impl Workspace {
                 || self.import_apps.is_some()
                 || self.vault_switch.is_some()
                 || self.app_import.is_some()
-                || self.avatar_crop.is_some(),
+                || self.avatar_crop.is_some()
+                || crate::cloud::ui::storage::folder_browser_open(cx),
             e2ee_recover: self.e2ee_recover.is_some(),
             move_dlg: self.move_dlg.is_some(),
             search_open: self.search_open,
@@ -1591,6 +1592,11 @@ impl Workspace {
             }
             WorkspaceEscapeAction::WebClipper => { self.web_clipper_escape(cx); true }
             WorkspaceEscapeAction::CloseModal => {
+                if crate::cloud::ui::storage::folder_browser_open(cx) {
+                    crate::cloud::ui::storage::dismiss_folder_browser_escape(cx);
+                    cx.notify();
+                    return true;
+                }
                 self.export_md = None;
                 self.import_apps = None;
                 self.vault_switch = None;
@@ -2834,6 +2840,7 @@ impl Workspace {
         let comments_page = self.render_comments_page(window, cx);
         let assets_page = self.render_assets_page(window, cx);
         let vault_switch = self.render_vault_switch(cx);
+        let gdrive_browser = crate::cloud::ui::storage::render_folder_browser(&self.dialog_focus, cx);
         let app_import = self.render_app_import_dialog(cx);
         let e2ee_recover = self.render_e2ee_recover(window, cx);
         let history = self.render_history(window, cx);
@@ -2848,7 +2855,7 @@ impl Workspace {
                 });
             }
         }).absolute().inset_0();
-        self.dialog_focus.sync(self.export_md.is_some() || self.doc_info.is_some() || self.import_apps.is_some() || self.web_clipper.is_some() || self.comments_page.is_some() || self.assets_page.is_some() || self.vault_switch.is_some() || self.app_import.is_some(), window, cx);
+        self.dialog_focus.sync(self.export_md.is_some() || self.doc_info.is_some() || self.import_apps.is_some() || self.web_clipper.is_some() || self.comments_page.is_some() || self.assets_page.is_some() || self.vault_switch.is_some() || self.app_import.is_some() || crate::cloud::ui::storage::folder_browser_open(cx), window, cx);
         let confirm = self.render_confirm(window, cx);
         let avatar_crop = self.render_avatar_crop(cx);
         let trash_menu = self.render_trash_menu(cx);
@@ -3071,6 +3078,7 @@ impl Workspace {
             .children(comments_page)
             .children(assets_page)
             .children(vault_switch)
+            .children(gdrive_browser)
             .children(app_import)
             .children(e2ee_recover)
             .children(trash_menu)
