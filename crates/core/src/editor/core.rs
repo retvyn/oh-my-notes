@@ -82,20 +82,25 @@ pub fn find_path(blocks: &[Block], id: BlockId) -> Option<Path> {
 pub fn path_index(blocks: &[Block]) -> HashMap<BlockId, Path> {
     fn walk(blocks: &[Block], base: &[Seg], seg: &dyn Fn(usize) -> Seg, out: &mut HashMap<BlockId, Path>) {
         for (i, b) in blocks.iter().enumerate() {
-            let mut p = base.to_vec();
+            let mut p = Vec::with_capacity(base.len() + 1);
+            p.extend_from_slice(base);
             p.push(seg(i));
-            walk(&b.children, &p, &Seg::Child, out);
+            if !b.children.is_empty() {
+                walk(&b.children, &p, &Seg::Child, out);
+            }
             if let BlockKind::Table(t) = &b.kind {
                 for (r, row) in t.rows.iter().enumerate() {
                     for (c, cell) in row.iter().enumerate() {
-                        walk(&cell.blocks, &p, &move |k| Seg::Cell(r, c, k), out);
+                        if !cell.blocks.is_empty() {
+                            walk(&cell.blocks, &p, &move |k| Seg::Cell(r, c, k), out);
+                        }
                     }
                 }
             }
             out.entry(b.id).or_insert(p);
         }
     }
-    let mut out = HashMap::default();
+    let mut out = HashMap::with_capacity_and_hasher(blocks.len(), Default::default());
     walk(blocks, &[], &Seg::Child, &mut out);
     out
 }
@@ -109,13 +114,15 @@ pub fn block_index(doc: &Document) -> HashMap<BlockId, &Block> {
     fn walk<'a>(blocks: &'a [Block], out: &mut HashMap<BlockId, &'a Block>) {
         for b in blocks {
             out.entry(b.id).or_insert(b);
-            walk(&b.children, out);
+            if !b.children.is_empty() {
+                walk(&b.children, out);
+            }
             if let BlockKind::Table(t) = &b.kind {
                 t.rows.iter().flatten().for_each(|c| walk(&c.blocks, out));
             }
         }
     }
-    let mut out = HashMap::default();
+    let mut out = HashMap::with_capacity_and_hasher(doc.blocks.len(), Default::default());
     walk(&doc.blocks, &mut out);
     out
 }
@@ -207,7 +214,8 @@ fn with_index(s: Seg, i: usize) -> Seg {
 }
 
 pub fn units(doc: &Document) -> Vec<Unit> {
-    let mut out = vec![Unit { id: TITLE, text: true, scope: None }];
+    let mut out = Vec::with_capacity(doc.blocks.len() + 1);
+    out.push(Unit { id: TITLE, text: true, scope: None });
     fn walk(blocks: &[Block], scope: Option<BlockId>, out: &mut Vec<Unit>) {
         let mut hide_below: Option<u8> = None;
         for b in blocks {
@@ -224,11 +232,13 @@ pub fn units(doc: &Document) -> Vec<Unit> {
                 {
                     hide_below = Some(level);
                 }
-                if !b.folded {
+                if !b.folded && !b.children.is_empty() {
                     walk(&b.children, scope, out);
                 }
             } else if b.kind.is_container() {
-                walk(&b.children, scope, out);
+                if !b.children.is_empty() {
+                    walk(&b.children, scope, out);
+                }
             } else if let BlockKind::Table(t) = &b.kind {
                 for row in &t.rows {
                     for cell in row {
@@ -289,6 +299,12 @@ pub enum SectionPlace {
     Inside,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static CJ_SEGMENTER: Option<icu_segmenter::WordSegmenter> =
+        icu_segmenter::WordSegmenter::try_new_dictionary_unstable(&CjDictionary, Default::default()).ok();
+}
+
 pub fn word_at(s: &str, offset: usize) -> Range<usize> {
     let Some(r) = s.split_word_bound_indices().find(|(i, w)| offset >= *i && offset < i + w.len()).map(|(i, w)| i..i + w.len()) else { return offset..offset };
     #[cfg(not(target_arch = "wasm32"))]
@@ -296,11 +312,16 @@ pub fn word_at(s: &str, offset: usize) -> Range<usize> {
         let start = s[..r.start].char_indices().rev().take_while(|(_, c)| cjk(*c)).last().map_or(r.start, |(i, _)| i);
         let end = s[r.end..].char_indices().find(|(_, c)| !cjk(*c)).map_or(s.len(), |(i, _)| r.end + i);
         let at = offset - start;
-        let mut prev = 0;
-        let Ok(seg) = icu_segmenter::WordSegmenter::try_new_dictionary_unstable(&CjDictionary, Default::default()) else { return r };
-        for b in seg.as_borrowed().segment_str(&s[start..end]) {
-            if b > at { return start + prev..start + b }
-            prev = b;
+        if let Some(found) = CJ_SEGMENTER.with(|seg| {
+            let seg = seg.as_ref()?;
+            let mut prev = 0;
+            for b in seg.as_borrowed().segment_str(&s[start..end]) {
+                if b > at { return Some(start + prev..start + b) }
+                prev = b;
+            }
+            None
+        }) {
+            return found;
         }
     }
     r
@@ -544,6 +565,7 @@ pub struct Core {
     pub cell_sel: Option<super::table_ops::CellSel>,
     pub pending_marks: Option<Marks>,
     undo: std::collections::VecDeque<HistoryEntry>,
+    undo_bytes: usize,
     redo: Vec<HistoryEntry>,
     last_edit: Option<(EditKind, Instant, BlockId)>,
     pub dirty: bool,
@@ -609,6 +631,7 @@ impl Core {
             cell_sel: None,
             pending_marks: None,
             undo: Default::default(),
+            undo_bytes: 0,
             redo: vec![],
             last_edit: None,
             dirty: false,
@@ -691,10 +714,10 @@ impl Core {
         if id == TITLE {
             return Some(&mut self.doc.title);
         }
-        let cached = self.paths.get_mut().get(&id).is_some_and(|p| block_at(&self.doc.blocks, p).is_some_and(|b| b.id == id));
-        if cached {
+        if let Some(p) = self.paths.get_mut().get(&id)
+            && block_at(&self.doc.blocks, p).is_some_and(|b| b.id == id)
+        {
             self.path_hits.set(self.path_hits.get().saturating_add(1));
-            let p = self.paths.get_mut().get(&id).unwrap();
             return block_at_mut(&mut self.doc.blocks, p).filter(|b| b.kind.has_text()).map(|b| &mut b.text);
         }
         let p = self.path(id)?;
@@ -707,10 +730,10 @@ impl Core {
 
     pub fn block_mut(&mut self, id: BlockId) -> Option<&mut Block> {
         self.bump_structural();
-        let cached = self.paths.get_mut().get(&id).is_some_and(|p| block_at(&self.doc.blocks, p).is_some_and(|b| b.id == id));
-        if cached {
+        if let Some(p) = self.paths.get_mut().get(&id)
+            && block_at(&self.doc.blocks, p).is_some_and(|b| b.id == id)
+        {
             self.path_hits.set(self.path_hits.get().saturating_add(1));
-            let p = self.paths.get_mut().get(&id).unwrap();
             return block_at_mut(&mut self.doc.blocks, p);
         }
         let p = self.path(id)?;
@@ -740,11 +763,18 @@ impl Core {
     }
 
     fn block_text_flags(&self, id: BlockId) -> TextFlags {
-        let heading = id != TITLE && matches!(self.kind_of(id), Some(BlockKind::Heading { .. }));
-        let Some(t) = self.text_of(id) else {
-            return TextFlags { heading, ..Default::default() };
+        if id == TITLE {
+            return Self::text_flags_of(false, &self.doc.title);
+        }
+        let Some(b) = self.block(id) else {
+            return TextFlags::default();
         };
-        Self::text_flags_of(heading, t)
+        let heading = matches!(b.kind, BlockKind::Heading { .. });
+        if b.kind.has_text() {
+            Self::text_flags_of(heading, &b.text)
+        } else {
+            TextFlags { heading, ..Default::default() }
+        }
     }
 
     fn text_flags_of(heading: bool, t: &RichText) -> TextFlags {
@@ -990,7 +1020,7 @@ impl Core {
                     {
                         hide_below = Some(level);
                     }
-                    if !b.folded && !walk(&b.children, idx, f) {
+                    if !b.folded && !b.children.is_empty() && !walk(&b.children, idx, f) {
                         return false;
                     }
                 } else if b.kind.is_container() {
@@ -1095,19 +1125,48 @@ impl Core {
         if self.sel.is_collapsed() {
             return false;
         }
+        if self.sel.anchor.block == self.sel.head.block {
+            if pos.block != self.sel.head.block {
+                return false;
+            }
+            let (lo, hi) = if self.sel.anchor.offset <= self.sel.head.offset {
+                (self.sel.anchor.offset, self.sel.head.offset)
+            } else {
+                (self.sel.head.offset, self.sel.anchor.offset)
+            };
+            return pos.offset >= lo && pos.offset <= hi;
+        }
         let us = self.units();
         self.range_in(pos.block, &us).is_some_and(|r| pos.offset >= r.start && pos.offset <= r.end)
     }
 
     pub fn selected_text(&self) -> String {
+        if self.sel.anchor.block == self.sel.head.block {
+            let id = self.sel.head.block;
+            let Some(t) = self.text_of(id) else { return String::new() };
+            let (a, b) = if self.sel.anchor.offset <= self.sel.head.offset {
+                (self.sel.anchor.offset, self.sel.head.offset)
+            } else {
+                (self.sel.head.offset, self.sel.anchor.offset)
+            };
+            return t.slice(a.min(b)..b).plain_text();
+        }
         let us = self.units();
         let (s, e) = self.ordered_in(&us);
         let si = self.unit_index(&us, s.block).unwrap_or(0);
         let ei = self.unit_index(&us, e.block).unwrap_or(0);
-        let index = block_index(&self.doc);
+        let end_i = ei.max(si);
+        let index = (end_i - si >= 64).then(|| block_index(&self.doc));
         let mut out = String::new();
-        for u in us[si..=ei.max(si)].iter().filter(|u| u.text) {
-            let Some(t) = (if u.id == TITLE { Some(&self.doc.title) } else { index.get(&u.id).map(|b| &b.text) }) else { continue };
+        for u in us[si..=end_i].iter().filter(|u| u.text) {
+            let t = if u.id == TITLE {
+                Some(&self.doc.title)
+            } else if let Some(idx) = &index {
+                idx.get(&u.id).map(|b| &b.text)
+            } else {
+                self.text_of(u.id)
+            };
+            let Some(t) = t else { continue };
             let a = if u.id == s.block { s.offset } else { 0 };
             let b = if u.id == e.block { e.offset } else { t.len() };
             if !out.is_empty() {
@@ -1251,16 +1310,17 @@ impl Core {
         if self.composition.is_some() {
             self.finish_composition();
         }
-        if self.group.0.is_some() || !matches!(kind, EditKind::Typing | EditKind::Delete) || self.text_of(id).is_none() {
+        if self.group.0.is_some() || self.text_of(id).is_none() {
             self.checkpoint(kind);
             return;
         }
         let now = Instant::now();
-        let can_coalesce_entry = match self.undo.back() {
-            Some(HistoryEntry::Full(_)) => true,
-            Some(HistoryEntry::BlockText { id: prev_id, .. }) => *prev_id == id,
-            None => false,
-        };
+        let can_coalesce_entry = matches!(kind, EditKind::Typing | EditKind::Delete)
+            && match self.undo.back() {
+                Some(HistoryEntry::Full(_)) => true,
+                Some(HistoryEntry::BlockText { id: prev_id, .. }) => *prev_id == id,
+                None => false,
+            };
         let coalesce = can_coalesce_entry
             && matches!(
                 self.last_edit,
@@ -1284,6 +1344,7 @@ impl Core {
             self.doc.blocks.push(Block::text(""));
         }
         self.undo.clear();
+        self.undo_bytes = 0;
         self.redo.clear();
         self.paths.get_mut().clear();
         self.block_sel = None;
@@ -1383,11 +1444,11 @@ impl Core {
     }
 
     fn push_undo(&mut self, entry: HistoryEntry) {
+        self.undo_bytes += entry.bytes();
         self.undo.push_back(entry);
-        let mut total: usize = self.undo.iter().map(HistoryEntry::bytes).sum();
-        while self.undo.len() > UNDO_STEPS || (total > UNDO_BYTES && self.undo.len() > UNDO_MIN_STEPS) {
+        while self.undo.len() > UNDO_STEPS || (self.undo_bytes > UNDO_BYTES && self.undo.len() > UNDO_MIN_STEPS) {
             let Some(old) = self.undo.pop_front() else { break };
-            total -= old.bytes();
+            self.undo_bytes -= old.bytes();
         }
     }
 
@@ -1429,6 +1490,7 @@ impl Core {
                 }
             }
         }
+        self.undo_bytes = self.undo.iter().map(HistoryEntry::bytes).sum();
         self.last_edit = None;
         self.bump_structural();
     }
@@ -1487,6 +1549,7 @@ impl Core {
             self.cancel_composition();
         }
         let Some(entry) = self.undo.pop_back() else { return false };
+        self.undo_bytes -= entry.bytes();
         self.apply_history_entry(entry, true)
     }
 
@@ -1500,8 +1563,16 @@ impl Core {
     }
 
     fn unhide_selection(&mut self) {
-        let Some(hidden) = [self.sel.head.block, self.sel.anchor.block].into_iter()
-            .find(|&id| id != TITLE && self.is_hidden(id)) else { return };
+        let head = self.sel.head.block;
+        let anchor = self.sel.anchor.block;
+        let hidden = if head != TITLE && self.is_hidden(head) {
+            Some(head)
+        } else if anchor != head && anchor != TITLE && self.is_hidden(anchor) {
+            Some(anchor)
+        } else {
+            None
+        };
+        let Some(hidden) = hidden else { return };
         let us = self.units();
         let shown = |id: BlockId| us.iter().any(|u| u.id == id);
         let order = self.block_order(false);
@@ -1560,9 +1631,8 @@ impl Core {
         let Some(p) = self.path(id) else { return };
         let Some((list, i)) = container_mut(&mut self.doc.blocks, &p) else { return };
         let b = list.remove(i);
-        let kids = b.children;
-        for (k, c) in kids.into_iter().enumerate() {
-            list.insert(i + k, c);
+        if !b.children.is_empty() {
+            list.splice(i..i, b.children);
         }
     }
 
@@ -1584,11 +1654,16 @@ impl Core {
     }
 
     fn insert_all_after(&mut self, id: BlockId, blocks: Vec<Block>) {
-        let mut anchor = id;
-        for b in blocks {
-            let next = b.id;
-            self.insert_after(anchor, b);
-            anchor = next;
+        if blocks.is_empty() {
+            return;
+        }
+        if id == TITLE {
+            self.doc.blocks.splice(0..0, blocks);
+            return;
+        }
+        let Some(p) = self.path(id) else { return };
+        if let Some((list, i)) = container_mut(&mut self.doc.blocks, &p) {
+            list.splice(i + 1..i + 1, blocks);
         }
     }
 
@@ -2046,12 +2121,10 @@ impl Core {
     pub fn insert_blocks(&mut self, mut blocks: Vec<Block>) -> Option<BlockId> {
         self.pasted_comments(&mut blocks);
         let mut it = blocks.into_iter();
-        let mut last = self.insert_block(it.next()?);
-        for b in it {
-            let id = b.id;
-            self.insert_after(last, b);
-            last = id;
-        }
+        let first = self.insert_block(it.next()?);
+        let rest: Vec<Block> = it.collect();
+        let last = rest.last().map_or(first, |b| b.id);
+        self.insert_all_after(first, rest);
         Some(last)
     }
 
@@ -3414,6 +3487,47 @@ impl Core {
         out
     }
 
+    fn selected_text_ranges(&self) -> Vec<(BlockId, Range<usize>)> {
+        if self.sel.anchor.block == self.sel.head.block {
+            let id = self.sel.head.block;
+            let (lo, hi) = if self.sel.anchor.offset <= self.sel.head.offset {
+                (self.sel.anchor.offset, self.sel.head.offset)
+            } else {
+                (self.sel.head.offset, self.sel.anchor.offset)
+            };
+            if lo >= hi || id == TITLE {
+                return vec![];
+            }
+            let Some(b) = self.block(id) else { return vec![] };
+            if !b.kind.has_text() || matches!(b.kind, BlockKind::Code { .. }) || self.is_hidden(id) {
+                return vec![];
+            }
+            return vec![(id, lo..hi)];
+        }
+        let us = self.units();
+        let (Some(ai), Some(hi)) = (self.unit_index(&us, self.sel.anchor.block), self.unit_index(&us, self.sel.head.block)) else {
+            return vec![];
+        };
+        let (si, ei, s, e) = if ai <= hi { (ai, hi, self.sel.anchor, self.sel.head) } else { (hi, ai, self.sel.head, self.sel.anchor) };
+        let mut out = Vec::with_capacity(ei - si + 1);
+        for (idx, u) in us[si..=ei].iter().enumerate() {
+            if !u.text || u.id == TITLE {
+                continue;
+            }
+            let Some(b) = self.block(u.id) else { continue };
+            if matches!(b.kind, BlockKind::Code { .. }) {
+                continue;
+            }
+            let i = si + idx;
+            let a = if i == si { s.offset } else { 0 };
+            let end = if i == ei { e.offset } else { b.text.len() };
+            if a < end {
+                out.push((u.id, a..end));
+            }
+        }
+        out
+    }
+
     pub fn mark_active(&self, get: fn(&Marks) -> bool) -> bool {
         if self.cell_sel.is_some() || self.in_block_mode() {
             let ids = if self.cell_sel.is_some() { self.cell_text_blocks() } else { self.text_blocks_in(&self.block_sel_ids()) };
@@ -3430,13 +3544,44 @@ impl Core {
             }
             return any;
         }
+        if self.sel.anchor.block == self.sel.head.block {
+            let id = self.sel.head.block;
+            let (lo, hi) = if self.sel.anchor.offset <= self.sel.head.offset {
+                (self.sel.anchor.offset, self.sel.head.offset)
+            } else {
+                (self.sel.head.offset, self.sel.anchor.offset)
+            };
+            if lo >= hi || id == TITLE {
+                return false;
+            }
+            let Some(b) = self.block(id) else { return false };
+            if !b.kind.has_text() || matches!(b.kind, BlockKind::Code { .. }) || self.is_hidden(id) {
+                return false;
+            }
+            return b.text.all_marks(lo..hi, get);
+        }
         let us = self.units();
+        let (Some(ai), Some(hi)) = (self.unit_index(&us, self.sel.anchor.block), self.unit_index(&us, self.sel.head.block)) else {
+            return false;
+        };
+        let (si, ei, s, e) = if ai <= hi { (ai, hi, self.sel.anchor, self.sel.head) } else { (hi, ai, self.sel.head, self.sel.anchor) };
         let mut any = false;
-        for u in us.iter().filter(|u| u.text && u.id != TITLE && !self.is_code(u.id)) {
-            let Some(t) = self.text_of(u.id) else { continue };
-            let Some(r) = self.range_in(u.id, &us).filter(|r| !r.is_empty()) else { continue };
+        for (idx, u) in us[si..=ei].iter().enumerate() {
+            if !u.text || u.id == TITLE {
+                continue;
+            }
+            let Some(b) = self.block(u.id) else { continue };
+            if matches!(b.kind, BlockKind::Code { .. }) {
+                continue;
+            }
+            let i = si + idx;
+            let a = if i == si { s.offset } else { 0 };
+            let end = if i == ei { e.offset } else { b.text.len() };
+            if a >= end {
+                continue;
+            }
             any = true;
-            if !t.all_marks(r, get) {
+            if !b.text.all_marks(a..end, get) {
                 return false;
             }
         }
@@ -3454,6 +3599,17 @@ impl Core {
                 return;
             }
             let all = targets.iter().all(|&id| self.text_of(id).is_some_and(|t| t.all_marks(0..t.len(), get)));
+            if let [id] = targets.as_slice() {
+                let id = *id;
+                self.checkpoint_text_block(EditKind::Other, id);
+                let before = self.block_text_flags(id);
+                if let Some(t) = self.text_mut(id) {
+                    let len = t.len();
+                    t.update_marks(0..len, |m| set(m, !all));
+                }
+                self.finish_text_edit(id, before, true);
+                return;
+            }
             self.checkpoint(EditKind::Other);
             for id in targets {
                 if let Some(t) = self.text_mut(id) {
@@ -3471,17 +3627,19 @@ impl Core {
             self.pending_marks = Some(m);
             return;
         }
-        let us = self.units();
-        let targets: Vec<(BlockId, Range<usize>)> = us
-            .iter()
-            .filter(|u| u.text && u.id != TITLE && !self.is_code(u.id))
-            .filter_map(|u| self.range_in(u.id, &us).map(|r| (u.id, r)))
-            .filter(|(_, r)| !r.is_empty())
-            .collect();
+        let targets = self.selected_text_ranges();
         if targets.is_empty() {
             return;
         }
         let all = targets.iter().all(|(id, r)| self.text_of(*id).unwrap().all_marks(r.clone(), get));
+        if targets.len() == 1 {
+            let (id, r) = targets.into_iter().next().unwrap();
+            self.checkpoint_text_block(EditKind::Other, id);
+            let before = self.block_text_flags(id);
+            self.text_mut(id).unwrap().update_marks(r, |m| set(m, !all));
+            self.finish_text_edit(id, before, true);
+            return;
+        }
         self.checkpoint(EditKind::Other);
         for (id, r) in targets {
             self.text_mut(id).unwrap().update_marks(r, |m| set(m, !all));
@@ -3489,14 +3647,16 @@ impl Core {
     }
 
     pub fn apply_marks(&mut self, f: impl Fn(&mut Marks) + Copy) {
-        let us = self.units();
-        let targets: Vec<(BlockId, Range<usize>)> = us
-            .iter()
-            .filter(|u| u.text && u.id != TITLE && !self.is_code(u.id))
-            .filter_map(|u| self.range_in(u.id, &us).map(|r| (u.id, r)))
-            .filter(|(_, r)| !r.is_empty())
-            .collect();
+        let targets = self.selected_text_ranges();
         if targets.is_empty() {
+            return;
+        }
+        if targets.len() == 1 {
+            let (id, r) = targets.into_iter().next().unwrap();
+            self.checkpoint_text_block(EditKind::Other, id);
+            let before = self.block_text_flags(id);
+            self.text_mut(id).unwrap().update_marks(r, f);
+            self.finish_text_edit(id, before, true);
             return;
         }
         self.checkpoint(EditKind::Other);
@@ -3512,6 +3672,17 @@ impl Core {
             .filter(|&id| !self.is_code(id) && self.text_of(id).is_some_and(|t| !t.is_empty()))
             .collect();
         if targets.is_empty() {
+            return;
+        }
+        if let [id] = targets.as_slice() {
+            let id = *id;
+            self.checkpoint_text_block(EditKind::Other, id);
+            let before = self.block_text_flags(id);
+            if let Some(t) = self.text_mut(id) {
+                let len = t.len();
+                t.update_marks(0..len, f);
+            }
+            self.finish_text_edit(id, before, true);
             return;
         }
         self.checkpoint(EditKind::Other);
@@ -3573,12 +3744,10 @@ impl Core {
             }
             return self.annotation_span_at(self.sel.head).map(|(_, a)| a);
         }
-        let us = self.units();
+        let targets = self.selected_text_ranges();
         let mut found: Option<Annotation> = None;
-        for u in &us {
-            if !u.text || u.id == TITLE || self.is_code(u.id) { continue }
-            let Some(range) = self.range_in(u.id, &us).filter(|r| !r.is_empty()) else { continue };
-            let Some(t) = self.text_of(u.id) else { continue };
+        for (id, range) in targets {
+            let Some(t) = self.text_of(id) else { continue };
             for (r, m) in t.spans() {
                 if r.start < range.end && r.end > range.start {
                     match (&found, &m.annotation) {
@@ -3600,6 +3769,17 @@ impl Core {
                 .filter(|&id| id != TITLE && !self.is_code(id) && self.text_of(id).is_some_and(|t| !t.is_empty()))
                 .collect();
             if targets.is_empty() { return }
+            if let [id] = targets.as_slice() {
+                let id = *id;
+                self.checkpoint_text_block(EditKind::Other, id);
+                let before = self.block_text_flags(id);
+                if let Some(t) = self.text_mut(id) {
+                    let len = t.len();
+                    t.update_marks(0..len, |m| m.annotation = ann.clone());
+                }
+                self.finish_text_edit(id, before, true);
+                return;
+            }
             self.checkpoint(EditKind::Other);
             for id in targets {
                 if let Some(t) = self.text_mut(id) {
@@ -3624,14 +3804,16 @@ impl Core {
             self.pending_marks = Some(m);
             return;
         }
-        let us = self.units();
-        let targets: Vec<(BlockId, Range<usize>)> = us
-            .iter()
-            .filter(|u| u.text && u.id != TITLE && !self.is_code(u.id))
-            .filter_map(|u| self.range_in(u.id, &us).map(|r| (u.id, r)))
-            .filter(|(_, r)| !r.is_empty())
-            .collect();
+        let targets = self.selected_text_ranges();
         if targets.is_empty() { return }
+        if targets.len() == 1 {
+            let (id, r) = targets.into_iter().next().unwrap();
+            self.checkpoint_text_block(EditKind::Other, id);
+            let before = self.block_text_flags(id);
+            self.text_mut(id).unwrap().update_marks(r, |m| m.annotation = ann.clone());
+            self.finish_text_edit(id, before, true);
+            return;
+        }
         self.checkpoint(EditKind::Other);
         for (id, r) in targets {
             self.text_mut(id).unwrap().update_marks(r, |m| m.annotation = ann.clone());
@@ -3641,10 +3823,12 @@ impl Core {
     pub fn set_annotation_in_range(&mut self, block: BlockId, range: Range<usize>, ann: Option<Annotation>) {
         if block == TITLE || self.is_code(block) || range.is_empty() { return }
         if self.text_of(block).is_none() { return }
-        self.checkpoint(EditKind::Other);
+        self.checkpoint_text_block(EditKind::Other, block);
+        let before = self.block_text_flags(block);
         if let Some(t) = self.text_mut(block) {
             t.update_marks(range, |m| m.annotation = ann.clone());
         }
+        self.finish_text_edit(block, before, true);
     }
 
     pub fn toggle_annotation(&mut self, ann: Annotation) {
@@ -3671,11 +3855,42 @@ impl Core {
             for id in blocks { if let Some(b) = self.block(id) { walk(b, &mut out) } }
             return out;
         }
+        if self.sel.anchor.block == self.sel.head.block {
+            let id = self.sel.head.block;
+            if id != TITLE
+                && let Some(b) = self.block(id)
+                && b.kind.has_text()
+                && !self.is_hidden(id)
+            {
+                let (lo, hi) = if self.sel.anchor.offset <= self.sel.head.offset {
+                    (self.sel.anchor.offset, self.sel.head.offset)
+                } else {
+                    (self.sel.head.offset, self.sel.anchor.offset)
+                };
+                if matches!(b.kind, BlockKind::Code { .. }) {
+                    out.push((id, None));
+                } else if lo < hi {
+                    out.push((id, Some(lo..hi)));
+                }
+            }
+            return out;
+        }
         let us = self.units();
-        for u in &us {
+        let (Some(ai), Some(hi)) = (self.unit_index(&us, self.sel.anchor.block), self.unit_index(&us, self.sel.head.block)) else {
+            return out;
+        };
+        let (si, ei, s, e) = if ai <= hi { (ai, hi, self.sel.anchor, self.sel.head) } else { (hi, ai, self.sel.head, self.sel.anchor) };
+        for (idx, u) in us[si..=ei].iter().enumerate() {
             if !u.text || u.id == TITLE { continue }
-            let Some(r) = self.range_in(u.id, &us) else { continue };
-            if self.is_code(u.id) { out.push((u.id, None)) } else if !r.is_empty() { out.push((u.id, Some(r))) }
+            let Some(b) = self.block(u.id) else { continue };
+            let i = si + idx;
+            let a = if i == si { s.offset } else { 0 };
+            let end = if i == ei { e.offset } else { b.text.len() };
+            if matches!(b.kind, BlockKind::Code { .. }) {
+                out.push((u.id, None));
+            } else if a < end {
+                out.push((u.id, Some(a..end)));
+            }
         }
         out
     }
@@ -4768,13 +4983,9 @@ impl Core {
             let text = first.text.plain_text().replace('\n', " ");
             self.text_mut(TITLE).unwrap().insert_plain(p.offset, &text, Marks::default());
             self.sel = Selection::caret(Pos::new(TITLE, p.offset + text.len()));
-            let mut prev = TITLE;
-            for b in blocks {
-                let id = b.id;
-                self.insert_after(prev, b);
-                prev = id;
-            }
-            if prev != TITLE {
+            let last = blocks.last().map(|b| b.id);
+            self.insert_all_after(TITLE, blocks);
+            if let Some(prev) = last {
                 self.normalize();
                 self.caret_to_end_of(prev);
             }
@@ -4816,13 +5027,8 @@ impl Core {
             }
         }
         let Some(cur) = self.block(p.block).cloned().filter(|b| b.kind.has_text()) else {
-            let mut prev = p.block;
             let last = blocks.last().unwrap().id;
-            for b in blocks {
-                let id = b.id;
-                self.insert_after(prev, b);
-                prev = id;
-            }
+            self.insert_all_after(p.block, blocks);
             self.normalize();
             self.caret_to_end_of(last);
             return;
@@ -4835,17 +5041,10 @@ impl Core {
             t.append(&first.text);
             caret = Pos::new(p.block, t.len());
         }
-        let mut prev = p.block;
-        let mut first_inserted = None;
-        let mut last_inserted = None;
+        let first_inserted = blocks.first().map(|b| b.id);
+        let last_inserted = blocks.last().map(|b| b.id);
         let head_empty = self.len_of(p.block) == 0;
-        for b in blocks {
-            let id = b.id;
-            self.insert_after(prev, b);
-            prev = id;
-            first_inserted.get_or_insert(id);
-            last_inserted = Some(id);
-        }
+        self.insert_all_after(p.block, blocks);
         if let Some(last) = last_inserted {
             let replace_head = head_empty
                 && cur.children.is_empty()
@@ -5075,6 +5274,7 @@ impl Core {
             }
         }
 
+        assert_eq!(self.undo_bytes, self.undo.iter().map(HistoryEntry::bytes).sum::<usize>(), "undo_bytes drifted");
         assert!(self.display_gen.wrapping_sub(self.dirty_text_base) < (1u64 << 63), "dirty_text_base ahead of display_gen");
         assert!(self.dirty_text_log.len() <= 64, "dirty_text_log exceeded cap");
         let mut prev_g = self.dirty_text_base;

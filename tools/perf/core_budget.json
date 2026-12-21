@@ -34,14 +34,14 @@
       "us_p95_max": 50.0
     },
     "find_plain_ascii": {
-      "alloc_p50_max": 6,
-      "bytes_p50_max": 256,
-      "us_p95_max": 15000.0
+      "alloc_p50_max": 0,
+      "bytes_p50_max": 0,
+      "us_p95_max": 3000.0
     },
     "find_plain_cjk": {
-      "alloc_p50_max": 6,
-      "bytes_p50_max": 256,
-      "us_p95_max": 50000.0
+      "alloc_p50_max": 0,
+      "bytes_p50_max": 0,
+      "us_p95_max": 3000.0
     },
     "undo_redo_text": {
       "alloc_p50_max": 4,

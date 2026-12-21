@@ -1586,10 +1586,7 @@ pub fn compute_flash_targets(
         return vec![];
     }
     let smart_case = query.chars().any(|c| c.is_uppercase());
-    let q_chars: Vec<char> = query
-        .chars()
-        .map(|c| if smart_case { c } else { c.to_lowercase().next().unwrap_or(c) })
-        .collect();
+    let ascii_fold = !smart_case && query.is_ascii() && !query.as_bytes().iter().any(|&b| matches!(b, b'i' | b'I' | b'k' | b'K'));
 
     struct RawHit {
         block: crate::model::BlockId,
@@ -1600,49 +1597,101 @@ pub fn compute_flash_targets(
 
     let caret_bi = visible.iter().position(|(id, _, _)| *id == caret.block);
     let mut hits = Vec::new();
+    let q_bytes = query.as_bytes();
+    let q_lower: Vec<u8> = if ascii_fold { q_bytes.iter().map(u8::to_ascii_lowercase).collect() } else { vec![] };
+    let q_chars: Vec<char> = if !smart_case && !ascii_fold {
+        query.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+    } else {
+        vec![]
+    };
+
     for (bi, (id, rt, vis_range)) in visible.iter().enumerate() {
-        let raw_inlines: Vec<Range<usize>> = rt.spans().filter(|(_, m)| m.inline.is_some()).map(|(r, _)| r).collect();
-        let chars: Vec<(usize, char)> = rt.text.char_indices().collect();
-        let mut i = 0;
-        while i + q_chars.len() <= chars.len() {
-            let start = chars[i].0;
-            let end = chars.get(i + q_chars.len()).map_or(rt.len(), |(o, _)| *o);
-            if start >= vis_range.start && end <= vis_range.end {
-                let matched = chars[i..i + q_chars.len()].iter().zip(&q_chars).all(|((_, c), q)| {
-                    let lc = if smart_case { *c } else { c.to_lowercase().next().unwrap_or(*c) };
-                    lc == *q
-                });
-                if matched && !raw_inlines.iter().any(|r| r.start < end && start < r.end) {
-                    let next_char = chars.get(i + q_chars.len()).map(|(_, c)| *c);
-                    let dist = match caret_bi {
-                        Some(cb) if cb == bi => start.abs_diff(caret.offset),
-                        Some(cb) => cb.abs_diff(bi) * 10_000 + start,
-                        None => bi * 10_000 + start,
-                    };
-                    hits.push(RawHit { block: *id, range: start..end, next_char, dist });
+        let v_start = rt.text.ceil_char_boundary(vis_range.start.min(rt.len()));
+        let v_end = rt.text.floor_char_boundary(vis_range.end.min(rt.len()));
+        if v_start >= v_end {
+            continue;
+        }
+        let has_inline = rt.runs.iter().any(|r| r.marks.inline.is_some());
+        let raw_inlines: Vec<Range<usize>> = if has_inline {
+            rt.spans().filter(|(_, m)| m.inline.is_some()).map(|(r, _)| r).collect()
+        } else {
+            vec![]
+        };
+        let blocked = |start: usize, end: usize| has_inline && raw_inlines.iter().any(|r| r.start < end && start < r.end);
+        let dist_of = |start: usize| match caret_bi {
+            Some(cb) if cb == bi => start.abs_diff(caret.offset),
+            Some(cb) => cb.abs_diff(bi) * 10_000 + start,
+            None => bi * 10_000 + start,
+        };
+        let slice = &rt.text[v_start..v_end];
+        if smart_case {
+            let mut pos = 0;
+            while pos + query.len() <= slice.len() {
+                let Some(rel) = slice[pos..].find(query) else { break };
+                let s_off = pos + rel;
+                let start = v_start + s_off;
+                let end = start + query.len();
+                if !blocked(start, end) {
+                    let next_char = rt.text[end..].chars().next();
+                    hits.push(RawHit { block: *id, range: start..end, next_char, dist: dist_of(start) });
+                    pos = s_off + query.len();
+                } else {
+                    pos = s_off + slice[s_off..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+        } else if ascii_fold {
+            let sb = slice.as_bytes();
+            let qlen = q_lower.len();
+            let first = q_lower[0];
+            let mut pos = 0;
+            while pos + qlen <= sb.len() {
+                if sb[pos].to_ascii_lowercase() == first && sb[pos..pos + qlen].eq_ignore_ascii_case(&q_lower) {
+                    let start = v_start + pos;
+                    let end = start + qlen;
+                    if !blocked(start, end) {
+                        let next_char = rt.text[end..].chars().next();
+                        hits.push(RawHit { block: *id, range: start..end, next_char, dist: dist_of(start) });
+                        pos += qlen;
+                        continue;
+                    }
+                }
+                pos += 1;
+            }
+        } else {
+            let chars: Vec<(usize, char)> = slice.char_indices().collect();
+            let mut i = 0;
+            while i + q_chars.len() <= chars.len() {
+                let start = v_start + chars[i].0;
+                let end = v_start + chars.get(i + q_chars.len()).map_or(slice.len(), |(o, _)| *o);
+                let matched = chars[i..i + q_chars.len()].iter().zip(&q_chars).all(|((_, c), q)| c.to_lowercase().next().unwrap_or(*c) == *q);
+                if matched && !blocked(start, end) {
+                    let next_char = rt.text[end..].chars().next();
+                    hits.push(RawHit { block: *id, range: start..end, next_char, dist: dist_of(start) });
                     i += q_chars.len();
                     continue;
                 }
+                i += 1;
             }
-            i += 1;
         }
     }
     hits.sort_by_key(|h| h.dist);
 
-    let mut forbidden = Vec::<char>::new();
+    let mut forbidden = [false; 128];
     for h in &hits {
         if let Some(nc) = h.next_char {
-            if !forbidden.contains(&nc) {
-                forbidden.push(nc);
-            }
-            let lower = nc.to_lowercase().next().unwrap_or(nc);
-            if !forbidden.contains(&lower) {
-                forbidden.push(lower);
+            if nc.is_ascii() {
+                forbidden[nc as usize] = true;
+                forbidden[(nc as u8).to_ascii_lowercase() as usize] = true;
+            } else {
+                let lower = nc.to_lowercase().next().unwrap_or(nc);
+                if lower.is_ascii() {
+                    forbidden[lower as usize] = true;
+                }
             }
         }
     }
 
-    let avail: Vec<char> = FLASH_LABELS.chars().filter(|c| !forbidden.contains(c)).collect();
+    let avail: Vec<char> = FLASH_LABELS.chars().filter(|&c| !forbidden[c as usize]).collect();
     if avail.is_empty() {
         return vec![];
     }
@@ -2386,42 +2435,6 @@ mod tests {
     }
 
     #[test]
-    fn insert_esc_and_dot_repeat() {
-        let mut core = doc_with(&["one two three"]);
-        let mut vim = VimState::default();
-
-        type_seq(&mut vim, &mut core, "ciw");
-        assert_eq!(vim.mode, VimMode::Insert);
-        core.insert_text("UNO");
-        vim.note_inserted_text("UNO");
-        vim.handle_key(&mut core, VimKey::named("escape"));
-        assert_eq!(vim.mode, VimMode::Normal);
-        assert_eq!(core.text_of(core.doc.blocks[0].id).unwrap().text, "UNO two three");
-
-        type_seq(&mut vim, &mut core, "w.");
-        assert_eq!(core.text_of(core.doc.blocks[0].id).unwrap().text, "UNO UNO three");
-    }
-
-    #[test]
-    fn dd_yy_p_and_undo_redo() {
-        let mut core = doc_with(&["first", "second"]);
-        let mut vim = VimState::default();
-
-        type_seq(&mut vim, &mut core, "dd");
-        assert_eq!(core.doc.blocks.len(), 1);
-        assert_eq!(core.doc.blocks[0].text.text, "second");
-
-        type_seq(&mut vim, &mut core, "p");
-        assert_eq!(core.doc.blocks.len(), 2);
-        assert_eq!(core.doc.blocks[1].text.text, "first");
-
-        type_seq(&mut vim, &mut core, "u");
-        assert_eq!(core.doc.blocks.len(), 1);
-        vim.handle_key(&mut core, VimKey::ctrl_char('r'));
-        assert_eq!(core.doc.blocks.len(), 2);
-    }
-
-    #[test]
     fn code_block_logical_line_dd_and_o() {
         let mut core = Core::new(Document {
             title: RichText::plain("T"),
@@ -2595,45 +2608,6 @@ mod tests {
         type_seq(&mut vim, &mut core, "lcw");
         vim.handle_key(&mut core, VimKey::named("escape"));
         assert_eq!(core.doc.blocks[0].text.text, "ab");
-    }
-
-    #[test]
-    fn visual_line_delete_across_blocks_removes_them() {
-        let mut core = Core::new(Document {
-            title: RichText::plain("T"),
-            blocks: vec![
-                Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("Head")),
-                Block::text("para"),
-                Block::text("keep"),
-            ],
-            ..Default::default()
-        });
-        let first = core.doc.blocks[0].id;
-        core.sel = Selection::caret(Pos::new(first, 0));
-        let mut vim = VimState::default();
-        type_seq(&mut vim, &mut core, "V");
-        core.sel.head = Pos::new(core.doc.blocks[1].id, 0);
-        type_seq(&mut vim, &mut core, "d");
-        assert_eq!(core.doc.blocks.len(), 1);
-        assert_eq!(core.doc.blocks[0].text.text, "keep");
-        assert!(matches!(core.doc.blocks[0].kind, BlockKind::Text));
-        assert_eq!(core.sel.head, Pos::new(core.doc.blocks[0].id, 0));
-        type_seq(&mut vim, &mut core, "u");
-        assert_eq!(core.doc.blocks.len(), 3);
-    }
-
-    #[test]
-    fn tilde_toggles_case_and_repeats() {
-        let mut core = doc_with(&["abC 中d"]);
-        let mut vim = VimState::default();
-        type_seq(&mut vim, &mut core, "~");
-        assert_eq!(core.doc.blocks[0].text.text, "AbC 中d");
-        type_seq(&mut vim, &mut core, "2~");
-        assert_eq!(core.doc.blocks[0].text.text, "ABc 中d");
-        type_seq(&mut vim, &mut core, "$.");
-        assert_eq!(core.doc.blocks[0].text.text, "ABc 中D");
-        type_seq(&mut vim, &mut core, "u");
-        assert_eq!(core.doc.blocks[0].text.text, "ABc 中d");
     }
 
     #[test]

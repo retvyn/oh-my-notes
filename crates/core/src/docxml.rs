@@ -1,50 +1,120 @@
 use crate::model::*;
 use anyhow::{Result, anyhow};
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
+use std::borrow::Cow;
+use std::fmt::Write as _;
 
 #[derive(Clone, Debug)]
-enum Node {
-    El(Element),
-    Text(String),
+enum Node<'a> {
+    El(Element<'a>),
+    Text(Cow<'a, str>),
 }
 
 #[derive(Clone, Debug)]
-struct Element {
-    name: String,
-    attrs: Vec<(String, String)>,
-    children: Vec<Node>,
+struct Element<'a> {
+    start: BytesStart<'a>,
+    children: Vec<Node<'a>>,
 }
 
-impl Element {
-    fn attr(&self, k: &str) -> Option<&str> {
-        self.attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
+impl<'a> Element<'a> {
+    #[inline]
+    fn name(&self) -> &str {
+        std::str::from_utf8(self.start.name().into_inner()).unwrap_or("")
+    }
+
+    #[inline]
+    fn has_attrs(&self) -> bool {
+        self.start.len() > self.start.name().as_ref().len()
+    }
+
+    fn attr(&self, k: &str) -> Option<Cow<'_, str>> {
+        if !self.has_attrs() {
+            return None;
+        }
+        let kb = k.as_bytes();
+        for a in self.start.attributes().flatten() {
+            if a.key.as_ref() == kb {
+                return a.unescape_value().ok();
+            }
+        }
+        None
     }
 }
 
-fn parse_dom(xml: &str) -> Result<Vec<Node>> {
+fn validate_attrs(e: &BytesStart<'_>) -> Result<()> {
+    if e.len() > e.name().as_ref().len() {
+        for a in e.attributes() {
+            let a = a?;
+            let _ = a.unescape_value()?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_dom<'a>(xml: &'a str) -> Result<Vec<Node<'a>>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
-    let mut stack: Vec<Element> = vec![Element { name: "#root".into(), attrs: vec![], children: vec![] }];
+    let mut stack: Vec<Element<'a>> = Vec::with_capacity(16);
+    stack.push(Element { start: BytesStart::new("#root"), children: Vec::with_capacity((xml.len() / 128).min(8192)) });
     loop {
         match reader.read_event()? {
             Event::Start(e) => {
-                stack.push(Element { name: name_of(e.name().as_ref()), attrs: attrs_of(&e)?, children: vec![] });
+                validate_attrs(&e)?;
+                stack.push(Element { start: e, children: Vec::new() });
             }
             Event::Empty(e) => {
-                let el = Element { name: name_of(e.name().as_ref()), attrs: attrs_of(&e)?, children: vec![] };
+                validate_attrs(&e)?;
+                let el = Element { start: e, children: Vec::new() };
                 stack.last_mut().unwrap().children.push(Node::El(el));
             }
             Event::End(_) => {
-                let el = stack.pop().ok_or_else(|| anyhow!("unbalanced xml"))?;
-                stack.last_mut().ok_or_else(|| anyhow!("unbalanced xml"))?.children.push(Node::El(el));
+                if stack.len() <= 1 {
+                    return Err(anyhow!("unbalanced xml"));
+                }
+                let el = stack.pop().unwrap();
+                stack.last_mut().unwrap().children.push(Node::El(el));
             }
             Event::Text(t) => {
-                let s = t.unescape()?.into_owned();
+                let skip_ws = stack.len() == 1
+                    || (stack.len() == 2 && matches!(stack[1].name(), "document" | "doc" | "fragment"));
+                let s = match t.into_inner() {
+                    Cow::Borrowed(b) => {
+                        if skip_ws && b.iter().all(u8::is_ascii_whitespace) {
+                            continue;
+                        }
+                        let raw = std::str::from_utf8(b)?;
+                        if b.contains(&b'&') {
+                            quick_xml::escape::unescape(raw)?
+                        } else {
+                            Cow::Borrowed(raw)
+                        }
+                    }
+                    Cow::Owned(b) => {
+                        if skip_ws && b.iter().all(u8::is_ascii_whitespace) {
+                            continue;
+                        }
+                        let raw = String::from_utf8(b)?;
+                        if raw.as_bytes().contains(&b'&') {
+                            Cow::Owned(quick_xml::escape::unescape(&raw)?.into_owned())
+                        } else {
+                            Cow::Owned(raw)
+                        }
+                    }
+                };
                 stack.last_mut().unwrap().children.push(Node::Text(s));
             }
             Event::CData(t) => {
-                let s = String::from_utf8_lossy(&t.into_inner()).into_owned();
+                let s = match t.into_inner() {
+                    Cow::Borrowed(b) => match std::str::from_utf8(b) {
+                        Ok(s) => Cow::Borrowed(s),
+                        Err(_) => Cow::Owned(String::from_utf8_lossy(b).into_owned()),
+                    },
+                    Cow::Owned(b) => match String::from_utf8(b) {
+                        Ok(s) => Cow::Owned(s),
+                        Err(e) => Cow::Owned(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                    },
+                };
                 stack.last_mut().unwrap().children.push(Node::Text(s));
             }
             Event::Eof => break,
@@ -52,55 +122,61 @@ fn parse_dom(xml: &str) -> Result<Vec<Node>> {
         }
     }
     if stack.len() != 1 {
-        return Err(anyhow!("unclosed element <{}>", stack.last().unwrap().name));
+        return Err(anyhow!("unclosed element <{}>", stack.last().unwrap().name()));
     }
     Ok(stack.pop().unwrap().children)
 }
 
-fn name_of(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).into_owned()
-}
-
-fn attrs_of(e: &quick_xml::events::BytesStart) -> Result<Vec<(String, String)>> {
-    let mut out = vec![];
-    for a in e.attributes() {
-        let a = a?;
-        out.push((name_of(a.key.as_ref()), a.unescape_value()?.into_owned()));
-    }
-    Ok(out)
-}
-
 pub fn parse(xml: &str) -> Result<Document> {
-    let nodes = parse_dom(xml)?;
-    let mut doc = Document { blocks: vec![], ..Default::default() };
-    let mut top = nodes;
+    let mut top = parse_dom(xml)?;
     loop {
-        let els: Vec<&Element> = top.iter().filter_map(|n| if let Node::El(e) = n { Some(e) } else { None }).collect();
-        if els.len() == 1 && matches!(els[0].name.as_str(), "document" | "doc" | "fragment")
-            && top.iter().all(|n| !matches!(n, Node::Text(t) if !t.trim().is_empty())) {
-            top = els[0].children.clone();
+        let mut el_idx = None;
+        let mut el_count = 0usize;
+        let mut has_text = false;
+        for (i, n) in top.iter().enumerate() {
+            match n {
+                Node::El(_) => {
+                    el_count += 1;
+                    el_idx = Some(i);
+                }
+                Node::Text(t) if !t.trim().is_empty() => {
+                    has_text = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !has_text
+            && el_count == 1
+            && let Some(idx) = el_idx
+            && let Node::El(e) = &top[idx]
+            && matches!(e.name(), "document" | "doc" | "fragment")
+        {
+            let Node::El(e) = top.swap_remove(idx) else { unreachable!() };
+            top = e.children;
         } else {
             break;
         }
     }
+    let mut doc = Document { blocks: Vec::with_capacity(top.len()), ..Default::default() };
     for n in &top {
         if let Node::El(e) = n
-            && e.name == "title"
+            && e.name() == "title"
         {
             doc.title = inline_text(&e.children);
-            doc.icon = e.attr("icon").filter(|v| !v.is_empty()).map(str::to_string);
+            doc.icon = e.attr("icon").filter(|v| !v.is_empty()).map(Cow::into_owned);
             doc.cover = e.attr("cover").filter(|v| !v.is_empty()).map(|src| Cover {
-                src: src.to_string(),
+                src: src.into_owned(),
                 x: e.attr("cover-x").and_then(|v| v.parse().ok()).unwrap_or(0.),
                 y: e.attr("cover-y").and_then(|v| v.parse().ok()).unwrap_or(0.),
             });
             continue;
         }
-        if let Node::El(e) = n && e.name == "properties" {
+        if let Node::El(e) = n && e.name() == "properties" {
             doc.props = Some(props_yaml(e));
             continue;
         }
-        if let Node::El(e) = n && e.name == "comments" {
+        if let Node::El(e) = n && e.name() == "comments" {
             doc.comments.extend(comments_of(e));
             continue;
         }
@@ -117,30 +193,31 @@ pub fn parse(xml: &str) -> Result<Document> {
     Ok(doc)
 }
 
-fn comments_of(e: &Element) -> Vec<crate::comments::Thread> {
+fn comments_of(e: &Element<'_>) -> Vec<crate::comments::Thread> {
     use crate::comments::{Reply, Solved, Thread, parse_iso, valid_id};
     let mut out: Vec<Thread> = vec![];
-    for c in e.children.iter().filter_map(|n| if let Node::El(c) = n && c.name == "comment" { Some(c) } else { None }) {
+    for c in e.children.iter().filter_map(|n| if let Node::El(c) = n && c.name() == "comment" { Some(c) } else { None }) {
         let Some(id) = c.attr("id").filter(|id| valid_id(id) && !out.iter().any(|t| t.id == *id)) else { continue };
-        let replies: Vec<Reply> = c.children.iter().filter_map(|n| if let Node::El(r) = n && r.name == "reply" { Some(r) } else { None }).map(|r| Reply {
-            id: r.attr("id").filter(|i| valid_id(i)).map_or_else(|| crate::comments::new_id('r'), str::to_string),
-            author: r.attr("author").unwrap_or_default().to_string(),
-            at: r.attr("at").and_then(parse_iso).unwrap_or(0),
-            edited: r.attr("edited").and_then(parse_iso),
+        let mut replies: Vec<Reply> = c.children.iter().filter_map(|n| if let Node::El(r) = n && r.name() == "reply" { Some(r) } else { None }).map(|r| Reply {
+            id: r.attr("id").filter(|i| valid_id(i)).map_or_else(|| crate::comments::new_id('r'), Cow::into_owned),
+            author: r.attr("author").map(Cow::into_owned).unwrap_or_default(),
+            at: r.attr("at").and_then(|v| parse_iso(&v)).unwrap_or(0),
+            edited: r.attr("edited").and_then(|v| parse_iso(&v)),
             text: inline_text(&r.children),
             reactions: vec![],
         }).collect();
-        let mut replies = replies;
-        for x in c.children.iter().filter_map(|n| if let Node::El(x) = n && x.name == "reaction" { Some(x) } else { None }) {
-            let (Some(rid), Some(e), Some(by)) = (x.attr("reply"), x.attr("emoji").filter(|e| crate::comments::valid_reaction(e)), x.attr("by")) else { continue };
-            if let Some(r) = replies.iter_mut().find(|r| r.id == rid) && !r.reactions.iter().any(|(a, b)| a == e && b == by) { r.reactions.push((e.to_string(), by.to_string())); }
+        for x in c.children.iter().filter_map(|n| if let Node::El(x) = n && x.name() == "reaction" { Some(x) } else { None }) {
+            let (Some(rid), Some(em), Some(by)) = (x.attr("reply"), x.attr("emoji").filter(|e| crate::comments::valid_reaction(e)), x.attr("by")) else { continue };
+            if let Some(r) = replies.iter_mut().find(|r| r.id == *rid) && !r.reactions.iter().any(|(a, b)| a == em.as_ref() && b == by.as_ref()) {
+                r.reactions.push((em.into_owned(), by.into_owned()));
+            }
         }
         if replies.is_empty() { continue }
         out.push(Thread {
-            id: id.to_string(),
-            quote: c.attr("quote").unwrap_or_default().to_string(),
-            whole: c.attr("whole") == Some("true"),
-            solved: c.attr("solved-at").and_then(parse_iso).map(|at| Solved { by: c.attr("solved-by").unwrap_or_default().to_string(), at }),
+            id: id.into_owned(),
+            quote: c.attr("quote").map(Cow::into_owned).unwrap_or_default(),
+            whole: c.attr("whole").as_deref() == Some("true"),
+            solved: c.attr("solved-at").and_then(|v| parse_iso(&v)).map(|at| Solved { by: c.attr("solved-by").map(Cow::into_owned).unwrap_or_default(), at }),
             replies,
         });
     }
@@ -152,61 +229,126 @@ fn write_comments(threads: &[crate::comments::Thread], s: &mut String) {
     if threads.is_empty() { return }
     s.push_str("<comments>\n");
     for t in threads {
-        s.push_str(&format!("  <comment id=\"{}\"", esc_attr(&t.id)));
-        if !t.quote.is_empty() { s.push_str(&format!(" quote=\"{}\"", esc_attr(&t.quote).replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;"))); }
+        s.push_str("  <comment id=\"");
+        write_esc_attr(s, &t.id, false);
+        s.push('"');
+        if !t.quote.is_empty() {
+            s.push_str(" quote=\"");
+            write_esc_quote_attr(s, &t.quote);
+            s.push('"');
+        }
         if t.whole { s.push_str(" whole=\"true\""); }
-        if let Some(sv) = &t.solved { s.push_str(&format!(" solved-by=\"{}\" solved-at=\"{}\"", esc_attr(&sv.by), iso(sv.at))); }
+        if let Some(sv) = &t.solved {
+            s.push_str(" solved-by=\"");
+            write_esc_attr(s, &sv.by, false);
+            s.push_str("\" solved-at=\"");
+            s.push_str(&iso(sv.at));
+            s.push('"');
+        }
         s.push_str(">\n");
         for r in &t.replies {
-            s.push_str(&format!("    <reply id=\"{}\" author=\"{}\" at=\"{}\"", esc_attr(&r.id), esc_attr(&r.author), iso(r.at)));
-            if let Some(e) = r.edited { s.push_str(&format!(" edited=\"{}\"", iso(e))); }
+            s.push_str("    <reply id=\"");
+            write_esc_attr(s, &r.id, false);
+            s.push_str("\" author=\"");
+            write_esc_attr(s, &r.author, false);
+            s.push_str("\" at=\"");
+            s.push_str(&iso(r.at));
+            s.push('"');
+            if let Some(e) = r.edited {
+                s.push_str(" edited=\"");
+                s.push_str(&iso(e));
+                s.push('"');
+            }
             s.push('>');
-            write_inline(&r.text, s);
+            write_inline(&r.text, s, false);
             s.push_str("</reply>\n");
         }
         for r in &t.replies {
-            for (e, by) in &r.reactions { s.push_str(&format!("    <reaction reply=\"{}\" emoji=\"{}\" by=\"{}\"/>\n", esc_attr(&r.id), esc_attr(e), esc_attr(by))); }
+            for (e, by) in &r.reactions {
+                s.push_str("    <reaction reply=\"");
+                write_esc_attr(s, &r.id, false);
+                s.push_str("\" emoji=\"");
+                write_esc_attr(s, e, false);
+                s.push_str("\" by=\"");
+                write_esc_attr(s, by, false);
+                s.push_str("\"/>\n");
+            }
         }
         s.push_str("  </comment>\n");
     }
     s.push_str("</comments>\n");
 }
 
+fn write_esc_quote_attr(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'&' => "&amp;",
+            b'"' => "&quot;",
+            b'\n' => "&#10;",
+            b'\r' => "&#13;",
+            b'\t' => "&#9;",
+            _ => continue,
+        };
+        if i > last { out.push_str(&s[last..i]); }
+        out.push_str(rep);
+        last = i + 1;
+    }
+    if last < bytes.len() { out.push_str(&s[last..]); }
+}
+
 pub fn inline_xml(t: &RichText) -> String {
-    let mut s = String::new();
-    write_inline(t, &mut s);
+    let mut s = String::with_capacity(t.text.len() + 16);
+    write_inline(t, &mut s, IN_CELL.get());
     s
 }
 
 pub fn parse_inline(xml: &str) -> RichText {
-    match parse_dom(&format!("<x>{xml}</x>")) {
+    let wrapped = format!("<x>{xml}</x>");
+    match parse_dom(&wrapped) {
         Ok(nodes) => match nodes.first() { Some(Node::El(e)) => inline_text(&e.children), _ => RichText::plain(xml) },
         Err(_) => RichText::plain(xml),
     }
 }
 
-fn ids_attr(e: &Element) -> Vec<String> {
-    let mut v: Vec<String> = e.attr("comment-ids").unwrap_or_default().split_whitespace().filter(|i| crate::comments::valid_id(i)).map(str::to_string).collect();
+fn ids_attr(e: &Element<'_>) -> Vec<String> {
+    let Some(raw) = e.attr("comment-ids") else { return vec![] };
+    let mut v: Vec<String> = raw.split_whitespace().filter(|i| crate::comments::valid_id(i)).map(str::to_string).collect();
     v.sort();
     v.dedup();
     v
 }
 
-fn cm_attr(b: &Block) -> String {
-    if b.comments.is_empty() || matches!(b.kind, BlockKind::Raw { .. }) { return String::new() }
-    format!(" comment-ids=\"{}\"", esc_attr(&b.comments.join(" ")))
+fn write_cm_attr(s: &mut String, b: &Block, in_cell: bool) {
+    if b.comments.is_empty() || matches!(b.kind, BlockKind::Raw { .. }) { return; }
+    s.push_str(" comment-ids=\"");
+    for (i, id) in b.comments.iter().enumerate() {
+        if i > 0 { s.push(' '); }
+        write_esc_attr(s, id, in_cell);
+    }
+    s.push('"');
 }
 
-fn props_yaml(e: &Element) -> String {
+fn props_yaml(e: &Element<'_>) -> String {
     use crate::props::Value;
-    let text = |n: &[Node]| n.iter().map(|c| match c { Node::Text(t) => t.as_str(), _ => "" }).collect::<String>();
+    let text = |n: &[Node<'_>]| {
+        let mut out = String::new();
+        for c in n {
+            if let Node::Text(t) = c { out.push_str(t); }
+        }
+        out
+    };
     let mut yaml = String::new();
-    for p in e.children.iter().filter_map(|n| match n { Node::El(p) if p.name == "property" => Some(p), _ => None }) {
-        let key = p.attr("name").unwrap_or_default();
-        if key.is_empty() { continue }
+    for p in e.children.iter().filter_map(|n| match n { Node::El(p) if p.name() == "property" => Some(p), _ => None }) {
+        let key = p.attr("name");
+        let Some(key) = key.as_deref().filter(|k| !k.is_empty()) else { continue };
         let t = text(&p.children);
-        let value = match p.attr("type").unwrap_or("text") {
-            "list" => Value::List(p.children.iter().filter_map(|n| match n { Node::El(i) if i.name == "item" => Some(text(&i.children)), _ => None }).collect()),
+        let ty = p.attr("type");
+        let value = match ty.as_deref().unwrap_or("text") {
+            "list" => Value::List(p.children.iter().filter_map(|n| match n { Node::El(i) if i.name() == "item" => Some(text(&i.children)), _ => None }).collect()),
             "number" => Value::Number(t),
             "checkbox" => Value::Checkbox(t.trim() == "true"),
             "date" => Value::Date(t),
@@ -225,18 +367,45 @@ fn write_props(yaml: &str, s: &mut String) {
     if props.is_empty() { return }
     s.push_str("<properties>\n");
     for p in &props {
-        let (ty, body) = match &p.value {
-            Value::Text(t) => ("", esc(t)),
-            Value::List(v) => ("list", v.iter().map(|i| format!("<item>{}</item>", esc(i))).collect()),
-            Value::Number(t) => ("number", esc(t)),
-            Value::Checkbox(b) => ("checkbox", b.to_string()),
-            Value::Date(t) => ("date", esc(t)),
-            Value::DateTime(t) => ("datetime", esc(t)),
-            Value::Raw(t) => ("yaml", esc(t).replace('\n', "&#10;")),
-        };
-        let ty = if ty.is_empty() { String::new() } else { format!(" type=\"{ty}\"") };
-        indent(s, 1);
-        s.push_str(&format!("<property name=\"{}\"{ty}>{body}</property>\n", esc_attr(&p.key)));
+        indent(s, 1, false);
+        s.push_str("<property name=\"");
+        write_esc_attr(s, &p.key, false);
+        s.push('"');
+        match &p.value {
+            Value::Text(t) => {
+                s.push('>');
+                write_esc(s, t, false);
+            }
+            Value::List(v) => {
+                s.push_str(" type=\"list\">");
+                for item in v {
+                    s.push_str("<item>");
+                    write_esc(s, item, false);
+                    s.push_str("</item>");
+                }
+            }
+            Value::Number(t) => {
+                s.push_str(" type=\"number\">");
+                write_esc(s, t, false);
+            }
+            Value::Checkbox(b) => {
+                s.push_str(" type=\"checkbox\">");
+                s.push_str(if *b { "true" } else { "false" });
+            }
+            Value::Date(t) => {
+                s.push_str(" type=\"date\">");
+                write_esc(s, t, false);
+            }
+            Value::DateTime(t) => {
+                s.push_str(" type=\"datetime\">");
+                write_esc(s, t, false);
+            }
+            Value::Raw(t) => {
+                s.push_str(" type=\"yaml\">");
+                write_esc(s, t, true);
+            }
+        }
+        s.push_str("</property>\n");
     }
     s.push_str("</properties>\n");
 }
@@ -255,8 +424,8 @@ fn is_inline_object(name: &str) -> bool {
     name == "button"
 }
 
-fn parse_align(e: &Element) -> Align {
-    match e.attr("align") {
+fn parse_align(e: &Element<'_>) -> Align {
+    match e.attr("align").as_deref() {
         Some("center") => Align::Center,
         Some("right") => Align::Right,
         Some("justify") => Align::Justify,
@@ -264,48 +433,57 @@ fn parse_align(e: &Element) -> Align {
     }
 }
 
-fn parse_block_node(n: &Node, out: &mut Vec<Block>) {
+fn parse_block_node(n: &Node<'_>, out: &mut Vec<Block>) {
     match n {
         Node::Text(t) => {
-            if !t.trim().is_empty() {
-                out.push(Block::text(t.trim()));
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                out.push(Block::text(trimmed));
             }
         }
         Node::El(e) => parse_block(e, out),
     }
 }
 
-fn parse_blocks(children: &[Node]) -> Vec<Block> {
+fn parse_blocks(children: &[Node<'_>]) -> Vec<Block> {
     let mut out = vec![];
-    let mut pending: Vec<Node> = vec![];
-    let flush = |pending: &mut Vec<Node>, out: &mut Vec<Block>| {
-        if pending.iter().any(|n| match n {
+    let mut pending_start: Option<usize> = None;
+    let flush = |slice: &[Node<'_>], out: &mut Vec<Block>| {
+        if slice.iter().any(|n| match n {
             Node::Text(t) => !t.trim().is_empty(),
             Node::El(_) => true,
         }) {
-            let mut b = Block::new(BlockKind::Text, inline_text(pending));
+            let mut b = Block::new(BlockKind::Text, inline_text(slice));
             trim_rich(&mut b.text);
             out.push(b);
         }
-        pending.clear();
     };
-    for n in children {
+    for (i, n) in children.iter().enumerate() {
         match n {
-            Node::El(e) if is_block_tag(&e.name) || e.name == "title" => {
-                flush(&mut pending, &mut out);
+            Node::El(e) if is_block_tag(e.name()) || e.name() == "title" => {
+                if let Some(s) = pending_start.take() {
+                    flush(&children[s..i], &mut out);
+                }
                 parse_block(e, &mut out);
             }
-            other => pending.push(other.clone()),
+            _ => {
+                pending_start.get_or_insert(i);
+            }
         }
     }
-    flush(&mut pending, &mut out);
+    if let Some(s) = pending_start {
+        flush(&children[s..], &mut out);
+    }
     out
 }
 
-fn parse_block(e: &Element, out: &mut Vec<Block>) {
-    let name = e.name.as_str();
-    if name == "whiteboard" && e.attr("type") == Some("excalidraw") {
-        let json: String = e.children.iter().filter_map(|n| if let Node::Text(t) = n { Some(t.as_str()) } else { None }).collect();
+fn parse_block(e: &Element<'_>, out: &mut Vec<Block>) {
+    let name = e.name();
+    if name == "whiteboard" && e.attr("type").as_deref() == Some("excalidraw") {
+        let mut json = String::new();
+        for n in &e.children {
+            if let Node::Text(t) = n { json.push_str(t); }
+        }
         let height = e.attr("height").and_then(|v| v.parse::<f32>().ok()).filter(|h| h.is_finite() && *h > 0.).unwrap_or(crate::whiteboard::DEFAULT_HEIGHT);
         if let Some(bd) = crate::whiteboard::Board::from_scene(&json, height) {
             let mut b = Block::new(BlockKind::Board(std::sync::Arc::new(bd)), RichText::default());
@@ -316,29 +494,30 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
     }
     if name == "datatable" && let Some(src) = e.attr("src").filter(|s| !s.is_empty()) {
         let height = e.attr("height").and_then(|v| v.parse::<f32>().ok()).filter(|h| h.is_finite() && *h > 0.).unwrap_or(crate::table::DEFAULT_HEIGHT);
-        let named = |k: &str| e.attr(k).filter(|v| !v.is_empty()).map(str::to_string);
+        let named = |k: &str| e.attr(k).filter(|v| !v.is_empty()).map(Cow::into_owned);
         let width = e.attr("width").and_then(|v| v.parse::<f32>().ok()).filter(|w| w.is_finite() && *w > 0.);
-        let mut b = Block::new(BlockKind::DataTable(crate::table::TableRef { doc_id: named("doc-id"), src: src.to_string(), table: named("table"), view: named("view"), height, width }), RichText::default());
+        let mut b = Block::new(BlockKind::DataTable(crate::table::TableRef { doc_id: named("doc-id"), src: src.into_owned(), table: named("table"), view: named("view"), height, width }), RichText::default());
         b.comments = ids_attr(e);
         out.push(b);
         return;
     }
     let mut block = match name {
         "p" => {
-            let (inline, nested) = split_inline_and_blocks(&e.children);
-            Block::new(BlockKind::Text, inline_text(&inline)).with_children(nested)
+            let (text, nested) = parse_inline_and_blocks(&e.children);
+            Block::new(BlockKind::Text, text).with_children(nested)
         }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "h7" | "h8" | "h9" => {
-            let level = name[1..].parse().unwrap_or(1);
-            let (inline, nested) = split_inline_and_blocks(&e.children);
-            Block::new(BlockKind::Heading { level, seq_auto: e.attr("seq") == Some("auto") }, inline_text(&inline))
+            let level = name.as_bytes()[1] - b'0';
+            let (text, nested) = parse_inline_and_blocks(&e.children);
+            Block::new(BlockKind::Heading { level, seq_auto: e.attr("seq").as_deref() == Some("auto") }, text)
                 .with_children(nested)
         }
         "ul" | "ol" => {
+            let ordered = name == "ol";
             for c in &e.children {
                 if let Node::El(li) = c {
-                    if li.name == "li" {
-                        out.push(parse_li(li, name == "ol"));
+                    if li.name() == "li" {
+                        out.push(parse_li(li, ordered));
                     } else {
                         parse_block(li, out);
                     }
@@ -351,8 +530,8 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             return;
         }
         "checkbox" => {
-            let (inline, nested) = split_inline_and_blocks(&e.children);
-            Block::new(BlockKind::Todo { done: e.attr("done") == Some("true") }, inline_text(&inline))
+            let (text, nested) = parse_inline_and_blocks(&e.children);
+            Block::new(BlockKind::Todo { done: e.attr("done").as_deref() == Some("true") }, text)
                 .with_children(nested)
         }
         "blockquote" => Block::new(BlockKind::Quote, RichText::default()).with_children(non_empty(parse_blocks(&e.children))),
@@ -364,18 +543,18 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             let cd = Countdown {
                 duration: e.attr("duration").and_then(|v| v.parse().ok()).unwrap_or(0.),
                 start: e.attr("start-time").and_then(|v| v.parse().ok()).unwrap_or(0),
-                notify: e.attr("notify") != Some("false"),
+                notify: e.attr("notify").as_deref() != Some("false"),
                 color: e.attr("color").filter(|c| COUNTDOWN_COLORS.iter().any(|k| k.eq_ignore_ascii_case(c))).map(|c| c.to_ascii_uppercase()).unwrap_or(d.color),
-                by_date: e.attr("timing") == Some("date"),
+                by_date: e.attr("timing").as_deref() == Some("date"),
                 dhms: [num("days"), num("hours"), num("minutes"), num("seconds")],
-                date: e.attr("date").unwrap_or_default().to_string(),
-                time: e.attr("time").unwrap_or_default().to_string(),
+                date: e.attr("date").map(Cow::into_owned).unwrap_or_default(),
+                time: e.attr("time").map(Cow::into_owned).unwrap_or_default(),
             };
             Block::new(BlockKind::Countdown(cd), RichText::default())
         }
         "pre" => {
             let code_el = e.children.iter().find_map(|n| match n {
-                Node::El(c) if c.name == "code" => Some(c),
+                Node::El(c) if c.name() == "code" => Some(c),
                 _ => None,
             });
             let text = match code_el {
@@ -384,12 +563,12 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             };
             Block::new(
                 BlockKind::Code {
-                    lang: crate::lang::from_token(e.attr("lang").unwrap_or("")),
-                    caption: e.attr("caption").map(str::to_string),
-                    wrap: e.attr("wrap") == Some("true"),
-                    show_code: e.attr("view") == Some("code"),
-                    raw: e.attr("md-raw") == Some("true"),
-                    lines: e.attr("line-numbers") != Some("false"),
+                    lang: crate::lang::from_token(e.attr("lang").as_deref().unwrap_or("")),
+                    caption: e.attr("caption").map(Cow::into_owned),
+                    wrap: e.attr("wrap").as_deref() == Some("true"),
+                    show_code: e.attr("view").as_deref() == Some("code"),
+                    raw: e.attr("md-raw").as_deref() == Some("true"),
+                    lines: e.attr("line-numbers").as_deref() != Some("false"),
                 },
                 RichText::plain(text),
             )
@@ -397,7 +576,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
         "img" => {
             let (kind, src) = ["path", "href", "src"]
                 .iter()
-                .find_map(|k| e.attr(k).map(|v| (k.to_string(), v.to_string())))
+                .find_map(|k| e.attr(k).map(|v| ((*k).to_string(), v.into_owned())))
                 .unwrap_or(("src".into(), String::new()));
             Block::new(
                 BlockKind::Image {
@@ -405,8 +584,8 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                     src,
                     width: e.attr("width").and_then(|v| v.parse::<f32>().ok()),
                     height: e.attr("height").and_then(|v| v.parse::<f32>().ok()),
-                    caption: e.attr("caption").filter(|c| !c.is_empty()).map(str::to_string),
-                    crop: e.attr("crop").and_then(parse_crop),
+                    caption: e.attr("caption").filter(|c| !c.is_empty()).map(Cow::into_owned),
+                    crop: e.attr("crop").and_then(|v| parse_crop(&v)),
                     share: e.attr("width-ratio").and_then(|v| v.parse::<f32>().ok()).filter(|r| *r > 0. && *r <= 1.),
                 },
                 RichText::default(),
@@ -414,11 +593,11 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
         }
         "callout" => Block::new(
             BlockKind::Callout {
-                emoji: e.attr("emoji").unwrap_or("💡").to_string(),
-                bg: e.attr("background-color").map(|s| ColorName(s.into())),
-                border: e.attr("border-color").map(|s| ColorName(s.into())),
-                text_color: e.attr("text-color").map(|s| ColorName(s.into())),
-                md: e.attr("md-type").filter(|t| !t.is_empty()).map(str::to_string),
+                emoji: e.attr("emoji").map(Cow::into_owned).unwrap_or_else(|| "💡".to_string()),
+                bg: e.attr("background-color").map(|s| ColorName(s.into_owned())),
+                border: e.attr("border-color").map(|s| ColorName(s.into_owned())),
+                text_color: e.attr("text-color").map(|s| ColorName(s.into_owned())),
+                md: e.attr("md-type").filter(|t| !t.is_empty()).map(Cow::into_owned),
             },
             RichText::default(),
         )
@@ -428,7 +607,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                 .children
                 .iter()
                 .filter_map(|n| match n {
-                    Node::El(c) if c.name == "column" => Some(c),
+                    Node::El(c) if c.name() == "column" => Some(c),
                     _ => None,
                 })
                 .map(|c| {
@@ -447,16 +626,24 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             let view = if e.attr("view-type").is_some_and(|v| v.eq_ignore_ascii_case("preview")) { FileView::Preview } else { FileView::Card };
             Block::new(BlockKind::File(file_of(figure_source(e).unwrap_or(e), view)), RichText::default())
         }
-        _ if is_inline_object(name) => Block::new(BlockKind::Text, inline_text(std::slice::from_ref(&Node::El(e.clone())))),
-        _ => Block::new(BlockKind::Raw { tag: e.name.clone(), xml: serialize_el(e) }, RichText::default()),
+        _ if is_inline_object(name) => {
+            let mut rt = RichText::default();
+            walk_inline_el(e, &Marks::default(), &mut rt);
+            Block::new(BlockKind::Text, rt)
+        }
+        _ => Block::new(BlockKind::Raw { tag: name.to_string(), xml: serialize_el(e) }, RichText::default()),
     };
-    block.align = parse_align(e);
-    if e.name == "img" && e.attr("align").is_none() {
+    if e.has_attrs() {
+        block.align = parse_align(e);
+        if name == "img" && e.attr("align").is_none() {
+            block.align = Align::Center;
+        }
+        block.folded = e.attr("folded").as_deref() == Some("true");
+        block.bg = parse_bg(e, &block.kind);
+        if !matches!(block.kind, BlockKind::Raw { .. }) { block.comments = ids_attr(e); }
+    } else if name == "img" {
         block.align = Align::Center;
     }
-    block.folded = e.attr("folded") == Some("true");
-    block.bg = parse_bg(e, &block.kind);
-    if !matches!(block.kind, BlockKind::Raw { .. }) { block.comments = ids_attr(e); }
     out.push(block);
 }
 
@@ -467,9 +654,8 @@ fn non_empty(mut v: Vec<Block>) -> Vec<Block> {
     v
 }
 
-fn parse_li(li: &Element, ordered: bool) -> Block {
-    let (inline, mut nested) = split_inline_and_blocks(&li.children);
-    let mut text = inline_text(&inline);
+fn parse_li(li: &Element<'_>, ordered: bool) -> Block {
+    let (mut text, mut nested) = parse_inline_and_blocks(&li.children);
     if text.is_empty()
         && let Some(first) = nested.first()
         && matches!(first.kind, BlockKind::Text)
@@ -485,51 +671,59 @@ fn parse_li(li: &Element, ordered: bool) -> Block {
         BlockKind::Bullet
     };
     let mut b = Block::new(kind, text);
-    b.align = parse_align(li);
-    b.folded = li.attr("folded") == Some("true");
-    b.bg = parse_bg(li, &b.kind);
-    b.comments = ids_attr(li);
+    if li.has_attrs() {
+        b.align = parse_align(li);
+        b.folded = li.attr("folded").as_deref() == Some("true");
+        b.bg = parse_bg(li, &b.kind);
+        b.comments = ids_attr(li);
+    }
     b.children = nested;
     b
 }
 
-fn parse_bg(e: &Element, kind: &BlockKind) -> Option<ColorName> {
-    e.attr("background-color").filter(|_| kind.takes_bg()).map(|s| ColorName(s.into()))
+fn parse_bg(e: &Element<'_>, kind: &BlockKind) -> Option<ColorName> {
+    if !kind.takes_bg() { return None; }
+    e.attr("background-color").map(|s| ColorName(s.into_owned()))
 }
 
-fn bg_attr(b: &Block) -> String {
-    match &b.bg {
-        Some(c) if b.kind.takes_bg() => format!(" background-color=\"{}\"", esc_attr(&c.0)),
-        _ => String::new(),
+fn parse_inline_and_blocks(children: &[Node<'_>]) -> (RichText, Vec<Block>) {
+    if let [Node::Text(t)] = children {
+        let s: &str = t;
+        if s.is_empty() {
+            return (RichText::default(), vec![]);
+        }
+        if !s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+            return (RichText::plain(s), vec![]);
+        }
+        return (RichText::plain(s.replace(['\n', '\r'], "")), vec![]);
     }
-}
-
-fn split_inline_and_blocks(children: &[Node]) -> (Vec<Node>, Vec<Block>) {
-    let is_block = |n: Option<&Node>| matches!(n, Some(Node::El(e)) if is_block_tag(&e.name) && e.name != "source");
-    let mut inline = vec![];
+    let is_block = |n: Option<&Node<'_>>| matches!(n, Some(Node::El(e)) if is_block_tag(e.name()) && e.name() != "source");
+    let mut text = RichText::default();
     let mut blocks = vec![];
+    let default_marks = Marks::default();
     for (i, n) in children.iter().enumerate() {
         match n {
             Node::El(e) if is_block(Some(n)) => parse_block(e, &mut blocks),
             Node::Text(t) if is_block(children.get(i + 1)) => {
-                inline.push(Node::Text(t.trim_end_matches([' ', '\t']).to_string()));
+                push_inline_text(t.trim_end_matches([' ', '\t']), &default_marks, &mut text);
             }
             Node::Text(t) if !blocks.is_empty() && t.trim().is_empty() => {}
-            other => inline.push(other.clone()),
+            Node::Text(t) => push_inline_text(t, &default_marks, &mut text),
+            Node::El(e) => walk_inline_el(e, &default_marks, &mut text),
         }
     }
-    (inline, blocks)
+    (text, blocks)
 }
 
-fn parse_table(e: &Element) -> Table {
+fn parse_table(e: &Element<'_>) -> Table {
     let mut col_widths = vec![];
     let mut nowrap = vec![];
     let mut rows: Vec<Vec<TableCell>> = vec![];
     let mut header_rows;
-    fn rows_of<'a>(e: &'a Element, out: &mut Vec<(&'a Element, bool)>, head: bool) {
+    fn rows_of<'a>(e: &'a Element<'a>, out: &mut Vec<(&'a Element<'a>, bool)>, head: bool) {
         for n in &e.children {
             if let Node::El(c) = n {
-                match c.name.as_str() {
+                match c.name() {
                     "thead" => rows_of(c, out, true),
                     "tbody" | "tfoot" => rows_of(c, out, false),
                     "tr" => out.push((c, head)),
@@ -540,15 +734,16 @@ fn parse_table(e: &Element) -> Table {
     }
     for n in &e.children {
         if let Node::El(c) = n
-            && c.name == "colgroup"
+            && c.name() == "colgroup"
         {
             for col in &c.children {
                 if let Node::El(col) = col {
                     let w = col.attr("width").and_then(|v| v.trim_end_matches("px").parse().ok()).unwrap_or(100.0);
                     let span: usize = col.attr("span").and_then(|v| v.parse().ok()).unwrap_or(1);
+                    let nw = col.attr("wrap").as_deref() == Some("false");
                     for _ in 0..span.max(1) {
                         col_widths.push(w);
-                        nowrap.push(col.attr("wrap") == Some("false"));
+                        nowrap.push(nw);
                     }
                 }
             }
@@ -569,16 +764,17 @@ fn parse_table(e: &Element) -> Table {
         let mut c = 0;
         for n in &tr.children {
             if let Node::El(td) = n
-                && (td.name == "td" || td.name == "th")
+                && (td.name() == "td" || td.name() == "th")
             {
                 while taken[r].get(c).copied().unwrap_or(false) {
                     c += 1;
                 }
+                let is_th = td.name() == "th";
                 if c == 0 {
-                    first_th = Some(td.name == "th");
+                    first_th = Some(is_th);
                     first_col = true;
                 }
-                all_th &= td.name == "th";
+                all_th &= is_th;
                 any = true;
                 cells += 1;
                 let colspan: usize = td.attr("colspan").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
@@ -600,8 +796,8 @@ fn parse_table(e: &Element) -> Table {
                 }
                 rows[r][c] = TableCell {
                     blocks: non_empty(parse_blocks(&td.children)),
-                    bg: td.attr("background-color").map(|s| ColorName(s.into())),
-                    valign: td.attr("vertical-align").filter(|v| matches!(*v, "top" | "center" | "middle" | "bottom")).map(str::to_string),
+                    bg: td.attr("background-color").map(|s| ColorName(s.into_owned())),
+                    valign: td.attr("vertical-align").filter(|v| matches!(v.as_ref(), "top" | "center" | "middle" | "bottom")).map(Cow::into_owned),
                     colspan: colspan as u32,
                     rowspan: rowspan as u32,
                 };
@@ -627,59 +823,103 @@ fn parse_table(e: &Element) -> Table {
             }
         }
     }
-    let mut t = Table { col_widths, header_rows, header_col, caption: e.attr("caption").filter(|c| !c.is_empty()).map(str::to_string), rows, nowrap };
+    let mut t = Table { col_widths, header_rows, header_col, caption: e.attr("caption").filter(|c| !c.is_empty()).map(Cow::into_owned), rows, nowrap };
     t.repair();
     t
 }
 
-fn figure_source(e: &Element) -> Option<&Element> {
+fn figure_source<'a>(e: &'a Element<'a>) -> Option<&'a Element<'a>> {
     e.children.iter().find_map(|n| match n {
-        Node::El(c) if c.name == "source" => Some(c),
+        Node::El(c) if c.name() == "source" => Some(c),
         _ => None,
     })
 }
 
-fn file_of(e: &Element, view: FileView) -> FileBlock {
+fn file_of(e: &Element<'_>, view: FileView) -> FileBlock {
     let (src_kind, src) = ["path", "token"]
         .iter()
-        .find_map(|k| e.attr(k).map(|v| (k.to_string(), v.to_string())))
+        .find_map(|k| e.attr(k).map(|v| ((*k).to_string(), v.into_owned())))
         .unwrap_or(("path".into(), String::new()));
-    let name = e.attr("name").map(str::to_string).unwrap_or_else(|| {
+    let name = e.attr("name").map(Cow::into_owned).unwrap_or_else(|| {
         if src_kind == "path" { src.rsplit('/').next().unwrap_or_default().to_string() } else { String::new() }
     });
     FileBlock { src_kind, src, name, view }
 }
 
-fn source_xml(f: &FileBlock) -> String {
+fn write_source_xml(s: &mut String, f: &FileBlock, in_cell: bool) {
     let kind = if f.src_kind == "token" { "token" } else { "path" };
-    format!("<source {kind}=\"{}\" name=\"{}\"/>", esc_attr(&f.src), esc_attr(&f.name))
+    s.push_str("<source ");
+    s.push_str(kind);
+    s.push_str("=\"");
+    write_esc_attr(s, &f.src, in_cell);
+    s.push_str("\" name=\"");
+    write_esc_attr(s, &f.name, in_cell);
+    s.push_str("\"/>");
+}
+
+fn source_xml(f: &FileBlock) -> String {
+    let mut s = String::with_capacity(f.src.len() + f.name.len() + 24);
+    write_source_xml(&mut s, f, IN_CELL.get());
+    s
 }
 
 pub fn to_inline(kind: InlineKind) -> Inline {
     let xml = match &kind {
-        InlineKind::Equation(src) => format!("<latex>{}</latex>", esc(src)),
+        InlineKind::Equation(src) => {
+            let mut s = String::with_capacity(src.len() + 16);
+            s.push_str("<latex>");
+            write_esc(&mut s, src, false);
+            s.push_str("</latex>");
+            s
+        }
         InlineKind::File(f) => source_xml(f),
         InlineKind::Button(b) => {
-            let mut xml = format!("<button action=\"{}\"", b.action.name());
+            let mut xml = String::with_capacity(b.text.len() + b.src.len() + 48);
+            xml.push_str("<button action=\"");
+            xml.push_str(b.action.name());
+            xml.push('"');
             if b.action == ButtonAction::OpenLink && !b.src.is_empty() {
-                xml.push_str(&format!(" src=\"{}\"", esc_attr(&b.src)));
+                xml.push_str(" src=\"");
+                write_esc_attr(&mut xml, &b.src, false);
+                xml.push('"');
             }
             if !b.color.is_empty() {
-                xml.push_str(&format!(" background-color=\"{}\"", esc_attr(&b.color)));
+                xml.push_str(" background-color=\"");
+                write_esc_attr(&mut xml, &b.color, false);
+                xml.push('"');
             }
-            xml.push_str(&format!(">{}</button>", esc(&b.text)));
+            xml.push('>');
+            write_esc(&mut xml, &b.text, false);
+            xml.push_str("</button>");
             xml
         }
         InlineKind::Reminder(r) => {
-            let mut xml = format!("<time expire-time=\"{}\" notify-time=\"{}\" should-notify=\"{}\"", r.expire, r.notify, r.should_notify);
+            let mut xml = String::with_capacity(96);
+            let _ = write!(xml, "<time expire-time=\"{}\" notify-time=\"{}\" should-notify=\"{}\"", r.expire, r.notify, r.should_notify);
             if r.whole_day {
                 xml.push_str(" is-whole-day=\"true\"");
             }
-            xml.push_str(&format!(">{}</time>", esc(&r.label(" "))));
+            xml.push('>');
+            write_esc(&mut xml, &r.label(" "), false);
+            xml.push_str("</time>");
             xml
         }
-        InlineKind::DocLink(l) => format!("<cite type=\"doc\" doc-id=\"{}\" file-type=\"docx\">{}</cite>", esc_attr(&l.id), esc(&l.title)),
-        InlineKind::Footnote(id) => format!("<footnote-ref id=\"{}\"/>", esc_attr(id)),
+        InlineKind::DocLink(l) => {
+            let mut xml = String::with_capacity(l.id.len() + l.title.len() + 48);
+            xml.push_str("<cite type=\"doc\" doc-id=\"");
+            write_esc_attr(&mut xml, &l.id, false);
+            xml.push_str("\" file-type=\"docx\">");
+            write_esc(&mut xml, &l.title, false);
+            xml.push_str("</cite>");
+            xml
+        }
+        InlineKind::Footnote(id) => {
+            let mut xml = String::with_capacity(id.len() + 24);
+            xml.push_str("<footnote-ref id=\"");
+            write_esc_attr(&mut xml, id, false);
+            xml.push_str("\"/>");
+            xml
+        }
         InlineKind::Other { tag } => format!("<{tag}/>"),
     };
     match parse_dom(&xml).ok().and_then(|n| n.into_iter().next()) {
@@ -689,22 +929,29 @@ pub fn to_inline(kind: InlineKind) -> Inline {
 }
 
 pub fn doc_link_href_xml(href: &str, title: &str) -> String {
-    format!("<cite type=\"doc\" href=\"{}\" file-type=\"docx\">{}</cite>", esc_attr(href), esc(title))
+    let mut s = String::with_capacity(href.len() + title.len() + 48);
+    s.push_str("<cite type=\"doc\" href=\"");
+    write_esc_attr(&mut s, href, false);
+    s.push_str("\" file-type=\"docx\">");
+    write_esc(&mut s, title, false);
+    s.push_str("</cite>");
+    s
 }
 
 pub fn doc_link_href(xml: &str) -> Option<String> {
     match parse_dom(xml).ok()?.into_iter().next()? {
-        Node::El(e) if e.name == "cite" && e.attr("doc-id").is_none() => e.attr("href").map(str::to_string),
+        Node::El(e) if e.name() == "cite" && e.attr("doc-id").is_none() => e.attr("href").map(Cow::into_owned),
         _ => None,
     }
 }
 
-fn inline_of(e: &Element) -> Inline {
-    let kind = match e.name.as_str() {
+fn inline_of(e: &Element<'_>) -> Inline {
+    let name = e.name();
+    let kind = match name {
         "latex" => Some(InlineKind::Equation(code_text(&e.children))),
         "source" => Some(InlineKind::File(file_of(e, FileView::Card))),
         "button" => {
-            let action = match e.attr("action") {
+            let action = match e.attr("action").as_deref() {
                 Some("DuplicatePage") => ButtonAction::DuplicatePage,
                 Some("FollowPage") => ButtonAction::FollowPage,
                 _ => ButtonAction::OpenLink,
@@ -712,21 +959,21 @@ fn inline_of(e: &Element) -> Inline {
             Some(InlineKind::Button(InlineButton {
                 text: inline_text(&e.children).plain_text(),
                 action,
-                src: e.attr("src").unwrap_or_default().to_string(),
-                color: e.attr("background-color").unwrap_or(BUTTON_DEFAULT_COLOR).to_string(),
+                src: e.attr("src").map(Cow::into_owned).unwrap_or_default(),
+                color: e.attr("background-color").map(Cow::into_owned).unwrap_or_else(|| BUTTON_DEFAULT_COLOR.to_string()),
             }))
         }
         "time" => reminder_of(e).map(InlineKind::Reminder),
-        "cite" if e.attr("type") == Some("doc") => {
-            e.attr("doc-id").or_else(|| e.attr("href")).map(|id| InlineKind::DocLink(InlineDocLink { id: id.to_string(), title: code_text(&e.children) }))
+        "cite" if e.attr("type").as_deref() == Some("doc") => {
+            e.attr("doc-id").or_else(|| e.attr("href")).map(|id| InlineKind::DocLink(InlineDocLink { id: id.into_owned(), title: code_text(&e.children) }))
         }
-        "footnote-ref" => e.attr("id").filter(|id| !id.is_empty()).map(|id| InlineKind::Footnote(id.to_string())),
+        "footnote-ref" => e.attr("id").filter(|id| !id.is_empty()).map(|id| InlineKind::Footnote(id.into_owned())),
         _ => None,
     };
-    Inline { kind: kind.unwrap_or_else(|| InlineKind::Other { tag: e.name.clone() }), xml: serialize_el(e) }
+    Inline { kind: kind.unwrap_or_else(|| InlineKind::Other { tag: name.to_string() }), xml: serialize_el(e) }
 }
 
-fn reminder_of(e: &Element) -> Option<InlineReminder> {
+fn reminder_of(e: &Element<'_>) -> Option<InlineReminder> {
     let expire: i64 = e.attr("expire-time")?.trim().parse().ok()?;
     let notify = e.attr("notify-time").and_then(|v| v.trim().parse().ok()).unwrap_or(expire);
     let whole_day = match e.attr("is-whole-day") {
@@ -736,83 +983,116 @@ fn reminder_of(e: &Element) -> Option<InlineReminder> {
             (h, mi) == (23, 59)
         }
     };
-    Some(InlineReminder { expire, notify, should_notify: e.attr("should-notify") != Some("false"), whole_day })
+    Some(InlineReminder { expire, notify, should_notify: e.attr("should-notify").as_deref() != Some("false"), whole_day })
 }
 
 pub fn raw_summary(xml: &str) -> (String, Option<String>) {
     let Ok(nodes) = parse_dom(xml) else { return (String::new(), None) };
     let link = nodes.iter().find_map(|n| match n {
-        Node::El(e) => ["href", "url", "src", "link"].iter().find_map(|k| e.attr(k)).map(str::to_string),
+        Node::El(e) => ["href", "url", "src", "link"].iter().find_map(|k| e.attr(k)).map(Cow::into_owned),
         Node::Text(_) => None,
     });
     (code_text(&nodes).trim().to_string(), link)
 }
 
-fn code_text(nodes: &[Node]) -> String {
-    let mut s = String::new();
+fn push_code_text(nodes: &[Node<'_>], s: &mut String) {
     for n in nodes {
         match n {
             Node::Text(t) => s.push_str(t),
-            Node::El(e) if e.name == "br" => s.push('\n'),
-            Node::El(e) => s.push_str(&code_text(&e.children)),
+            Node::El(e) if e.name() == "br" => s.push('\n'),
+            Node::El(e) => push_code_text(&e.children, s),
         }
     }
+}
+
+fn code_text(nodes: &[Node<'_>]) -> String {
+    let mut s = String::new();
+    push_code_text(nodes, &mut s);
     s
 }
 
-fn inline_text(nodes: &[Node]) -> RichText {
+#[inline]
+fn push_rich_ref(out: &mut RichText, s: &str, marks: &Marks) {
+    if s.is_empty() { return; }
+    out.text.push_str(s);
+    match out.runs.last_mut() {
+        Some(last) if last.marks == *marks => last.len += s.len(),
+        _ => out.runs.push(Run { len: s.len(), marks: marks.clone() }),
+    }
+}
+
+fn push_inline_text(t: &str, marks: &Marks, out: &mut RichText) {
+    if t.is_empty() { return; }
+    if !t.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+        push_rich_ref(out, t, marks);
+        return;
+    }
+    let ws = |c: char| c.is_ascii_whitespace();
+    let body_end = t.trim_end_matches(ws).len();
+    let t = &t[..t[body_end..].find('\n').map_or(t.len(), |k| body_end + k)];
+    let body_start = t.len() - t.trim_start_matches(ws).len();
+    let t = &t[t[..body_start].rfind('\n').map_or(0, |k| k + 1)..];
+    if t.is_empty() { return; }
+    if !t.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+        push_rich_ref(out, t, marks);
+    } else {
+        let mut clean = String::with_capacity(t.len());
+        for part in t.split(['\n', '\r']) {
+            clean.push_str(part);
+        }
+        push_rich_ref(out, &clean, marks);
+    }
+}
+
+fn inline_text(nodes: &[Node<'_>]) -> RichText {
     let mut out = RichText::default();
     walk_inline(nodes, &Marks::default(), &mut out);
     out
 }
 
-fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) {
+fn walk_inline_el(e: &Element<'_>, marks: &Marks, out: &mut RichText) {
+    let name = e.name();
+    if name == "br" {
+        push_rich_ref(out, "\n", marks);
+        return;
+    }
+    let mut m = marks.clone();
+    match name {
+        "b" | "strong" => m.bold = true,
+        "em" | "i" => m.italic = true,
+        "u" => m.underline = true,
+        "del" | "s" => m.strike = true,
+        "code" => m.code = true,
+        "a" if e.attr("type").as_deref() != Some("url-preview") => {
+            m.link = e.attr("href").map(Cow::into_owned);
+        }
+        "span" => {
+            if let Some(c) = e.attr("text-color") {
+                m.text_color = Some(ColorName(c.into_owned()));
+            }
+            if let Some(c) = e.attr("background-color") {
+                m.bg_color = Some(ColorName(c.into_owned()));
+            }
+            if let Some(kind) = e.attr("annotation").and_then(|v| AnnotationKind::parse(&v)) {
+                let color = e.attr("annotation-color").filter(|s| !s.is_empty()).map(Cow::into_owned);
+                m.annotation = Some(Annotation::new(kind, color));
+            }
+            for id in ids_attr(e) { crate::comments::add_id(&mut m.comments, &id); }
+        }
+        _ => {
+            m.inline = Some(inline_of(e));
+            out.push("\u{fffc}", m);
+            return;
+        }
+    }
+    walk_inline(&e.children, &m, out);
+}
+
+fn walk_inline(nodes: &[Node<'_>], marks: &Marks, out: &mut RichText) {
     for n in nodes {
         match n {
-            Node::Text(t) => {
-                let ws = |c: char| c.is_ascii_whitespace();
-                let body_end = t.trim_end_matches(ws).len();
-                let t = &t[..t[body_end..].find('\n').map_or(t.len(), |k| body_end + k)];
-                let body_start = t.len() - t.trim_start_matches(ws).len();
-                let t = t[t[..body_start].rfind('\n').map_or(0, |k| k + 1)..].replace(['\n', '\r'], "");
-                out.push(&t, marks.clone());
-            }
-            Node::El(e) => {
-                let mut m = marks.clone();
-                match e.name.as_str() {
-                    "br" => {
-                        out.push("\n", marks.clone());
-                        continue;
-                    }
-                    "b" | "strong" => m.bold = true,
-                    "em" | "i" => m.italic = true,
-                    "u" => m.underline = true,
-                    "del" | "s" => m.strike = true,
-                    "code" => m.code = true,
-                    "a" if e.attr("type") != Some("url-preview") => {
-                        m.link = e.attr("href").map(str::to_string);
-                    }
-                    "span" => {
-                        if let Some(c) = e.attr("text-color") {
-                            m.text_color = Some(ColorName(c.into()));
-                        }
-                        if let Some(c) = e.attr("background-color") {
-                            m.bg_color = Some(ColorName(c.into()));
-                        }
-                        if let Some(kind) = e.attr("annotation").and_then(AnnotationKind::parse) {
-                            let color = e.attr("annotation-color").filter(|s| !s.is_empty()).map(str::to_string);
-                            m.annotation = Some(Annotation::new(kind, color));
-                        }
-                        for id in ids_attr(e) { crate::comments::add_id(&mut m.comments, &id); }
-                    }
-                    _ => {
-                        m.inline = Some(inline_of(e));
-                        out.push("\u{fffc}", m);
-                        continue;
-                    }
-                }
-                walk_inline(&e.children, &m, out);
-            }
+            Node::Text(t) => push_inline_text(t, marks, out),
+            Node::El(e) => walk_inline_el(e, marks, out),
         }
     }
 }
@@ -826,25 +1106,31 @@ fn trim_rich(t: &mut RichText) {
 }
 
 pub fn serialize(doc: &Document) -> String {
-    let mut s = String::new();
+    let mut cap = doc.title.text.len() + 64;
+    doc.for_each_block(|b| cap += b.text.text.len() + 32);
+    let mut s = String::with_capacity(cap);
     s.push_str("<title");
     if let Some(icon) = &doc.icon {
-        s.push_str(&format!(" icon=\"{}\"", esc_attr(icon)));
+        s.push_str(" icon=\"");
+        write_esc_attr(&mut s, icon, false);
+        s.push('"');
     }
     if let Some(c) = &doc.cover {
-        s.push_str(&format!(" cover=\"{}\"", esc_attr(&c.src)));
+        s.push_str(" cover=\"");
+        write_esc_attr(&mut s, &c.src, false);
+        s.push('"');
         if c.x != 0. {
-            s.push_str(&format!(" cover-x=\"{}\"", c.x));
+            let _ = write!(s, " cover-x=\"{}\"", c.x);
         }
         if c.y != 0. {
-            s.push_str(&format!(" cover-y=\"{}\"", c.y));
+            let _ = write!(s, " cover-y=\"{}\"", c.y);
         }
     }
     s.push('>');
-    write_inline(&doc.title, &mut s);
+    write_inline(&doc.title, &mut s, false);
     s.push_str("</title>\n");
     if let Some(yaml) = &doc.props { write_props(yaml, &mut s); }
-    write_blocks(&doc.blocks, &mut s, 0);
+    write_blocks(&doc.blocks, &mut s, 0, false);
     write_comments(&doc.comments, &mut s);
     s
 }
@@ -853,23 +1139,49 @@ thread_local! {
     static IN_CELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    let in_cell = IN_CELL.get();
-    for c in s.chars() {
-        match c {
-            '<' => o.push_str("&lt;"),
-            '>' => o.push_str("&gt;"),
-            '&' => o.push_str("&amp;"),
-            '\n' if in_cell => o.push_str("&#10;"),
-            _ => o.push(c),
-        }
+#[inline]
+fn write_esc(o: &mut String, s: &str, in_cell: bool) {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'&' => "&amp;",
+            b'\n' if in_cell => "&#10;",
+            _ => continue,
+        };
+        if i > last { o.push_str(&s[last..i]); }
+        o.push_str(rep);
+        last = i + 1;
     }
-    o
+    if last < bytes.len() { o.push_str(&s[last..]); }
+}
+
+#[inline]
+fn write_esc_attr(o: &mut String, s: &str, in_cell: bool) {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'&' => "&amp;",
+            b'"' => "&quot;",
+            b'\n' if in_cell => "&#10;",
+            _ => continue,
+        };
+        if i > last { o.push_str(&s[last..i]); }
+        o.push_str(rep);
+        last = i + 1;
+    }
+    if last < bytes.len() { o.push_str(&s[last..]); }
 }
 
 pub(crate) fn esc_attr(s: &str) -> String {
-    esc(s).replace('"', "&quot;")
+    let mut o = String::with_capacity(s.len());
+    write_esc_attr(&mut o, s, IN_CELL.get());
+    o
 }
 
 fn align_attr(a: Align) -> &'static str {
@@ -881,50 +1193,75 @@ fn align_attr(a: Align) -> &'static str {
     }
 }
 
-fn indent(s: &mut String, depth: usize) {
-    if IN_CELL.get() {
-        return;
-    }
-    for _ in 0..depth {
-        s.push_str("  ");
+#[inline]
+fn write_bg_attr(s: &mut String, b: &Block, in_cell: bool) {
+    if let Some(c) = &b.bg && b.kind.takes_bg() {
+        s.push_str(" background-color=\"");
+        write_esc_attr(s, &c.0, in_cell);
+        s.push('"');
     }
 }
 
-fn write_blocks(blocks: &[Block], s: &mut String, depth: usize) {
+#[inline]
+fn write_al(s: &mut String, b: &Block, in_cell: bool) {
+    s.push_str(align_attr(b.align));
+    write_bg_attr(s, b, in_cell);
+    write_cm_attr(s, b, in_cell);
+}
+
+#[inline]
+fn indent(s: &mut String, depth: usize, in_cell: bool) {
+    if in_cell || depth == 0 {
+        return;
+    }
+    const SPACES: &str = "                                ";
+    let mut rem = depth * 2;
+    while rem > 0 {
+        let n = rem.min(SPACES.len());
+        s.push_str(&SPACES[..n]);
+        rem -= n;
+    }
+}
+
+fn write_blocks(blocks: &[Block], s: &mut String, depth: usize, in_cell: bool) {
     let mut i = 0;
     while i < blocks.len() {
         let b = &blocks[i];
         match &b.kind {
             BlockKind::Bullet | BlockKind::Ordered { .. } => {
                 let ordered = matches!(b.kind, BlockKind::Ordered { .. });
-                let tag = if ordered { "ol" } else { "ul" };
-                indent(s, depth);
-                s.push_str(&format!("<{tag}>\n"));
+                let (open_tag, close_tag) = if ordered { ("<ol>\n", "</ol>\n") } else { ("<ul>\n", "</ul>\n") };
+                indent(s, depth, in_cell);
+                s.push_str(open_tag);
                 while i < blocks.len() && matches!(blocks[i].kind, BlockKind::Ordered { .. }) == ordered && blocks[i].kind.is_list() && !matches!(blocks[i].kind, BlockKind::Todo { .. }) {
                     let li = &blocks[i];
-                    indent(s, depth + 1);
-                    let seq = match li.kind {
-                        BlockKind::Ordered { seq: Some(n) } => format!(" seq=\"{n}\""),
-                        _ => String::new(),
-                    };
-                    s.push_str(&format!("<li{seq}{}{}{}{}>", align_attr(li.align), bg_attr(li), folded_attr(li.folded), cm_attr(li)));
-                    write_inline(&li.text, s);
+                    indent(s, depth + 1, in_cell);
+                    s.push_str("<li");
+                    if let BlockKind::Ordered { seq: Some(n) } = li.kind {
+                        let _ = write!(s, " seq=\"{n}\"");
+                    }
+                    s.push_str(align_attr(li.align));
+                    write_bg_attr(s, li, in_cell);
+                    s.push_str(folded_attr(li.folded));
+                    write_cm_attr(s, li, in_cell);
+                    s.push('>');
+                    write_inline(&li.text, s, in_cell);
                     if li.text.is_empty() && li.children.first().is_some_and(|c| matches!(c.kind, BlockKind::Text)) {
                         s.push_str("<p></p>");
                     }
                     if !li.children.is_empty() {
                         s.push('\n');
-                        write_blocks(&li.children, s, depth + 2);
-                        indent(s, depth + 1);
+                        write_blocks(&li.children, s, depth + 2, in_cell);
+                        indent(s, depth + 1, in_cell);
                     }
                     s.push_str("</li>\n");
                     i += 1;
                 }
-                indent(s, depth);
-                s.push_str(&format!("</{tag}>\n"));
+                indent(s, depth, in_cell);
+                s.push_str(close_tag);
                 continue;
             }
-            _ => write_block(b, s, depth),
+            _ => write_block(b, s, depth, in_cell),
         }
         i += 1;
     }
@@ -934,133 +1271,179 @@ fn folded_attr(folded: bool) -> &'static str {
     if folded { " folded=\"true\"" } else { "" }
 }
 
-fn write_text_with_children(b: &Block, close: &str, s: &mut String, depth: usize) {
-    write_inline(&b.text, s);
+fn write_text_with_children(b: &Block, close: &str, s: &mut String, depth: usize, in_cell: bool) {
+    write_inline(&b.text, s, in_cell);
     if !b.children.is_empty() {
         s.push('\n');
-        write_blocks(&b.children, s, depth + 1);
-        indent(s, depth);
+        write_blocks(&b.children, s, depth + 1, in_cell);
+        indent(s, depth, in_cell);
     }
     s.push_str(close);
     s.push('\n');
 }
 
-fn write_block(b: &Block, s: &mut String, depth: usize) {
-    indent(s, depth);
-    let al = format!("{}{}{}", align_attr(b.align), bg_attr(b), cm_attr(b));
+fn write_block(b: &Block, s: &mut String, depth: usize, in_cell: bool) {
+    indent(s, depth, in_cell);
     let fo = folded_attr(b.folded && b.kind.has_text());
     match &b.kind {
         BlockKind::Text => {
-            s.push_str(&format!("<p{al}{fo}>"));
-            write_text_with_children(b, "</p>", s, depth);
+            s.push_str("<p");
+            write_al(s, b, in_cell);
+            s.push_str(fo);
+            s.push('>');
+            write_text_with_children(b, "</p>", s, depth, in_cell);
         }
         BlockKind::Heading { level, seq_auto } => {
-            let seq = if *seq_auto { " seq=\"auto\"" } else { "" };
-            s.push_str(&format!("<h{level}{seq}{al}{fo}>"));
-            write_text_with_children(b, &format!("</h{level}>"), s, depth);
-        }
-        BlockKind::Todo { done } => {
-            s.push_str(&format!("<checkbox done=\"{done}\"{al}{fo}>"));
-            write_inline(&b.text, s);
+            s.push_str("<h");
+            s.push((b'0' + *level) as char);
+            if *seq_auto { s.push_str(" seq=\"auto\""); }
+            write_al(s, b, in_cell);
+            s.push_str(fo);
+            s.push('>');
+            write_inline(&b.text, s, in_cell);
             if !b.children.is_empty() {
                 s.push('\n');
-                write_blocks(&b.children, s, depth + 1);
-                indent(s, depth);
+                write_blocks(&b.children, s, depth + 1, in_cell);
+                indent(s, depth, in_cell);
             }
-            s.push_str("</checkbox>\n");
+            s.push_str("</h");
+            s.push((b'0' + *level) as char);
+            s.push_str(">\n");
+        }
+        BlockKind::Todo { done } => {
+            s.push_str(if *done { "<checkbox done=\"true\"" } else { "<checkbox done=\"false\"" });
+            write_al(s, b, in_cell);
+            s.push_str(fo);
+            s.push('>');
+            write_text_with_children(b, "</checkbox>", s, depth, in_cell);
         }
         BlockKind::Bullet | BlockKind::Ordered { .. } => unreachable!("handled by write_blocks"),
         BlockKind::Code { lang, caption, wrap, show_code, raw, lines } => {
-            s.push_str(&format!("<pre lang=\"{}\"", esc_attr(&crate::lang::to_token(lang))));
+            s.push_str("<pre lang=\"");
+            write_esc_attr(s, &crate::lang::to_token(lang), in_cell);
+            s.push('"');
             if let Some(c) = caption {
-                s.push_str(&format!(" caption=\"{}\"", esc_attr(c)));
+                s.push_str(" caption=\"");
+                write_esc_attr(s, c, in_cell);
+                s.push('"');
             }
-            if *wrap {
-                s.push_str(" wrap=\"true\"");
-            }
-            if *show_code {
-                s.push_str(" view=\"code\"");
-            }
-            if *raw {
-                s.push_str(" md-raw=\"true\"");
-            }
-            if !*lines {
-                s.push_str(" line-numbers=\"false\"");
-            }
+            if *wrap { s.push_str(" wrap=\"true\""); }
+            if *show_code { s.push_str(" view=\"code\""); }
+            if *raw { s.push_str(" md-raw=\"true\""); }
+            if !*lines { s.push_str(" line-numbers=\"false\""); }
             s.push_str(fo);
-            s.push_str(&cm_attr(b));
+            write_cm_attr(s, b, in_cell);
             s.push_str("><code>");
-            s.push_str(&esc(&b.text.text));
+            write_esc(s, &b.text.text, in_cell);
             s.push_str("</code></pre>\n");
         }
         BlockKind::Quote => {
-            s.push_str(&format!("<blockquote{}{}>\n", bg_attr(b), cm_attr(b)));
-            write_blocks(&b.children, s, depth + 1);
-            indent(s, depth);
+            s.push_str("<blockquote");
+            write_bg_attr(s, b, in_cell);
+            write_cm_attr(s, b, in_cell);
+            s.push_str(">\n");
+            write_blocks(&b.children, s, depth + 1, in_cell);
+            indent(s, depth, in_cell);
             s.push_str("</blockquote>\n");
         }
         BlockKind::Callout { emoji, bg, border, text_color, md } => {
-            s.push_str(&format!("<callout emoji=\"{}\"", esc_attr(emoji)));
+            s.push_str("<callout emoji=\"");
+            write_esc_attr(s, emoji, in_cell);
+            s.push('"');
             if let Some(c) = bg {
-                s.push_str(&format!(" background-color=\"{}\"", esc_attr(&c.0)));
+                s.push_str(" background-color=\"");
+                write_esc_attr(s, &c.0, in_cell);
+                s.push('"');
             }
             if let Some(c) = border {
-                s.push_str(&format!(" border-color=\"{}\"", esc_attr(&c.0)));
+                s.push_str(" border-color=\"");
+                write_esc_attr(s, &c.0, in_cell);
+                s.push('"');
             }
             if let Some(c) = text_color {
-                s.push_str(&format!(" text-color=\"{}\"", esc_attr(&c.0)));
+                s.push_str(" text-color=\"");
+                write_esc_attr(s, &c.0, in_cell);
+                s.push('"');
             }
             if let Some(t) = md {
-                s.push_str(&format!(" md-type=\"{}\"", esc_attr(t)));
+                s.push_str(" md-type=\"");
+                write_esc_attr(s, t, in_cell);
+                s.push('"');
             }
-            s.push_str(&cm_attr(b));
+            write_cm_attr(s, b, in_cell);
             s.push_str(">\n");
-            write_blocks(&b.children, s, depth + 1);
-            indent(s, depth);
+            write_blocks(&b.children, s, depth + 1, in_cell);
+            indent(s, depth, in_cell);
             s.push_str("</callout>\n");
         }
-        BlockKind::Divider => s.push_str(&format!("<hr{}/>\n", cm_attr(b))),
-        BlockKind::SubPageList => s.push_str(&format!("<sub-page-list{}/>\n", cm_attr(b))),
+        BlockKind::Divider => {
+            s.push_str("<hr");
+            write_cm_attr(s, b, in_cell);
+            s.push_str("/>\n");
+        }
+        BlockKind::SubPageList => {
+            s.push_str("<sub-page-list");
+            write_cm_attr(s, b, in_cell);
+            s.push_str("/>\n");
+        }
         BlockKind::Countdown(c) => {
-            s.push_str(&format!(
-                "<countdown duration=\"{}\" start-time=\"{}\" notify=\"{}\" color=\"{}\" timing=\"{}\"",
-                fmt_num(c.duration as f32),
-                c.start,
-                c.notify,
-                esc_attr(&c.color),
-                if c.by_date { "date" } else { "duration" }
-            ));
+            s.push_str("<countdown duration=\"");
+            write_num(s, c.duration as f32);
+            let _ = write!(s, "\" start-time=\"{}\" notify=\"{}\" color=\"", c.start, c.notify);
+            write_esc_attr(s, &c.color, in_cell);
+            s.push_str(if c.by_date { "\" timing=\"date\"" } else { "\" timing=\"duration\"" });
             if c.dhms != [0; 4] {
                 let [d, h, m, sec] = c.dhms;
-                s.push_str(&format!(" days=\"{d}\" hours=\"{h}\" minutes=\"{m}\" seconds=\"{sec}\""));
+                let _ = write!(s, " days=\"{d}\" hours=\"{h}\" minutes=\"{m}\" seconds=\"{sec}\"");
             }
             if !c.date.is_empty() {
-                s.push_str(&format!(" date=\"{}\" time=\"{}\"", esc_attr(&c.date), esc_attr(&c.time)));
+                s.push_str(" date=\"");
+                write_esc_attr(s, &c.date, in_cell);
+                s.push_str("\" time=\"");
+                write_esc_attr(s, &c.time, in_cell);
+                s.push('"');
             }
-            s.push_str(&cm_attr(b));
+            write_cm_attr(s, b, in_cell);
             s.push_str("/>\n");
         }
         BlockKind::File(f) => {
-            let view = if f.view == FileView::Preview { "Preview" } else { "Card" };
-            s.push_str(&format!("<figure view-type=\"{view}\"{al}>{}</figure>\n", source_xml(f)));
+            s.push_str(if f.view == FileView::Preview { "<figure view-type=\"Preview\"" } else { "<figure view-type=\"Card\"" });
+            write_al(s, b, in_cell);
+            s.push('>');
+            write_source_xml(s, f, in_cell);
+            s.push_str("</figure>\n");
         }
         BlockKind::Image { src_kind, src, width, height, caption, crop, share } => {
-            s.push_str(&format!("<img {}=\"{}\"", src_kind, esc_attr(src)));
+            s.push_str("<img ");
+            s.push_str(src_kind);
+            s.push_str("=\"");
+            write_esc_attr(s, src, in_cell);
+            s.push('"');
             if let Some(w) = width {
-                s.push_str(&format!(" width=\"{}\"", fmt_num(*w)));
+                s.push_str(" width=\"");
+                write_num(s, *w);
+                s.push('"');
             }
             if let Some(h) = height {
-                s.push_str(&format!(" height=\"{}\"", fmt_num(*h)));
+                s.push_str(" height=\"");
+                write_num(s, *h);
+                s.push('"');
             }
             if let Some(r) = share {
-                s.push_str(&format!(" width-ratio=\"{}\"", (r * 10000.).round() / 10000.));
+                let _ = write!(s, " width-ratio=\"{}\"", (r * 10000.).round() / 10000.);
             }
             if let Some(c) = caption.as_ref().filter(|c| !c.is_empty()) {
-                s.push_str(&format!(" caption=\"{}\"", esc_attr(c)));
+                s.push_str(" caption=\"");
+                write_esc_attr(s, c, in_cell);
+                s.push('"');
             }
             if let Some(c) = crop {
-                let v: Vec<String> = c.iter().map(|x| format!("{}", (x * 10000.).round() / 10000.)).collect();
-                s.push_str(&format!(" crop=\"{}\"", v.join(",")));
+                s.push_str(" crop=\"");
+                for (i, x) in c.iter().enumerate() {
+                    if i > 0 { s.push(','); }
+                    let _ = write!(s, "{}", (x * 10000.).round() / 10000.);
+                }
+                s.push('"');
             }
             s.push_str(match b.align {
                 Align::Left => " align=\"left\"",
@@ -1068,48 +1451,85 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 Align::Right => " align=\"right\"",
                 Align::Justify => " align=\"justify\"",
             });
-            s.push_str(&cm_attr(b));
+            write_cm_attr(s, b, in_cell);
             s.push_str("/>\n");
         }
-        BlockKind::Table(t) => write_table(t, s, depth, &cm_attr(b)),
+        BlockKind::Table(t) => write_table(t, s, depth, b, in_cell),
         BlockKind::Grid => {
-            s.push_str(&format!("<grid{}>\n", cm_attr(b)));
+            s.push_str("<grid");
+            write_cm_attr(s, b, in_cell);
+            s.push_str(">\n");
             for col in &b.children {
                 let ratio = if let BlockKind::Column { ratio } = col.kind { ratio } else { 0.5 };
-                indent(s, depth + 1);
-                s.push_str(&format!("<column width-ratio=\"{}\"{}>\n", fmt_num(ratio), cm_attr(col)));
-                write_blocks(&col.children, s, depth + 2);
-                indent(s, depth + 1);
+                indent(s, depth + 1, in_cell);
+                s.push_str("<column width-ratio=\"");
+                write_num(s, ratio);
+                s.push('"');
+                write_cm_attr(s, col, in_cell);
+                s.push_str(">\n");
+                write_blocks(&col.children, s, depth + 2, in_cell);
+                indent(s, depth + 1, in_cell);
                 s.push_str("</column>\n");
             }
-            indent(s, depth);
+            indent(s, depth, in_cell);
             s.push_str("</grid>\n");
         }
         BlockKind::Column { ratio } => {
-            s.push_str(&format!("<column width-ratio=\"{}\"{}>\n", fmt_num(*ratio), cm_attr(b)));
-            write_blocks(&b.children, s, depth + 1);
-            indent(s, depth);
+            s.push_str("<column width-ratio=\"");
+            write_num(s, *ratio);
+            s.push('"');
+            write_cm_attr(s, b, in_cell);
+            s.push_str(">\n");
+            write_blocks(&b.children, s, depth + 1, in_cell);
+            indent(s, depth, in_cell);
             s.push_str("</column>\n");
         }
         BlockKind::Board(bd) => {
-            s.push_str(&format!("<whiteboard type=\"excalidraw\" height=\"{}\"{}>", fmt_num(bd.height), cm_attr(b)));
-            s.push_str(&esc(&bd.scene_json()));
+            s.push_str("<whiteboard type=\"excalidraw\" height=\"");
+            write_num(s, bd.height);
+            s.push('"');
+            write_cm_attr(s, b, in_cell);
+            s.push('>');
+            write_esc(s, &bd.scene_json(), in_cell);
             s.push_str("</whiteboard>\n");
         }
         BlockKind::DataTable(t) => {
             s.push_str("<datatable");
-            if let Some(id) = &t.doc_id { s.push_str(&format!(" doc-id=\"{}\"", esc_attr(id))); }
-            s.push_str(&format!(" src=\"{}\"", esc_attr(&t.src)));
-            if let Some(n) = &t.table { s.push_str(&format!(" table=\"{}\"", esc_attr(n))); }
-            if let Some(n) = &t.view { s.push_str(&format!(" view=\"{}\"", esc_attr(n))); }
-            s.push_str(&format!(" height=\"{}\"", fmt_num(t.height)));
-            if let Some(w) = t.width { s.push_str(&format!(" width=\"{}\"", fmt_num(w))); }
-            s.push_str(&cm_attr(b));
+            if let Some(id) = &t.doc_id {
+                s.push_str(" doc-id=\"");
+                write_esc_attr(s, id, in_cell);
+                s.push('"');
+            }
+            s.push_str(" src=\"");
+            write_esc_attr(s, &t.src, in_cell);
+            s.push('"');
+            if let Some(n) = &t.table {
+                s.push_str(" table=\"");
+                write_esc_attr(s, n, in_cell);
+                s.push('"');
+            }
+            if let Some(n) = &t.view {
+                s.push_str(" view=\"");
+                write_esc_attr(s, n, in_cell);
+                s.push('"');
+            }
+            s.push_str(" height=\"");
+            write_num(s, t.height);
+            s.push('"');
+            if let Some(w) = t.width {
+                s.push_str(" width=\"");
+                write_num(s, w);
+                s.push('"');
+            }
+            write_cm_attr(s, b, in_cell);
             s.push_str("/>\n");
         }
         BlockKind::Raw { xml, .. } => {
-            if IN_CELL.get() {
-                s.push_str(&xml.replace('\n', "&#10;"));
+            if in_cell && xml.as_bytes().contains(&b'\n') {
+                for (i, part) in xml.split('\n').enumerate() {
+                    if i > 0 { s.push_str("&#10;"); }
+                    s.push_str(part);
+                }
             } else {
                 s.push_str(xml);
             }
@@ -1125,125 +1545,183 @@ fn parse_crop(v: &str) -> Option<[f32; 4]> {
     (ok && c != [0., 0., 1., 1.]).then_some(c)
 }
 
-fn fmt_num(v: f32) -> String {
-    if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{}", (v * 1000.0).round() / 1000.0) }
+#[inline]
+fn write_num(s: &mut String, v: f32) {
+    if v.fract() == 0.0 {
+        let _ = write!(s, "{}", v as i64);
+    } else {
+        let _ = write!(s, "{}", (v * 1000.0).round() / 1000.0);
+    }
 }
 
-fn write_table(t: &Table, s: &mut String, depth: usize, extra: &str) {
+fn write_table(t: &Table, s: &mut String, depth: usize, block: &Block, in_cell: bool) {
     s.push_str("<table");
     if let Some(c) = &t.caption {
-        s.push_str(&format!(" caption=\"{}\"", esc_attr(c)));
+        s.push_str(" caption=\"");
+        write_esc_attr(s, c, in_cell);
+        s.push('"');
     }
-    s.push_str(extra);
+    write_cm_attr(s, block, in_cell);
     s.push_str(">\n");
-    indent(s, depth + 1);
+    indent(s, depth + 1, in_cell);
     s.push_str("<colgroup>");
     for (c, w) in t.col_widths.iter().enumerate() {
-        s.push_str(&format!("<col width=\"{}\"{}/>", fmt_num(*w), if t.nowrap(c) { " wrap=\"false\"" } else { "" }));
+        s.push_str("<col width=\"");
+        write_num(s, *w);
+        s.push('"');
+        if t.nowrap(c) { s.push_str(" wrap=\"false\""); }
+        s.push_str("/>");
     }
     s.push_str("</colgroup>\n");
-    let write_rows = |rows: &[Vec<TableCell>], head: bool, s: &mut String| {
+    let mut cell_buf = String::new();
+    let mut write_rows = |rows: &[Vec<TableCell>], head: bool, s: &mut String| {
         for row in rows {
-            indent(s, depth + 2);
+            indent(s, depth + 2, in_cell);
             s.push_str("<tr>");
             for (c, cell) in row.iter().enumerate() {
                 if cell.is_covered() {
                     continue;
                 }
                 let tag = if head || (c == 0 && t.header_col) { "th" } else { "td" };
-                s.push_str(&format!("<{tag}"));
+                s.push('<');
+                s.push_str(tag);
                 if let Some(c) = &cell.bg {
-                    s.push_str(&format!(" background-color=\"{}\"", esc_attr(&c.0)));
+                    s.push_str(" background-color=\"");
+                    write_esc_attr(s, &c.0, in_cell);
+                    s.push('"');
                 }
                 if let Some(v) = &cell.valign {
-                    s.push_str(&format!(" vertical-align=\"{}\"", esc_attr(v)));
+                    s.push_str(" vertical-align=\"");
+                    write_esc_attr(s, v, in_cell);
+                    s.push('"');
                 }
                 if cell.colspan > 1 {
-                    s.push_str(&format!(" colspan=\"{}\"", cell.colspan));
+                    let _ = write!(s, " colspan=\"{}\"", cell.colspan);
                 }
                 if cell.rowspan > 1 {
-                    s.push_str(&format!(" rowspan=\"{}\"", cell.rowspan));
+                    let _ = write!(s, " rowspan=\"{}\"", cell.rowspan);
                 }
                 s.push('>');
-                let mut inner = String::new();
+                cell_buf.clear();
                 let outer = IN_CELL.replace(true);
-                write_blocks(&cell.blocks, &mut inner, 0);
+                write_blocks(&cell.blocks, &mut cell_buf, 0, true);
                 IN_CELL.set(outer);
-                s.push_str(&inner.replace('\n', ""));
-                s.push_str(&format!("</{tag}>"));
+                for part in cell_buf.split('\n') {
+                    s.push_str(part);
+                }
+                s.push_str("</");
+                s.push_str(tag);
+                s.push('>');
             }
             s.push_str("</tr>\n");
         }
     };
     let h = t.header_rows.min(t.rows.len());
     if h > 0 {
-        indent(s, depth + 1);
+        indent(s, depth + 1, in_cell);
         s.push_str("<thead>\n");
         write_rows(&t.rows[..h], true, s);
-        indent(s, depth + 1);
+        indent(s, depth + 1, in_cell);
         s.push_str("</thead>\n");
     }
-    indent(s, depth + 1);
+    indent(s, depth + 1, in_cell);
     s.push_str("<tbody>\n");
     write_rows(&t.rows[h..], false, s);
-    indent(s, depth + 1);
+    indent(s, depth + 1, in_cell);
     s.push_str("</tbody>\n");
-    indent(s, depth);
+    indent(s, depth, in_cell);
     s.push_str("</table>\n");
 }
 
-fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
-    let mut w = vec![];
+fn fill_wrappers(m: &Marks, in_cell: bool, w: &mut Vec<(Cow<'static, str>, &'static str)>) {
+    w.clear();
     if !m.comments.is_empty() {
-        w.push((format!("<span comment-ids=\"{}\">", esc_attr(&m.comments.join(" "))), "</span>"));
+        let mut open = String::from("<span comment-ids=\"");
+        for (i, id) in m.comments.iter().enumerate() {
+            if i > 0 { open.push(' '); }
+            write_esc_attr(&mut open, id, in_cell);
+        }
+        open.push_str("\">");
+        w.push((Cow::Owned(open), "</span>"));
     }
     if let Some(a) = &m.annotation {
-        let mut open = format!("<span annotation=\"{}\"", a.kind.as_str());
+        let mut open = String::from("<span annotation=\"");
+        open.push_str(a.kind.as_str());
+        open.push('"');
         if let Some(c) = &a.color {
-            open.push_str(&format!(" annotation-color=\"{}\"", esc_attr(c)));
+            open.push_str(" annotation-color=\"");
+            write_esc_attr(&mut open, c, in_cell);
+            open.push('"');
         }
         open.push('>');
-        w.push((open, "</span>"));
+        w.push((Cow::Owned(open), "</span>"));
     }
     if m.text_color.is_some() || m.bg_color.is_some() {
-        let mut open = "<span".to_string();
+        let mut open = String::from("<span");
         if let Some(c) = &m.text_color {
-            open.push_str(&format!(" text-color=\"{}\"", esc_attr(&c.0)));
+            open.push_str(" text-color=\"");
+            write_esc_attr(&mut open, &c.0, in_cell);
+            open.push('"');
         }
         if let Some(c) = &m.bg_color {
-            open.push_str(&format!(" background-color=\"{}\"", esc_attr(&c.0)));
+            open.push_str(" background-color=\"");
+            write_esc_attr(&mut open, &c.0, in_cell);
+            open.push('"');
         }
         open.push('>');
-        w.push((open, "</span>"));
+        w.push((Cow::Owned(open), "</span>"));
     }
     if let Some(href) = &m.link {
-        w.push((format!("<a href=\"{}\">", esc_attr(href)), "</a>"));
+        let mut open = String::with_capacity(href.len() + 12);
+        open.push_str("<a href=\"");
+        write_esc_attr(&mut open, href, in_cell);
+        open.push_str("\">");
+        w.push((Cow::Owned(open), "</a>"));
     }
-    for (on, o, c) in [
-        (m.bold, "<b>", "</b>"),
-        (m.italic, "<em>", "</em>"),
-        (m.underline, "<u>", "</u>"),
-        (m.strike, "<del>", "</del>"),
-        (m.code, "<code>", "</code>"),
-    ] {
-        if on {
-            w.push((o.to_string(), c));
-        }
-    }
-    w
+    if m.bold { w.push((Cow::Borrowed("<b>"), "</b>")); }
+    if m.italic { w.push((Cow::Borrowed("<em>"), "</em>")); }
+    if m.underline { w.push((Cow::Borrowed("<u>"), "</u>")); }
+    if m.strike { w.push((Cow::Borrowed("<del>"), "</del>")); }
+    if m.code { w.push((Cow::Borrowed("<code>"), "</code>")); }
 }
 
-fn write_inline(t: &RichText, s: &mut String) {
-    let mut stack: Vec<(String, &'static str)> = vec![];
-    let close_to = |stack: &mut Vec<(String, &'static str)>, n: usize, s: &mut String| {
-        while stack.len() > n {
+fn marks_plain(m: &Marks) -> bool {
+    !m.bold && !m.italic && !m.underline && !m.strike && !m.code
+        && m.link.is_none() && m.text_color.is_none() && m.bg_color.is_none()
+        && m.annotation.is_none() && m.inline.is_none() && m.comments.is_empty()
+}
+
+fn write_text_lines(text: &str, s: &mut String, in_cell: bool) {
+    if !text.as_bytes().contains(&b'\n') {
+        write_esc(s, text, in_cell);
+        return;
+    }
+    let mut first = true;
+    for part in text.split('\n') {
+        if !first {
+            s.push_str("<br/>");
+        }
+        first = false;
+        write_esc(s, part, in_cell);
+    }
+}
+
+fn write_inline(t: &RichText, s: &mut String, in_cell: bool) {
+    if t.runs.is_empty() {
+        return;
+    }
+    if t.runs.len() == 1 && marks_plain(&t.runs[0].marks) {
+        write_text_lines(&t.text, s, in_cell);
+        return;
+    }
+    let mut stack: Vec<(Cow<'static, str>, &'static str)> = Vec::new();
+    let mut want: Vec<(Cow<'static, str>, &'static str)> = Vec::new();
+    for (range, m) in t.spans() {
+        fill_wrappers(m, in_cell, &mut want);
+        let keep = stack.iter().zip(&want).take_while(|(a, b)| a == b).count();
+        while stack.len() > keep {
             s.push_str(stack.pop().unwrap().1);
         }
-    };
-    for (range, m) in t.spans() {
-        let want = wrappers(m);
-        let keep = stack.iter().zip(&want).take_while(|(a, b)| a == b).count();
-        close_to(&mut stack, keep, s);
         for w in &want[keep..] {
             s.push_str(&w.0);
             stack.push(w.clone());
@@ -1254,35 +1732,47 @@ fn write_inline(t: &RichText, s: &mut String) {
             }
             continue;
         }
-        let mut first = true;
-        for part in t.text[range].split('\n') {
-            if !first {
-                s.push_str("<br/>");
-            }
-            first = false;
-            s.push_str(&esc(part));
-        }
+        write_text_lines(&t.text[range], s, in_cell);
     }
-    close_to(&mut stack, 0, s);
+    while let Some((_, close)) = stack.pop() {
+        s.push_str(close);
+    }
 }
 
-fn serialize_el(e: &Element) -> String {
-    let mut s = format!("<{}", e.name);
-    for (k, v) in &e.attrs {
-        s.push_str(&format!(" {}=\"{}\"", k, esc_attr(v)));
+fn write_el(e: &Element<'_>, s: &mut String) {
+    let name = e.name();
+    s.push('<');
+    s.push_str(name);
+    if e.has_attrs() {
+        for a in e.start.attributes().flatten() {
+            let k = std::str::from_utf8(a.key.as_ref()).unwrap_or("");
+            let v = a.unescape_value().unwrap_or(Cow::Borrowed(""));
+            s.push(' ');
+            s.push_str(k);
+            s.push_str("=\"");
+            write_esc_attr(s, &v, false);
+            s.push('"');
+        }
     }
     if e.children.is_empty() {
         s.push_str("/>");
-        return s;
+        return;
     }
     s.push('>');
     for c in &e.children {
         match c {
-            Node::Text(t) => s.push_str(&esc(t)),
-            Node::El(c) => s.push_str(&serialize_el(c)),
+            Node::Text(t) => write_esc(s, t, false),
+            Node::El(c) => write_el(c, s),
         }
     }
-    s.push_str(&format!("</{}>", e.name));
+    s.push_str("</");
+    s.push_str(name);
+    s.push('>');
+}
+
+fn serialize_el(e: &Element<'_>) -> String {
+    let mut s = String::new();
+    write_el(e, &mut s);
     s
 }
 

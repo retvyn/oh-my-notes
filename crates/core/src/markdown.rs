@@ -99,12 +99,20 @@ pub fn to_markdown(doc: &Document) -> String {
 
 pub fn export(doc: &Document, opts: &Options) -> Export {
     let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
-    let mut out = String::new();
+    let pieces = w.pieces(&doc.blocks);
     let title = doc.title.text.trim();
-    if !title.is_empty() && !opts.in_place {
-        out.push_str(&format!("# {}\n\n", escape(title)));
+    let has_title = !title.is_empty() && !opts.in_place;
+    let cap: usize = pieces.iter().map(|p| p.sep.len() + p.text.len()).sum::<usize>() + if has_title { title.len() + 8 } else { 0 } + 1;
+    let mut out = String::with_capacity(cap);
+    if has_title {
+        out.push_str("# ");
+        escape_in_into(title, 0..title.len(), &mut out);
+        out.push_str("\n\n");
     }
-    out.push_str(&w.blocks(&doc.blocks));
+    for p in &pieces {
+        out.push_str(p.sep);
+        out.push_str(&p.text);
+    }
     let trimmed = out.trim_end().len();
     out.truncate(trimmed);
     out.push('\n');
@@ -228,19 +236,23 @@ impl Writer<'_> {
         read(format!("{}\n{}\n", a.text, b.text)) == [a.text.clone(), b.text.clone()]
     }
 
-    fn pieces(&mut self, bs: &[Block]) -> Vec<Piece> {
-        let mut out: Vec<Piece> = vec![];
+    fn pieces<'b>(&mut self, bs: &'b [Block]) -> Vec<Piece> {
+        let mut out: Vec<Piece> = Vec::with_capacity(bs.len());
         let mut prev_list = false;
-        let mut prev: Option<&BlockKind> = None;
+        let mut prev: Option<&'b BlockKind> = None;
         let mut seq = 0u32;
         fn flat<'a>(bs: &'a [Block], out: &mut Vec<&'a Block>) {
             for b in bs {
                 if b.kind == BlockKind::Grid { b.children.iter().for_each(|c| flat(&c.children, out)) } else { out.push(b) }
             }
         }
-        let mut blocks = vec![];
-        flat(bs, &mut blocks);
-        for b in blocks {
+        let mut flat_blocks = Vec::new();
+        let has_grid = bs.iter().any(|b| b.kind == BlockKind::Grid);
+        if has_grid {
+            flat_blocks.reserve(bs.len());
+            flat(bs, &mut flat_blocks);
+        }
+        let mut push_one = |b: &'b Block| {
             let list = b.kind.is_list();
             let dash = |k: &BlockKind| matches!(k, BlockKind::Bullet | BlockKind::Todo { .. });
             let same = prev.is_some_and(|p| std::mem::discriminant(p) == std::mem::discriminant(&b.kind) || dash(p) && dash(&b.kind)) && !matches!(b.kind, BlockKind::Ordered { seq: Some(_) });
@@ -253,7 +265,7 @@ impl Writer<'_> {
             let s = self.block(b, n);
             let nest = self.nest.take();
             if s.is_empty() && !list {
-                continue;
+                return;
             }
             let s = match s.strip_prefix(' ') {
                 Some(rest) if prev_list && !list && b.kind == BlockKind::Text => if self.opts.file { format!("&#32;{rest}") } else { rest.trim_start_matches(' ').to_string() },
@@ -265,24 +277,65 @@ impl Writer<'_> {
             let html = matches!(b.kind, BlockKind::Code { raw: true, .. }) && crate::paste::reads_as_html_block(&b.text.text);
             out.push(Piece { sep, text: s, para: b.kind == BlockKind::Text && b.children.is_empty(), list, nest, html });
             prev_list = list;
+        };
+        if has_grid {
+            for b in flat_blocks {
+                push_one(b);
+            }
+        } else {
+            for b in bs {
+                push_one(b);
+            }
         }
         out
     }
 
-    fn block(&mut self, b: &Block, seq: u32) -> String {
-        let mut one_line = b.text.clone();
-        if self.opts.file && b.text.text.chars().count() > 1 {
-            let eqs: Vec<_> = b.text.spans().filter_map(|(r, m)| m.inline.as_ref().and_then(Inline::equation).filter(|s| s.contains('\n')).map(|s| (r, s.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")))).collect();
-            for (r, src) in eqs { one_line.update_marks(r, |m| m.inline = Some(crate::docxml::to_inline(InlineKind::Equation(src.clone())))) }
-        }
-        let text = if b.is_toc() { b.text.text.clone() } else { inline(&one_line, &mut |k| self.object_link(k)) };
-        let text = if !self.opts.file { text } else if b.kind == BlockKind::Text && b.text.is_empty() { BLANK.into() } else if text == BLANK { format!("\\{BLANK}") } else { hold_end(text) };
+    fn text_head(&mut self, b: &Block) -> (String, usize) {
         let picture = (self.opts.file && b.text.is_empty() && matches!(b.kind, BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. })
             && matches!(b.children.first().map(|c| &c.kind), Some(BlockKind::Image { .. })))
             .then(|| joined_raw(&self.pieces(&b.children[..1]))).filter(|p| !p.is_empty() && !p.contains('\n'));
-        let rest = &b.children[picture.is_some() as usize..];
-        let nested = |w: &mut Self, head: String| -> String {
-            let pieces = if rest.is_empty() { vec![] } else { w.pieces(rest) };
+        if let Some(p) = picture {
+            return (p, 1);
+        }
+        let lone = (b.kind == BlockKind::Text && b.align == Align::Center && !b.text.text.is_empty() && b.text.text.chars().nth(1).is_none())
+            .then(|| b.text.spans().next().and_then(|(_, m)| m.inline.as_ref().and_then(Inline::equation).map(str::to_string))).flatten()
+            .filter(|src| !src.trim().is_empty());
+        let text = match lone {
+            Some(src) => format!("$$\n{src}\n$$"),
+            None => {
+                let mut one_line: std::borrow::Cow<'_, RichText> = std::borrow::Cow::Borrowed(&b.text);
+                if self.opts.file
+                    && b.text.text.chars().nth(1).is_some()
+                    && b.text.runs.iter().any(|r| r.marks.inline.as_ref().and_then(Inline::equation).is_some_and(|s| s.contains('\n')))
+                {
+                    let eqs: Vec<_> = b.text.spans().filter_map(|(r, m)| m.inline.as_ref().and_then(Inline::equation).filter(|s| s.contains('\n')).map(|s| (r, s.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")))).collect();
+                    let owned = one_line.to_mut();
+                    for (r, src) in eqs { owned.update_marks(r, |m| m.inline = Some(crate::docxml::to_inline(InlineKind::Equation(src.clone())))) }
+                }
+                let text = if b.is_toc() { b.text.text.clone() } else { inline(one_line.as_ref(), &mut |k| self.object_link(k)) };
+                if !self.opts.file { text } else if b.kind == BlockKind::Text && b.text.is_empty() { BLANK.into() } else if text == BLANK { format!("\\{BLANK}") } else { hold_end(text) }
+            }
+        };
+        let text = if self.opts.file { hold_lead(text, b.kind != BlockKind::Text) } else { text };
+        let text = if matches!(b.kind, BlockKind::Text | BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. }) { hold_start(text) } else { text };
+        let text = if b.kind == BlockKind::Text && {
+            let t = text.trim_start_matches(' ');
+            t.starts_with('<') || text.starts_with("import") || text.starts_with("export")
+        } {
+            crate::paste::hold_html_start(&text).unwrap_or(text)
+        } else {
+            text
+        };
+        (text, 0)
+    }
+
+    fn block(&mut self, b: &Block, seq: u32) -> String {
+        let nested = |w: &mut Self, head: String, skip: usize| -> String {
+            let rest = &b.children[skip..];
+            if rest.is_empty() {
+                return head;
+            }
+            let pieces = w.pieces(rest);
             let kids = joined_raw(&pieces);
             if kids.is_empty() {
                 return head;
@@ -291,28 +344,40 @@ impl Writer<'_> {
             w.nest = Some((head, pieces));
             s
         };
-        let lone = (b.kind == BlockKind::Text && b.align == Align::Center && b.text.text.chars().count() == 1)
-            .then(|| b.text.spans().next().and_then(|(_, m)| m.inline.as_ref().and_then(Inline::equation).map(str::to_string))).flatten()
-            .filter(|src| !src.trim().is_empty());
-        let text = match lone { Some(src) => format!("$$\n{src}\n$$"), None => text };
-        let text = match &b.kind {
-            BlockKind::Text | BlockKind::Heading { .. } | BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } if self.opts.file => hold_lead(text, b.kind != BlockKind::Text),
-            _ => text,
-        };
-        let text = if matches!(b.kind, BlockKind::Text | BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. }) { hold_start(text) } else { text };
-        let text = if b.kind == BlockKind::Text { crate::paste::hold_html_start(&text).unwrap_or(text) } else { text };
-        let text = picture.unwrap_or(text);
         match &b.kind {
-            BlockKind::Text => nested(self, text),
+            BlockKind::Text => {
+                let (text, skip) = self.text_head(b);
+                nested(self, text, skip)
+            }
             BlockKind::Heading { level, .. } => {
-                let mut text = text;
+                let (mut text, skip) = self.text_head(b);
                 let words = text.trim_end_matches('#').len();
                 if words < text.len() && (words == 0 || text[..words].ends_with([' ', '\t'])) { text.insert(words, '\\') }
-                nested(self, format!("{} {text}", "#".repeat((*level).clamp(1, 6) as usize)))
+                let hashes = &"######"[..(*level).clamp(1, 6) as usize];
+                let mut head = String::with_capacity(hashes.len() + 1 + text.len());
+                head.push_str(hashes);
+                head.push(' ');
+                head.push_str(&text);
+                nested(self, head, skip)
             }
-            BlockKind::Bullet => nested(self, format!("- {text}")),
-            BlockKind::Ordered { .. } => nested(self, format!("{seq}. {text}")),
-            BlockKind::Todo { done } => nested(self, format!("- [{}] {text}", if *done { "x" } else { " " })),
+            BlockKind::Bullet => {
+                let (text, skip) = self.text_head(b);
+                let mut head = String::with_capacity(2 + text.len());
+                head.push_str("- ");
+                head.push_str(&text);
+                nested(self, head, skip)
+            }
+            BlockKind::Ordered { .. } => {
+                let (text, skip) = self.text_head(b);
+                nested(self, format!("{seq}. {text}"), skip)
+            }
+            BlockKind::Todo { done } => {
+                let (text, skip) = self.text_head(b);
+                let mut head = String::with_capacity(6 + text.len());
+                head.push_str(if *done { "- [x] " } else { "- [ ] " });
+                head.push_str(&text);
+                nested(self, head, skip)
+            }
             BlockKind::Code { raw: true, .. } if crate::paste::reads_as_html_block(&b.text.text) => b.text.text.clone(),
             BlockKind::Code { lang, .. } => {
                 let lang = if lang.eq_ignore_ascii_case("plain text") { String::new() }
@@ -1176,7 +1241,17 @@ pub fn parse_file_with_gaps(text: &str, title: &str, base: Option<&Path>) -> (Do
 }
 
 pub fn parse_file(text: &str, title: &str, base: Option<&Path>) -> Document {
-    parse_file_with_gaps(text, title, base).0
+    let text = text.trim_start_matches('\u{feff}');
+    let (front, body) = front_matter(text);
+    let mut blocks = crate::paste::markdown_to_blocks(body, crate::paste::Off { file: true, alt: true, ..Default::default() });
+    decode_annotation_spans(&mut blocks);
+    if let Some(dir) = base {
+        resolve_images(&mut blocks, dir);
+    }
+    if blocks.is_empty() {
+        blocks.push(Block::text(""));
+    }
+    Document { title: RichText::plain(title), icon: None, cover: None, blocks, props: Some(front_yaml(front).to_string()), comments: vec![] }
 }
 
 pub fn write_file(doc: &Document, front: &str, base: Option<&Path>) -> String {
@@ -1223,15 +1298,14 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
 }
 
 fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, least: bool) -> String {
-    let norm = norm.to_string();
-    let (mut blocks, spans) = crate::paste::markdown_to_blocks_with_lines(&norm, crate::paste::Off { file: true, alt: true, ..Default::default() });
+    let (mut blocks, spans) = crate::paste::markdown_to_blocks_with_lines(norm, crate::paste::Off { file: true, alt: true, ..Default::default() });
     decode_annotation_spans(&mut blocks);
     if blocks.len() != spans.len() { return joined(pieces); }
     let absolute: Vec<bool> = blocks.iter().map(|b| opts.dir.is_some() && stale(b, opts, true)).collect();
     if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
     if let Some(dir) = opts.dir { resolve_present(&mut blocks, dir); }
     if let Some((dir, vault)) = opts.wiki { wiki_images(&mut blocks, dir, vault); }
-    let mut old: Vec<(String, (usize, usize), bool)> = vec![];
+    let mut old: Vec<(String, (usize, usize), bool)> = Vec::with_capacity(blocks.len());
     {
         let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
         let mut prev_list = false;
@@ -1253,18 +1327,35 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
     }
     let lines: Vec<&str> = norm.split('\n').collect();
     let text_of = |(a, b): (usize, usize)| lines[a..b].join("\n");
-    let gap = |a: usize, b: usize| -> String { std::iter::once("\n".to_string()).chain(lines[a..b].iter().map(|l| format!("{l}\n"))).collect() };
-    let tight_at = |k: usize| k > 0 && k < old.len() && old[k - 1].2 && old[k].2 && gap(old[k - 1].1.1, old[k].1.0) == "\n";
-    let matched = match_pieces(&old.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), &pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>());
-    let used: std::collections::HashSet<usize> = matched.iter().flatten().copied().collect();
+    let gap = |a: usize, b: usize| -> String {
+        let cap: usize = 1 + lines[a..b].iter().map(|l| l.len() + 1).sum::<usize>();
+        let mut g = String::with_capacity(cap);
+        g.push('\n');
+        for l in &lines[a..b] {
+            g.push_str(l);
+            g.push('\n');
+        }
+        g
+    };
+    let tight_at = |k: usize| k > 0 && k < old.len() && old[k - 1].2 && old[k].2 && old[k - 1].1.1 == old[k].1.0;
+    let old_refs: Vec<&str> = old.iter().map(|o| o.0.as_str()).collect();
+    let new_refs: Vec<&str> = pieces.iter().map(|p| p.text.as_str()).collect();
+    let matched = match_pieces(&old_refs, &new_refs);
+    let mut used = vec![false; old.len()];
+    for &m in &matched {
+        if let Some(k) = m {
+            used[k] = true;
+        }
+    }
     let mut at: Vec<Option<usize>> = vec![None; pieces.len()];
     for j in 0..pieces.len() {
         at[j] = matched[j].or_else(|| {
             let next = if j == 0 { 0 } else { at[j - 1]? + 1 };
-            (next < old.len() && !used.contains(&next)).then_some(next)
+            (next < old.len() && !used[next]).then_some(next)
         });
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(norm.len() + 64);
+    let soft_writer = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
     let breaks = |k: usize| tight_at(k + 1) && { let t = text_of(old[k].1); crate::paste::escaped(t.as_bytes(), t.len()) };
     let mut hold_next = String::new();
     for (j, p) in pieces.iter().enumerate() {
@@ -1273,16 +1364,21 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
         let sep = if !strict && j > 0 && p.para && pieces[j - 1].para && p.sep == "\n\n"
             && (at[j].is_some_and(tight_at) || at[j - 1].is_some_and(|k| tight_at(k + 1) || (k + 1 == old.len() && tight_at(k)))) { "\n" } else { p.sep };
         match (j, at[j]) {
-            (0, Some(0)) => out.push_str(&lines[..old[0].1.0].iter().map(|l| format!("{l}\n")).collect::<String>()),
+            (0, Some(0)) => {
+                for l in &lines[..old[0].1.0] {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
             (0, _) => {}
             (_, Some(k)) if k > 0 && at[j - 1] == Some(k - 1) => {
                 let g = gap(old[k - 1].1.1, old[k].1.0);
-                let (lines, tight) = (g.matches('\n').count(), sep == "\n");
+                let (line_count, tight) = (1 + (old[k].1.0 - old[k - 1].1.1), sep == "\n");
                 let edited = m.is_none() || matched[j - 1].is_none();
                 let lists = pieces[j - 1].list && p.list;
-                let soft = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None }.soft(&pieces[j - 1], p);
+                let soft = soft_writer.soft(&pieces[j - 1], p);
                 let html = pieces[j - 1].html || p.html;
-                let keep = if soft || html && !strict { true } else if strict { (lines == 1) == tight } else { !edited || ((!tight || lists) && lines >= 2) };
+                let keep = if soft || html && !strict { true } else if strict { (line_count == 1) == tight } else { !edited || ((!tight || lists) && line_count >= 2) };
                 out.push_str(if keep { &g } else { sep });
             }
             _ => out.push_str(sep),
@@ -1445,11 +1541,21 @@ fn least_escaped(text: &str, canonical: &str, was: &str, opts: &Options) -> Stri
 }
 
 fn joined_raw(pieces: &[Piece]) -> String {
-    pieces.iter().flat_map(|p| [p.sep, p.text.as_str()]).collect()
+    let cap: usize = pieces.iter().map(|p| p.sep.len() + p.text.len()).sum();
+    let mut out = String::with_capacity(cap);
+    for p in pieces {
+        out.push_str(p.sep);
+        out.push_str(&p.text);
+    }
+    out
 }
 
 fn joined(pieces: &[Piece]) -> String {
-    pieces.iter().flat_map(|p| [p.sep, p.text.as_str()]).collect::<String>().trim_end().to_string() + "\n"
+    let mut out = joined_raw(pieces);
+    let trimmed = out.trim_end().len();
+    out.truncate(trimmed);
+    out.push('\n');
+    out
 }
 
 fn reads_as(body: &str, canonical: &str, opts: &Options) -> bool {
@@ -1473,16 +1579,82 @@ fn match_pieces(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
     while eo > a && en > a && old[eo - 1] == new[en - 1] { eo -= 1; en -= 1; out[en] = Some(eo); }
     let (o, n) = (&old[a..eo], &new[a..en]);
     if o.is_empty() || n.is_empty() || o.len() * n.len() > 4_000_000 { return out; }
-    let w = n.len() + 1;
-    let mut lcs = vec![0u32; (o.len() + 1) * w];
-    for i in (0..o.len()).rev() {
-        for j in (0..n.len()).rev() {
-            lcs[i * w + j] = if o[i] == n[j] { lcs[(i + 1) * w + j + 1] + 1 } else { lcs[(i + 1) * w + j].max(lcs[i * w + j + 1]) };
+    let mut ids: rustc_hash::FxHashMap<&str, u32> = rustc_hash::FxHashMap::with_capacity_and_hasher(o.len() + n.len(), Default::default());
+    let mut next_id = 0u32;
+    let oa: Vec<u32> = o.iter().map(|&s| *ids.entry(s).or_insert_with(|| { let id = next_id; next_id += 1; id })).collect();
+    let na: Vec<u32> = n.iter().map(|&s| *ids.entry(s).or_insert_with(|| { let id = next_id; next_id += 1; id })).collect();
+    let n_len = oa.len();
+    let m_len = na.len();
+    let max_d = (n_len + m_len).min(1024);
+    let offset = max_d as isize;
+    let mut v = vec![0usize; 2 * max_d + 1];
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    let mut found_d = None;
+    'myers: for d in 0..=max_d {
+        let mut snap = Vec::with_capacity(d + 1);
+        let mut k = -(d as isize);
+        while k <= d as isize {
+            let x = if k == -(d as isize) || (k != d as isize && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize]) {
+                v[(k + 1 + offset) as usize]
+            } else {
+                v[(k - 1 + offset) as usize] + 1
+            };
+            let mut x = x;
+            let mut y = (x as isize - k) as usize;
+            while x < n_len && y < m_len && oa[x] == na[y] {
+                x += 1;
+                y += 1;
+            }
+            v[(k + offset) as usize] = x;
+            snap.push(x);
+            if x >= n_len && y >= m_len {
+                trace.push(snap);
+                found_d = Some(d);
+                break 'myers;
+            }
+            k += 2;
+        }
+        trace.push(snap);
+    }
+    if let Some(d_end) = found_d {
+        let mut x = n_len;
+        let mut y = m_len;
+        for d in (1..=d_end).rev() {
+            let k = x as isize - y as isize;
+            let prev = &trace[d - 1];
+            let prev_at = |pk: isize| prev[((pk + (d as isize - 1)) / 2) as usize];
+            let prev_k = if k == -(d as isize) || (k != d as isize && prev_at(k - 1) < prev_at(k + 1)) {
+                k + 1
+            } else {
+                k - 1
+            };
+            let prev_x = prev_at(prev_k);
+            let prev_y = (prev_x as isize - prev_k) as usize;
+            while x > prev_x && y > prev_y {
+                x -= 1;
+                y -= 1;
+                out[a + y] = Some(a + x);
+            }
+            x = prev_x;
+            y = prev_y;
+        }
+        while x > 0 && y > 0 {
+            x -= 1;
+            y -= 1;
+            out[a + y] = Some(a + x);
+        }
+        return out;
+    }
+    let w = m_len + 1;
+    let mut lcs = vec![0u32; (n_len + 1) * w];
+    for i in (0..n_len).rev() {
+        for j in (0..m_len).rev() {
+            lcs[i * w + j] = if oa[i] == na[j] { lcs[(i + 1) * w + j + 1] + 1 } else { lcs[(i + 1) * w + j].max(lcs[i * w + j + 1]) };
         }
     }
     let (mut i, mut j) = (0, 0);
-    while i < o.len() && j < n.len() {
-        if o[i] == n[j] { out[a + j] = Some(a + i); i += 1; j += 1; }
+    while i < n_len && j < m_len {
+        if oa[i] == na[j] { out[a + j] = Some(a + i); i += 1; j += 1; }
         else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] { i += 1; }
         else { j += 1; }
     }
@@ -1565,6 +1737,12 @@ fn hold_lead(s: String, all: bool) -> String {
 }
 
 fn hold_start(s: String) -> String {
+    let Some(&b0) = s.as_bytes().first() else { return s };
+    if (b0 < 0x80 && !matches!(b0, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C | b'#' | b'>' | b'-' | b'+' | b'0'..=b'9'))
+        || (b0 >= 0x80 && !matches!(b0, 0xC2 | 0xE1 | 0xE2 | 0xE3))
+    {
+        return s;
+    }
     let lead = s.len() - s.trim_start().len();
     if lead > 0 { return format!("{}{}", &s[..lead], hold_start(s[lead..].to_string())) }
     let rest = |n: usize| s[n..].chars().next().is_none_or(|c| c == ' ' || c == '\t');
@@ -1590,27 +1768,76 @@ fn html_mark(tag: &str) -> bool {
     name == "u" || name == "br" || (name == "span" && tag.contains("data-mark="))
 }
 
+const ESC_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'\\' as usize] = 1;
+    t[b'*' as usize] = 1;
+    t[b'_' as usize] = 1;
+    t[b'`' as usize] = 1;
+    t[b'[' as usize] = 1;
+    t[b']' as usize] = 1;
+    t[b'~' as usize] = 1;
+    t[b'<' as usize] = 2;
+    t[b'&' as usize] = 2;
+    t[b'$' as usize] = 2;
+    t
+};
+
 fn escape(s: &str) -> String {
     escape_in(s, 0..s.len())
 }
 
 fn escape_in(line: &str, r: std::ops::Range<usize>) -> String {
     let mut out = String::with_capacity(r.len());
-    for (i, c) in line[r.clone()].char_indices().map(|(i, c)| (r.start + i, c)) {
-        let opens = |i: usize| (i == r.start || crate::paste::math_boundary(line[..i].chars().last())) && !line[i + 1..].starts_with(' ')
-            && line[i + 1..].contains('$');
-        let money = || line[i + 1..].starts_with(|c: char| c.is_ascii_digit())
-            && line[i + 1..].find('$').map(|k| i + 1 + k).is_some_and(|j| j < r.end && !opens(j) && !line[..j].ends_with('$')
-                && crate::paste::math_at(line[..i].chars().last(), &line[i..]).is_none());
-        let math = || opens(i) && !money()
-            || line[..i].ends_with('$');
-        let html = || c == '<' && BARE_HTML.with(std::cell::Cell::get) && crate::paste::inline_html(&line[i..]).is_some_and(|n| i + n <= r.end && !html_mark(&line[i..i + n]));
-        if matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '~') || c == '<' && !html() || c == '&' && crate::paste::char_ref(&line[i..]).is_some() || c == '$' && math() {
-            out.push('\\');
-        }
-        out.push(c);
-    }
+    escape_in_into(line, r, &mut out);
     out
+}
+
+fn escape_in_into(line: &str, r: std::ops::Range<usize>, out: &mut String) {
+    let bytes = line.as_bytes();
+    let mut chunk = r.start;
+    let mut i = r.start;
+    while i < r.end {
+        let cls = ESC_CLASS[bytes[i] as usize];
+        if cls == 0 {
+            i += 1;
+            continue;
+        }
+        let escape_it = if cls == 1 {
+            true
+        } else {
+            match bytes[i] {
+                b'<' => !(BARE_HTML.with(std::cell::Cell::get)
+                    && crate::paste::inline_html(&line[i..]).is_some_and(|n| i + n <= r.end && !html_mark(&line[i..i + n]))),
+                b'&' => crate::paste::char_ref(&line[i..]).is_some(),
+                b'$' => {
+                    let opens = |at: usize| {
+                        (at == r.start || crate::paste::math_boundary(line[..at].chars().last()))
+                            && !line[at + 1..].starts_with(' ')
+                            && bytes[at + 1..].contains(&b'$')
+                    };
+                    let money = || {
+                        line[i + 1..].starts_with(|c: char| c.is_ascii_digit())
+                            && line[i + 1..].find('$').map(|k| i + 1 + k).is_some_and(|j| {
+                                j < r.end
+                                    && !opens(j)
+                                    && !line[..j].ends_with('$')
+                                    && crate::paste::math_at(line[..i].chars().last(), &line[i..]).is_none()
+                            })
+                    };
+                    opens(i) && !money() || line[..i].ends_with('$')
+                }
+                _ => unreachable!(),
+            }
+        };
+        if escape_it {
+            out.push_str(&line[chunk..i]);
+            out.push('\\');
+            chunk = i;
+        }
+        i += 1;
+    }
+    out.push_str(&line[chunk..r.end]);
 }
 
 pub fn annotation_hex(a: &Annotation) -> String {
@@ -1793,7 +2020,42 @@ struct Md {
 }
 
 fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -> String {
-    let mut runs: Vec<(Md, String)> = vec![];
+    if t.text.is_empty() {
+        return String::new();
+    }
+    if t.runs.len() == 1 {
+        let m = &t.runs[0].marks;
+        if !m.bold && !m.italic && !m.strike && !m.underline && !m.code && m.link.is_none() && m.annotation.is_none() && m.inline.is_none() {
+            let s = &t.text;
+            let bytes = s.as_bytes();
+            let mut has_esc = false;
+            let mut has_nl = false;
+            for &b in bytes {
+                if ESC_CLASS[b as usize] != 0 {
+                    has_esc = true;
+                } else if b == b'\n' {
+                    has_nl = true;
+                }
+            }
+            if !has_esc && !has_nl {
+                return s.clone();
+            }
+            let body = s.trim();
+            if body.is_empty() {
+                return if has_nl { s.replace('\n', "<br>") } else { s.clone() };
+            }
+            if !body.contains("![") && !body.contains("[^") {
+                let lead_len = s.len() - s.trim_start().len();
+                let trail_start = s.trim_end().len();
+                let mut out = String::with_capacity(s.len() + 8);
+                out.push_str(&s[..lead_len]);
+                escape_in_into(s, lead_len..trail_start, &mut out);
+                out.push_str(&s[trail_start..]);
+                return if has_nl { out.replace('\n', "<br>") } else { out };
+            }
+        }
+    }
+    let mut runs: Vec<(Md, String)> = Vec::with_capacity(t.runs.len());
     let mut display_math = false;
     for (r, m) in t.spans() {
         let mut button = None;
@@ -1831,13 +2093,22 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
             _ => runs.push((md, s)),
         }
     }
-    let mut out = String::new();
+    let line: std::borrow::Cow<'_, str> = if runs.len() == 1 {
+        std::borrow::Cow::Borrowed(runs[0].1.as_str())
+    } else {
+        let cap: usize = runs.iter().map(|(_, s)| s.len()).sum();
+        let mut buf = String::with_capacity(cap);
+        for (_, s) in &runs {
+            buf.push_str(s);
+        }
+        std::borrow::Cow::Owned(buf)
+    };
+    let mut out = String::with_capacity(line.len());
     let mut held_next = 0;
     let mut last_at = 0;
     let mut last_mark_open: Option<String> = None;
-    let line: String = runs.iter().map(|(_, s)| s.as_str()).collect();
     let mut off = 0;
-    for (m, s) in runs {
+    for (m, s) in &runs {
         let at = off;
         off += s.len();
         let mut held = std::mem::take(&mut held_next);
@@ -1883,16 +2154,16 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
                     let gap = out[base..].to_string();
                     out.truncate(base - 7);
                     out.push_str(&gap);
-                    out.push_str(&s);
+                    out.push_str(s);
                     out.push_str("</span>");
                 } else {
                     out.push_str(open);
-                    out.push_str(&s);
+                    out.push_str(s);
                     out.push_str("</span>");
                 }
             } else {
-                let _ = run_on(&mut out, from, &s);
-                out.push_str(&s);
+                let _ = run_on(&mut out, from, s, "");
+                out.push_str(s);
             }
             last_mark_open = mark_open;
             continue;
@@ -1902,7 +2173,7 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
             if mark_open != last_mark_open {
                 last_mark_open = None;
             }
-            out.push_str(&s);
+            out.push_str(s);
             if m.bold || m.italic || m.strike || m.underline || m.annotation.is_some() { held_next = held + s.len() }
             continue;
         }
@@ -1916,18 +2187,20 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
             let tick = "`".repeat(longest + 1);
             let pad = if body.starts_with('`') || body.ends_with('`') || body.starts_with(' ') && body.ends_with(' ') { " " } else { "" };
             format!("{tick}{pad}{body}{pad}{tick}")
-        } else {
+        } else if body.contains("![") || body.contains("[^") {
             static EMBED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"!\[\[[^\[\]\r\n]+\]\]|!\[[^\[\]\r\n]*\]\((?:<[^<>\r\n]*>[^()\r\n]*|[^()\r\n]+)\)|\[\^[^\[\]\^\\\s]+\]").unwrap());
-            let mut escaped = String::new();
+            let mut escaped = String::with_capacity(body.len());
             let mut end = 0;
             for span in EMBED.find_iter(body).filter(|m| !(m.as_str().starts_with("[^") && body[m.end()..].starts_with('('))) {
-                escaped.push_str(&escape_in(&line, at + lead.len() + end..at + lead.len() + span.start()));
-                wrapped |= run_on(&mut escaped, 0, span.as_str()).is_some();
+                escape_in_into(&line, at + lead.len() + end..at + lead.len() + span.start(), &mut escaped);
+                wrapped |= run_on(&mut escaped, 0, span.as_str(), "").is_some();
                 escaped.push_str(span.as_str());
                 end = span.end();
             }
-            escaped.push_str(&escape_in(&line, at + lead.len() + end..at + lead.len() + body.len()));
+            escape_in_into(&line, at + lead.len() + end..at + lead.len() + body.len(), &mut escaped);
             escaped
+        } else {
+            escape_in(&line, at + lead.len()..at + lead.len() + body.len())
         };
         if m.underline {
             x = format!("<u>{x}</u>");
@@ -1979,7 +2252,7 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
             }
             break;
         }
-        let from = run_on(&mut out, from, &format!("{lead}{x}")).unwrap_or(from);
+        let from = run_on(&mut out, from, lead, &x).unwrap_or(from);
         if !(m.code || m.link.is_some() && !bare || wrapped) { last_at = from.min(out.len()) }
         out.push_str(lead);
         out.push_str(&x);
@@ -1990,15 +2263,27 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
     if display_math {
         return out.replace("$$<br>", "$$\n").replace("<br>$$", "\n$$");
     }
-    out.replace('\n', "<br>")
+    if out.as_bytes().contains(&b'\n') {
+        out.replace('\n', "<br>")
+    } else {
+        out
+    }
 }
 
-fn run_on(out: &mut String, from: usize, next: &str) -> Option<usize> {
-    let start = (out.len() - (out.len() - out.trim_end_matches(|c: char| !c.is_whitespace()).len())).max(from);
-    let (p, n) = out.get(start..).into_iter().flat_map(|w| w.char_indices()).map(|(p, _)| start + p)
-        .filter(|&p| !out[..p].ends_with(char::is_alphanumeric))
+fn run_on(out: &mut String, from: usize, next_a: &str, next_b: &str) -> Option<usize> {
+    if from >= out.len() {
+        return None;
+    }
+    let start = out.trim_end_matches(|c: char| !c.is_whitespace()).len().max(from);
+    let tail = out.get(start..)?;
+    if !tail.as_bytes().contains(&b'.') {
+        return None;
+    }
+    let bytes = out.as_bytes();
+    let (p, n) = tail.char_indices().map(|(p, _)| start + p)
+        .filter(|&p| matches!(bytes[p], b'h' | b'H' | b'w' | b'W') && !out[..p].ends_with(char::is_alphanumeric))
         .find_map(|p| crate::paste::bare_url(&out[p..]).filter(|&n| out[p + n..].chars().all(|c| ".,;:!?)]}*_~".contains(c))).map(|n| (p, n)))?;
-    if crate::paste::bare_url(&format!("{}{next}", &out[p..])) == Some(n) { return None }
+    if crate::paste::bare_url(&format!("{}{next_a}{next_b}", &out[p..])) == Some(n) { return None }
     let rest = out.split_off(p + n);
     let url = out.split_off(p);
     let href = if url.starts_with("www.") { format!("https://{url}") } else { url.clone() };
