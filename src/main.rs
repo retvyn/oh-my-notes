@@ -86,6 +86,7 @@ mod siyuan;
 mod selftest;
 mod sidebar;
 mod sidebar_slide;
+mod local_backup;
 mod local_files;
 mod loading;
 mod local_folders;
@@ -199,6 +200,7 @@ fn start(scripted: bool, background: bool, opening: impl FnOnce() -> (fdl_core::
     app::set_menus(cx);
     update::init(cx);
     cloud::init(cx);
+    local_backup::init(cx);
     crash::init(cx);
     devtools::before_windows();
     let quiet = background && failed.is_none() && (cfg!(target_os = "macos") || tray::keeps_running());

@@ -327,6 +327,7 @@ impl Workspace {
         let view = Cloud::view(cx);
         if view.sub.is_none() {
             let storage_section = super::storage::render_storage_page(cx);
+            let local_backup_section = self.local_backup_section(cx);
             let wants = {
                 let own = Cloud::status(cx);
                 !own.sync_off && (own.server.is_none() || super::own::choosing(own) || !matches!(own.account, AccountState::SignedIn { .. }))
@@ -339,6 +340,7 @@ impl Workspace {
                 .flex_col()
                 .gap(px(geo().section_gap))
                 .child(storage_section)
+                .child(local_backup_section)
                 .child(cf_section)
                 .into_any_element();
         }

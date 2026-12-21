@@ -315,7 +315,7 @@ fn dest_display_label(dest: Option<&str>, options: &[DestOption], fallback: Stri
 }
 
 impl Workspace {
-    fn clear_menus_for_clipper(&mut self) {
+    fn clear_menus_for_clipper(&mut self, cx: &mut Context<Self>) {
         self.doc_menu = false;
         self.doc_sub = None;
         self.row_menu = None;
@@ -327,8 +327,10 @@ impl Workspace {
         self.move_dlg = None;
         self.vault_switch = None;
         self.app_import = None;
+        self.local_backup_mgr = None;
         self.comments_page = None;
         self.assets_page = None;
+        crate::cloud::ui::storage::close_folder_browser(cx);
     }
 
     pub(crate) fn recover_clipper_after_save_cancel(&mut self) {
@@ -341,7 +343,7 @@ impl Workspace {
         if self.still_loading(cx) {
             return;
         }
-        self.clear_menus_for_clipper();
+        self.clear_menus_for_clipper(cx);
         let default_dest = parent.or_else(|| self.creation_parent()).or_else(|| self.default_folder());
         let clipboard_url = read_clipboard_text(cx).as_deref().and_then(extract_clipboard_url);
         let state = ClipFormState::manual(default_dest, clipboard_url);
@@ -362,7 +364,7 @@ impl Workspace {
         if self.still_loading(cx) {
             return;
         }
-        self.clear_menus_for_clipper();
+        self.clear_menus_for_clipper(cx);
         let options = build_dest_options(&self.store, &self.entries);
         let default_dest = self.creation_parent().or_else(|| self.default_folder());
         let state = ClipFormState::from_target(url, mode, title, folder, source_clipboard, default_dest, &options);

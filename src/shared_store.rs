@@ -158,6 +158,33 @@ impl SharedStore {
         self.folders_changed();
         Ok(true)
     }
+    pub fn reload_after_restore(&self, reload_folders: bool) -> Result<()> {
+        let mut sh = self.0.borrow_mut();
+        for r in &sh.tops.folders { crate::disk_watch::let_go(&r.path); }
+        let reloaded = if reload_folders && !sh.tops.is_fixed() {
+            sh.tops.reload_from_disk_after_restore()?
+        } else {
+            false
+        };
+        if !reloaded {
+            sh.tops.reopen_stores();
+        }
+        sh.entries.clear();
+        sh.trash.clear();
+        sh.scanned.clear();
+        sh.entries_gen += 1;
+        sh.rows = None;
+        let active_key = sh.tops.active_space()
+            .filter(|k| sh.tops.folder(k).is_some_and(|r| r.store.is_some()))
+            .map(str::to_string)
+            .or_else(|| sh.tops.first().map(|r| r.key.clone()));
+        let active_path = active_key.as_deref().and_then(|k| sh.tops.folder(k)).map(|r| r.path.clone());
+        sh.active = active_key;
+        if let Some(path) = active_path { Store::set_active_dir(&path); }
+        drop(sh);
+        self.folders_changed();
+        Ok(())
+    }
     pub fn detach_for_move(&self, key: &str) -> Option<DetachedVault> {
         let mut sh = self.0.borrow_mut();
         let old_path = sh.tops.folder(key)?.path.clone();

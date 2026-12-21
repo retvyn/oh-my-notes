@@ -893,6 +893,30 @@ impl Workspace {
         self.tabs.closed.retain(|c| !gone(&c.target));
     }
 
+    pub(crate) fn clear_all_tabs_for_restore(&mut self) {
+        for s in self.tabs.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).filter_map(|t| t.state.as_mut()) {
+            s.current = None;
+            s.editor = None;
+            s.editor_sub = None;
+            s.unsaved = false;
+            s.save_task = None;
+            s.dirty_since = None;
+            s.status = SaveStatus::Idle;
+            s.history = None;
+            s.preview = None;
+            s.version_rename = None;
+            s.conflicts_for = None;
+            s.folder_current = None;
+            s.pending = None;
+            if s.view != View::Settings {
+                s.view = View::Default;
+            } else {
+                s.settings_from = View::Default;
+            }
+        }
+        self.tabs.closed.clear();
+    }
+
     pub(crate) fn clear_folder_tabs(&mut self, keys: &[String], cx: &mut Context<Self>) {
         if keys.is_empty() { return; }
         let store = self.store.clone();

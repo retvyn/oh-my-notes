@@ -387,9 +387,15 @@ impl TopFolders {
     }
 
     pub fn reload_from_file(&mut self, path: &Path) -> Result<bool> {
+        self.reload_from_file_with(path, true)
+    }
+
+    fn reload_from_file_with(&mut self, path: &Path, flush: bool) -> Result<bool> {
         let Some(list) = Self::read_folder_list(path) else { return Ok(false) };
-        for r in &mut self.folders {
-            if let Some(s) = r.store.as_mut() { let _ = s.flush_view_state(); }
+        if flush {
+            for r in &mut self.folders {
+                if let Some(s) = r.store.as_mut() { let _ = s.flush_view_state(); }
+            }
         }
         self.folders.clear();
         self.seen.clear();
@@ -410,7 +416,31 @@ impl TopFolders {
 
     pub fn reload_from_disk(&mut self) -> Result<bool> {
         if self.fixed { return Ok(false); }
-        self.reload_from_file(&Self::list_file())
+        self.reload_from_file_with(&Self::list_file(), true)
+    }
+
+    pub fn reload_from_disk_after_restore(&mut self) -> Result<bool> {
+        if self.fixed { return Ok(false); }
+        self.reload_from_file_with(&Self::list_file(), false)
+    }
+
+    pub fn reopen_stores(&mut self) {
+        let legacy = Store::legacy_dir();
+        let entries: Vec<(String, PathBuf, Option<String>, u64, SpaceMeta)> = self
+            .folders
+            .drain(..)
+            .map(|r| (r.key, r.path, r.bookmark, r.added, r.space))
+            .collect();
+        self.seen.clear();
+        self.owner.clear();
+        for (key, path, bookmark, added, space) in entries {
+            let store = if path == legacy && path.fs_is_dir() {
+                Store::open_library_as(path.clone(), &key)
+            } else {
+                Store::open_top_folder_as(&path, &key)
+            };
+            self.push_with_meta(key, path, bookmark, added, space, store, false);
+        }
     }
 
     pub fn switch_primary(&mut self, old_key: Option<&str>, dir: &Path) -> std::result::Result<(String, bool), AddError> {

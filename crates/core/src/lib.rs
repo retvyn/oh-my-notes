@@ -32,6 +32,8 @@ mod format_fuzz_tests;
 pub mod guides;
 pub mod html_page;
 pub mod lang;
+#[cfg(not(target_family = "wasm"))]
+pub mod local_backup;
 pub mod markdown;
 pub(crate) mod merge;
 pub mod merge_file;

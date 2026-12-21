@@ -421,6 +421,7 @@ pub struct Workspace {
     pub assets_page: Option<crate::assets_page::AssetsPage>,
     pub vault_switch: Option<crate::settings::VaultSwitchDialog>,
     pub app_import: Option<crate::app_backup::ImportDialog>,
+    pub local_backup_mgr: Option<crate::local_backup::BackupManagerDialog>,
     pub e2ee_recover: Option<crate::cloud::ui::e2ee::Form>,
     pub history: Option<crate::history::HistoryView>,
     pub preview: Option<crate::history::Preview>,
@@ -717,6 +718,7 @@ impl Workspace {
             assets_page: None,
             vault_switch: None,
             app_import: None,
+            local_backup_mgr: None,
             e2ee_recover: None,
             history: None,
             preview: None,
@@ -1557,6 +1559,7 @@ impl Workspace {
                 || self.import_apps.is_some()
                 || self.vault_switch.is_some()
                 || self.app_import.is_some()
+                || self.local_backup_mgr.is_some()
                 || self.avatar_crop.is_some()
                 || crate::cloud::ui::storage::folder_browser_open(cx),
             e2ee_recover: self.e2ee_recover.is_some(),
@@ -1592,6 +1595,10 @@ impl Workspace {
             }
             WorkspaceEscapeAction::WebClipper => { self.web_clipper_escape(cx); true }
             WorkspaceEscapeAction::CloseModal => {
+                if self.local_backup_mgr.is_some() {
+                    self.close_local_backup_manager_escape(cx);
+                    return true;
+                }
                 if crate::cloud::ui::storage::folder_browser_open(cx) {
                     crate::cloud::ui::storage::dismiss_folder_browser_escape(cx);
                     cx.notify();
@@ -2842,6 +2849,7 @@ impl Workspace {
         let vault_switch = self.render_vault_switch(cx);
         let gdrive_browser = crate::cloud::ui::storage::render_folder_browser(&self.dialog_focus, cx);
         let app_import = self.render_app_import_dialog(cx);
+        let local_backup_mgr = self.render_local_backup_manager(cx);
         let e2ee_recover = self.render_e2ee_recover(window, cx);
         let history = self.render_history(window, cx);
         let nav_mouse = canvas(|bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal), {
@@ -2855,7 +2863,7 @@ impl Workspace {
                 });
             }
         }).absolute().inset_0();
-        self.dialog_focus.sync(self.export_md.is_some() || self.doc_info.is_some() || self.import_apps.is_some() || self.web_clipper.is_some() || self.comments_page.is_some() || self.assets_page.is_some() || self.vault_switch.is_some() || self.app_import.is_some() || crate::cloud::ui::storage::folder_browser_open(cx), window, cx);
+        self.dialog_focus.sync(self.export_md.is_some() || self.doc_info.is_some() || self.import_apps.is_some() || self.web_clipper.is_some() || self.comments_page.is_some() || self.assets_page.is_some() || self.vault_switch.is_some() || self.app_import.is_some() || self.local_backup_mgr.is_some() || crate::cloud::ui::storage::folder_browser_open(cx), window, cx);
         let confirm = self.render_confirm(window, cx);
         let avatar_crop = self.render_avatar_crop(cx);
         let trash_menu = self.render_trash_menu(cx);
@@ -3080,6 +3088,7 @@ impl Workspace {
             .children(vault_switch)
             .children(gdrive_browser)
             .children(app_import)
+            .children(local_backup_mgr)
             .children(e2ee_recover)
             .children(trash_menu)
             .children(page_menus)

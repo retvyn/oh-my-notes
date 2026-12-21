@@ -168,6 +168,14 @@ pub struct Preferences {
     #[serde(default)]
     pub sync_proxy: String,
     #[serde(default)]
+    pub local_backup_dir: String,
+    #[serde(default)]
+    pub local_backup_interval_hours: u32,
+    #[serde(default)]
+    pub local_backup_max_count: u32,
+    #[serde(default)]
+    pub local_backup_last_at: u64,
+    #[serde(default)]
     pub quick_note_drop_empty: bool,
     pub typewriter: bool,
     pub paragraph_focus: bool,
@@ -307,7 +315,7 @@ fn system_lang() -> Lang {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), update_offered: String::new(), close_to_tray: true, tray_hinted: false, motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, folder_name_unfolds: true, browser: String::new(), opaque_window: false, glass_opacity: None, glass_whole_app: false, paper_preset: String::new(), sidebar_density: String::new(), emoji_style: String::new(), hide_outline: false, outline_right: false, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), line_height: String::new(), para_gap: String::new(), title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), typewriter: false, paragraph_focus: false, insert_menu: String::new(), link_schemes: vec![], vim: false, vim_ime: true, spell_check: false, grammar_check: false, spell_lang: String::new(), doc_info: false, doc_props: false, smooth_caret: false, page_numbers: false, image_width: String::new(), image_align: String::new(), code_wrap: false, last_code_lang: String::new(), last_code_wrap: None, code_indent: String::new(), md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, paste_plain: false, custom_colors: vec![], last_colors: None, color_presets: vec![], board_top_picks: Default::default(), board: Default::default() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), update_offered: String::new(), close_to_tray: true, tray_hinted: false, motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, folder_name_unfolds: true, browser: String::new(), opaque_window: false, glass_opacity: None, glass_whole_app: false, paper_preset: String::new(), sidebar_density: String::new(), emoji_style: String::new(), hide_outline: false, outline_right: false, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), line_height: String::new(), para_gap: String::new(), title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), local_backup_dir: String::new(), local_backup_interval_hours: 0, local_backup_max_count: 0, local_backup_last_at: 0, typewriter: false, paragraph_focus: false, insert_menu: String::new(), link_schemes: vec![], vim: false, vim_ime: true, spell_check: false, grammar_check: false, spell_lang: String::new(), doc_info: false, doc_props: false, smooth_caret: false, page_numbers: false, image_width: String::new(), image_align: String::new(), code_wrap: false, last_code_lang: String::new(), last_code_wrap: None, code_indent: String::new(), md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, paste_plain: false, custom_colors: vec![], last_colors: None, color_presets: vec![], board_top_picks: Default::default(), board: Default::default() }
     }
 }
 
@@ -569,6 +577,7 @@ pub(crate) fn apply_reloaded(this: &mut Workspace, old: &Preferences, cx: &mut C
     if p.emoji_style != old.emoji_style { crate::emoji_style::apply(cx); themes::touch(); }
     if p.close_to_tray != old.close_to_tray { crate::tray::sync(); }
     if p.sync_proxy != old.sync_proxy { fdl_core::remote::proxy::set_override(Some(p.sync_proxy.clone())); }
+    if p.local_backup_dir != old.local_backup_dir || p.local_backup_interval_hours != old.local_backup_interval_hours { crate::local_backup::reschedule(cx); }
     if (p.vim, p.vim_ime) != (old.vim, old.vim_ime) { for_each_editor(this, cx, |e, cx| e.vim_pref_changed(cx)); }
     if (p.spell_check, p.grammar_check, &p.spell_lang) != (old.spell_check, old.grammar_check, &old.spell_lang) { crate::spelling::bump(); }
     if p.typewriter != old.typewriter { for_each_editor(this, cx, |e, cx| e.typewriter_changed(cx)); }
@@ -634,7 +643,7 @@ impl Page {
             Page::Appearance => tr("外观", "Appearance"),
             Page::Editing => tr("编辑", "Editing"),
             Page::Shortcuts => tr("快捷键", "Shortcuts"),
-            Page::Sync => tr("同步", "Sync"),
+            Page::Sync => tr("同步与备份", "Sync & Backup"),
             Page::Privacy => tr("网络与隐私", "Network & Privacy"),
             Page::Agents => tr("Agent", "Agent"),
             Page::About => tr("关于", "About"),
@@ -1080,7 +1089,7 @@ pub struct VaultSwitchDialog {
     pub big_confirm: bool,
 }
 
-fn format_dir_display(root: &std::path::Path) -> String {
+pub(crate) fn format_dir_display(root: &std::path::Path) -> String {
     if cfg!(target_os = "windows") {
         root.display().to_string()
     } else {
@@ -1103,7 +1112,7 @@ fn paper_preset_label(preset: themes::PaperPreset) -> &'static str {
     }
 }
 
-fn sync_drive_label(path: &std::path::Path) -> Option<&'static str> {
+pub(crate) fn sync_drive_label(path: &std::path::Path) -> Option<&'static str> {
     match fdl_core::store::sync_drive(path)?.as_str() {
         "icloud" => Some("iCloud"),
         "onedrive" => Some("OneDrive"),
