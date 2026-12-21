@@ -290,189 +290,39 @@ pub fn export(top: &Path, folder: &Path, out: &Path) -> Result<Exported> {
     Ok(Exported { zip: out.to_path_buf(), files: plan.entries.len(), copied: plan.copied, missing: plan.missing })
 }
 
-fn packed(name: &str) -> bool {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "avif" | "zip" | "gz" | "xz" | "bz2" | "7z" | "rar" | "mp3" | "m4a" | "aac" | "mp4" | "mov" | "m4v" | "webm" | "docx" | "xlsx" | "pptx" | "epub" | "woff" | "woff2")
-}
-
-fn dos_time(secs: u64) -> (u16, u16) {
-    let secs = secs.max(315_532_800);
-    let (y, mo, d, h, mi) = crate::time::civil(secs);
-    let s = ((secs as i64 + crate::time::local_offset()).rem_euclid(60)) as u16;
-    let date = (((y - 1980).clamp(0, 127) as u16) << 9) | ((mo as u16) << 5) | d as u16;
-    (((h as u16) << 11) | ((mi as u16) << 5) | (s / 2), date)
-}
-
-struct Written { name: Vec<u8>, method: u16, crc: u32, size: u64, packed: u64, offset: u64, time: (u16, u16), dir: bool }
-
-const BIG: u64 = 0xFFFF_FFFF;
-
 pub fn write_zip(plan: &Plan, out: &Path) -> Result<()> {
-    use std::io::{Seek, Write};
-    let part = out.with_file_name(format!(".{}.part", out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
-    let result = (|| -> Result<()> {
-        let file = std::fs::File::create(&part).with_context(|| format!("{}", part.display()))?;
-        let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
-        let mut done: Vec<Written> = vec![];
-        let now = crate::time::now();
-        let mut dirs = BTreeSet::new();
-        dirs.insert(String::new());
-        for e in &plan.entries {
-            let mut at = String::new();
-            for part in e.name.split('/').collect::<Vec<_>>().split_last().map(|(_, d)| d.to_vec()).unwrap_or_default() {
-                at = if at.is_empty() { part.to_string() } else { format!("{at}/{part}") };
-                dirs.insert(at.clone());
-            }
+    let now = crate::time::now();
+    let mut dirs = BTreeSet::new();
+    dirs.insert(String::new());
+    for e in &plan.entries {
+        let mut at = String::new();
+        for part in e.name.split('/').collect::<Vec<_>>().split_last().map(|(_, d)| d).unwrap_or(&[]) {
+            at = if at.is_empty() { (*part).to_string() } else { format!("{at}/{part}") };
+            dirs.insert(at.clone());
         }
+    }
+    crate::zip_io::write_atomic(out, ".omn-zip-", ".part", |z| {
         for d in &dirs {
             let name = if d.is_empty() { format!("{}/", plan.root) } else { format!("{}/{d}/", plan.root) };
-            let offset = w.stream_position()?;
-            let rec = Written { name: name.into_bytes(), method: 0, crc: 0, size: 0, packed: 0, offset, time: dos_time(now), dir: true };
-            local_header(&mut w, &rec, false)?;
-            done.push(rec);
+            z.add_dir(&name, now)?;
         }
         for e in &plan.entries {
-            let (len, modified) = match &e.data {
-                Data::File(p) => { let m = std::fs::metadata(p).with_context(|| format!("{}", p.display()))?; (m.len(), crate::vfs::file_times(p).map_or(now, |(_, c)| c)) }
-                Data::Bytes(b) => (b.len() as u64, now),
-            };
-            let deflate = !packed(&e.name) && len > 64;
-            let zip64 = len >= BIG - (BIG >> 4);
-            let offset = w.stream_position()?;
-            let mut rec = Written { name: format!("{}/{}", plan.root, e.name).into_bytes(), method: if deflate { 8 } else { 0 }, crc: 0, size: 0, packed: 0, offset, time: dos_time(modified), dir: false };
-            local_header(&mut w, &rec, zip64)?;
-            let start = w.stream_position()?;
-            let mut crc = flate2::Crc::new();
-            let mut size = 0u64;
-            let mut feed = |r: &mut dyn std::io::Read, sink: &mut dyn Write| -> Result<()> {
-                let mut buf = vec![0u8; 1 << 16];
-                loop {
-                    let n = r.read(&mut buf)?;
-                    if n == 0 { return Ok(()) }
-                    crc.update(&buf[..n]);
-                    size += n as u64;
-                    sink.write_all(&buf[..n])?;
+            let name = format!("{}/{}", plan.root, e.name);
+            match &e.data {
+                Data::File(p) => {
+                    let meta = std::fs::metadata(p).with_context(|| format!("{}", p.display()))?;
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(now, |d| d.as_secs());
+                    z.add_file(&name, p, meta.len(), modified)?;
                 }
-            };
-            let mut reader: Box<dyn std::io::Read> = match &e.data {
-                Data::File(p) => Box::new(std::fs::File::open(p).with_context(|| format!("{}", p.display()))?),
-                Data::Bytes(b) => Box::new(std::io::Cursor::new(b.as_slice())),
-            };
-            if deflate {
-                let mut z = flate2::write::DeflateEncoder::new(&mut w, flate2::Compression::default());
-                feed(&mut reader, &mut z)?;
-                z.finish()?;
-            } else {
-                feed(&mut reader, &mut w)?;
+                Data::Bytes(b) => z.add_bytes(&name, b, now)?,
             }
-            let end = w.stream_position()?;
-            rec.crc = crc.sum();
-            rec.size = size;
-            rec.packed = end - start;
-            anyhow::ensure!(zip64 || (rec.size < BIG && rec.packed < BIG), "{} grew past 4 GB while it was zipped", e.name);
-            w.seek(std::io::SeekFrom::Start(offset + 14))?;
-            w.write_all(&rec.crc.to_le_bytes())?;
-            if zip64 {
-                w.seek(std::io::SeekFrom::Start(offset + 30 + rec.name.len() as u64 + 4))?;
-                w.write_all(&rec.size.to_le_bytes())?;
-                w.write_all(&rec.packed.to_le_bytes())?;
-            } else {
-                w.write_all(&(rec.packed as u32).to_le_bytes())?;
-                w.write_all(&(rec.size as u32).to_le_bytes())?;
-            }
-            w.seek(std::io::SeekFrom::Start(end))?;
-            done.push(rec);
         }
-        central(&mut w, &done)?;
-        w.flush()?;
-        let file = w.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
         Ok(())
-    })();
-    if let Err(e) = result { let _ = std::fs::remove_file(&part); return Err(e) }
-    std::fs::rename(&part, out).with_context(|| format!("{}", out.display()))?;
-    Ok(())
-}
-
-fn local_header(w: &mut impl std::io::Write, r: &Written, zip64: bool) -> Result<()> {
-    let mut h = Vec::with_capacity(30 + r.name.len() + 20);
-    h.extend(0x0403_4b50u32.to_le_bytes());
-    h.extend((if zip64 { 45u16 } else { 20 }).to_le_bytes());
-    h.extend(0x0800u16.to_le_bytes());
-    h.extend(r.method.to_le_bytes());
-    h.extend(r.time.0.to_le_bytes());
-    h.extend(r.time.1.to_le_bytes());
-    h.extend(r.crc.to_le_bytes());
-    let sizes: u32 = if zip64 { u32::MAX } else { 0 };
-    h.extend(sizes.to_le_bytes());
-    h.extend(sizes.to_le_bytes());
-    h.extend((r.name.len() as u16).to_le_bytes());
-    h.extend((if zip64 { 20u16 } else { 0 }).to_le_bytes());
-    h.extend(&r.name);
-    if zip64 { h.extend(1u16.to_le_bytes()); h.extend(16u16.to_le_bytes()); h.extend([0u8; 16]); }
-    w.write_all(&h)?;
-    Ok(())
-}
-
-fn central(w: &mut (impl std::io::Write + std::io::Seek), done: &[Written]) -> Result<()> {
-    let start = w.stream_position()?;
-    for r in done {
-        let mut extra = vec![];
-        if r.size >= BIG { extra.extend(r.size.to_le_bytes()) }
-        if r.packed >= BIG { extra.extend(r.packed.to_le_bytes()) }
-        if r.offset >= BIG { extra.extend(r.offset.to_le_bytes()) }
-        let mut h = Vec::with_capacity(46 + r.name.len() + 20);
-        h.extend(0x0201_4b50u32.to_le_bytes());
-        h.extend((0x0300u16 | 45).to_le_bytes());
-        h.extend((if extra.is_empty() { 20u16 } else { 45 }).to_le_bytes());
-        h.extend(0x0800u16.to_le_bytes());
-        h.extend(r.method.to_le_bytes());
-        h.extend(r.time.0.to_le_bytes());
-        h.extend(r.time.1.to_le_bytes());
-        h.extend(r.crc.to_le_bytes());
-        h.extend((r.packed.min(BIG) as u32).to_le_bytes());
-        h.extend((r.size.min(BIG) as u32).to_le_bytes());
-        h.extend((r.name.len() as u16).to_le_bytes());
-        h.extend((if extra.is_empty() { 0u16 } else { extra.len() as u16 + 4 }).to_le_bytes());
-        h.extend(0u16.to_le_bytes());
-        h.extend(0u16.to_le_bytes());
-        h.extend(0u16.to_le_bytes());
-        let mode: u32 = if r.dir { 0o040755 } else { 0o100644 };
-        h.extend((mode << 16 | if r.dir { 0x10 } else { 0 }).to_le_bytes());
-        h.extend((r.offset.min(BIG) as u32).to_le_bytes());
-        h.extend(&r.name);
-        if !extra.is_empty() { h.extend(1u16.to_le_bytes()); h.extend((extra.len() as u16).to_le_bytes()); h.extend(extra); }
-        w.write_all(&h)?;
-    }
-    let end = w.stream_position()?;
-    let (count, size) = (done.len() as u64, end - start);
-    if count >= 0xFFFF || size >= BIG || start >= BIG {
-        let mut z = vec![];
-        z.extend(0x0606_4b50u32.to_le_bytes());
-        z.extend(44u64.to_le_bytes());
-        z.extend(45u16.to_le_bytes());
-        z.extend(45u16.to_le_bytes());
-        z.extend(0u32.to_le_bytes());
-        z.extend(0u32.to_le_bytes());
-        z.extend(count.to_le_bytes());
-        z.extend(count.to_le_bytes());
-        z.extend(size.to_le_bytes());
-        z.extend(start.to_le_bytes());
-        z.extend(0x0706_4b50u32.to_le_bytes());
-        z.extend(0u32.to_le_bytes());
-        z.extend(end.to_le_bytes());
-        z.extend(1u32.to_le_bytes());
-        w.write_all(&z)?;
-    }
-    let mut e = vec![];
-    e.extend(0x0605_4b50u32.to_le_bytes());
-    e.extend([0u8; 4]);
-    e.extend((count.min(0xFFFF) as u16).to_le_bytes());
-    e.extend((count.min(0xFFFF) as u16).to_le_bytes());
-    e.extend((size.min(BIG) as u32).to_le_bytes());
-    e.extend((start.min(BIG) as u32).to_le_bytes());
-    e.extend(0u16.to_le_bytes());
-    w.write_all(&e)?;
+    })?;
     Ok(())
 }
 

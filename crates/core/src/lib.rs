@@ -69,3 +69,4 @@ pub mod top_folders;
 pub mod vault;
 #[cfg(not(target_family = "wasm"))]
 pub mod zip_export;
+pub mod zip_io;
