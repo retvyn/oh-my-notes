@@ -554,7 +554,7 @@ fn hash_prepared_inputs<H: Hasher>(
     }
 }
 
-#[cfg(any(debug_assertions, all(test, target_os = "macos")))]
+#[cfg(any(test, debug_assertions))]
 fn check_prepared_cache_invariants(c: &PreparedCache) {
     assert!(c.entries.len() <= PREPARED_MAX);
     for p in c.entries.values() {

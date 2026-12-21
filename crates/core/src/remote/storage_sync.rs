@@ -111,6 +111,8 @@ fn write_json_file<T: Serialize>(path: &Path, val: &T, label: &str, mode_0600: b
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
+    #[cfg(not(unix))]
+    let _ = mode_0600;
     Ok(())
 }
 
