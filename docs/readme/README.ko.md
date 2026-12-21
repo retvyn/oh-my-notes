@@ -106,11 +106,12 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 
 ## 동기화 및 백업
 
-원하는 방식으로 동기화하세요(공식 호스팅 클라우드 없음):
+원하는 방식으로 동기화하고 백업하세요(공식 호스팅 클라우드 없음):
 
-1. **내장 클라우드 동기화(설정 › 동기화):** 자체 **S3 호환 버킷**(S3, R2, MinIO, Aliyun OSS, B2), **WebDAV**(Nextcloud, Nutstore, NAS), **Google Drive**, **OneDrive**, **Dropbox**를 연결하며 클라이언트 측 암호화, 충돌 정책, 대량 삭제 보호, 자동 동기화, QR 설정 전송을 제공합니다.
-2. **셀프호스트 Cloudflare Worker:** 내 Cloudflare 계정(D1 + Durable Objects + 선택 R2)에서 E2EE와 블록 단위 이력(`omn log`, `omn diff`, `omn blame`, `omn revert`)을 지원하는 프라이빗 실시간 동기화를 운영합니다. **설정 › 동기화**, `omn sync deploy`, 또는 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost)로 배포하세요 — 안내: [cloud/selfhost/README.md](../../cloud/selfhost/README.md).
-3. **Git 미러 및 폴더 동기화:** `omn sync mirror`로 폴더를 Git에 미러링하거나 iCloud Drive, Syncthing, Git으로 일반 파일을 직접 동기화할 수 있습니다.
+1. **내장 클라우드 동기화(설정 › 동기화 및 백업):** 자체 **S3 호환 버킷**(S3, R2, MinIO, Aliyun OSS, B2), **WebDAV**(Nextcloud, Nutstore, NAS), **Google Drive**(내 드라이브, 공유 드라이브, 숨김 `appDataFolder` 지원; 원격 폴더 탐색·생성 및 공유 드라이브/폴더 링크·ID 바로 붙여넣기 가능), **OneDrive**, **Dropbox**를 연결하며 클라이언트 측 암호화, 충돌 정책, 대량 삭제 보호, 자동 동기화, QR 설정 전송을 제공합니다.
+2. **로컬 전체 백업(설정 › 동기화 및 백업):** 모든 노트 Space와 비민감 앱 설정을 원자적 Zip64 스냅샷으로 원하는 로컬 폴더에 보관합니다(원격 백엔드 설정 없이 iCloud Drive, 로컬 마운트된 OneDrive, NAS에 적합). 예약 자동 백업, 최대 백업 수 설정(기본값 제한 없음, 초과 시 가장 오래된 아카이브 자동 정리), 복원 전 안전 스냅샷과 기기 간 경로 재매핑을 지원하는 **백업 파일 관리**로 안전하게 복원·삭제할 수 있습니다.
+3. **셀프호스트 Cloudflare Worker:** 내 Cloudflare 계정(D1 + Durable Objects + 선택 R2)에서 E2EE와 블록 단위 이력(`omn log`, `omn diff`, `omn blame`, `omn revert`)을 지원하는 프라이빗 실시간 동기화를 운영합니다. **설정 › 동기화 및 백업**, `omn sync deploy`, 또는 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost)로 배포하세요 — 안내: [cloud/selfhost/README.md](../../cloud/selfhost/README.md).
+4. **Git 미러 및 폴더 동기화:** `omn sync mirror`로 폴더를 Git에 미러링하거나 iCloud Drive, Syncthing, Git으로 일반 파일을 직접 동기화할 수 있습니다.
 
 ## AI 에이전트와 함께 쓰기
 
@@ -153,6 +154,8 @@ claude plugin install oh-my-notes@oh-my-notes
 
 **규모:** macOS 패키지 약 18 MB · Windows 설치 프로그램 약 14 MB · 백그라운드 데몬 없음.
 
+**코어 엔진 및 검증:** 제로 할당 SIMD 검색(1.35 MB 문서 약 0.09–0.11 ms, CJK 26× / ASCII 5× 가속), Myers diff(최대 35× 가속), 단일 블록 서식 토글(1,000× 이상 가속), 약 1.3 GB/s 로컬 Zip64 백업과 함께 **69개 Z3 형식 불변식 증명**(`formal/z3/verify.sh`) 및 버그 이력 기반 속성 테스트를 갖추었습니다.
+
 <sub>측정 환경: Apple M5 Pro / 48 GiB, macOS 26.5, 릴리스 빌드. 재현 스크립트, 메모리 할당 예산 게이트(`tools/perf/check_core_budget.py`), 5개 시나리오 GUI 벤치마크(`tools/perf/oh_my_notes_bench.py`): [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md).</sub>
 
 ### 워크스페이스 크레이트
@@ -160,7 +163,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | Crate | 경로 | 역할 |
 |---|---|---|
 | `oh_my_notes` | `.` | 데스크톱 GPUI 앱(`omn` 심볼릭 링크 / `--cli`로 CLI 겸용) |
-| `fdl_core` | `crates/core` | GPUI 비의존 문서, Markdown/DocxXML, SQLite 데이터베이스, 보드, Mermaid, 웹 클리퍼, 동기화 코어 |
+| `fdl_core` | `crates/core` | GPUI 비의존 문서, Markdown/DocxXML, SQLite 데이터베이스, 보드, Mermaid, 웹 클리퍼, 동기화/백업 코어 |
 | `oh_my_notes_cli` | `crates/cli` | 독립 `omn` CLI, JS 스크립트 런타임, MCP 서버 |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows 콘솔 심(`omn.exe`로 패키징) |
 

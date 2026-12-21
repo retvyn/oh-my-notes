@@ -106,11 +106,12 @@ Binaries and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.
 
 ## Sync and backup
 
-Choose how you sync — no official hosted cloud:
+Choose how you sync and back up — no official hosted cloud:
 
-1. **Built-in cloud sync (`Settings › Sync`):** Bring your own **S3-compatible bucket** (S3, R2, MinIO, Aliyun OSS, B2), **WebDAV** (Nextcloud, Nutstore, NAS), **Google Drive**, **OneDrive**, or **Dropbox** — with optional client-side encryption, conflict policies, bulk-delete guard, auto-sync, and QR config transfer.
-2. **Self-hosted Cloudflare Worker:** Private real-time sync on your own Cloudflare account (D1 + Durable Objects + optional R2) with E2EE and block-level history (`omn log`, `omn diff`, `omn blame`, `omn revert`). Deploy via **Settings › Sync**, `omn sync deploy`, or [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) — see [cloud/selfhost/README.md](cloud/selfhost/README.md).
-3. **Git mirror & folder sync:** Mirror any folder to Git with `omn sync mirror`, or sync plain files via iCloud Drive, Syncthing, or Git.
+1. **Built-in cloud sync (`Settings › Sync & Backup`):** Bring your own **S3-compatible bucket** (S3, R2, MinIO, Aliyun OSS, B2), **WebDAV** (Nextcloud, Nutstore, NAS), **Google Drive** (My Drive, Shared Drives, or hidden `appDataFolder`, with remote folder browsing/creation and link or ID paste), **OneDrive**, or **Dropbox** — with optional client-side encryption, conflict policies, bulk-delete guard, auto-sync, and QR config transfer.
+2. **Local full backup (`Settings › Sync & Backup`):** Archive all note spaces and non-secret app config as atomic Zip64 snapshots to any local folder (ideal for iCloud Drive, locally mounted OneDrive, or a NAS without configuring a remote backend), with scheduled auto-backups, configurable max retention (Unlimited by default, auto-pruning oldest archives), and a **Backup File Manager** for deletion or restore with pre-restore safety snapshots and cross-machine path relocation.
+3. **Self-hosted Cloudflare Worker:** Private real-time sync on your own Cloudflare account (D1 + Durable Objects + optional R2) with E2EE and block-level history (`omn log`, `omn diff`, `omn blame`, `omn revert`). Deploy via **Settings › Sync & Backup**, `omn sync deploy`, or [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) — see [cloud/selfhost/README.md](cloud/selfhost/README.md).
+4. **Git mirror & folder sync:** Mirror any folder to Git with `omn sync mirror`, or sync plain files via iCloud Drive, Syncthing, or Git.
 
 ## Work with AI agents
 
@@ -153,6 +154,8 @@ Frame time across 100 consecutive operations in a **1,001,307-character**, 549-c
 
 **Footprint:** ~18 MB macOS package · ~14 MB Windows installer · zero background daemon.
 
+**Core engine & verification:** Zero-allocation SIMD search (~0.09–0.11 ms on 1.35 MB docs; 26× faster CJK / 5× faster ASCII), Myers diff (up to 35× faster), single-block mark toggling (>1,000× faster), ~1.3 GB/s local Zip64 backups, plus **69 Z3 formal invariant proofs** (`formal/z3/verify.sh`) and bug-history property tests.
+
 <sub>Measured on Apple M5 Pro / 48 GiB, macOS 26.5, release build. Reproduction scripts, allocation budget gate (`tools/perf/check_core_budget.py`), and 5-scenario GUI benchmark (`tools/perf/oh_my_notes_bench.py`): [docs/PERFORMANCE.md](docs/PERFORMANCE.md).</sub>
 
 ### Workspace crates
@@ -160,7 +163,7 @@ Frame time across 100 consecutive operations in a **1,001,307-character**, 549-c
 | Crate | Path | Purpose |
 |---|---|---|
 | `oh_my_notes` | `.` | Desktop GPUI application (also serves CLI via `omn` symlink / `--cli`) |
-| `fdl_core` | `crates/core` | GPUI-free document, Markdown/DocxXML, SQLite database, board, Mermaid, Web Clipper, and sync core |
+| `fdl_core` | `crates/core` | GPUI-free document, Markdown/DocxXML, SQLite database, board, Mermaid, Web Clipper, and sync/backup core |
 | `oh_my_notes_cli` | `crates/cli` | Standalone `omn` CLI, JS scripting runtime, and MCP server |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows console shim packaged as `omn.exe` |
 

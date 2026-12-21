@@ -106,11 +106,12 @@
 
 ## 同步与备份
 
-自由选择同步方式，无官方托管云：
+自由选择同步与备份方式，无官方托管云：
 
-1. **内置云存储同步（设置 › 同步）：** 接入自有的 **S3 兼容存储桶**（S3、R2、MinIO、阿里云 OSS、B2）、**WebDAV**（Nextcloud、坚果云、NAS）、**Google Drive**、**OneDrive** 或 **Dropbox**，支持客户端加密、冲突策略、批量删除保护、定时同步与二维码配置迁移。
-2. **自部署 Cloudflare Worker：** 部署在自有 Cloudflare 账号上的私有实时同步服务（D1 + Durable Objects + 可选 R2），支持 E2EE 与块级历史审计（`omn log`、`omn diff`、`omn blame`、`omn revert`）。可在「设置 › 同步」一键部署、执行 `omn sync deploy`，或点击 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost)——国内自定义域名与完整步骤见 [docs/selfhost/README.md](docs/selfhost/README.md)。
-3. **Git 镜像与目录同步：** 用 `omn sync mirror` 镜像至 Git 仓库，或配合 iCloud 云盘、Syncthing、Git 直接同步磁盘文件。
+1. **内置云存储同步（设置 › 同步与备份）：** 接入自有的 **S3 兼容存储桶**（S3、R2、MinIO、阿里云 OSS、B2）、**WebDAV**（Nextcloud、坚果云、NAS）、**Google Drive**（支持我的云端硬盘、团队共享盘与隐藏应用区 `appDataFolder`，可浏览/新建云端目录或直接粘贴共享盘/文件夹链接与 ID）、**OneDrive** 或 **Dropbox**，支持客户端加密、冲突策略、批量删除保护、定时同步与二维码配置迁移。
+2. **本地完整备份（设置 › 同步与备份）：** 将全部笔记空间与非敏感应用配置打包为原子 Zip64 快照备份至任意本地目录（无需配置远端服务，天然适配 iCloud Drive、本地挂载 OneDrive 或 NAS），支持定时自动备份、自定义最大备份数（默认无限制，超限时自动清理最旧归档），并通过**备份文件管理**安全删除或恢复（恢复前自动留存安全快照并支持跨设备路径重定向）。
+3. **自部署 Cloudflare Worker：** 部署在自有 Cloudflare 账号上的私有实时同步服务（D1 + Durable Objects + 可选 R2），支持 E2EE 与块级历史审计（`omn log`、`omn diff`、`omn blame`、`omn revert`）。可在「设置 › 同步与备份」一键部署、执行 `omn sync deploy`，或点击 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost)——国内自定义域名与完整步骤见 [docs/selfhost/README.md](docs/selfhost/README.md)。
+4. **Git 镜像与目录同步：** 用 `omn sync mirror` 镜像至 Git 仓库，或配合 iCloud 云盘、Syncthing、Git 直接同步磁盘文件。
 
 ## 与 AI Agent 协作
 
@@ -153,6 +154,8 @@ claude plugin install oh-my-notes@oh-my-notes
 
 **体量：** macOS 安装包约 18 MB · Windows 安装包约 14 MB · 无后台常驻服务。
 
+**核心引擎与验证：** 零分配 SIMD 检索（1.35 MB 文档约 0.09–0.11 ms，CJK 提速 26× / ASCII 提速 5×）、Myers 差异计算（最高提速 35×）、单块格式切换（提速 >1,000×）、约 1.3 GB/s 本地 Zip64 备份，并配备 **69 项 Z3 形式化不变量证明**（`formal/z3/verify.sh`）与历史缺陷属性测试。
+
 <sub>测试环境：Apple M5 Pro / 48 GiB，macOS 26.5，Release 构建。复现步骤、核心分配预算门禁（`tools/perf/check_core_budget.py`）与 5 场景 GUI 基准（`tools/perf/oh_my_notes_bench.py`）见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。</sub>
 
 ### 工作区架构
@@ -160,7 +163,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | Crate | 路径 | 职责 |
 |---|---|---|
 | `oh_my_notes` | `.` | 桌面 GPUI 应用（通过 `omn` 软链或 `--cli` 同时提供命令行模式） |
-| `fdl_core` | `crates/core` | 零 GPUI 依赖的文档、Markdown/DocxXML、SQLite 数据库、画板、Mermaid、网页剪藏与同步核心 |
+| `fdl_core` | `crates/core` | 零 GPUI 依赖的文档、Markdown/DocxXML、SQLite 数据库、画板、Mermaid、网页剪藏与同步/备份核心 |
 | `oh_my_notes_cli` | `crates/cli` | 独立 `omn` CLI、JS 事务脚本引擎与 MCP 服务 |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows 控制台垫片（打包为 `omn.exe`） |
 

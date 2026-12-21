@@ -106,11 +106,12 @@ Les binaires et `SHA256SUMS.txt` sont publiés sur [GitHub Releases](https://git
 
 ## Synchronisation et sauvegarde
 
-Choisissez comment synchroniser, sans cloud hébergé officiel :
+Choisissez comment synchroniser et sauvegarder, sans cloud hébergé officiel :
 
-1. **Synchronisation cloud intégrée (`Réglages › Synchronisation`) :** Connectez votre propre **bucket compatible S3** (S3, R2, MinIO, Aliyun OSS, B2), **WebDAV** (Nextcloud, Nutstore, NAS), **Google Drive**, **OneDrive** ou **Dropbox** — avec chiffrement côté client en option, règles de conflit, protection contre les suppressions massives, synchronisation automatique et transfert de configuration par QR code.
-2. **Cloudflare Worker auto-hébergé :** Synchronisation privée en temps réel sur votre propre compte Cloudflare (D1 + Durable Objects + R2 optionnel) avec E2EE et historique par bloc (`omn log`, `omn diff`, `omn blame`, `omn revert`). Déployez via **Réglages › Synchronisation**, `omn sync deploy` ou [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) — voir [cloud/selfhost/README.md](../../cloud/selfhost/README.md).
-3. **Miroir Git et synchronisation de dossiers :** Créez un miroir Git de n'importe quel dossier avec `omn sync mirror`, ou synchronisez vos fichiers via iCloud Drive, Syncthing ou Git.
+1. **Synchronisation cloud intégrée (`Réglages › Synchronisation et sauvegarde`) :** Connectez votre propre **bucket compatible S3** (S3, R2, MinIO, Aliyun OSS, B2), **WebDAV** (Nextcloud, Nutstore, NAS), **Google Drive** (Mon Drive, Drives partagés ou `appDataFolder` masqué, avec exploration/création de dossiers distants et collage de liens ou d'ID), **OneDrive** ou **Dropbox** — avec chiffrement côté client en option, règles de conflit, protection contre les suppressions massives, synchronisation automatique et transfert de configuration par QR code.
+2. **Sauvegarde locale complète (`Réglages › Synchronisation et sauvegarde`) :** Archivez tous vos espaces de notes et réglages non sensibles en instantanés Zip64 atomiques dans n'importe quel dossier local (idéal pour iCloud Drive, OneDrive monté localement ou un NAS sans configuration distante), avec sauvegardes automatiques planifiées, rétention maximale configurable (Illimité par défaut, suppression automatique des archives les plus anciennes) et un gestionnaire (**Gérer les sauvegardes**) pour supprimer ou restaurer avec instantané de sécurité préalable et relocalisation de chemins entre machines.
+3. **Cloudflare Worker auto-hébergé :** Synchronisation privée en temps réel sur votre propre compte Cloudflare (D1 + Durable Objects + R2 optionnel) avec E2EE et historique par bloc (`omn log`, `omn diff`, `omn blame`, `omn revert`). Déployez via **Réglages › Synchronisation et sauvegarde**, `omn sync deploy` ou [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) — voir [cloud/selfhost/README.md](../../cloud/selfhost/README.md).
+4. **Miroir Git et synchronisation de dossiers :** Créez un miroir Git de n'importe quel dossier avec `omn sync mirror`, ou synchronisez vos fichiers via iCloud Drive, Syncthing ou Git.
 
 ## Travailler avec des agents IA
 
@@ -153,6 +154,8 @@ Temps d'image sur 100 opérations consécutives dans un document mixte de **1 00
 
 **Empreinte :** paquet macOS ~18 Mo · installateur Windows ~14 Mo · sans démon d'arrière-plan.
 
+**Moteur central et vérification :** Recherche SIMD sans allocation (~0,09–0,11 ms sur des documents de 1,35 Mo ; 26× plus rapide en CJK / 5× en ASCII), diff Myers (jusqu'à 35× plus rapide), bascule de marque sur un bloc (>1 000× plus rapide), sauvegardes locales Zip64 à ~1,3 Go/s, plus **69 preuves formelles d'invariants Z3** (`formal/z3/verify.sh`) et des tests de propriétés issus de l'historique de bugs.
+
 <sub>Mesuré sur Apple M5 Pro / 48 Gio, macOS 26.5, build release. Scripts de reproduction, contrôle de budget d'allocations (`tools/perf/check_core_budget.py`) et benchmark GUI à 5 scénarios (`tools/perf/oh_my_notes_bench.py`) : [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md).</sub>
 
 ### Crates de l'espace de travail
@@ -160,7 +163,7 @@ Temps d'image sur 100 opérations consécutives dans un document mixte de **1 00
 | Crate | Chemin | Rôle |
 |---|---|---|
 | `oh_my_notes` | `.` | Application de bureau GPUI (fournit aussi la CLI via le lien symbolique `omn` / `--cli`) |
-| `fdl_core` | `crates/core` | Cœur sans GPUI : documents, Markdown/DocxXML, bases SQLite, tableaux blancs, Mermaid, Web Clipper et synchronisation |
+| `fdl_core` | `crates/core` | Cœur sans GPUI : documents, Markdown/DocxXML, bases SQLite, tableaux blancs, Mermaid, Web Clipper et synchronisation/sauvegarde |
 | `oh_my_notes_cli` | `crates/cli` | CLI `omn` autonome, moteur de scripts JS et serveur MCP |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Lanceur console Windows empaqueté en `omn.exe` |
 

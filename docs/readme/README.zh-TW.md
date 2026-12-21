@@ -106,11 +106,12 @@
 
 ## 同步與備份
 
-自由選擇同步方式，沒有官方託管雲端：
+自由選擇同步與備份方式，沒有官方託管雲端：
 
-1. **內建雲端儲存同步（設定 › 同步）：** 支援自有的 **S3 相容儲存桶**（S3、R2、MinIO、阿里雲 OSS、B2）、**WebDAV**（Nextcloud、堅果雲、NAS）、**Google Drive**、**OneDrive** 或 **Dropbox**，提供用戶端加密、衝突策略、大量刪除防護、自動同步與 QR Code 設定移轉。
-2. **自建 Cloudflare Worker：** 在自己的 Cloudflare 帳號部署私有即時同步服務（D1 + Durable Objects + 可選 R2），支援端對端加密（E2EE）與區塊層級歷史紀錄（`omn log`、`omn diff`、`omn blame`、`omn revert`）。可透過 **設定 › 同步**、`omn sync deploy` 或 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) 部署——詳見 [docs/selfhost/README.md](../../docs/selfhost/README.md) 與 [cloud/selfhost/README.md](../../cloud/selfhost/README.md)。
-3. **Git 鏡像與資料夾同步：** 透過 `omn sync mirror` 將資料夾鏡像至 Git，或配合 iCloud Drive、Syncthing、Git 直接同步磁碟檔案。
+1. **內建雲端儲存同步（設定 › 同步與備份）：** 支援自有的 **S3 相容儲存桶**（S3、R2、MinIO、阿里雲 OSS、B2）、**WebDAV**（Nextcloud、堅果雲、NAS）、**Google Drive**（支援我的雲端硬碟、共用雲端硬碟與隱藏應用程式區 `appDataFolder`，可瀏覽/新增雲端資料夾或直接貼上共用雲端硬碟/資料夾連結與 ID）、**OneDrive** 或 **Dropbox**，提供用戶端加密、衝突策略、大量刪除防護、自動同步與 QR Code 設定移轉。
+2. **本機完整備份（設定 › 同步與備份）：** 將所有筆記空間與非敏感應用設定封裝為原子 Zip64 快照備份至任意本機資料夾（無需設定遠端後端，適合 iCloud Drive、本機掛載 OneDrive 或 NAS），支援排程自動備份、自訂最大備份數（預設無限制，超過上限時自動清除最舊備份），並提供**備份檔案管理**進行刪除或還原（還原前自動建立安全快照並支援跨裝置路徑重定位）。
+3. **自建 Cloudflare Worker：** 在自己的 Cloudflare 帳號部署私有即時同步服務（D1 + Durable Objects + 可選 R2），支援端對端加密（E2EE）與區塊層級歷史紀錄（`omn log`、`omn diff`、`omn blame`、`omn revert`）。可透過 **設定 › 同步與備份**、`omn sync deploy` 或 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) 部署——詳見 [docs/selfhost/README.md](../../docs/selfhost/README.md) 與 [cloud/selfhost/README.md](../../cloud/selfhost/README.md)。
+4. **Git 鏡像與資料夾同步：** 透過 `omn sync mirror` 將資料夾鏡像至 Git，或配合 iCloud Drive、Syncthing、Git 直接同步磁碟檔案。
 
 ## 與 AI Agent 協作
 
@@ -153,6 +154,8 @@ claude plugin install oh-my-notes@oh-my-notes
 
 **體積：** macOS 安裝包約 18 MB · Windows 安裝包約 14 MB · 無背景常駐服務。
 
+**核心引擎與驗證：** 零配置 SIMD 搜尋（1.35 MB 文件約 0.09–0.11 ms，CJK 提速 26× / ASCII 提速 5×）、Myers 差異比對（最高提速 35×）、單區塊樣式切換（提速 >1,000×）、約 1.3 GB/s 本機 Zip64 備份，並搭配 **69 項 Z3 形式化不變量證明**（`formal/z3/verify.sh`）與歷史缺陷屬性測試。
+
 <sub>測試環境：Apple M5 Pro / 48 GiB，macOS 26.5，Release 建置。重現腳本、記憶體配置預算門檻（`tools/perf/check_core_budget.py`）與 5 場景 GUI 基準（`tools/perf/oh_my_notes_bench.py`）：[docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)。</sub>
 
 ### 工作區架構
@@ -160,7 +163,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | Crate | 路徑 | 用途 |
 |---|---|---|
 | `oh_my_notes` | `.` | 桌面 GPUI 應用（亦透過 `omn` 符號連結 / `--cli` 提供 CLI 模式） |
-| `fdl_core` | `crates/core` | 不依賴 GPUI 的文件、Markdown/DocxXML、SQLite 資料庫、白板、Mermaid、網頁剪藏與同步核心 |
+| `fdl_core` | `crates/core` | 不依賴 GPUI 的文件、Markdown/DocxXML、SQLite 資料庫、白板、Mermaid、網頁剪藏與同步/備份核心 |
 | `oh_my_notes_cli` | `crates/cli` | 獨立 `omn` CLI、JS 腳本執行環境與 MCP 伺服器 |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows 主控台轉發層（打包為 `omn.exe`） |
 

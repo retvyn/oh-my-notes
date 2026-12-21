@@ -106,11 +106,12 @@ Excalidraw 互換ホワイトボードをノート内に埋め込むことも、
 
 ## 同期とバックアップ
 
-同期方法は自由に選べます（公式ホスト型クラウドなし）：
+同期とバックアップの方法を自由に選べます（公式ホスト型クラウドなし）：
 
-1. **組み込みクラウド同期（設定 › 同期）：** 自前の **S3 互換バケット**（S3、R2、MinIO、Aliyun OSS、B2）、**WebDAV**（Nextcloud、Nutstore、NAS）、**Google Drive**、**OneDrive**、**Dropbox** に対応。クライアント側暗号化、競合ポリシー、大量削除保護、自動同期、QR 設定移行を備えます。
-2. **セルフホスト Cloudflare Worker：** 自身の Cloudflare アカウント（D1 + Durable Objects + 任意 R2）で E2EE とブロック単位履歴（`omn log`、`omn diff`、`omn blame`、`omn revert`）を備えたプライベート同期を運用可能。**設定 › 同期**、`omn sync deploy`、または [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) からデプロイできます（詳細：[cloud/selfhost/README.md](../../cloud/selfhost/README.md)）。
-3. **Git ミラー＆フォルダ同期：** `omn sync mirror` で任意フォルダを Git にミラーリングするか、iCloud Drive・Syncthing・Git で実ファイルをそのまま同期できます。
+1. **組み込みクラウド同期（設定 › 同期とバックアップ）：** 自前の **S3 互換バケット**（S3、R2、MinIO、Aliyun OSS、B2）、**WebDAV**（Nextcloud、Nutstore、NAS）、**Google Drive**（マイドライブ、共有ドライブ、非表示の `appDataFolder` に対応；リモートフォルダの閲覧・作成や共有ドライブ／フォルダのリンク・ID 貼り付けが可能）、**OneDrive**、**Dropbox** に対応。クライアント側暗号化、競合ポリシー、大量削除保護、自動同期、QR 設定移行を備えます。
+2. **ローカル完全バックアップ（設定 › 同期とバックアップ）：** すべてのノート空間と機密情報を含まないアプリ設定をアトミックな Zip64 スナップショットとして任意のローカルフォルダへ保存（リモート構成不要で iCloud Drive、ローカルマウント済み OneDrive、NAS に最適）。スケジュール自動バックアップ、最大バックアップ数の設定（既定は無制限、上限超過時は最古のアーカイブを自動削除）、さらに**バックアップ管理**から復元前セーフティスナップショットと別端末間のパス再配置付きで安全に復元・削除できます。
+3. **セルフホスト Cloudflare Worker：** 自身の Cloudflare アカウント（D1 + Durable Objects + 任意 R2）で E2EE とブロック単位履歴（`omn log`、`omn diff`、`omn blame`、`omn revert`）を備えたプライベート同期を運用可能。**設定 › 同期とバックアップ**、`omn sync deploy`、または [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) からデプロイできます（詳細：[cloud/selfhost/README.md](../../cloud/selfhost/README.md)）。
+4. **Git ミラー＆フォルダ同期：** `omn sync mirror` で任意フォルダを Git にミラーリングするか、iCloud Drive・Syncthing・Git で実ファイルをそのまま同期できます。
 
 ## AI エージェントとの連携
 
@@ -153,6 +154,8 @@ claude plugin install oh-my-notes@oh-my-notes
 
 **フットプリント：** macOS パッケージ約 18 MB · Windows インストーラー約 14 MB · 常駐デーモンなし。
 
+**コアエンジンと検証：** ゼロアロケーション SIMD 検索（1.35 MB 文書で約 0.09–0.11 ms、CJK 26× / ASCII 5× 高速化）、Myers 差分（最大 35× 高速化）、単一ブロックのマーク切替（1,000× 超高速化）、約 1.3 GB/s のローカル Zip64 バックアップに加え、**69 件の Z3 形式的不変条件証明**（`formal/z3/verify.sh`）と不具合履歴ベースのプロパティテストを備えます。
+
 <sub>測定環境：Apple M5 Pro / 48 GiB、macOS 26.5、リリースビルド。再現スクリプト、メモリ割り当て予算ゲート（`tools/perf/check_core_budget.py`）、5 シナリオ GUI ベンチマーク（`tools/perf/oh_my_notes_bench.py`）：[docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)。</sub>
 
 ### ワークスペースの Crate 構成
@@ -160,7 +163,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | Crate | パス | 役割 |
 |---|---|---|
 | `oh_my_notes` | `.` | デスクトップ GPUI アプリ（`omn` シンボリックリンク／`--cli` で CLI も兼任） |
-| `fdl_core` | `crates/core` | GPUI 非依存のドキュメント・Markdown/DocxXML・SQLite データベース・ボード・Mermaid・Web クリッパー・同期コア |
+| `fdl_core` | `crates/core` | GPUI 非依存のドキュメント・Markdown/DocxXML・SQLite データベース・ボード・Mermaid・Web クリッパー・同期／バックアップコア |
 | `oh_my_notes_cli` | `crates/cli` | スタンドアロン `omn` CLI、JS スクリプト実行環境、MCP サーバー |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows コンソール用シム（`omn.exe` として同梱） |
 
