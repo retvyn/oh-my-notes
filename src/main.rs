@@ -130,6 +130,8 @@ mod tree_writes;
 mod ui;
 mod update;
 mod web_clipper;
+#[cfg(test)]
+mod property_tests;
 
 use fdl_core::{docxml, lang, markdown, model, palette, paste, store, time, whiteboard};
 

@@ -19,8 +19,11 @@ import pathlib, subprocess, sys, time
 z3_bin = sys.argv[1]
 z3_dir = pathlib.Path(sys.argv[2])
 files = sorted(z3_dir.glob("*.smt2"))
-if not files:
-    print("error: no .smt2 files found", file=sys.stderr)
+required = {"core_invariants.smt2", "find_splice.smt2", "system_invariants.smt2"}
+found = {p.name for p in files}
+missing = sorted(required - found)
+if missing:
+    print(f"error: missing required .smt2 files: {', '.join(missing)}", file=sys.stderr)
     sys.exit(1)
 
 total = 0
@@ -69,9 +72,9 @@ for path in files:
         total += 1
         file_checks += 1
         if actual == expect:
-            print(f"  PASS  {name:<55} ({actual})")
+            print(f"  PASS  {name:<64} ({actual})")
         else:
-            print(f"  FAIL  {name:<55} expected={expect} actual={actual}", file=sys.stderr)
+            print(f"  FAIL  {name:<64} expected={expect} actual={actual}", file=sys.stderr)
             failed += 1
 
     if file_checks == 0:
