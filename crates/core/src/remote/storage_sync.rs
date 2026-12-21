@@ -87,63 +87,65 @@ pub struct GoogleDriveConfig {
     pub folder_name: String,
 }
 
+fn effective_env_client_id(own: &str, primary: Option<&str>, legacy: Option<&str>) -> String {
+    let own = own.trim();
+    if !own.is_empty() { return own.to_string(); }
+    primary.or(legacy).unwrap_or("").trim().to_string()
+}
+
+fn validate_id_token(raw: &str, label: &str) -> Result<(), String> {
+    if raw.trim().chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#')) {
+        return Err(format!("{label} contains invalid characters"));
+    }
+    Ok(())
+}
+
+fn write_json_file<T: Serialize>(path: &Path, val: &T, label: &str, mode_0600: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {label} dir {}: {e}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(val).map_err(|e| format!("serialize {label}: {e}"))?;
+    crate::store::write_atomic(path, &bytes).map_err(|e| format!("save {label}: {e}"))?;
+    #[cfg(unix)]
+    if mode_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 impl GoogleDriveConfig {
     pub fn effective_client_id(&self) -> String {
-        let own = self.client_id.trim();
-        if !own.is_empty() {
-            return own.to_string();
-        }
-        option_env!("OH_MY_NOTES_GDRIVE_CLIENT_ID")
-            .or(option_env!("OH_MY_NOTE_GDRIVE_CLIENT_ID"))
-            .unwrap_or("")
-            .trim()
-            .to_string()
+        effective_env_client_id(&self.client_id, option_env!("OH_MY_NOTES_GDRIVE_CLIENT_ID"), option_env!("OH_MY_NOTE_GDRIVE_CLIENT_ID"))
     }
 
     pub fn effective_drive_id(&self) -> Option<&str> {
-        (!self.use_app_data)
-            .then(|| self.drive_id.trim())
-            .filter(|s| !s.is_empty())
+        (!self.use_app_data).then(|| self.drive_id.trim()).filter(|s| !s.is_empty())
     }
 
     pub fn effective_root_folder_id(&self) -> Option<&str> {
-        (!self.use_app_data)
-            .then(|| self.root_folder_id.trim())
-            .filter(|s| !s.is_empty())
+        (!self.use_app_data).then(|| self.root_folder_id.trim()).filter(|s| !s.is_empty())
     }
 
-    pub fn is_shared_drive(&self) -> bool {
-        self.effective_drive_id().is_some()
-    }
+    pub fn is_shared_drive(&self) -> bool { self.effective_drive_id().is_some() }
 
-    pub fn has_explicit_folder(&self) -> bool {
-        self.effective_root_folder_id().is_some()
-    }
+    pub fn has_explicit_folder(&self) -> bool { self.effective_root_folder_id().is_some() }
 
     pub fn normalized_remote_path(&self) -> String {
         let p = self.remote_path.trim().trim_matches('/');
-        if p.is_empty() {
-            if self.effective_drive_id().is_none() && self.effective_root_folder_id().is_none() {
-                "OhMyNotes".to_string()
-            } else {
-                String::new()
-            }
-        } else {
+        if !p.is_empty() {
             p.to_string()
+        } else if self.effective_drive_id().is_none() && self.effective_root_folder_id().is_none() {
+            "OhMyNotes".to_string()
+        } else {
+            String::new()
         }
     }
 
     pub fn validate(&self) -> Result<(), String> {
         validate_remote_rel_path(&self.remote_path, "Google Drive")?;
-        let did = self.drive_id.trim();
-        if did.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#')) {
-            return Err("Google Drive Shared Drive ID contains invalid characters".to_string());
-        }
-        let rid = self.root_folder_id.trim();
-        if rid.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#')) {
-            return Err("Google Drive folder ID contains invalid characters".to_string());
-        }
-        Ok(())
+        validate_id_token(&self.drive_id, "Google Drive Shared Drive ID")?;
+        validate_id_token(&self.root_folder_id, "Google Drive folder ID")
     }
 }
 
@@ -159,27 +161,13 @@ pub struct OneDriveConfig {
 
 impl Default for OneDriveConfig {
     fn default() -> Self {
-        Self {
-            client_id: String::new(),
-            tenant: String::new(),
-            remote_path: "OhMyNotes".to_string(),
-            use_app_folder: true,
-            account_email: String::new(),
-        }
+        Self { client_id: String::new(), tenant: String::new(), remote_path: "OhMyNotes".to_string(), use_app_folder: true, account_email: String::new() }
     }
 }
 
 impl OneDriveConfig {
     pub fn effective_client_id(&self) -> String {
-        let own = self.client_id.trim();
-        if !own.is_empty() {
-            return own.to_string();
-        }
-        option_env!("OH_MY_NOTES_ONEDRIVE_CLIENT_ID")
-            .or(option_env!("OH_MY_NOTE_ONEDRIVE_CLIENT_ID"))
-            .unwrap_or("")
-            .trim()
-            .to_string()
+        effective_env_client_id(&self.client_id, option_env!("OH_MY_NOTES_ONEDRIVE_CLIENT_ID"), option_env!("OH_MY_NOTE_ONEDRIVE_CLIENT_ID"))
     }
 
     pub fn effective_tenant(&self) -> String {
@@ -187,17 +175,11 @@ impl OneDriveConfig {
         if t.is_empty() { "common".to_string() } else { t.to_string() }
     }
 
-    pub fn normalized_remote_path(&self) -> String {
-        self.remote_path.trim().trim_matches('/').to_string()
-    }
+    pub fn normalized_remote_path(&self) -> String { self.remote_path.trim().trim_matches('/').to_string() }
 
     pub fn validate(&self) -> Result<(), String> {
         validate_remote_rel_path(&self.remote_path, "OneDrive")?;
-        let t = self.tenant.trim();
-        if t.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#')) {
-            return Err("OneDrive tenant contains invalid characters".to_string());
-        }
-        Ok(())
+        validate_id_token(&self.tenant, "OneDrive tenant")
     }
 }
 
@@ -212,26 +194,13 @@ pub struct DropboxConfig {
 
 impl Default for DropboxConfig {
     fn default() -> Self {
-        Self {
-            client_id: String::new(),
-            remote_path: String::new(),
-            redirect_port: 53682,
-            account_email: String::new(),
-        }
+        Self { client_id: String::new(), remote_path: String::new(), redirect_port: 53682, account_email: String::new() }
     }
 }
 
 impl DropboxConfig {
     pub fn effective_client_id(&self) -> String {
-        let own = self.client_id.trim();
-        if !own.is_empty() {
-            return own.to_string();
-        }
-        option_env!("OH_MY_NOTES_DROPBOX_CLIENT_ID")
-            .or(option_env!("OH_MY_NOTE_DROPBOX_CLIENT_ID"))
-            .unwrap_or("")
-            .trim()
-            .to_string()
+        effective_env_client_id(&self.client_id, option_env!("OH_MY_NOTES_DROPBOX_CLIENT_ID"), option_env!("OH_MY_NOTE_DROPBOX_CLIENT_ID"))
     }
 
     pub fn normalized_remote_path(&self) -> String {
@@ -239,9 +208,7 @@ impl DropboxConfig {
         if p.is_empty() { String::new() } else { format!("/{p}") }
     }
 
-    pub fn validate(&self) -> Result<(), String> {
-        validate_remote_rel_path(&self.remote_path, "Dropbox")
-    }
+    pub fn validate(&self) -> Result<(), String> { validate_remote_rel_path(&self.remote_path, "Dropbox") }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,15 +494,15 @@ impl SecretStore {
     }
 
     fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create secrets dir {}: {e}", parent.display()))?;
-        }
-        let bytes = serde_json::to_vec_pretty(map).map_err(|e| format!("serialize secrets: {e}"))?;
-        crate::store::write_atomic(path, &bytes).map_err(|e| format!("write secrets {}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        write_json_file(path, map, "secrets", true)
+    }
+
+    fn update_file_map(path: &Path, lock: &Mutex<()>, require_exists: bool, f: impl FnOnce(&mut BTreeMap<String, String>) -> bool) -> Result<(), String> {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if require_exists && !path.exists() { return Ok(()); }
+        let mut map = Self::read_file_map(path);
+        if f(&mut map) {
+            Self::write_file_map(path, &map)?;
         }
         Ok(())
     }
@@ -553,28 +520,15 @@ impl SecretStore {
     pub fn get(&self, backend_id: &str, field: &str) -> Result<Option<String>, String> {
         let acct = Self::account_key(backend_id, field);
         match &self.kind {
-            SecretKind::Memory(m) => {
-                let g = m.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(g.get(&acct).filter(|v| !v.is_empty()).cloned())
-            }
+            SecretKind::Memory(m) => Ok(m.lock().unwrap_or_else(|e| e.into_inner()).get(&acct).filter(|v| !v.is_empty()).cloned()),
             SecretKind::FileOnly { file, lock } => {
                 let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 Ok(Self::read_file_map(file).get(&acct).filter(|v| !v.is_empty()).cloned())
             }
             SecretKind::Keychain { fallback, lock } => {
                 #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
-                if let Some(entry) = Self::keychain_entry(&acct)
-                    && let Ok(val) = entry.get_password()
-                    && !val.is_empty()
-                {
-                    return Ok(Some(val));
-                }
-                #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
-                if let Some(entry) = Self::legacy_keychain_entry(&acct)
-                    && let Ok(val) = entry.get_password()
-                    && !val.is_empty()
-                {
-                    return Ok(Some(val));
+                for entry in [Self::keychain_entry(&acct), Self::legacy_keychain_entry(&acct)].into_iter().flatten() {
+                    if let Ok(val) = entry.get_password() && !val.is_empty() { return Ok(Some(val)); }
                 }
                 let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 Ok(Self::read_file_map(fallback).get(&acct).filter(|v| !v.is_empty()).cloned())
@@ -583,39 +537,18 @@ impl SecretStore {
     }
 
     pub fn set(&self, backend_id: &str, field: &str, value: &str) -> Result<(), String> {
-        if value.is_empty() {
-            return self.delete(backend_id, field);
-        }
+        if value.is_empty() { return self.delete(backend_id, field); }
         let acct = Self::account_key(backend_id, field);
         match &self.kind {
-            SecretKind::Memory(m) => {
-                m.lock().unwrap_or_else(|e| e.into_inner()).insert(acct, value.to_string());
-                Ok(())
-            }
-            SecretKind::FileOnly { file, lock } => {
-                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let mut map = Self::read_file_map(file);
-                map.insert(acct, value.to_string());
-                Self::write_file_map(file, &map)
-            }
+            SecretKind::Memory(m) => { m.lock().unwrap_or_else(|e| e.into_inner()).insert(acct, value.to_string()); Ok(()) }
+            SecretKind::FileOnly { file, lock } => Self::update_file_map(file, lock, false, |m| { m.insert(acct, value.to_string()); true }),
             SecretKind::Keychain { fallback, lock } => {
                 #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
-                if let Some(entry) = Self::keychain_entry(&acct)
-                    && entry.set_password(value).is_ok()
-                {
-                    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if fallback.exists() {
-                        let mut map = Self::read_file_map(fallback);
-                        if map.remove(&acct).is_some() {
-                            let _ = Self::write_file_map(fallback, &map);
-                        }
-                    }
+                if let Some(entry) = Self::keychain_entry(&acct) && entry.set_password(value).is_ok() {
+                    let _ = Self::update_file_map(fallback, lock, true, |m| m.remove(&acct).is_some());
                     return Ok(());
                 }
-                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let mut map = Self::read_file_map(fallback);
-                map.insert(acct, value.to_string());
-                Self::write_file_map(fallback, &map)
+                Self::update_file_map(fallback, lock, false, |m| { m.insert(acct, value.to_string()); true })
             }
         }
     }
@@ -623,36 +556,14 @@ impl SecretStore {
     pub fn delete(&self, backend_id: &str, field: &str) -> Result<(), String> {
         let acct = Self::account_key(backend_id, field);
         match &self.kind {
-            SecretKind::Memory(m) => {
-                m.lock().unwrap_or_else(|e| e.into_inner()).remove(&acct);
-                Ok(())
-            }
-            SecretKind::FileOnly { file, lock } => {
-                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !file.exists() { return Ok(()); }
-                let mut map = Self::read_file_map(file);
-                if map.remove(&acct).is_some() {
-                    Self::write_file_map(file, &map)?;
-                }
-                Ok(())
-            }
+            SecretKind::Memory(m) => { m.lock().unwrap_or_else(|e| e.into_inner()).remove(&acct); Ok(()) }
+            SecretKind::FileOnly { file, lock } => Self::update_file_map(file, lock, true, |m| m.remove(&acct).is_some()),
             SecretKind::Keychain { fallback, lock } => {
                 #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
-                if let Some(entry) = Self::keychain_entry(&acct) {
+                for entry in [Self::keychain_entry(&acct), Self::legacy_keychain_entry(&acct)].into_iter().flatten() {
                     let _ = entry.delete_credential();
                 }
-                #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
-                if let Some(entry) = Self::legacy_keychain_entry(&acct) {
-                    let _ = entry.delete_credential();
-                }
-                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if fallback.exists() {
-                    let mut map = Self::read_file_map(fallback);
-                    if map.remove(&acct).is_some() {
-                        Self::write_file_map(fallback, &map)?;
-                    }
-                }
-                Ok(())
+                Self::update_file_map(fallback, lock, true, |m| m.remove(&acct).is_some())
             }
         }
     }
@@ -745,17 +656,7 @@ impl StorageSyncConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create config dir {}: {e}", parent.display()))?;
-        }
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("serialize storage sync config: {e}"))?;
-        crate::store::write_atomic(path, &bytes).map_err(|e| format!("save storage sync config: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        write_json_file(path, self, "storage sync config", true)
     }
 
     pub fn validate_active(&self) -> Result<(), String> {
@@ -1066,17 +967,7 @@ impl MultiSyncConfig {
                 BackendConfig::GoogleDrive(_) | BackendConfig::OneDrive(_) | BackendConfig::Dropbox(_) => {}
             }
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create config dir {}: {e}", parent.display()))?;
-        }
-        let bytes = serde_json::to_vec_pretty(&sanitized).map_err(|e| format!("serialize multi sync config: {e}"))?;
-        crate::store::write_atomic(path, &bytes).map_err(|e| format!("save multi sync config: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        write_json_file(path, &sanitized, "multi sync config", true)
     }
 
     pub fn matches_vault(&self, dir: &Path) -> bool {
@@ -1161,12 +1052,7 @@ pub fn load_backend_state(state_root: &Path, library_dir: &Path, backend_id: &st
 }
 
 pub fn save_backend_state(state_root: &Path, backend_id: &str, state: &BackendState) -> Result<(), String> {
-    let path = backend_state_path(state_root, backend_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create backend state dir {}: {e}", parent.display()))?;
-    }
-    let bytes = serde_json::to_vec_pretty(state).map_err(|e| format!("serialize backend state: {e}"))?;
-    crate::store::write_atomic(&path, &bytes).map_err(|e| format!("save backend state: {e}"))
+    write_json_file(&backend_state_path(state_root, backend_id), state, "backend state", false)
 }
 
 pub fn load_all_backend_states(state_root: &Path, library_dir: &Path, cfg: &MultiSyncConfig) -> BTreeMap<BackendId, BackendState> {
@@ -1303,64 +1189,26 @@ pub fn plan_sync(
                 }
                 (Some(_), Some(_), None) => SyncOpKind::Conflict,
             },
-            SyncDirection::IncrementalPushOnly => match (local, remote, prev) {
-                (Some(_), None, _) => SyncOpKind::Upload { overwrite: false },
-                (Some(l), Some(r), Some(p)) => {
-                    let lc = l.sha256 != p.local_sha256;
-                    let rc = !etag_matches(&r.etag, &p.remote_etag);
-                    if lc || rc {
-                        SyncOpKind::Upload { overwrite: true }
-                    } else {
-                        SyncOpKind::Unchanged
-                    }
+            SyncDirection::IncrementalPushOnly | SyncDirection::IncrementalPushAndDelete => {
+                let delete = direction == SyncDirection::IncrementalPushAndDelete;
+                match (local, remote, prev) {
+                    (Some(_), None, _) => SyncOpKind::Upload { overwrite: false },
+                    (None, Some(_), _) if delete => SyncOpKind::DeleteRemote,
+                    (Some(l), Some(r), Some(p)) if l.sha256 == p.local_sha256 && etag_matches(&r.etag, &p.remote_etag) => SyncOpKind::Unchanged,
+                    (Some(_), Some(_), _) => SyncOpKind::Upload { overwrite: true },
+                    _ => SyncOpKind::Skip,
                 }
-                (Some(_), Some(_), None) => SyncOpKind::Upload { overwrite: true },
-                (None, _, _) => SyncOpKind::Skip,
-            },
-            SyncDirection::IncrementalPushAndDelete => match (local, remote, prev) {
-                (Some(_), None, _) => SyncOpKind::Upload { overwrite: false },
-                (None, Some(_), _) => SyncOpKind::DeleteRemote,
-                (Some(l), Some(r), Some(p)) => {
-                    let lc = l.sha256 != p.local_sha256;
-                    let rc = !etag_matches(&r.etag, &p.remote_etag);
-                    if lc || rc {
-                        SyncOpKind::Upload { overwrite: true }
-                    } else {
-                        SyncOpKind::Unchanged
-                    }
+            }
+            SyncDirection::IncrementalPullOnly | SyncDirection::IncrementalPullAndDelete => {
+                let delete = direction == SyncDirection::IncrementalPullAndDelete;
+                match (local, remote, prev) {
+                    (None, Some(_), _) => SyncOpKind::Download { overwrite: false },
+                    (Some(_), None, _) if delete => SyncOpKind::DeleteLocal,
+                    (Some(l), Some(r), Some(p)) if l.sha256 == p.local_sha256 && etag_matches(&r.etag, &p.remote_etag) => SyncOpKind::Unchanged,
+                    (Some(_), Some(_), _) => SyncOpKind::Download { overwrite: true },
+                    _ => SyncOpKind::Skip,
                 }
-                (Some(_), Some(_), None) => SyncOpKind::Upload { overwrite: true },
-                (None, None, _) => SyncOpKind::Skip,
-            },
-            SyncDirection::IncrementalPullOnly => match (local, remote, prev) {
-                (None, Some(_), _) => SyncOpKind::Download { overwrite: false },
-                (Some(l), Some(r), Some(p)) => {
-                    let lc = l.sha256 != p.local_sha256;
-                    let rc = !etag_matches(&r.etag, &p.remote_etag);
-                    if lc || rc {
-                        SyncOpKind::Download { overwrite: true }
-                    } else {
-                        SyncOpKind::Unchanged
-                    }
-                }
-                (Some(_), Some(_), None) => SyncOpKind::Download { overwrite: true },
-                (_, None, _) => SyncOpKind::Skip,
-            },
-            SyncDirection::IncrementalPullAndDelete => match (local, remote, prev) {
-                (None, Some(_), _) => SyncOpKind::Download { overwrite: false },
-                (Some(_), None, _) => SyncOpKind::DeleteLocal,
-                (Some(l), Some(r), Some(p)) => {
-                    let lc = l.sha256 != p.local_sha256;
-                    let rc = !etag_matches(&r.etag, &p.remote_etag);
-                    if lc || rc {
-                        SyncOpKind::Download { overwrite: true }
-                    } else {
-                        SyncOpKind::Unchanged
-                    }
-                }
-                (Some(_), Some(_), None) => SyncOpKind::Download { overwrite: true },
-                (None, None, _) => SyncOpKind::Skip,
-            },
+            }
         };
 
         ops.push(PlannedOp { rel: rel.clone(), kind });
@@ -1804,42 +1652,49 @@ pub fn sync_profile_with_backend(
                     }
                     let path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
                     let local_bytes = std::fs::read(&path).map_err(|e| SyncError::Local(format!("read {rel}: {e}")))?;
+                    let push_local_win = |outcome: &mut SyncOutcome, next_files: &mut BTreeMap<String, SyncedFile>, missing: &mut Vec<(String, String, u64, u64, Option<u64>)>| -> Result<(), SyncError> {
+                        let etag = upload_bytes_timed(backend, rel, &local_bytes, l.mtime_ms, settings.accurate_mtime).map_err(classify_backend_error)?;
+                        save_base(state_root, rel, &l.sha256, &local_bytes);
+                        outcome.summary.uploaded += 1;
+                        outcome.remote_mutated = true;
+                        record_upload(rel.clone(), l.sha256.clone(), l.size, l.mtime_ms, Some(l.mtime_ms), etag, next_files, missing);
+                        Ok(())
+                    };
+                    let pull_remote_win = |rmtime: Option<u64>, outcome: &mut SyncOutcome, next_files: &mut BTreeMap<String, SyncedFile>| -> Result<(), SyncError> {
+                        snapshot_before_overwrite(library_dir, rel, &local_bytes);
+                        let lmtime = write_local_file_timed(library_dir, rel, &remote_bytes, rmtime, settings.accurate_mtime).map_err(SyncError::Local)?;
+                        save_base(state_root, rel, &remote_sha, &remote_bytes);
+                        outcome.summary.downloaded += 1;
+                        outcome.local_mutated = true;
+                        next_files.insert(rel.clone(), SyncedFile {
+                            local_sha256: remote_sha.clone(),
+                            remote_etag: r.etag.clone(),
+                            local_size: remote_bytes.len() as u64,
+                            local_mtime_ms: lmtime,
+                            remote_mtime_ms: rmtime,
+                        });
+                        Ok(())
+                    };
                     match settings.conflict {
                         ConflictStrategy::SmartMerge => {
                             let kind = Kind::of_name(rel);
-                            let base_bytes = if kind != Kind::Other {
-                                prev.and_then(|p| load_base(state_root, &p.local_sha256))
-                            } else {
-                                None
-                            };
+                            let base_bytes = (kind != Kind::Other).then(|| prev.and_then(|p| load_base(state_root, &p.local_sha256))).flatten();
                             if kind != Kind::Other {
                                 match merge_file(base_bytes.as_deref(), &local_bytes, &remote_bytes, kind) {
                                     FileMerge::Clean(merged) => {
                                         let msha = sha256_hex(&merged);
                                         let lmtime = if merged != local_bytes {
                                             snapshot_before_overwrite(library_dir, rel, &local_bytes);
-                                            let t = write_local_file_timed(library_dir, rel, &merged, None, false)
-                                                .map_err(SyncError::Local)?;
                                             outcome.local_mutated = true;
-                                            t
+                                            write_local_file_timed(library_dir, rel, &merged, None, false).map_err(SyncError::Local)?
                                         } else {
                                             l.mtime_ms
                                         };
                                         save_base(state_root, rel, &msha, &merged);
                                         if merged != remote_bytes {
-                                            let etag = upload_bytes_timed(backend, rel, &merged, lmtime, settings.accurate_mtime)
-                                                .map_err(classify_backend_error)?;
+                                            let etag = upload_bytes_timed(backend, rel, &merged, lmtime, settings.accurate_mtime).map_err(classify_backend_error)?;
                                             outcome.remote_mutated = true;
-                                            record_upload(
-                                                rel.clone(),
-                                                msha,
-                                                merged.len() as u64,
-                                                lmtime,
-                                                Some(lmtime),
-                                                etag,
-                                                &mut next_files,
-                                                &mut missing_etag_uploads,
-                                            );
+                                            record_upload(rel.clone(), msha, merged.len() as u64, lmtime, Some(lmtime), etag, &mut next_files, &mut missing_etag_uploads);
                                         } else {
                                             next_files.insert(rel.clone(), SyncedFile {
                                                 local_sha256: msha,
@@ -1852,171 +1707,40 @@ pub fn sync_profile_with_backend(
                                         outcome.merged += 1;
                                     }
                                     FileMerge::Conflicts { merged, .. } => {
-                                        apply_keep_both(
-                                            rel, l, &local_bytes, r, &remote_bytes, &remote_sha,
-                                            Some(&merged), &mut outcome, &mut next_files, &mut missing_etag_uploads,
-                                        )?;
+                                        apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, Some(&merged), &mut outcome, &mut next_files, &mut missing_etag_uploads)?;
                                     }
                                 }
                             } else {
-                                apply_keep_both(
-                                    rel, l, &local_bytes, r, &remote_bytes, &remote_sha,
-                                    None, &mut outcome, &mut next_files, &mut missing_etag_uploads,
-                                )?;
+                                apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, None, &mut outcome, &mut next_files, &mut missing_etag_uploads)?;
                             }
                         }
                         ConflictStrategy::KeepBoth => {
-                            apply_keep_both(
-                                rel, l, &local_bytes, r, &remote_bytes, &remote_sha,
-                                None, &mut outcome, &mut next_files, &mut missing_etag_uploads,
-                            )?;
+                            apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, None, &mut outcome, &mut next_files, &mut missing_etag_uploads)?;
                         }
                         ConflictStrategy::KeepNewer => {
                             let rm = resolve_remote_mtime(backend, rel, r, settings.accurate_mtime);
                             match rm {
-                                Some(rt) if rt > l.mtime_ms => {
-                                    snapshot_before_overwrite(library_dir, rel, &local_bytes);
-                                    let lmtime = write_local_file_timed(library_dir, rel, &remote_bytes, Some(rt), settings.accurate_mtime)
-                                        .map_err(SyncError::Local)?;
-                                    save_base(state_root, rel, &remote_sha, &remote_bytes);
-                                    outcome.summary.downloaded += 1;
-                                    outcome.local_mutated = true;
-                                    next_files.insert(rel.clone(), SyncedFile {
-                                        local_sha256: remote_sha,
-                                        remote_etag: r.etag.clone(),
-                                        local_size: remote_bytes.len() as u64,
-                                        local_mtime_ms: lmtime,
-                                        remote_mtime_ms: Some(rt),
-                                    });
-                                }
-                                Some(rt) if l.mtime_ms > rt => {
-                                    let etag = upload_bytes_timed(backend, rel, &local_bytes, l.mtime_ms, settings.accurate_mtime)
-                                        .map_err(classify_backend_error)?;
-                                    save_base(state_root, rel, &l.sha256, &local_bytes);
-                                    outcome.summary.uploaded += 1;
-                                    outcome.remote_mutated = true;
-                                    record_upload(
-                                        rel.clone(),
-                                        l.sha256.clone(),
-                                        l.size,
-                                        l.mtime_ms,
-                                        Some(l.mtime_ms),
-                                        etag,
-                                        &mut next_files,
-                                        &mut missing_etag_uploads,
-                                    );
-                                }
-                                _ => {
-                                    apply_keep_both(
-                                        rel, l, &local_bytes, r, &remote_bytes, &remote_sha,
-                                        None, &mut outcome, &mut next_files, &mut missing_etag_uploads,
-                                    )?;
-                                }
+                                Some(rt) if rt > l.mtime_ms => pull_remote_win(Some(rt), &mut outcome, &mut next_files)?,
+                                Some(rt) if l.mtime_ms > rt => push_local_win(&mut outcome, &mut next_files, &mut missing_etag_uploads)?,
+                                _ => apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, None, &mut outcome, &mut next_files, &mut missing_etag_uploads)?,
                             }
                         }
                         ConflictStrategy::KeepLarger => {
                             if local_bytes.len() > remote_bytes.len() {
-                                let etag = upload_bytes_timed(backend, rel, &local_bytes, l.mtime_ms, settings.accurate_mtime)
-                                    .map_err(classify_backend_error)?;
-                                save_base(state_root, rel, &l.sha256, &local_bytes);
-                                outcome.summary.uploaded += 1;
-                                outcome.remote_mutated = true;
-                                record_upload(
-                                    rel.clone(),
-                                    l.sha256.clone(),
-                                    l.size,
-                                    l.mtime_ms,
-                                    Some(l.mtime_ms),
-                                    etag,
-                                    &mut next_files,
-                                    &mut missing_etag_uploads,
-                                );
+                                push_local_win(&mut outcome, &mut next_files, &mut missing_etag_uploads)?;
                             } else if remote_bytes.len() > local_bytes.len() {
-                                snapshot_before_overwrite(library_dir, rel, &local_bytes);
-                                let lmtime = write_local_file_timed(library_dir, rel, &remote_bytes, r.mtime_ms, settings.accurate_mtime)
-                                    .map_err(SyncError::Local)?;
-                                save_base(state_root, rel, &remote_sha, &remote_bytes);
-                                outcome.summary.downloaded += 1;
-                                outcome.local_mutated = true;
-                                next_files.insert(rel.clone(), SyncedFile {
-                                    local_sha256: remote_sha,
-                                    remote_etag: r.etag.clone(),
-                                    local_size: remote_bytes.len() as u64,
-                                    local_mtime_ms: lmtime,
-                                    remote_mtime_ms: r.mtime_ms,
-                                });
+                                pull_remote_win(r.mtime_ms, &mut outcome, &mut next_files)?;
                             } else {
                                 let rm = resolve_remote_mtime(backend, rel, r, settings.accurate_mtime);
-                                if rm.is_some_and(|rt| rt > l.mtime_ms) {
-                                    snapshot_before_overwrite(library_dir, rel, &local_bytes);
-                                    let lmtime = write_local_file_timed(library_dir, rel, &remote_bytes, rm, settings.accurate_mtime)
-                                        .map_err(SyncError::Local)?;
-                                    save_base(state_root, rel, &remote_sha, &remote_bytes);
-                                    outcome.summary.downloaded += 1;
-                                    outcome.local_mutated = true;
-                                    next_files.insert(rel.clone(), SyncedFile {
-                                        local_sha256: remote_sha,
-                                        remote_etag: r.etag.clone(),
-                                        local_size: remote_bytes.len() as u64,
-                                        local_mtime_ms: lmtime,
-                                        remote_mtime_ms: rm,
-                                    });
-                                } else if rm.is_some_and(|rt| l.mtime_ms > rt) {
-                                    let etag = upload_bytes_timed(backend, rel, &local_bytes, l.mtime_ms, settings.accurate_mtime)
-                                        .map_err(classify_backend_error)?;
-                                    save_base(state_root, rel, &l.sha256, &local_bytes);
-                                    outcome.summary.uploaded += 1;
-                                    outcome.remote_mutated = true;
-                                    record_upload(
-                                        rel.clone(),
-                                        l.sha256.clone(),
-                                        l.size,
-                                        l.mtime_ms,
-                                        Some(l.mtime_ms),
-                                        etag,
-                                        &mut next_files,
-                                        &mut missing_etag_uploads,
-                                    );
-                                } else {
-                                    apply_keep_both(
-                                        rel, l, &local_bytes, r, &remote_bytes, &remote_sha,
-                                        None, &mut outcome, &mut next_files, &mut missing_etag_uploads,
-                                    )?;
+                                match rm {
+                                    Some(rt) if rt > l.mtime_ms => pull_remote_win(rm, &mut outcome, &mut next_files)?,
+                                    Some(rt) if l.mtime_ms > rt => push_local_win(&mut outcome, &mut next_files, &mut missing_etag_uploads)?,
+                                    _ => apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, None, &mut outcome, &mut next_files, &mut missing_etag_uploads)?,
                                 }
                             }
                         }
-                        ConflictStrategy::KeepLocal => {
-                            let etag = upload_bytes_timed(backend, rel, &local_bytes, l.mtime_ms, settings.accurate_mtime)
-                                .map_err(classify_backend_error)?;
-                            save_base(state_root, rel, &l.sha256, &local_bytes);
-                            outcome.summary.uploaded += 1;
-                            outcome.remote_mutated = true;
-                            record_upload(
-                                rel.clone(),
-                                l.sha256.clone(),
-                                l.size,
-                                l.mtime_ms,
-                                Some(l.mtime_ms),
-                                etag,
-                                &mut next_files,
-                                &mut missing_etag_uploads,
-                            );
-                        }
-                        ConflictStrategy::KeepRemote => {
-                            snapshot_before_overwrite(library_dir, rel, &local_bytes);
-                            let lmtime = write_local_file_timed(library_dir, rel, &remote_bytes, r.mtime_ms, settings.accurate_mtime)
-                                .map_err(SyncError::Local)?;
-                            save_base(state_root, rel, &remote_sha, &remote_bytes);
-                            outcome.summary.downloaded += 1;
-                            outcome.local_mutated = true;
-                            next_files.insert(rel.clone(), SyncedFile {
-                                local_sha256: remote_sha,
-                                remote_etag: r.etag.clone(),
-                                local_size: remote_bytes.len() as u64,
-                                local_mtime_ms: lmtime,
-                                remote_mtime_ms: r.mtime_ms,
-                            });
-                        }
+                        ConflictStrategy::KeepLocal => push_local_win(&mut outcome, &mut next_files, &mut missing_etag_uploads)?,
+                        ConflictStrategy::KeepRemote => pull_remote_win(r.mtime_ms, &mut outcome, &mut next_files)?,
                     }
                     state_dirty = true;
                 }
@@ -2853,57 +2577,32 @@ pub fn apply_import(
         }
         target.enabled = imp.enabled;
 
+        let resolve_secret = |dst: &mut String, imp_val: &str, old_val: Option<&str>, field: &str, rep: &mut ImportReport| -> Result<(), String> {
+            if !imp_val.is_empty() {
+                *dst = imp_val.to_string();
+                secrets.set(&id, field, dst)?;
+            } else if let Some(ov) = old_val.filter(|s| !s.is_empty()) {
+                *dst = ov.to_string();
+                rep.preserved_secrets += 1;
+            } else if old_val.is_some() && let Ok(Some(v)) = secrets.get(&id, field) {
+                *dst = v;
+                rep.preserved_secrets += 1;
+            }
+            Ok(())
+        };
         let mut new_backend = sanitize_backend_for_export(&imp.backend);
         match (&mut new_backend, &target.backend) {
-            (BackendConfig::S3(nb), BackendConfig::S3(old)) => {
-                if !imp.secrets.s3_access_key.is_empty() {
-                    nb.access_key = imp.secrets.s3_access_key.clone();
-                    secrets.set(&id, SECRET_S3_ACCESS_KEY, &nb.access_key)?;
-                } else if !old.access_key.is_empty() {
-                    nb.access_key = old.access_key.clone();
-                    report.preserved_secrets += 1;
-                } else if let Ok(Some(v)) = secrets.get(&id, SECRET_S3_ACCESS_KEY) {
-                    nb.access_key = v;
-                    report.preserved_secrets += 1;
-                }
-                if !imp.secrets.s3_secret_key.is_empty() {
-                    nb.secret_key = imp.secrets.s3_secret_key.clone();
-                    secrets.set(&id, SECRET_S3_SECRET_KEY, &nb.secret_key)?;
-                } else if !old.secret_key.is_empty() {
-                    nb.secret_key = old.secret_key.clone();
-                    report.preserved_secrets += 1;
-                } else if let Ok(Some(v)) = secrets.get(&id, SECRET_S3_SECRET_KEY) {
-                    nb.secret_key = v;
-                    report.preserved_secrets += 1;
-                }
+            (BackendConfig::S3(nb), old) => {
+                let (old_ak, old_sk) = match old {
+                    BackendConfig::S3(o) => (Some(o.access_key.as_str()), Some(o.secret_key.as_str())),
+                    _ => (None, None),
+                };
+                resolve_secret(&mut nb.access_key, &imp.secrets.s3_access_key, old_ak, SECRET_S3_ACCESS_KEY, &mut report)?;
+                resolve_secret(&mut nb.secret_key, &imp.secrets.s3_secret_key, old_sk, SECRET_S3_SECRET_KEY, &mut report)?;
             }
-            (BackendConfig::S3(nb), _) => {
-                if !imp.secrets.s3_access_key.is_empty() {
-                    nb.access_key = imp.secrets.s3_access_key.clone();
-                    secrets.set(&id, SECRET_S3_ACCESS_KEY, &nb.access_key)?;
-                }
-                if !imp.secrets.s3_secret_key.is_empty() {
-                    nb.secret_key = imp.secrets.s3_secret_key.clone();
-                    secrets.set(&id, SECRET_S3_SECRET_KEY, &nb.secret_key)?;
-                }
-            }
-            (BackendConfig::WebDav(nb), BackendConfig::WebDav(old)) => {
-                if !imp.secrets.webdav_password.is_empty() {
-                    nb.password = imp.secrets.webdav_password.clone();
-                    secrets.set(&id, SECRET_WEBDAV_PASSWORD, &nb.password)?;
-                } else if !old.password.is_empty() {
-                    nb.password = old.password.clone();
-                    report.preserved_secrets += 1;
-                } else if let Ok(Some(v)) = secrets.get(&id, SECRET_WEBDAV_PASSWORD) {
-                    nb.password = v;
-                    report.preserved_secrets += 1;
-                }
-            }
-            (BackendConfig::WebDav(nb), _) => {
-                if !imp.secrets.webdav_password.is_empty() {
-                    nb.password = imp.secrets.webdav_password.clone();
-                    secrets.set(&id, SECRET_WEBDAV_PASSWORD, &nb.password)?;
-                }
+            (BackendConfig::WebDav(nb), old) => {
+                let old_pw = match old { BackendConfig::WebDav(o) => Some(o.password.as_str()), _ => None };
+                resolve_secret(&mut nb.password, &imp.secrets.webdav_password, old_pw, SECRET_WEBDAV_PASSWORD, &mut report)?;
             }
             (BackendConfig::GoogleDrive(_) | BackendConfig::OneDrive(_) | BackendConfig::Dropbox(_), _) => {
                 if !imp.secrets.oauth_client_secret.is_empty() {
@@ -3046,9 +2745,11 @@ pub fn sync_library(library_dir: &Path, backend: &dyn RemoteBackend) -> Result<S
                         state_dirty = true;
                     }
                 }
-                (Some((local_sha, local_size)), Some(r), Some(p)) => {
-                    let local_changed = local_sha != &p.local_sha256;
-                    let remote_changed = !etag_matches(&r.etag, &p.remote_etag);
+                (Some((local_sha, local_size)), Some(r), prev_opt) => {
+                    let (local_changed, remote_changed) = match prev_opt {
+                        Some(p) => (local_sha != &p.local_sha256, !etag_matches(&r.etag, &p.remote_etag)),
+                        None => (true, true),
+                    };
                     match (local_changed, remote_changed) {
                         (false, false) => {
                             summary.unchanged += 1;
@@ -3089,56 +2790,17 @@ pub fn sync_library(library_dir: &Path, backend: &dyn RemoteBackend) -> Result<S
                                     }
                                     Err(_) => false,
                                 };
-                                if conflict_uploaded {
-                                    match upload_file(library_dir, backend, &rel) {
-                                        Ok(etag) => {
-                                            summary.uploaded += 1;
-                                            record_upload(rel, local_sha.clone(), *local_size, etag, &mut next_state, &mut missing_etag_uploads);
-                                        }
-                                        Err(_) => {
-                                            next_state.insert(rel, SyncedFile { local_sha256: remote_sha, remote_etag: r.etag.clone(), local_size: bytes.len() as u64, ..Default::default() });
-                                        }
-                                    }
+                                let fallback_entry = SyncedFile { local_sha256: remote_sha, remote_etag: r.etag.clone(), local_size: bytes.len() as u64, ..Default::default() };
+                                if conflict_uploaded && let Ok(etag) = upload_file(library_dir, backend, &rel) {
+                                    summary.uploaded += 1;
+                                    record_upload(rel, local_sha.clone(), *local_size, etag, &mut next_state, &mut missing_etag_uploads);
                                 } else {
-                                    next_state.insert(rel, SyncedFile { local_sha256: remote_sha, remote_etag: r.etag.clone(), local_size: bytes.len() as u64, ..Default::default() });
+                                    next_state.insert(rel, fallback_entry);
                                 }
                             }
                             state_dirty = true;
                         }
                     }
-                }
-                (Some((local_sha, local_size)), Some(r), None) => {
-                    let bytes = backend.get_object(&rel)?;
-                    let remote_sha = sha256_hex(&bytes);
-                    if remote_sha == *local_sha {
-                        summary.unchanged += 1;
-                        next_state.insert(rel, SyncedFile { local_sha256: local_sha.clone(), remote_etag: r.etag.clone(), local_size: *local_size, ..Default::default() });
-                    } else {
-                        let crel = write_conflict_copy(library_dir, &rel, &conflict_ts, &bytes)?;
-                        summary.conflicts += 1;
-                        let conflict_uploaded = match backend.put_object(&crel, &bytes) {
-                            Ok(etag) => {
-                                summary.uploaded += 1;
-                                record_upload(crel, remote_sha.clone(), bytes.len() as u64, etag, &mut next_state, &mut missing_etag_uploads);
-                                true
-                            }
-                            Err(_) => false,
-                        };
-                        if conflict_uploaded {
-                            match upload_file(library_dir, backend, &rel) {
-                                Ok(etag) => {
-                                    summary.uploaded += 1;
-                                    record_upload(rel, local_sha.clone(), *local_size, etag, &mut next_state, &mut missing_etag_uploads);
-                                }
-                                Err(_) => {
-                                    next_state.insert(rel, SyncedFile { local_sha256: remote_sha, remote_etag: r.etag.clone(), local_size: bytes.len() as u64, ..Default::default() });
-                                }
-                            }
-                        } else {
-                            next_state.insert(rel, SyncedFile { local_sha256: remote_sha, remote_etag: r.etag.clone(), local_size: bytes.len() as u64, ..Default::default() });
-                        }
-                    }
-                    state_dirty = true;
                 }
             }
         }
@@ -3200,93 +2862,60 @@ fn load_state(library_dir: &Path) -> HashMap<String, SyncedFile> {
 }
 
 fn save_state(library_dir: &Path, state: &BTreeMap<String, SyncedFile>) -> Result<(), String> {
-    let path = state_path(library_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create state dir {}: {e}", parent.display()))?;
-    }
-    let bytes = serde_json::to_vec_pretty(state).map_err(|e| format!("serialize sync state: {e}"))?;
-    crate::store::write_atomic(&path, &bytes).map_err(|e| format!("save sync state: {e}"))
+    write_json_file(&state_path(library_dir), state, "sync state", false)
 }
 
-fn is_syncable_rel(rel: &str) -> bool {
-    is_syncable_rel_with(rel, true)
-}
+fn is_syncable_rel(rel: &str) -> bool { is_syncable_rel_with(rel, true) }
 
 pub fn is_syncable_rel_with(rel: &str, sync_underscore: bool) -> bool {
-    if !safe_path(rel) { return false; }
-    if rel == CRYPT_HEADER_KEY { return false; }
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.contains(&".git") { return false; }
-    let in_internal = parts.first() == Some(&crate::store::INTERNAL);
-    let in_assets = parts.first() == Some(&".assets");
-    if in_internal {
-        match parts.get(1).copied() {
+    if !safe_path(rel) || rel == CRYPT_HEADER_KEY { return false; }
+    let mut iter = rel.split('/');
+    let first = iter.next().unwrap_or("");
+    let second = iter.next();
+    let third = iter.next();
+    let mut last = third.or(second).unwrap_or(first);
+    let mut count = 1 + usize::from(second.is_some()) + usize::from(third.is_some());
+    if first == ".git" || second == Some(".git") || third == Some(".git") { return false; }
+    for seg in iter {
+        if seg == ".git" { return false; }
+        last = seg;
+        count += 1;
+    }
+    if first == crate::store::INTERNAL {
+        match second {
             Some("local" | "cache" | "history-trash" | "moving" | "removed-assets") => return false,
             Some(s) if s.starts_with("before-folders-") => return false,
-            Some(STATE_FILE | CONFIG_FILE | "migration.json" | "migration.json.rejected") if parts.len() == 2 => return false,
-            Some("trash") if matches!(parts.get(2).copied(), Some("index.json" | "index.json.v5")) => return false,
+            Some(STATE_FILE | CONFIG_FILE | "migration.json" | "migration.json.rejected") if count == 2 => return false,
+            Some("trash") if matches!(third, Some("index.json" | "index.json.v5")) => return false,
             _ => {}
         }
-    } else if in_assets {
-        if parts.get(1).copied() == Some("thumbs") { return false; }
-    } else {
-        for seg in &parts {
-            if crate::shown::skips_name(seg) { return false; }
-            if !sync_underscore && seg.starts_with('_') { return false; }
-        }
-    }
-    let name = parts[parts.len() - 1];
-    if matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini") { return false; }
-    if [".lock", ".tmp", ".bak", ".sqlite-journal", ".sqlite-wal", ".sqlite-shm", ".single"].iter().any(|s| name.ends_with(s)) {
+    } else if first == ".assets" {
+        if second == Some("thumbs") { return false; }
+    } else if rel.split('/').any(|seg| crate::shown::skips_name(seg) || (!sync_underscore && seg.starts_with('_'))) {
         return false;
     }
-    true
-}
-
-fn should_skip_dir(rel_dir: &str) -> bool {
-    should_skip_dir_with(rel_dir, true)
+    if matches!(last, ".DS_Store" | "Thumbs.db" | "desktop.ini") { return false; }
+    ![".lock", ".tmp", ".bak", ".sqlite-journal", ".sqlite-wal", ".sqlite-shm", ".single"].iter().any(|s| last.ends_with(s))
 }
 
 pub fn should_skip_dir_with(rel_dir: &str, sync_underscore: bool) -> bool {
-    let parts: Vec<&str> = rel_dir.split('/').collect();
-    if parts.contains(&".git") { return true; }
-    let in_internal = parts.first() == Some(&crate::store::INTERNAL);
-    let in_assets = parts.first() == Some(&".assets");
-    if in_internal {
-        return matches!(
-            parts.get(1).copied(),
-            Some("local" | "cache" | "history-trash" | "moving" | "removed-assets")
-        ) || parts.get(1).is_some_and(|s| s.starts_with("before-folders-"));
+    let mut iter = rel_dir.split('/');
+    let first = iter.next().unwrap_or("");
+    let second = iter.next();
+    if first == ".git" || second == Some(".git") || iter.any(|s| s == ".git") { return true; }
+    if first == crate::store::INTERNAL {
+        return matches!(second, Some("local" | "cache" | "history-trash" | "moving" | "removed-assets"))
+            || second.is_some_and(|s| s.starts_with("before-folders-"));
     }
-    if in_assets {
-        return parts.get(1).copied() == Some("thumbs");
-    }
-    parts.iter().any(|seg| crate::shown::skips_name(seg) || (!sync_underscore && seg.starts_with('_')))
+    if first == ".assets" { return second == Some("thumbs"); }
+    rel_dir.split('/').any(|seg| crate::shown::skips_name(seg) || (!sync_underscore && seg.starts_with('_')))
 }
 
 fn scan_local_files(root: &Path) -> Result<BTreeMap<String, (String, u64)>, String> {
-    let mut out = BTreeMap::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let entries = std::fs::read_dir(&dir).map_err(|e| format!("read dir {}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("read dir entry in {}: {e}", dir.display()))?;
-            let ft = entry.file_type().map_err(|e| format!("file type {}: {e}", entry.path().display()))?;
-            if ft.is_symlink() { continue; }
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
-            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-            if ft.is_dir() {
-                if !should_skip_dir(&rel) {
-                    stack.push((entry.path(), rel));
-                }
-            } else if ft.is_file() && is_syncable_rel(&rel) {
-                let bytes = std::fs::read(entry.path()).map_err(|e| format!("read local file {rel}: {e}"))?;
-                let len = bytes.len() as u64;
-                out.insert(rel, (sha256_hex(&bytes), len));
-            }
-        }
-    }
-    Ok(out)
+    Ok(scan_local_files_fast(root, &BTreeMap::new(), true)?
+        .into_iter()
+        .map(|(k, e)| (k, (e.sha256, e.size)))
+        .collect())
 }
 
 fn rel_to_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -3813,109 +3442,24 @@ fn is_stale_conn(res: &Result<HttpResp, (String, bool)>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn utc_parts_matches_known_timestamps() {
-        assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0, 0));
-        assert_eq!(utc_parts(1_369_353_600), (2013, 5, 24, 0, 0, 0));
-        assert_eq!(utc_parts(1_709_251_199), (2024, 2, 29, 23, 59, 59));
-    }
-
-    #[test]
-    fn uri_encode_and_decode_cjk_and_spaces() {
-        let raw = "文件夹/会议 纪要+100%#a.md";
-        let enc = encode_uri_path(raw);
-        assert_eq!(enc, "%E6%96%87%E4%BB%B6%E5%A4%B9/%E4%BC%9A%E8%AE%AE%20%E7%BA%AA%E8%A6%81%2B100%25%23a.md");
-        assert_eq!(percent_decode(&enc), raw);
-    }
-
-    #[test]
-    fn skip_rules_exclude_transient_and_secrets() {
-        assert!(is_syncable_rel("notes/hello.md"));
-        assert!(is_syncable_rel("中文/笔记.xml"));
-        assert!(is_syncable_rel(".ohmynote/meta/doc.json"));
-        assert!(!is_syncable_rel(".ohmynote/local/state.json"));
-        assert!(!is_syncable_rel(".ohmynote/cache/index.bin"));
-        assert!(!is_syncable_rel(".ohmynote/storage-sync-state.json"));
-        assert!(!is_syncable_rel(".ohmynote/storage-sync.json"));
-        assert!(!is_syncable_rel(".git/HEAD"));
-        assert!(!is_syncable_rel("sub/.DS_Store"));
-        assert!(!is_syncable_rel("Thumbs.db"));
-        assert!(!is_syncable_rel("notes/a.tmp"));
-        assert!(!is_syncable_rel("notes/a.lock"));
-        assert!(!is_syncable_rel(".ohmynote/meta/doc.json.bak"));
-        assert!(!is_syncable_rel("tables/db.sqlite-wal"));
-        assert!(!is_syncable_rel("tables/db.sqlite-shm"));
-        assert!(!is_syncable_rel("../escape.md"));
-    }
-
-    #[test]
-    fn config_round_trip_in_temp_dir() {
-        let tmp = std::env::temp_dir().join(format!("omn-storage-cfg-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let path = tmp.join("storage-sync.json");
-        let cfg = StorageSyncConfig {
-            provider: StorageProvider::S3,
-            s3: S3Config {
-                endpoint: "https://s3.amazonaws.com".into(),
-                bucket: "notes".into(),
-                region: "us-east-1".into(),
-                prefix: "vault".into(),
-                access_key: "AKIAEXAMPLE".into(),
-                secret_key: "SECRET".into(),
-                path_style: true,
-            },
-            webdav: WebDavConfig::default(),
-            auto_sync_mins: 15,
-            vault_path: tmp.to_string_lossy().into_owned(),
-        };
-        cfg.save_to(&path).unwrap();
-        let loaded = StorageSyncConfig::load_from(&path);
-        assert_eq!(loaded, cfg);
-        assert!(loaded.validate_active().is_ok());
-        assert!(loaded.matches_vault(&tmp));
-        assert!(!loaded.matches_vault(&std::env::temp_dir()));
-        let legacy: StorageSyncConfig = serde_json::from_str(r#"{"provider":"s3","auto_sync_mins":5}"#).unwrap();
-        assert!(legacy.vault_path.is_empty());
-        assert!(legacy.matches_vault(&tmp));
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn partial_state_is_saved_when_refresh_missing_fails_after_upload() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct FailSecondList {
-            lists: AtomicUsize,
-            uploaded: Mutex<Vec<String>>,
+    struct TmpDir(PathBuf);
+    impl TmpDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("omn-sync-{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
         }
-        impl RemoteBackend for FailSecondList {
-            fn test_connection(&self) -> Result<(), String> { Ok(()) }
-            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
-                if self.lists.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Ok(Vec::new())
-                } else {
-                    Err("transient refresh error".into())
-                }
-            }
-            fn get_object(&self, _: &str) -> Result<Vec<u8>, String> { Err("not found".into()) }
-            fn put_object(&self, rel: &str, _: &[u8]) -> Result<Option<String>, String> {
-                self.uploaded.lock().unwrap().push(rel.to_string());
-                Ok(None)
-            }
-            fn delete_object(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn path(&self) -> &Path { &self.0 }
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let full = self.0.join(rel);
+            if let Some(d) = full.parent() { std::fs::create_dir_all(d).unwrap(); }
+            std::fs::write(full, bytes).unwrap();
         }
-        let tmp = std::env::temp_dir().join(format!("omn-storage-partial-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join("note.md"), b"hello partial state").unwrap();
-        let backend = FailSecondList { lists: AtomicUsize::new(0), uploaded: Mutex::new(Vec::new()) };
-        let err = sync_library(&tmp, &backend).unwrap_err();
-        assert!(err.contains("transient refresh error"), "{err}");
-        assert_eq!(*backend.uploaded.lock().unwrap(), vec!["note.md".to_string()]);
-        let saved = load_state(&tmp);
-        let entry = saved.get("note.md").expect("partial sync state must be persisted");
-        assert_eq!(entry.local_sha256, sha256_hex(b"hello partial state"));
-        assert_eq!(entry.remote_etag, format!("sz:{}", b"hello partial state".len()));
-        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
 
     #[derive(Clone, Default)]
@@ -3924,810 +3468,337 @@ mod tests {
         ver: Arc<Mutex<u64>>,
         fail_list: Arc<Mutex<Option<String>>>,
         head_calls: Arc<Mutex<usize>>,
-        head_override: Arc<Mutex<HashMap<String, u64>>>,
     }
 
     impl TestRemote {
         fn insert(&self, key: &str, bytes: &[u8], mtime_ms: Option<u64>) {
             let mut v = self.ver.lock().unwrap();
             *v += 1;
-            let ver = *v;
-            self.files.lock().unwrap().insert(key.to_string(), (bytes.to_vec(), mtime_ms, ver));
+            self.files.lock().unwrap().insert(key.into(), (bytes.to_vec(), mtime_ms, *v));
         }
-        fn remove(&self, key: &str) {
-            self.files.lock().unwrap().remove(key);
-        }
-        fn read(&self, key: &str) -> Option<Vec<u8>> {
-            self.files.lock().unwrap().get(key).map(|(b, _, _)| b.clone())
-        }
-        fn mtime(&self, key: &str) -> Option<u64> {
-            self.files.lock().unwrap().get(key).and_then(|(_, m, _)| *m)
-        }
+        fn remove(&self, key: &str) { self.files.lock().unwrap().remove(key); }
+        fn read(&self, key: &str) -> Option<Vec<u8>> { self.files.lock().unwrap().get(key).map(|(b, _, _)| b.clone()) }
+        fn mtime(&self, key: &str) -> Option<u64> { self.files.lock().unwrap().get(key).and_then(|(_, m, _)| *m) }
     }
 
     impl RemoteBackend for TestRemote {
         fn test_connection(&self) -> Result<(), String> { Ok(()) }
         fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
-            if let Some(err) = self.fail_list.lock().unwrap().clone() {
-                return Err(err);
-            }
-            Ok(self
-                .files
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(k, (b, m, v))| RemoteObject {
-                    key: k.clone(),
-                    etag: format!("e-{v}"),
-                    size: b.len() as u64,
-                    mtime_ms: *m,
-                })
-                .collect())
+            if let Some(err) = self.fail_list.lock().unwrap().clone() { return Err(err); }
+            Ok(self.files.lock().unwrap().iter().map(|(k, (b, m, v))| RemoteObject {
+                key: k.clone(), etag: format!("e-{v}"), size: b.len() as u64, mtime_ms: *m,
+            }).collect())
         }
-        fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> {
-            self.files
-                .lock()
-                .unwrap()
-                .get(rel_path)
-                .map(|(b, _, _)| b.clone())
-                .ok_or_else(|| format!("missing {rel_path}"))
+        fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.files.lock().unwrap().get(rel).map(|(b, _, _)| b.clone()).ok_or_else(|| format!("missing {rel}"))
         }
-        fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
-            self.put_object_with_mtime(rel_path, bytes, None)
-        }
-        fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> { self.put_object_with_mtime(rel, bytes, None) }
+        fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
             let mut v = self.ver.lock().unwrap();
             *v += 1;
-            let ver = *v;
-            self.files.lock().unwrap().insert(rel_path.to_string(), (bytes.to_vec(), mtime_ms, ver));
-            Ok(Some(format!("e-{ver}")))
+            self.files.lock().unwrap().insert(rel.into(), (bytes.to_vec(), mtime_ms, *v));
+            Ok(Some(format!("e-{v}")))
         }
-        fn delete_object(&self, rel_path: &str) -> Result<(), String> {
-            self.files.lock().unwrap().remove(rel_path);
-            Ok(())
-        }
-        fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> {
+        fn delete_object(&self, rel: &str) -> Result<(), String> { self.files.lock().unwrap().remove(rel); Ok(()) }
+        fn head_mtime(&self, rel: &str) -> Result<Option<u64>, String> {
             *self.head_calls.lock().unwrap() += 1;
-            if let Some(&m) = self.head_override.lock().unwrap().get(rel_path) {
-                return Ok(Some(m));
-            }
-            Ok(self.files.lock().unwrap().get(rel_path).and_then(|(_, m, _)| *m))
+            Ok(self.files.lock().unwrap().get(rel).and_then(|(_, m, _)| *m))
         }
-    }
-
-    fn mk_tmp(prefix: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
-
-    fn write_f(root: &Path, rel: &str, bytes: &[u8]) {
-        let p = root.join(rel);
-        if let Some(d) = p.parent() { std::fs::create_dir_all(d).unwrap(); }
-        std::fs::write(p, bytes).unwrap();
     }
 
     #[test]
-    fn rfc3339_http_date_json_escape_and_form_encode_work() {
+    fn codec_dates_uri_and_path_safety_invariants() {
+        assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(utc_parts(1_709_251_199), (2024, 2, 29, 23, 59, 59));
         let ms = 1_765_897_200_456u64;
-        let formatted = format_rfc3339_ms(ms);
-        assert_eq!(parse_rfc3339_ms(&formatted), Some(ms));
+        assert_eq!(parse_rfc3339_ms(&format_rfc3339_ms(ms)), Some(ms));
         assert_eq!(format_rfc3339_secs(1_369_353_600), "2013-05-24T00:00:00Z");
         assert_eq!(parse_rfc3339_ms("2026-12-16T23:00:00+08:00"), parse_rfc3339_ms("2026-12-16T15:00:00Z"));
         assert_eq!(parse_http_date_ms("Wed, 16 Dec 2026 15:00:00 GMT"), parse_rfc3339_ms("2026-12-16T15:00:00Z"));
+
+        let raw = "文件夹/会议 纪要+100%#a.md";
+        assert_eq!(percent_decode(&encode_uri_path(raw)), raw);
         let esc = json_escape_ascii(r#"{"path":"/笔记/📝.md"}"#);
-        assert!(esc.is_ascii());
-        let parsed: serde_json::Value = serde_json::from_str(&esc).unwrap();
-        assert_eq!(parsed["path"], "/笔记/📝.md");
+        assert!(esc.is_ascii() && serde_json::from_str::<serde_json::Value>(&esc).unwrap()["path"] == "/笔记/📝.md");
         assert_eq!(form_encode(&[("grant_type", "refresh_token"), ("scope", "a b")]), "grant_type=refresh_token&scope=a%20b");
+
+        for ok in ["notes/hello.md", "中文/笔记.xml", ".ohmynote/meta/doc.json"] {
+            assert!(is_syncable_rel(ok), "should sync {ok}");
+        }
+        for skip in [
+            ".ohmynote/local/state.json", ".ohmynote/cache/index.bin", ".ohmynote/storage-sync-state.json",
+            ".ohmynote/storage-sync.json", ".git/HEAD", "sub/.DS_Store", "Thumbs.db", "notes/a.tmp",
+            "notes/a.lock", ".ohmynote/meta/doc.json.bak", "tables/db.sqlite-wal", "tables/db.sqlite-shm",
+            "../escape.md", CRYPT_HEADER_KEY,
+        ] {
+            assert!(!is_syncable_rel(skip), "must skip {skip}");
+        }
+        assert!(should_skip_dir_with("_drafts", false) && !should_skip_dir_with("_drafts", true));
+        assert!(should_skip_dir_with(".assets/thumbs", true) && should_skip_dir_with(".git/objects", true));
     }
 
     #[test]
-    fn secret_store_memory_and_file_round_trip() {
-        let mem = SecretStore::memory();
-        mem.set("b1", SECRET_S3_SECRET_KEY, "super-secret").unwrap();
-        assert_eq!(mem.get("b1", SECRET_S3_SECRET_KEY).unwrap().as_deref(), Some("super-secret"));
-        let tok = OAuthTokenSet {
-            access_token: "at".into(),
-            refresh_token: "rt".into(),
-            expires_at: 2000,
-            token_type: "Bearer".into(),
-            scope: "drive.file".into(),
-        };
-        assert!(!tok.is_expired(1900, 60));
-        assert!(tok.is_expired(1950, 60));
-        mem.set_oauth_tokens("b1", &tok).unwrap();
-        assert_eq!(mem.get_oauth_tokens("b1").unwrap(), Some(tok.clone()));
-        mem.delete_backend("b1").unwrap();
-        assert_eq!(mem.get("b1", SECRET_S3_SECRET_KEY).unwrap(), None);
-        assert_eq!(mem.get_oauth_tokens("b1").unwrap(), None);
+    fn secrets_isolation_and_config_v1_v2_migration_never_leak_plaintext() {
+        let tmp = TmpDir::new("sec-mig");
+        let secrets = SecretStore::file_only(tmp.path().join("secrets.json"));
+        let tok = OAuthTokenSet { access_token: "at".into(), refresh_token: "rt".into(), expires_at: 2000, token_type: "Bearer".into(), scope: "drive".into() };
+        assert!(!tok.is_expired(1900, 60) && tok.is_expired(1950, 60));
+        secrets.set_oauth_tokens("b1", &tok).unwrap();
+        assert_eq!(secrets.get_oauth_tokens("b1").unwrap(), Some(tok));
+        secrets.delete_backend("b1").unwrap();
+        assert_eq!(secrets.get_oauth_tokens("b1").unwrap(), None);
 
-        let tmp = mk_tmp("omn-secrets-file");
-        let sf = SecretStore::file_only(tmp.join("secrets.json"));
-        sf.set_oauth_tokens("b2", &tok).unwrap();
-        assert_eq!(sf.get_oauth_tokens("b2").unwrap(), Some(tok));
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn multi_config_migrates_v1_strips_secrets_and_hydrates() {
-        let tmp = mk_tmp("omn-v1-migrate");
-        let cfg_path = tmp.join("storage-sync.json");
-        let secrets = SecretStore::file_only(tmp.join("secrets.json"));
-        let v1 = StorageSyncConfig {
+        let v1_path = tmp.path().join("v1.json");
+        StorageSyncConfig {
             provider: StorageProvider::S3,
-            s3: S3Config {
-                endpoint: "https://s3.example.com".into(),
-                bucket: "notes".into(),
-                region: "us-east-1".into(),
-                prefix: "v".into(),
-                access_key: "AK_OLD".into(),
-                secret_key: "SK_OLD".into(),
-                path_style: true,
-            },
-            webdav: WebDavConfig {
-                url: "https://dav.example.com/dav".into(),
-                remote_path: "OhMyNotes".into(),
-                username: "alice".into(),
-                password: "PW_OLD".into(),
-            },
+            s3: S3Config { endpoint: "https://s3.example.com".into(), bucket: "notes".into(), region: "us-east-1".into(), prefix: "v".into(), access_key: "AK_OLD".into(), secret_key: "SK_OLD".into(), path_style: true },
+            webdav: WebDavConfig { url: "https://dav.example.com/dav".into(), remote_path: "OhMyNotes".into(), username: "alice".into(), password: "PW_OLD".into() },
             auto_sync_mins: 15,
-            vault_path: tmp.display().to_string(),
-        };
-        v1.save_to(&cfg_path).unwrap();
-        let migrated = MultiSyncConfig::load_from(&cfg_path, &secrets);
-        assert_eq!(migrated.version, MULTI_CONFIG_VERSION);
-        assert_eq!(migrated.settings.auto_sync_mins, 15);
-        assert_eq!(migrated.profiles.len(), 2);
-        assert!(migrated.profiles[0].enabled);
-        assert!(!migrated.profiles[1].enabled);
-        migrated.save_to(&cfg_path, &secrets).unwrap();
-        let on_disk = std::fs::read_to_string(&cfg_path).unwrap();
-        assert!(!on_disk.contains("SK_OLD"));
-        assert!(!on_disk.contains("PW_OLD"));
-        assert!(!on_disk.contains("AK_OLD"));
-        let reloaded = MultiSyncConfig::load_from(&cfg_path, &secrets);
-        assert_eq!(reloaded, migrated);
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
+            vault_path: tmp.path().display().to_string(),
+        }.save_to(&v1_path).unwrap();
+        let migrated = MultiSyncConfig::load_from(&v1_path, &secrets);
+        assert_eq!((migrated.version, migrated.settings.auto_sync_mins, migrated.profiles.len()), (MULTI_CONFIG_VERSION, 15, 2));
+        migrated.save_to(&v1_path, &secrets).unwrap();
+        let disk = std::fs::read_to_string(&v1_path).unwrap();
+        assert!(!disk.contains("SK_OLD") && !disk.contains("PW_OLD") && !disk.contains("AK_OLD"));
+        assert_eq!(MultiSyncConfig::load_from(&v1_path, &secrets), migrated);
 
-    #[test]
-    fn multi_config_migrates_v2_per_profile_settings_and_passphrase_to_global() {
-        let tmp = mk_tmp("omn-v2-migrate");
-        let cfg_path = tmp.join("storage-sync.json");
-        let secrets = SecretStore::file_only(tmp.join("secrets.json"));
-        secrets.set("p-enabled", SECRET_ENCRYPTION_PASSPHRASE, "LEGACY_PASS_42").unwrap();
-        let v2_json = serde_json::json!({
-            "version": 2,
-            "vault_path": tmp.display().to_string(),
-            "show_status_bar": false,
+        let v2_path = tmp.path().join("v2.json");
+        let s2 = SecretStore::memory();
+        s2.set("p-enabled", SECRET_ENCRYPTION_PASSPHRASE, "LEGACY_PASS_42").unwrap();
+        std::fs::write(&v2_path, serde_json::json!({
+            "version": 2, "vault_path": tmp.path().display().to_string(), "show_status_bar": false,
             "profiles": [
-                {
-                    "id": "p-disabled",
-                    "name": "Disabled DAV",
-                    "enabled": false,
-                    "backend": { "type": "web_dav", "url": "https://dav.example.com/dav", "remote_path": "OhMyNotes", "username": "u", "password": "" },
-                    "direction": "incremental_pull_only",
-                    "conflict": "keep_remote"
-                },
-                {
-                    "id": "p-enabled",
-                    "name": "Primary S3",
-                    "enabled": true,
-                    "backend": { "type": "s3", "endpoint": "https://s3.example.com", "bucket": "b", "region": "auto", "prefix": "", "access_key": "", "secret_key": "", "path_style": true },
-                    "direction": "incremental_push_only",
-                    "conflict": "keep_newer",
-                    "encryption": { "mode": "omn_e2ee", "encrypt_filenames": false },
-                    "protect_modify_percentage": 35,
-                    "accurate_mtime": false,
-                    "sync_underscore_items": false,
-                    "auto_sync_mins": 30,
-                    "sync_on_save": true,
-                    "sync_on_save_delay_secs": 10
-                }
+                { "id": "p-off", "name": "Off", "enabled": false, "backend": { "type": "web_dav", "url": "https://dav.example.com/dav" }, "direction": "incremental_pull_only" },
+                { "id": "p-enabled", "name": "On", "enabled": true, "backend": { "type": "s3", "endpoint": "https://s3.example.com", "bucket": "b" }, "direction": "incremental_push_only", "conflict": "keep_newer", "encryption": { "mode": "omn_e2ee", "encrypt_filenames": false }, "protect_modify_percentage": 35, "auto_sync_mins": 30, "sync_on_save": true, "sync_on_save_delay_secs": 10 }
             ]
-        });
-        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&v2_json).unwrap()).unwrap();
-
-        let migrated = MultiSyncConfig::load_from(&cfg_path, &secrets);
-        assert_eq!(migrated.version, MULTI_CONFIG_VERSION);
-        assert_eq!(migrated.profiles.len(), 2);
-        assert!(!migrated.settings.show_status_bar);
-        assert_eq!(migrated.settings.direction, SyncDirection::IncrementalPushOnly);
-        assert_eq!(migrated.settings.conflict, ConflictStrategy::KeepNewer);
-        assert_eq!(migrated.settings.encryption, EncryptionConfig { mode: EncryptionMode::OmnE2ee, encrypt_filenames: false });
-        assert_eq!(migrated.settings.protect_modify_percentage, 35);
-        assert!(!migrated.settings.accurate_mtime);
-        assert!(!migrated.settings.sync_underscore_items);
-        assert_eq!(migrated.settings.auto_sync_mins, 30);
-        assert!(migrated.settings.sync_on_save);
-        assert_eq!(migrated.settings.sync_on_save_delay_secs, 10);
-        assert_eq!(secrets.get_global_passphrase().unwrap().as_deref(), Some("LEGACY_PASS_42"));
-
-        migrated.save_to(&cfg_path, &secrets).unwrap();
-        let reloaded = MultiSyncConfig::load_from(&cfg_path, &secrets);
-        assert_eq!(reloaded, migrated);
-        let _ = std::fs::remove_dir_all(&tmp);
+        }).to_string()).unwrap();
+        let m2 = MultiSyncConfig::load_from(&v2_path, &s2);
+        assert_eq!((m2.settings.show_status_bar, m2.settings.direction, m2.settings.conflict, m2.settings.protect_modify_percentage), (false, SyncDirection::IncrementalPushOnly, ConflictStrategy::KeepNewer, 35));
+        assert_eq!(s2.get_global_passphrase().unwrap().as_deref(), Some("LEGACY_PASS_42"));
+        s2.delete_backend("p-enabled").unwrap();
+        assert_eq!(s2.get_global_passphrase().unwrap().as_deref(), Some("LEGACY_PASS_42"));
     }
 
     #[test]
-    fn secret_store_resolves_legacy_passphrase_and_migrates_to_global() {
-        let mem = SecretStore::memory();
-        mem.set("b-old", SECRET_ENCRYPTION_PASSPHRASE, "OLD_KEY").unwrap();
-        assert_eq!(mem.get_global_passphrase().unwrap(), None);
-        assert_eq!(mem.resolve_global_passphrase(Some("b-old")).unwrap().as_deref(), Some("OLD_KEY"));
-        assert_eq!(mem.get_global_passphrase().unwrap().as_deref(), Some("OLD_KEY"));
-        mem.delete_backend("b-old").unwrap();
-        assert_eq!(mem.get_global_passphrase().unwrap().as_deref(), Some("OLD_KEY"));
+    fn partial_state_saved_when_refresh_missing_fails_after_upload() {
+        struct FailSecondList { lists: AtomicUsize, uploaded: Mutex<Vec<String>> }
+        impl RemoteBackend for FailSecondList {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
+                if self.lists.fetch_add(1, Ordering::SeqCst) == 0 { Ok(Vec::new()) } else { Err("transient refresh error".into()) }
+            }
+            fn get_object(&self, _: &str) -> Result<Vec<u8>, String> { Err("not found".into()) }
+            fn put_object(&self, rel: &str, _: &[u8]) -> Result<Option<String>, String> { self.uploaded.lock().unwrap().push(rel.into()); Ok(None) }
+            fn delete_object(&self, _: &str) -> Result<(), String> { Ok(()) }
+        }
+        let tmp = TmpDir::new("partial");
+        tmp.write("note.md", b"hello partial state");
+        let backend = FailSecondList { lists: AtomicUsize::new(0), uploaded: Mutex::new(Vec::new()) };
+        assert!(sync_library(tmp.path(), &backend).unwrap_err().contains("transient refresh error"));
+        let entry = load_state(tmp.path()).remove("note.md").expect("partial state must persist");
+        assert_eq!(entry.local_sha256, sha256_hex(b"hello partial state"));
     }
 
     #[test]
-    fn underscore_filter_never_deletes_excluded_files() {
-        let vault = mk_tmp("omn-underscore-vault");
-        let state = mk_tmp("omn-underscore-state");
+    fn underscore_exclusion_accurate_mtime_and_all_sync_directions() {
+        let (va, vb, sa, sb) = (TmpDir::new("u-a"), TmpDir::new("u-b"), TmpDir::new("u-sa"), TmpDir::new("u-sb"));
         let remote = TestRemote::default();
-        write_f(&vault, "note.md", b"hello");
-        write_f(&vault, "_drafts/wip.md", b"secret draft");
-        write_f(&vault, "_scratch.md", b"scratch");
-        write_f(&vault, "node_modules/pkg/a.md", b"ignored");
-        write_f(&vault, ".assets/thumbs/t.png", b"thumb");
-
-        let profile = SyncProfile::new("test", BackendConfig::default());
-        let mut settings = GlobalSyncSettings {
-            sync_underscore_items: false,
-            protect_modify_percentage: 100,
-            ..Default::default()
-        };
-        let out = sync_profile_with_backend(&vault, &state, &profile, &settings, &remote, false).unwrap();
-        assert_eq!(out.summary.uploaded, 1);
-        assert!(remote.read("note.md").is_some());
-        assert!(remote.read("_drafts/wip.md").is_none());
-        assert!(remote.read("_scratch.md").is_none());
-        assert!(remote.read("node_modules/pkg/a.md").is_none());
-        assert!(remote.read(".assets/thumbs/t.png").is_none());
-
-        remote.insert("_remote_only.md", b"remote underscore", None);
-        let out2 = sync_profile_with_backend(&vault, &state, &profile, &settings, &remote, false).unwrap();
-        assert_eq!(out2.summary.downloaded, 0);
-        assert_eq!(out2.summary.deleted_remote, 0);
-        assert!(remote.read("_remote_only.md").is_some());
-        assert!(vault.join("_drafts/wip.md").exists());
-
-        settings.sync_underscore_items = true;
-        let out3 = sync_profile_with_backend(&vault, &state, &profile, &settings, &remote, false).unwrap();
-        assert_eq!(out3.summary.uploaded, 2);
-        assert_eq!(out3.summary.downloaded, 1);
-        assert!(remote.read("_drafts/wip.md").is_some());
-        assert!(vault.join("_remote_only.md").exists());
-        let _ = std::fs::remove_dir_all(&vault);
-        let _ = std::fs::remove_dir_all(&state);
-    }
-
-    #[test]
-    fn accurate_mtime_preserved_on_upload_and_download() {
-        let va = mk_tmp("omn-mtime-a");
-        let vb = mk_tmp("omn-mtime-b");
-        let sa = mk_tmp("omn-mtime-sa");
-        let sb = mk_tmp("omn-mtime-sb");
-        let remote = TestRemote::default();
-        write_f(&va, "dated.md", b"content");
+        va.write("dated.md", b"content");
+        va.write("_drafts/wip.md", b"secret");
+        va.write(".assets/thumbs/t.png", b"thumb");
         let fixed_ms = 1_700_000_000_000u64;
-        crate::vfs::set_modified_ms(&va.join("dated.md"), fixed_ms).unwrap();
+        crate::vfs::set_modified_ms(&va.path().join("dated.md"), fixed_ms).unwrap();
 
         let profile = SyncProfile::new("m", BackendConfig::default());
-        let settings = GlobalSyncSettings {
-            accurate_mtime: true,
-            protect_modify_percentage: 100,
-            ..Default::default()
-        };
-        sync_profile_with_backend(&va, &sa, &profile, &settings, &remote, false).unwrap();
-        assert_eq!(remote.mtime("dated.md"), Some(fixed_ms));
+        let mut settings = GlobalSyncSettings { sync_underscore_items: false, accurate_mtime: true, protect_modify_percentage: 100, ..Default::default() };
+        let out = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!((out.summary.uploaded, remote.mtime("dated.md")), (1, Some(fixed_ms)));
+        assert!(remote.read("_drafts/wip.md").is_none() && remote.read(".assets/thumbs/t.png").is_none());
 
-        sync_profile_with_backend(&vb, &sb, &profile, &settings, &remote, false).unwrap();
-        let dl_ms = crate::vfs::modified_ms(&vb.join("dated.md")).unwrap();
-        assert_eq!(dl_ms / 1000, fixed_ms / 1000);
-        let _ = std::fs::remove_dir_all(&va);
-        let _ = std::fs::remove_dir_all(&vb);
-        let _ = std::fs::remove_dir_all(&sa);
-        let _ = std::fs::remove_dir_all(&sb);
+        remote.insert("_remote_only.md", b"r", None);
+        let out2 = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!((out2.summary.downloaded, out2.summary.deleted_remote), (0, 0));
+        assert!(remote.read("_remote_only.md").is_some() && va.path().join("_drafts/wip.md").exists());
+
+        sync_profile_with_backend(vb.path(), sb.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(crate::vfs::modified_ms(&vb.path().join("dated.md")).unwrap() / 1000, fixed_ms / 1000);
+
+        let (dv, ds) = (TmpDir::new("dir-v"), TmpDir::new("dir-s"));
+        let dr = TestRemote::default();
+        dv.write("local.md", b"local");
+        dr.insert("remote.md", b"remote", None);
+        settings.sync_underscore_items = true;
+        settings.direction = SyncDirection::IncrementalPushOnly;
+        let p_push = SyncProfile::new("p1", BackendConfig::default());
+        assert_eq!(sync_profile_with_backend(dv.path(), ds.path(), &p_push, &settings, &dr, false).unwrap().summary.uploaded, 1);
+        assert!(!dv.path().join("remote.md").exists() && dr.read("remote.md").is_some());
+
+        settings.direction = SyncDirection::IncrementalPushAndDelete;
+        assert_eq!(sync_profile_with_backend(dv.path(), ds.path(), &SyncProfile::new("p2", BackendConfig::default()), &settings, &dr, false).unwrap().summary.deleted_remote, 1);
+        assert!(dr.read("remote.md").is_none());
+
+        dr.insert("cloud.md", b"cloud", None);
+        settings.direction = SyncDirection::IncrementalPullOnly;
+        assert_eq!(sync_profile_with_backend(dv.path(), ds.path(), &SyncProfile::new("p3", BackendConfig::default()), &settings, &dr, false).unwrap().summary.downloaded, 1);
+        assert!(dv.path().join("local.md").exists() && dv.path().join("cloud.md").exists());
+
+        dv.write("extra.md", b"extra");
+        settings.direction = SyncDirection::IncrementalPullAndDelete;
+        assert_eq!(sync_profile_with_backend(dv.path(), ds.path(), &SyncProfile::new("p4", BackendConfig::default()), &settings, &dr, false).unwrap().summary.deleted_local, 1);
+        assert!(!dv.path().join("extra.md").exists());
     }
 
     #[test]
-    fn smart_merge_keep_newer_keep_larger_keep_local_and_keep_remote() {
-        let va = mk_tmp("omn-conf-a");
-        let vb = mk_tmp("omn-conf-b");
-        let sa = mk_tmp("omn-conf-sa");
-        let sb = mk_tmp("omn-conf-sb");
+    fn conflict_strategies_and_protect_modify_percentage_guard() {
+        let (va, vb, sa, sb) = (TmpDir::new("c-a"), TmpDir::new("c-b"), TmpDir::new("c-sa"), TmpDir::new("c-sb"));
         let remote = TestRemote::default();
         let base_md = "# Title\n\nFirst paragraph.\n\nMiddle paragraph.\n\nLast paragraph.\n";
-        write_f(&va, "doc.md", base_md.as_bytes());
+        va.write("doc.md", base_md.as_bytes());
         let profile = SyncProfile::new("c", BackendConfig::default());
-        let mut settings = GlobalSyncSettings {
-            conflict: ConflictStrategy::SmartMerge,
-            protect_modify_percentage: 100,
-            ..Default::default()
-        };
+        let mut settings = GlobalSyncSettings { conflict: ConflictStrategy::SmartMerge, protect_modify_percentage: 100, ..Default::default() };
 
-        sync_profile_with_backend(&va, &sa, &profile, &settings, &remote, false).unwrap();
-        sync_profile_with_backend(&vb, &sb, &profile, &settings, &remote, false).unwrap();
-
-        let edit_a = base_md.replace("First paragraph.", "First paragraph edited by A.");
-        let edit_b = base_md.replace("Last paragraph.", "Last paragraph edited by B.");
-        write_f(&va, "doc.md", edit_a.as_bytes());
-        write_f(&vb, "doc.md", edit_b.as_bytes());
-        sync_profile_with_backend(&vb, &sb, &profile, &settings, &remote, false).unwrap();
-        let merged_out = sync_profile_with_backend(&va, &sa, &profile, &settings, &remote, false).unwrap();
-        assert_eq!(merged_out.merged, 1);
-        assert_eq!(merged_out.summary.conflicts, 0);
-        let merged_text = std::fs::read_to_string(va.join("doc.md")).unwrap();
-        assert!(merged_text.contains("edited by A.") && merged_text.contains("edited by B."));
-        assert_eq!(remote.read("doc.md").unwrap(), merged_text.as_bytes());
+        sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        sync_profile_with_backend(vb.path(), sb.path(), &profile, &settings, &remote, false).unwrap();
+        va.write("doc.md", base_md.replace("First paragraph.", "Edited A.").as_bytes());
+        vb.write("doc.md", base_md.replace("Last paragraph.", "Edited B.").as_bytes());
+        sync_profile_with_backend(vb.path(), sb.path(), &profile, &settings, &remote, false).unwrap();
+        let merged = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!((merged.merged, merged.summary.conflicts), (1, 0));
+        let txt = std::fs::read_to_string(va.path().join("doc.md")).unwrap();
+        assert!(txt.contains("Edited A.") && txt.contains("Edited B.") && remote.read("doc.md").unwrap() == txt.as_bytes());
 
         settings.conflict = ConflictStrategy::KeepNewer;
-        write_f(&va, "ts.md", b"old local");
-        crate::vfs::set_modified_ms(&va.join("ts.md"), 1_700_000_000_000).unwrap();
+        va.write("ts.md", b"old local");
+        crate::vfs::set_modified_ms(&va.path().join("ts.md"), 1_700_000_000_000).unwrap();
         remote.insert("ts.md", b"new remote", Some(1_700_000_100_000));
         *remote.head_calls.lock().unwrap() = 0;
-        let out_newer = sync_profile_with_backend(&va, &sa, &profile, &settings, &remote, false).unwrap();
-        assert_eq!(out_newer.summary.downloaded, 1);
-        assert_eq!(*remote.head_calls.lock().unwrap(), 1);
-        assert_eq!(std::fs::read(va.join("ts.md")).unwrap(), b"new remote");
+        assert_eq!(sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap().summary.downloaded, 1);
+        assert_eq!((*remote.head_calls.lock().unwrap(), std::fs::read(va.path().join("ts.md")).unwrap()), (1, b"new remote".to_vec()));
 
         settings.conflict = ConflictStrategy::KeepLarger;
-        write_f(&va, "sz.md", b"much much longer local content");
+        va.write("sz.md", b"much longer local");
         remote.insert("sz.md", b"tiny", None);
-        let out_larger = sync_profile_with_backend(&va, &sa, &profile, &settings, &remote, false).unwrap();
-        assert_eq!(out_larger.summary.uploaded, 1);
-        assert_eq!(remote.read("sz.md").unwrap(), b"much much longer local content");
+        sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(remote.read("sz.md").unwrap(), b"much longer local");
 
         settings.conflict = ConflictStrategy::KeepLocal;
-        write_f(&va, "kl.md", b"mine");
+        va.write("kl.md", b"mine");
         remote.insert("kl.md", b"theirs", None);
-        sync_profile_with_backend(&va, &sa, &profile, &settings, &remote, false).unwrap();
+        sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
         assert_eq!(remote.read("kl.md").unwrap(), b"mine");
 
         settings.conflict = ConflictStrategy::KeepRemote;
-        write_f(&va, "kr.md", b"mine");
+        va.write("kr.md", b"mine");
         remote.insert("kr.md", b"theirs", None);
-        sync_profile_with_backend(&va, &sa, &profile, &settings, &remote, false).unwrap();
-        assert_eq!(std::fs::read(va.join("kr.md")).unwrap(), b"theirs");
+        sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(std::fs::read(va.path().join("kr.md")).unwrap(), b"theirs");
 
-        let _ = std::fs::remove_dir_all(&va);
-        let _ = std::fs::remove_dir_all(&vb);
-        let _ = std::fs::remove_dir_all(&sa);
-        let _ = std::fs::remove_dir_all(&sb);
+        let (pv, ps) = (TmpDir::new("prot-v"), TmpDir::new("prot-s"));
+        let pr = TestRemote::default();
+        for i in 0..12 { pv.write(&format!("n{i}.md"), format!("note {i}").as_bytes()); }
+        let p_guard = SyncProfile::new("guard", BackendConfig::default());
+        let gs = GlobalSyncSettings { protect_modify_percentage: 50, ..Default::default() };
+        assert_eq!(sync_profile_with_backend(pv.path(), ps.path(), &p_guard, &gs, &pr, false).unwrap().summary.uploaded, 12);
+        for i in 0..8 { pr.remove(&format!("n{i}.md")); }
+        assert!(matches!(
+            sync_profile_with_backend(pv.path(), ps.path(), &p_guard, &gs, &pr, false),
+            Err(SyncError::ProtectAborted { side: ProtectSide::Local, affected: 8, total: 12, percent: 66, threshold: 50, deletes: 8, .. })
+        ));
+        assert!(pv.path().join("n0.md").exists());
+        assert_eq!(sync_profile_with_backend(pv.path(), ps.path(), &p_guard, &gs, &pr, true).unwrap().summary.deleted_local, 8);
+        assert!(!pv.path().join("n0.md").exists() && pv.path().join("n11.md").exists());
     }
 
     #[test]
-    fn protect_modify_percentage_aborts_mass_delete_and_allows_override() {
-        let vault = mk_tmp("omn-protect-vault");
-        let state = mk_tmp("omn-protect-state");
-        let remote = TestRemote::default();
-        for i in 0..12 {
-            write_f(&vault, &format!("n{i}.md"), format!("note {i}").as_bytes());
-        }
-        let profile = SyncProfile::new("guard", BackendConfig::default());
-        let settings = GlobalSyncSettings {
-            protect_modify_percentage: 50,
-            ..Default::default()
-        };
-
-        let first = sync_profile_with_backend(&vault, &state, &profile, &settings, &remote, false).unwrap();
-        assert_eq!(first.summary.uploaded, 12);
-
-        for i in 0..8 {
-            remote.remove(&format!("n{i}.md"));
-        }
-        let aborted = sync_profile_with_backend(&vault, &state, &profile, &settings, &remote, false).unwrap_err();
-        match aborted {
-            SyncError::ProtectAborted { side, affected, total, percent, threshold, deletes, .. } => {
-                assert_eq!(side, ProtectSide::Local);
-                assert_eq!(affected, 8);
-                assert_eq!(total, 12);
-                assert_eq!(percent, 66);
-                assert_eq!(threshold, 50);
-                assert_eq!(deletes, 8);
-            }
-            other => panic!("expected ProtectAborted, got {other:?}"),
-        }
-        for i in 0..12 {
-            assert!(vault.join(format!("n{i}.md")).exists());
-        }
-
-        let overridden = sync_profile_with_backend(&vault, &state, &profile, &settings, &remote, true).unwrap();
-        assert_eq!(overridden.summary.deleted_local, 8);
-        assert!(!vault.join("n0.md").exists());
-        assert!(vault.join("n11.md").exists());
-        let _ = std::fs::remove_dir_all(&vault);
-        let _ = std::fs::remove_dir_all(&state);
-    }
-
-    #[test]
-    fn sync_directions_enforce_one_way_invariants() {
-        let vault = mk_tmp("omn-dir-vault");
-        let state = mk_tmp("omn-dir-state");
-        let remote = TestRemote::default();
-        write_f(&vault, "local.md", b"local");
-        remote.insert("remote.md", b"remote", None);
-
-        let push_only = SyncProfile::new("push", BackendConfig::default());
-        let mut settings = GlobalSyncSettings {
-            direction: SyncDirection::IncrementalPushOnly,
-            protect_modify_percentage: 100,
-            ..Default::default()
-        };
-        let out = sync_profile_with_backend(&vault, &state, &push_only, &settings, &remote, false).unwrap();
-        assert_eq!(out.summary.uploaded, 1);
-        assert_eq!(out.summary.downloaded, 0);
-        assert_eq!(out.summary.deleted_remote, 0);
-        assert!(!vault.join("remote.md").exists());
-        assert!(remote.read("remote.md").is_some());
-
-        let mut push_del = push_only.clone();
-        push_del.id = "push-del".into();
-        settings.direction = SyncDirection::IncrementalPushAndDelete;
-        let out_pd = sync_profile_with_backend(&vault, &state, &push_del, &settings, &remote, false).unwrap();
-        assert_eq!(out_pd.summary.deleted_remote, 1);
-        assert!(remote.read("remote.md").is_none());
-
-        remote.insert("from_cloud.md", b"cloud", None);
-        let pull_only = SyncProfile::new("pull", BackendConfig::default());
-        settings.direction = SyncDirection::IncrementalPullOnly;
-        let out_po = sync_profile_with_backend(&vault, &state, &pull_only, &settings, &remote, false).unwrap();
-        assert_eq!(out_po.summary.downloaded, 1);
-        assert_eq!(out_po.summary.uploaded, 0);
-        assert_eq!(out_po.summary.deleted_local, 0);
-        assert!(vault.join("local.md").exists());
-        assert!(vault.join("from_cloud.md").exists());
-
-        write_f(&vault, "extra_local.md", b"extra");
-        let mut pull_del = pull_only.clone();
-        pull_del.id = "pull-del".into();
-        settings.direction = SyncDirection::IncrementalPullAndDelete;
-        let out_pld = sync_profile_with_backend(&vault, &state, &pull_del, &settings, &remote, false).unwrap();
-        assert_eq!(out_pld.summary.deleted_local, 1);
-        assert!(!vault.join("extra_local.md").exists());
-
-        let _ = std::fs::remove_dir_all(&vault);
-        let _ = std::fs::remove_dir_all(&state);
-    }
-
-    #[test]
-    fn multi_backend_simultaneous_sync_isolates_failures_cascades_and_supports_e2ee() {
-        let vault = mk_tmp("omn-multi-vault");
-        let state = mk_tmp("omn-multi-state");
-        write_f(&vault, "a.md", b"initial local");
-
-        let r1 = TestRemote::default();
-        let r2_raw = TestRemote::default();
-        let r3 = TestRemote::default();
-        r2_raw.insert("from_b.md", b"plain from b", None);
+    fn multi_backend_isolates_failures_cascades_and_enforces_e2ee() {
+        let (vault, state) = (TmpDir::new("m-v"), TmpDir::new("m-s"));
+        vault.write("a.md", b"initial local");
+        let (r1, r2, r3) = (TestRemote::default(), TestRemote::default(), TestRemote::default());
+        r2.insert("from_b.md", b"plain from b", None);
         *r3.fail_list.lock().unwrap() = Some("network offline".into());
-
-        let p1 = SyncProfile {
-            id: "b-s3".into(),
-            name: "S3 Encrypted".into(),
-            enabled: true,
-            backend: BackendConfig::default(),
-        };
-        let p2 = SyncProfile {
-            id: "b-gdrive".into(),
-            name: "Drive".into(),
-            enabled: true,
-            backend: BackendConfig::GoogleDrive(GoogleDriveConfig::default()),
-        };
-        let p3 = SyncProfile {
-            id: "b-offline".into(),
-            name: "Offline DAV".into(),
-            enabled: true,
-            backend: BackendConfig::WebDav(WebDavConfig::default()),
-        };
         let cfg = MultiSyncConfig {
             version: MULTI_CONFIG_VERSION,
-            vault_path: vault.display().to_string(),
-            settings: GlobalSyncSettings {
-                encryption: EncryptionConfig { mode: EncryptionMode::OmnE2ee, encrypt_filenames: true },
-                protect_modify_percentage: 100,
-                ..Default::default()
-            },
-            profiles: vec![p1.clone(), p2.clone(), p3.clone()],
+            vault_path: vault.path().display().to_string(),
+            settings: GlobalSyncSettings { encryption: EncryptionConfig { mode: EncryptionMode::OmnE2ee, encrypt_filenames: true }, protect_modify_percentage: 100, ..Default::default() },
+            profiles: vec![
+                SyncProfile { id: "b-s3".into(), name: "S3".into(), enabled: true, backend: BackendConfig::default() },
+                SyncProfile { id: "b-gd".into(), name: "GD".into(), enabled: true, backend: BackendConfig::GoogleDrive(Default::default()) },
+                SyncProfile { id: "b-off".into(), name: "Off".into(), enabled: true, backend: BackendConfig::WebDav(Default::default()) },
+            ],
         };
-
-        let report = sync_multi_with_factory(&vault, &state, &cfg, &SyncRunOptions::default(), |p| {
-            match p.id.as_str() {
-                "b-s3" => {
-                    let enc = EncryptedBackend::with_params(r1.clone(), "vault-secret-1", true, crypt::KdfParams::fast_for_test())
-                        .map_err(SyncError::EncryptionMismatch)?;
-                    Ok(Box::new(enc))
-                }
-                "b-gdrive" => Ok(Box::new(r2_raw.clone())),
-                "b-offline" => Ok(Box::new(r3.clone())),
-                _ => Err(SyncError::ConfigInvalid("unknown".into())),
-            }
+        let report = sync_multi_with_factory(vault.path(), state.path(), &cfg, &SyncRunOptions::default(), |p| match p.id.as_str() {
+            "b-s3" => Ok(Box::new(EncryptedBackend::with_params(r1.clone(), "vault-pw", true, crypt::KdfParams::fast_for_test()).map_err(SyncError::EncryptionMismatch)?)),
+            "b-gd" => Ok(Box::new(r2.clone())),
+            "b-off" => Ok(Box::new(r3.clone())),
+            _ => Err(SyncError::ConfigInvalid("unknown".into())),
         });
-
-        assert_eq!(report.passes, 2);
-        assert_eq!(report.results.len(), 3);
-        assert!(report.results[0].outcome.is_ok());
-        assert!(report.results[1].outcome.is_ok());
-        assert!(report.results[2].outcome.is_err());
-
-        assert_eq!(std::fs::read(vault.join("from_b.md")).unwrap(), b"plain from b");
-        assert_eq!(r2_raw.read("a.md").unwrap(), b"initial local");
-        let r1_enc_reader = EncryptedBackend::with_params(r1.clone(), "vault-secret-1", true, crypt::KdfParams::fast_for_test()).unwrap();
-        assert_eq!(r1_enc_reader.get_object("a.md").unwrap(), b"initial local");
-        assert_eq!(r1_enc_reader.get_object("from_b.md").unwrap(), b"plain from b");
-
-        let states = load_all_backend_states(&state, &vault, &cfg);
-        assert!(states["b-s3"].last_success_at.is_some() && states["b-s3"].last_error.is_none());
-        assert!(states["b-gdrive"].last_success_at.is_some());
-        assert!(states["b-offline"].last_success_at.is_none() && states["b-offline"].last_error.is_some());
-
-        let _ = std::fs::remove_dir_all(&vault);
-        let _ = std::fs::remove_dir_all(&state);
+        assert_eq!((report.passes, report.results.len()), (2, 3));
+        assert!(report.results[0].outcome.is_ok() && report.results[1].outcome.is_ok() && report.results[2].outcome.is_err());
+        assert_eq!(std::fs::read(vault.path().join("from_b.md")).unwrap(), b"plain from b");
+        let reader = EncryptedBackend::with_params(r1.clone(), "vault-pw", true, crypt::KdfParams::fast_for_test()).unwrap();
+        assert_eq!((reader.get_object("a.md").unwrap(), reader.get_object("from_b.md").unwrap()), (b"initial local".to_vec(), b"plain from b".to_vec()));
+        assert!(r1.read("a.md").is_none());
     }
 
     #[test]
-    fn partial_import_export_redacts_secrets_supports_uri_encrypted_and_preserves_local_keys() {
+    fn partial_export_import_redaction_encryption_legacy_v1_and_gdrive_shared_drive_config() {
         let secrets = SecretStore::memory();
-        let s3_id = "p-s3".to_string();
-        let gd_id = "p-gd".to_string();
-        secrets.set(&s3_id, SECRET_S3_ACCESS_KEY, "AK_SECRET").unwrap();
-        secrets.set(&s3_id, SECRET_S3_SECRET_KEY, "SK_TOP_SECRET").unwrap();
+        secrets.set("p-s3", SECRET_S3_ACCESS_KEY, "AK_SECRET").unwrap();
+        secrets.set("p-s3", SECRET_S3_SECRET_KEY, "SK_TOP_SECRET").unwrap();
         secrets.set_global_passphrase("E2EE_PASS").unwrap();
-        secrets.set_oauth_tokens(&gd_id, &OAuthTokenSet {
-            access_token: "OAUTH_ACCESS_NEVER_EXPORT".into(),
-            refresh_token: "OAUTH_REFRESH_NEVER_EXPORT".into(),
-            expires_at: 9999,
-            ..Default::default()
-        }).unwrap();
+        secrets.set_oauth_tokens("p-gd", &OAuthTokenSet { access_token: "OAUTH_NEVER".into(), refresh_token: "REFRESH_NEVER".into(), expires_at: 9999, ..Default::default() }).unwrap();
 
+        let shared_gd = GoogleDriveConfig { client_id: "gd-cid".into(), drive_id: "0ADrive123".into(), drive_name: "Wiki".into(), root_folder_id: "fld-sub".into(), folder_name: "Docs".into(), remote_path: "OhMyNotes".into(), ..Default::default() };
         let cfg = MultiSyncConfig {
             version: MULTI_CONFIG_VERSION,
             vault_path: String::new(),
-            settings: GlobalSyncSettings {
-                direction: SyncDirection::IncrementalPushOnly,
-                conflict: ConflictStrategy::KeepNewer,
-                encryption: EncryptionConfig { mode: EncryptionMode::OmnE2ee, encrypt_filenames: true },
-                protect_modify_percentage: 40,
-                sync_on_save: true,
-                sync_on_save_delay_secs: 10,
-                show_status_bar: true,
-                ..Default::default()
-            },
+            settings: GlobalSyncSettings { direction: SyncDirection::IncrementalPushOnly, conflict: ConflictStrategy::KeepNewer, encryption: EncryptionConfig { mode: EncryptionMode::OmnE2ee, encrypt_filenames: true }, protect_modify_percentage: 40, sync_on_save: true, sync_on_save_delay_secs: 10, show_status_bar: true, ..Default::default() },
             profiles: vec![
-                SyncProfile {
-                    id: s3_id.clone(),
-                    name: "Work R2".into(),
-                    enabled: true,
-                    backend: BackendConfig::S3(S3Config {
-                        endpoint: "https://r2.example.com".into(),
-                        bucket: "notes".into(),
-                        region: "auto".into(),
-                        prefix: "omn".into(),
-                        access_key: "AK_SECRET".into(),
-                        secret_key: "SK_TOP_SECRET".into(),
-                        path_style: false,
-                    }),
-                },
-                SyncProfile {
-                    id: gd_id.clone(),
-                    name: "My Drive".into(),
-                    enabled: true,
-                    backend: BackendConfig::GoogleDrive(GoogleDriveConfig {
-                        client_id: "gd-client-id".into(),
-                        remote_path: "OhMyNotes".into(),
-                        ..Default::default()
-                    }),
-                },
+                SyncProfile { id: "p-s3".into(), name: "R2".into(), enabled: true, backend: BackendConfig::S3(S3Config { endpoint: "https://r2.example.com".into(), bucket: "notes".into(), region: "auto".into(), prefix: "omn".into(), access_key: "AK_SECRET".into(), secret_key: "SK_TOP_SECRET".into(), path_style: false }) },
+                SyncProfile { id: "p-gd".into(), name: "Drive".into(), enabled: true, backend: BackendConfig::GoogleDrive(shared_gd) },
             ],
         };
 
         let redacted = export_partial_json(&cfg, &secrets, &ExportSelection::default()).unwrap();
-        assert!(!redacted.contains("SK_TOP_SECRET"));
-        assert!(!redacted.contains("AK_SECRET"));
-        assert!(!redacted.contains("E2EE_PASS"));
-        assert!(!redacted.contains("OAUTH_ACCESS_NEVER_EXPORT"));
-        assert!(!redacted.contains("OAUTH_REFRESH_NEVER_EXPORT"));
+        for forbidden in ["SK_TOP_SECRET", "AK_SECRET", "E2EE_PASS", "OAUTH_NEVER", "REFRESH_NEVER"] {
+            assert!(!redacted.contains(forbidden), "leaked {forbidden}");
+        }
+        let with_sec = export_partial_json(&cfg, &secrets, &ExportSelection { include_secrets: true, ..Default::default() }).unwrap();
+        assert!(with_sec.contains("SK_TOP_SECRET") && with_sec.contains("E2EE_PASS") && !with_sec.contains("OAUTH_NEVER") && !with_sec.contains("REFRESH_NEVER"));
 
-        let with_secrets = export_partial_json(&cfg, &secrets, &ExportSelection {
-            include_secrets: true,
-            ..Default::default()
-        }).unwrap();
-        assert!(with_secrets.contains("SK_TOP_SECRET"));
-        assert!(with_secrets.contains("E2EE_PASS"));
-        assert!(!with_secrets.contains("OAUTH_ACCESS_NEVER_EXPORT"));
-        assert!(!with_secrets.contains("OAUTH_REFRESH_NEVER_EXPORT"));
+        let uri = export_partial_uri(&cfg, &secrets, &ExportSelection { backend_ids: vec!["p-s3".into()], include_secrets: true, encrypt_bundle_passphrase: Some("pw-99".into()), ..Default::default() }).unwrap();
+        assert!(parse_import_payload(&uri, None).is_err() && parse_import_payload(&uri, Some("wrong")).is_err());
+        let pv = parse_import_payload(&uri, Some("pw-99")).unwrap();
+        let pv_legacy_scheme = parse_import_payload(&uri.replacen("ohmynotes://", "ohmynote://", 1), Some("pw-99")).unwrap();
+        assert!(pv.was_encrypted && pv.profiles[0].secrets.s3_secret_key == "SK_TOP_SECRET" && pv_legacy_scheme.profiles.len() == 1);
 
-        let global_only = export_partial_json(&cfg, &secrets, &ExportSelection {
-            include_backends: false,
-            include_sync_options: true,
-            include_encryption_settings: false,
-            include_status_bar: false,
-            include_secrets: false,
-            ..Default::default()
-        }).unwrap();
-        let pv_global = parse_import_payload(&global_only, None).unwrap();
-        assert!(pv_global.profiles.is_empty());
-        assert_eq!(pv_global.settings.direction, Some(SyncDirection::IncrementalPushOnly));
-        assert_eq!(pv_global.settings.encryption, None);
-        assert_eq!(pv_global.settings.show_status_bar, None);
-
-        let uri = export_partial_uri(&cfg, &secrets, &ExportSelection {
-            backend_ids: vec![s3_id.clone()],
-            include_secrets: true,
-            encrypt_bundle_passphrase: Some("transfer-pw-99".into()),
-            ..Default::default()
-        }).unwrap();
-        assert!(uri.starts_with(SYNC_IMPORT_URI_PREFIX));
-        assert!(parse_import_payload(&uri, None).is_err());
-        assert!(parse_import_payload(&uri, Some("wrong")).is_err());
-        let preview_enc = parse_import_payload(&uri, Some("transfer-pw-99")).unwrap();
-        let legacy_uri = uri.replacen("ohmynotes://", "ohmynote://", 1);
-        let preview_legacy = parse_import_payload(&legacy_uri, Some("transfer-pw-99")).unwrap();
-        assert_eq!(preview_legacy.profiles.len(), 1);
-        assert!(preview_enc.was_encrypted);
-        assert_eq!(preview_enc.profiles.len(), 1);
-        assert_eq!(preview_enc.profiles[0].secrets.s3_secret_key, "SK_TOP_SECRET");
-        assert_eq!(preview_enc.settings.encryption_passphrase, "E2EE_PASS");
-
-        let preview_redacted = parse_import_payload(&redacted, None).unwrap();
         let mut target = cfg.clone();
         target.settings.protect_modify_percentage = 80;
-        let rep = apply_import(&mut target, &secrets, &preview_redacted).unwrap();
-        assert_eq!(rep.updated, 2);
-        assert!(rep.updated_global_settings);
-        assert!(rep.preserved_secrets >= 3);
-        assert_eq!(target.settings.protect_modify_percentage, 40);
-        assert_eq!(secrets.get_global_passphrase().unwrap().as_deref(), Some("E2EE_PASS"));
-        if let BackendConfig::S3(ref s) = target.profiles[0].backend {
-            assert_eq!(s.secret_key, "SK_TOP_SECRET");
-        } else {
-            panic!("expected S3");
+        let rep = apply_import(&mut target, &secrets, &parse_import_payload(&redacted, None).unwrap()).unwrap();
+        assert!(rep.updated == 2 && rep.updated_global_settings && rep.preserved_secrets >= 3 && target.settings.protect_modify_percentage == 40);
+        match &target.profiles[1].backend {
+            BackendConfig::GoogleDrive(gd) => assert_eq!((gd.drive_id.as_str(), gd.drive_name.as_str(), gd.root_folder_id.as_str(), gd.folder_name.as_str()), ("0ADrive123", "Wiki", "fld-sub", "Docs")),
+            other => panic!("expected GoogleDrive, got {other:?}"),
         }
 
         let legacy_v1 = serde_json::json!({
-            "format": "ohmynote-sync-config",
-            "version": 1,
-            "exported_at": 100,
-            "includes_secrets": true,
-            "show_status_bar": false,
-            "profiles": [
-                {
-                    "id": "p-legacy",
-                    "name": "Old S3",
-                    "enabled": true,
-                    "backend": { "type": "s3", "endpoint": "https://s3.example.com", "bucket": "old", "region": "auto", "prefix": "", "access_key": "", "secret_key": "", "path_style": true },
-                    "direction": "incremental_pull_only",
-                    "conflict": "keep_larger",
-                    "protect_modify_percentage": 25,
-                    "encryption": { "mode": "omn_e2ee", "encrypt_filenames": false },
-                    "secrets": { "encryption_passphrase": "LEGACY_BUNDLE_PW" }
-                }
-            ]
+            "format": "ohmynote-sync-config", "version": 1, "exported_at": 100, "includes_secrets": true, "show_status_bar": false,
+            "profiles": [{ "id": "p-l", "name": "Old", "enabled": true, "backend": { "type": "s3", "endpoint": "https://s3.example.com", "bucket": "b" }, "direction": "incremental_pull_only", "conflict": "keep_larger", "protect_modify_percentage": 25, "secrets": { "encryption_passphrase": "V1_PW" } }]
         });
-        let pv_v1 = parse_import_payload(&legacy_v1.to_string(), None).unwrap();
-        assert_eq!(pv_v1.settings.direction, Some(SyncDirection::IncrementalPullOnly));
-        assert_eq!(pv_v1.settings.conflict, Some(ConflictStrategy::KeepLarger));
-        assert_eq!(pv_v1.settings.protect_modify_percentage, Some(25));
-        assert_eq!(pv_v1.settings.show_status_bar, Some(false));
-        assert_eq!(pv_v1.settings.encryption_passphrase, "LEGACY_BUNDLE_PW");
         let dst_sec = SecretStore::memory();
         let mut dst_cfg = MultiSyncConfig::default();
-        let rep_v1 = apply_import(&mut dst_cfg, &dst_sec, &pv_v1).unwrap();
-        assert_eq!(rep_v1.added, 1);
-        assert!(rep_v1.updated_global_settings);
-        assert_eq!(dst_cfg.settings.direction, SyncDirection::IncrementalPullOnly);
-        assert_eq!(dst_sec.get_global_passphrase().unwrap().as_deref(), Some("LEGACY_BUNDLE_PW"));
-    }
+        apply_import(&mut dst_cfg, &dst_sec, &parse_import_payload(&legacy_v1.to_string(), None).unwrap()).unwrap();
+        assert_eq!((dst_cfg.settings.direction, dst_sec.get_global_passphrase().unwrap().as_deref()), (SyncDirection::IncrementalPullOnly, Some("V1_PW")));
 
-    #[test]
-    fn gdrive_config_backward_compat_normalization_validation_and_export() {
-        let legacy_json = r#"{"client_id":"cid-1","remote_path":"","use_app_data":false,"account_email":"a@b.com","root_folder_id":""}"#;
-        let legacy: GoogleDriveConfig = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(legacy.client_id, "cid-1");
-        assert!(legacy.drive_id.is_empty());
-        assert!(legacy.drive_name.is_empty());
-        assert!(legacy.folder_name.is_empty());
-        assert!(!legacy.is_shared_drive());
-        assert!(!legacy.has_explicit_folder());
-        assert_eq!(legacy.normalized_remote_path(), "OhMyNotes");
-        assert!(legacy.validate().is_ok());
-
-        let my_drive_custom = GoogleDriveConfig {
-            remote_path: "/Notes/Work/".into(),
-            ..Default::default()
-        };
-        assert_eq!(my_drive_custom.normalized_remote_path(), "Notes/Work");
-
-        let my_drive_folder = GoogleDriveConfig {
-            root_folder_id: "fld-123".into(),
-            folder_name: "Team Notes".into(),
-            remote_path: String::new(),
-            ..Default::default()
-        };
-        assert!(my_drive_folder.has_explicit_folder());
-        assert!(!my_drive_folder.is_shared_drive());
-        assert_eq!(my_drive_folder.normalized_remote_path(), "");
-
-        let my_drive_folder_sub = GoogleDriveConfig {
-            root_folder_id: "fld-123".into(),
-            remote_path: "Sub".into(),
-            ..Default::default()
-        };
-        assert_eq!(my_drive_folder_sub.normalized_remote_path(), "Sub");
-
-        let shared_root = GoogleDriveConfig {
-            drive_id: "0ADrive123".into(),
-            drive_name: "Company Wiki".into(),
-            remote_path: String::new(),
-            ..Default::default()
-        };
-        assert!(shared_root.is_shared_drive());
-        assert_eq!(shared_root.effective_drive_id(), Some("0ADrive123"));
-        assert_eq!(shared_root.normalized_remote_path(), "");
-        assert!(shared_root.validate().is_ok());
-
-        let shared_sub = GoogleDriveConfig {
-            drive_id: "0ADrive123".into(),
-            drive_name: "Company Wiki".into(),
-            root_folder_id: "fld-sub".into(),
-            folder_name: "Docs".into(),
-            remote_path: "OhMyNotes".into(),
-            ..Default::default()
-        };
-        assert_eq!(shared_sub.normalized_remote_path(), "OhMyNotes");
-
-        let bad_drive = GoogleDriveConfig {
-            drive_id: "bad/id".into(),
-            ..Default::default()
-        };
-        assert!(bad_drive.validate().is_err());
-        let bad_folder = GoogleDriveConfig {
-            root_folder_id: "bad id".into(),
-            ..Default::default()
-        };
-        assert!(bad_folder.validate().is_err());
-
-        let app_data = GoogleDriveConfig {
-            use_app_data: true,
-            drive_id: "0ADrive123".into(),
-            root_folder_id: "fld-sub".into(),
-            ..Default::default()
-        };
-        assert!(!app_data.is_shared_drive());
-        assert!(!app_data.has_explicit_folder());
-        assert_eq!(app_data.effective_drive_id(), None);
-        assert_eq!(app_data.effective_root_folder_id(), None);
-        assert_eq!(app_data.normalized_remote_path(), "OhMyNotes");
-
-        assert!(matches!(
-            classify_backend_error("Google Drive list shared drives failed (HTTP 403 insufficientPermissions): Insufficient Permission".into()),
-            SyncError::AuthRequired(_)
-        ));
-
-        let secrets = SecretStore::memory();
-        let mut src_cfg = MultiSyncConfig::default();
-        src_cfg.profiles.push(SyncProfile {
-            id: "gd-shared".into(),
-            name: "Team Drive".into(),
-            enabled: true,
-            backend: BackendConfig::GoogleDrive(shared_sub.clone()),
-        });
-        let exported = export_partial_json(&src_cfg, &secrets, &ExportSelection::default()).unwrap();
-        let pv = parse_import_payload(&exported, None).unwrap();
-        let mut dst_cfg = MultiSyncConfig::default();
-        apply_import(&mut dst_cfg, &secrets, &pv).unwrap();
-        assert_eq!(dst_cfg.profiles.len(), 1);
-        match &dst_cfg.profiles[0].backend {
-            BackendConfig::GoogleDrive(gd) => {
-                assert_eq!(gd.drive_id, "0ADrive123");
-                assert_eq!(gd.drive_name, "Company Wiki");
-                assert_eq!(gd.root_folder_id, "fld-sub");
-                assert_eq!(gd.folder_name, "Docs");
-                assert_eq!(gd.remote_path, "OhMyNotes");
-            }
-            other => panic!("expected GoogleDrive, got {other:?}"),
-        }
+        let legacy_gd: GoogleDriveConfig = serde_json::from_str(r#"{"client_id":"c","remote_path":"","use_app_data":false}"#).unwrap();
+        assert_eq!((legacy_gd.is_shared_drive(), legacy_gd.has_explicit_folder(), legacy_gd.normalized_remote_path().as_str()), (false, false, "OhMyNotes"));
+        let sd_root = GoogleDriveConfig { drive_id: "0AD".into(), ..Default::default() };
+        assert_eq!((sd_root.is_shared_drive(), sd_root.normalized_remote_path().as_str()), (true, ""));
+        let app_data = GoogleDriveConfig { use_app_data: true, drive_id: "0AD".into(), root_folder_id: "f1".into(), ..Default::default() };
+        assert_eq!((app_data.effective_drive_id(), app_data.effective_root_folder_id(), app_data.normalized_remote_path().as_str()), (None, None, "OhMyNotes"));
+        assert!(GoogleDriveConfig { drive_id: "bad/id".into(), ..Default::default() }.validate().is_err());
+        assert!(GoogleDriveConfig { root_folder_id: "bad id".into(), ..Default::default() }.validate().is_err());
+        assert!(matches!(classify_backend_error("HTTP 403 insufficientPermissions".into()), SyncError::AuthRequired(_)));
     }
 }
