@@ -243,22 +243,6 @@ pub fn caret_index_at(m: &dyn Measure, b: &TextBox, value: &str, point: Point, w
     line.start + best.0
 }
 
-pub fn caret_viewport_bounds(m: &dyn Measure, b: &TextBox, value: &str, caret: usize, wraps: bool, to_view: impl Fn(Point) -> Point) -> [f64; 4] {
-    let lines = editor_lines(m, b, value, wraps);
-    let i = lines.iter().rposition(|l| l.start <= caret).unwrap_or(0);
-    let line = &lines[i];
-    let rtl = line_is_rtl(value, line.start);
-    let (sx, w) = line_start_x(m, b, &line.text, rtl);
-    let src = value.get(line.start..line.end).unwrap_or(&line.text);
-    let off = caret.min(line.end) - line.start;
-    let before = get_line_width(m, src.get(..off).unwrap_or(src), b.font);
-    let x = sx + if rtl { w - before } else { before };
-    let center = [b.x + b.width / 2., b.y + b.height / 2.];
-    let [x1, y1] = to_view(point_rotate_rads([b.x + x, b.y + i as f64 * b.line_height_px], center, b.angle));
-    let [x2, y2] = to_view(point_rotate_rads([b.x + x, b.y + (i + 1) as f64 * b.line_height_px], center, b.angle));
-    [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)]
-}
-
 pub const TAB_SIZE: usize = 4;
 
 pub fn get_selected_lines_start_indices(value: &str, start: usize, end: usize) -> Vec<usize> {

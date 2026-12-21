@@ -459,34 +459,6 @@ pub fn get_element_shape(e: &Element, map: &dyn ElementsMap) -> GeometricShape {
     }
 }
 
-
-fn distance_to_rotated_ellipse(p: Point, center: Point, angle: f64, a: f64, b: f64) -> f64 {
-    let [rx, ry] = point_rotate_rads([p[0] - center[0], p[1] - center[1]], [0., 0.], -angle);
-    let (px, py) = (rx.abs(), ry.abs());
-    let (mut tx, mut ty) = (0.707f64, 0.707f64);
-    for _ in 0..3 {
-        let (x, y) = (a * tx, b * ty);
-        let ex = (a * a - b * b) * tx.powi(3) / a;
-        let ey = (b * b - a * a) * ty.powi(3) / b;
-        let (r, q) = ((y - ey).hypot(x - ex), (py - ey).hypot(px - ex));
-        tx = ((((px - ex) * r) / q + ex) / a).clamp(0., 1.);
-        ty = ((((py - ey) * r) / q + ey) / b).clamp(0., 1.);
-        let t = ty.hypot(tx);
-        tx /= t;
-        ty /= t;
-    }
-    let sign = |v: f64| if v > 0. { 1. } else if v < 0. { -1. } else { 0. };
-    point_distance([rx, ry], [a * tx * sign(rx), b * ty * sign(ry)])
-}
-
-pub fn point_on_ellipse(p: Point, center: Point, angle: f64, half_width: f64, half_height: f64, threshold: f64) -> bool {
-    distance_to_rotated_ellipse(p, center, angle, half_width, half_height) <= threshold
-}
-pub fn point_in_ellipse(p: Point, center: Point, angle: f64, half_width: f64, half_height: f64) -> bool {
-    let [x, y] = point_rotate_rads([p[0] - center[0], p[1] - center[1]], [0., 0.], -angle);
-    (x / half_width) * (x / half_width) + (y / half_height) * (y / half_height) <= 1.
-}
-
 pub fn toggle_line_polygon_state(e: &Element, next: bool) -> Option<(bool, Vec<Point>)> {
     let mut pts = e.points().unwrap_or(&[]).to_vec();
     if next {

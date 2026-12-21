@@ -40,7 +40,6 @@ impl OmitSides {
 }
 
 pub const DEFAULT_OMIT_SIDES: OmitSides = OmitSides { e: true, s: true, n: true, w: true, nw: false, ne: false, sw: false, se: false, rotation: false };
-pub const OMIT_SIDES_FOR_MULTIPLE_ELEMENTS: OmitSides = DEFAULT_OMIT_SIDES;
 pub const OMIT_SIDES_FOR_FRAME: OmitSides = OmitSides { rotation: true, ..DEFAULT_OMIT_SIDES };
 const OMIT_SIDES_FOR_LINE_SLASH: OmitSides = OmitSides { nw: true, se: true, ..DEFAULT_OMIT_SIDES };
 const OMIT_SIDES_FOR_LINE_BACKSLASH: OmitSides = DEFAULT_OMIT_SIDES;

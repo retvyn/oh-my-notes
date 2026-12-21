@@ -548,7 +548,17 @@ impl Workspace {
         crate::profile::sync_person();
         let subs = vec![
             cx.observe_window_visibility(window, |_, v, _, _| if v.is_visible() { crate::disk_poll::poke() }),
-            cx.subscribe(&settings_filter, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
+            cx.subscribe_in(&settings_filter, window, |this, field, ev: &TextFieldEvent, window, cx| match ev {
+                TextFieldEvent::Changed => cx.notify(),
+                TextFieldEvent::Cancel => {
+                    match resolve_settings_filter_cancel(!field.read(cx).text.is_empty()) {
+                        SettingsFilterCancelAction::ClearQuery => field.update(cx, |f, cx| f.set_text("", cx)),
+                        SettingsFilterCancelAction::BlurToWorkspace => window.focus(&this.focus, cx),
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }),
             cx.subscribe(&quick_path_field, |w, f, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { let t = f.read(cx).text.clone(); w.set_pref(|p| p.quick_note_path = t, cx); }),
             cx.subscribe(&quick_name_field, |w, f, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { let t = f.read(cx).text.clone(); w.set_pref(|p| p.quick_note_name = t, cx); }),
             cx.subscribe(&profile_name_field, |w, f, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { let t = f.read(cx).text.trim().to_string(); w.set_pref(|p| p.profile_name = t, cx); crate::profile::sync_person(); }),
@@ -3462,6 +3472,16 @@ pub(crate) fn page_view_holds_escape(editor_holds_focus: bool, board_open: bool,
     editor_holds_focus || board_open || table_block_open
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsFilterCancelAction {
+    ClearQuery,
+    BlurToWorkspace,
+}
+
+pub(crate) fn resolve_settings_filter_cancel(has_query: bool) -> SettingsFilterCancelAction {
+    if has_query { SettingsFilterCancelAction::ClearQuery } else { SettingsFilterCancelAction::BlurToWorkspace }
+}
+
 pub(crate) fn resolve_workspace_escape_bubble(s: WorkspaceEscapeBubble) -> WorkspaceEscapeAction {
     if (s.view == View::Settings && !s.settings_filter_focused) || s.view == View::Trash {
         WorkspaceEscapeAction::CloseSettings
@@ -3546,6 +3566,21 @@ mod empty_pane_and_escape_tests {
             resolve_workspace_escape_bubble(B { view: View::Trash, settings_filter_focused: false, focus_mode: false, has_active_content: false }),
             A::CloseSettings
         );
+
+        let (mut focused, mut query) = (true, true);
+        let mut closed = false;
+        for _ in 0..4 {
+            if focused {
+                match super::resolve_settings_filter_cancel(query) {
+                    super::SettingsFilterCancelAction::ClearQuery => query = false,
+                    super::SettingsFilterCancelAction::BlurToWorkspace => focused = false,
+                }
+            } else if resolve_workspace_escape_bubble(B { view: View::Settings, settings_filter_focused: focused, focus_mode: false, has_active_content: false }) == A::CloseSettings {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed && !focused && !query);
     }
 
     #[test]

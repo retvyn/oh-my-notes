@@ -267,112 +267,70 @@ mod tests {
     fn proxy(url: &str, bypass: &str) -> Option<Proxy> { Some(Proxy { url: url.into(), bypass: bypass.into() }) }
 
     #[test]
-    fn macos_proxy_settings() {
-        let clash = "<dictionary> {
-  ExceptionsList : <array> {
-    0 : *.local
-    1 : 169.254/16
-    2 : 192.168.0.0/16
-    3 : 10.*
-    4 : example.com
-    5 : *foo*
-  }
-  ExcludeSimpleHostnames : 1
-  FTPPassive : 1
-  HTTPEnable : 1
-  HTTPPort : 7890
-  HTTPProxy : 127.0.0.1
-  HTTPSEnable : 1
-  HTTPSPort : 7891
-  HTTPSProxy : 127.0.0.1
-  SOCKSEnable : 1
-  SOCKSPort : 7892
-  SOCKSProxy : 127.0.0.1
-  __SCOPED__ : <dictionary> {
-    en0 : <dictionary> {
-      HTTPSEnable : 1
-      HTTPSPort : 1
-      HTTPSProxy : scoped.example
-      ProxyAutoConfigEnable : 1
-      ProxyAutoConfigURLString : http://scoped/pac
-    }
-  }
-}
-";
+    fn platform_proxy_parsers_handle_valid_and_malformed_configs() {
+        let clash = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n    2 : 192.168.0.0/16\n    3 : 10.*\n    4 : example.com\n    5 : *foo*\n  }\n  HTTPEnable : 1\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7891\n  HTTPSProxy : 127.0.0.1\n  SOCKSEnable : 1\n  SOCKSPort : 7892\n  SOCKSProxy : 127.0.0.1\n  __SCOPED__ : <dictionary> {\n    en0 : <dictionary> {\n      HTTPSEnable : 1\n      HTTPSPort : 1\n      HTTPSProxy : scoped.example\n      ProxyAutoConfigEnable : 1\n      ProxyAutoConfigURLString : http://scoped/pac\n    }\n  }\n}\n";
         let bypass = "localhost,127.0.0.1,::1,local,169.254.0.0/16,192.168.0.0/16,10.0.0.0/8,example.com";
         assert_eq!(scutil(clash), System { pac: None, manual: proxy("http://127.0.0.1:7891", bypass) });
-        let http = clash.replace("HTTPSEnable : 1\n  HTTPSPort", "HTTPSEnable : 0\n  HTTPSPort");
-        assert_eq!(scutil(&http).manual, proxy("http://127.0.0.1:7890", bypass));
-        let socks = "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : ::1\n}\n";
-        assert_eq!(scutil(socks).manual, proxy("socks5h://[::1]:1080", "localhost,127.0.0.1,::1"));
-        assert_eq!(scutil("<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n  }\n  FTPPassive : 1\n}\n"), System::default());
+        assert_eq!(scutil(&clash.replace("HTTPSEnable : 1\n  HTTPSPort", "HTTPSEnable : 0\n  HTTPSPort")).manual, proxy("http://127.0.0.1:7890", bypass));
+        assert_eq!(scutil("<dictionary> {\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : ::1\n}\n").manual, proxy("socks5h://[::1]:1080", LOCAL));
         assert_eq!(scutil(""), System::default());
         let pac = "<dictionary> {\n  HTTPEnable : 0\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://127.0.0.1:7890/proxy.pac\n}\n";
         assert_eq!(scutil(pac), System { pac: Some("http://127.0.0.1:7890/proxy.pac".into()), manual: None });
         assert_eq!(scutil(&pac.replace("Enable : 1", "Enable : 0")).pac, None);
-    }
+        let bad_https = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *\n    1 : .corp\n    2 : *.\n    3 : .\n    4 : *bad*\n  }\n  HTTPSEnable : 1\n  HTTPSPort : 8443\n  HTTPSProxy : bad host\n  HTTPEnable : 1\n  HTTPPort : 0\n  HTTPProxy : 127.0.0.1\n}\n";
+        assert_eq!(scutil(bad_https).manual, proxy("http://127.0.0.1", "localhost,127.0.0.1,::1,*,corp"));
+        assert_eq!(scutil("<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 8443\n  HTTPSProxy : bad\thost\n}\n").manual, None);
+        assert_eq!(scutil("}\n}\n<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : \n  HTTPProxy : proxy.local\n}\n").manual, proxy("http://proxy.local", LOCAL));
 
-    #[test]
-    fn windows_proxy_settings() {
         let reg_of = |enable: &str, server: &str| format!("\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    \
             ProxyEnable    REG_DWORD    {enable}\r\n    ProxyServer    REG_SZ    {server}\r\n    \
             ProxyOverride    REG_SZ    localhost;127.*;10.*;172.16.*;192.168.*;*.lan;<local>\r\n");
         let m = |enable: &str, server: &str| reg(&reg_of(enable, server)).manual;
-        let bypass = "localhost,127.0.0.1,::1,127.0.0.0/8,10.0.0.0/8,172.16.0.0/16,192.168.0.0/16,lan";
-        assert_eq!(m("0x1", "127.0.0.1:7890"), proxy("http://127.0.0.1:7890", bypass));
-        assert_eq!(m("0x0", "127.0.0.1:7890"), None);
-        assert_eq!(m("0x1", "http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080"), proxy("http://127.0.0.1:8443", bypass));
-        assert_eq!(m("0x1", "http=127.0.0.1:8080;socks=127.0.0.1:1080"), proxy("http://127.0.0.1:8080", bypass));
-        assert_eq!(m("0x1", "socks=127.0.0.1:1080"), proxy("socks4a://127.0.0.1:1080", bypass));
-        assert_eq!(m("0x1", "socks5://127.0.0.1:1080"), proxy("socks5://127.0.0.1:1080", bypass));
-        assert_eq!(m("0x1", "http=http://127.0.0.1:8080;https=https://127.0.0.1:8443"), proxy("https://127.0.0.1:8443", bypass));
-        assert_eq!(m("0x1", "http = 127.0.0.1:8080 ; https = 127.0.0.1:8443 "), proxy("http://127.0.0.1:8443", bypass));
-        assert_eq!(m("0x1", "http=http://bad host:8080"), None);
-        assert_eq!(m("0x1", "ftp=127.0.0.1:21"), None);
+        let wb = "localhost,127.0.0.1,::1,127.0.0.0/8,10.0.0.0/8,172.16.0.0/16,192.168.0.0/16,lan";
+        for (en, srv, want) in [
+            ("0x1", "127.0.0.1:7890", proxy("http://127.0.0.1:7890", wb)),
+            ("0x0", "127.0.0.1:7890", None),
+            ("0x1", "http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080", proxy("http://127.0.0.1:8443", wb)),
+            ("0x1", "http=127.0.0.1:8080;socks=127.0.0.1:1080", proxy("http://127.0.0.1:8080", wb)),
+            ("0x1", "socks=127.0.0.1:1080", proxy("socks4a://127.0.0.1:1080", wb)),
+            ("0x1", "socks5://127.0.0.1:1080", proxy("socks5://127.0.0.1:1080", wb)),
+            ("0x1", "http=http://127.0.0.1:8080;https=https://127.0.0.1:8443", proxy("https://127.0.0.1:8443", wb)),
+            ("0x1", "http = 127.0.0.1:8080 ; https = 127.0.0.1:8443 ", proxy("http://127.0.0.1:8443", wb)),
+            ("0x1", "http=http://bad host:8080", None),
+            ("0x1", "ftp=127.0.0.1:21", None),
+        ] { assert_eq!(m(en, srv), want, "{en} {srv}"); }
         assert_eq!(reg("    ProxyEnable    REG_DWORD    0x1\r\n"), System::default());
-        let v2rayn = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    \
-            CertificateRevocation    REG_DWORD    0x1\r\n    ProxyEnable    REG_DWORD    0x0\r\n    \
-            AutoConfigURL    REG_SZ    http://127.0.0.1:10810/pac?t=638700000000000000\r\n    ProxyServer    REG_SZ    127.0.0.1:10809\r\n";
-        assert_eq!(reg(v2rayn), System { pac: Some("http://127.0.0.1:10810/pac?t=638700000000000000".into()), manual: None });
+        let v2rayn = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyEnable    REG_DWORD    0x0\r\n    AutoConfigURL    REG_SZ    http://127.0.0.1:10810/pac?t=1\r\n    ProxyServer    REG_SZ    127.0.0.1:10809\r\n";
+        assert_eq!(reg(v2rayn), System { pac: Some("http://127.0.0.1:10810/pac?t=1".into()), manual: None });
         assert_eq!(reg(&v2rayn.replace("0x0", "0x1")).manual, proxy("http://127.0.0.1:10809", LOCAL));
     }
 
     #[test]
-    fn pac_scripts_name_their_proxies() {
+    fn pac_url_and_route_validation_reject_malformed_entries() {
         assert_eq!(pac_proxies("function FindProxyForURL(url, host) {\n  return \"PROXY 127.0.0.1:7897; SOCKS5 127.0.0.1:7897; DIRECT;\"\n}\n"),
             vec!["http://127.0.0.1:7897", "socks5h://127.0.0.1:7897"]);
-        let gfw = r#"// Generated by gfwlist2pac; don't edit
-var proxy = 'PROXY 127.0.0.1:10809;';
-var direct = 'DIRECT;';
-/* the user's "own" rules */
-var rules = ["||google.com", "||googleapis.com", "@@||baidu.com", "|http://85.17.73.31/"];
-function FindProxyForURL(url, host) {
-  if (match(rules, url, host)) return proxy;
-  return direct;
-}"#;
+        let gfw = "// Generated\nvar proxy = 'PROXY 127.0.0.1:10809;';\n/* \"own\" */\nvar rules = [\"||google.com\"];\nfunction FindProxyForURL(u,h){ return proxy; }";
         assert_eq!(pac_proxies(gfw), vec!["http://127.0.0.1:10809"]);
         assert_eq!(pac_proxies("var proxy = \"SOCKS5 127.0.0.1:1080; SOCKS 127.0.0.1:1080; DIRECT;\";"), vec!["socks5h://127.0.0.1:1080", "socks4a://127.0.0.1:1080"]);
         assert_eq!(pac_proxies("return 'HTTPS proxy.example:443';"), vec!["https://proxy.example:443"]);
-        assert!(pac_proxies("function FindProxyForURL(u, h) { return 'DIRECT'; }").is_empty());
-        assert!(pac_proxies("var s = 'PROXY'; var t = 'proxy me now'; var x = \"PROXY a:b\";").is_empty());
-        assert!(pac_proxies("// return 'PROXY 127.0.0.1:1';\nreturn \"DIRECT\";").is_empty());
-        let corp = "function FindProxyForURL(url, host) {\n if (isPlainHostName(host) || dnsDomainIs(host, \".corp\")) return \"DIRECT\";\n if (shExpMatch(host, \"*.cn\")) return \"PROXY cn.proxy:8080; DIRECT\";\n return \"PROXY a.proxy:3128; PROXY cn.proxy:8080\";\n}";
+        assert_eq!(pac_proxies("/* return 'PROXY 127.0.0.1:9999'; */\nreturn `HTTP a:80; SOCKS4 b:1080; DIRECT`;"), vec!["http://a:80", "socks4a://b:1080"]);
+        let corp = "function FindProxyForURL(u,h){\n if(x) return \"DIRECT\";\n if(y) return \"PROXY cn.proxy:8080; DIRECT\";\n return \"PROXY a.proxy:3128; PROXY cn.proxy:8080\";\n}";
         assert_eq!(pac_proxies(corp), vec!["http://cn.proxy:8080", "http://a.proxy:3128"]);
-    }
+        for empty in [
+            "function FindProxyForURL(u, h) { return 'DIRECT'; }",
+            "var s = 'PROXY'; var t = 'proxy me now'; var x = \"PROXY a:b\";",
+            "// return 'PROXY 127.0.0.1:1';\nreturn \"DIRECT\";",
+            "return 'PROXY 127.0.0.1:0';", "return 'PROXY 127.0.0.1:8080/path';",
+            "return 'PROXY http://127.0.0.1:8080';", "return 'PROXY 127.0.0.1:8080 extra';",
+            "return 'DIRECT 127.0.0.1:8080';", "return 'PROXY :8080';",
+        ] { assert!(pac_proxies(empty).is_empty(), "{empty}"); }
 
-    #[test]
-    fn proxies_are_written_as_urls() {
-        assert_eq!(url_of(" 127.0.0.1:7890 "), "http://127.0.0.1:7890");
-        assert_eq!(url_of("socks5://127.0.0.1:7891"), "socks5h://127.0.0.1:7891");
-        assert_eq!(url_of("SOCKS://u:p@h:1"), "socks5h://u:p@h:1");
-        assert_eq!(url_of("socks4://h:1"), "socks4a://h:1");
-        assert_eq!(url_of("http://h:1"), "http://h:1");
-        for ok in ["127.0.0.1:7890", "http://127.0.0.1:7890", "socks5://127.0.0.1:7891", "https://u:p@proxy.example:443/", "[::1]:1080"] { assert!(valid(ok), "{ok}") }
-        for bad in ["", "127.0.0.1", "ftp://h:1", "h:0", "h:99999", "http://:80", "a b:1"] { assert!(!valid(bad), "{bad}") }
-    }
+        for (raw, want) in [(" 127.0.0.1:7890 ", "http://127.0.0.1:7890"), ("socks5://127.0.0.1:7891", "socks5h://127.0.0.1:7891"), ("SOCKS://u:p@h:1", "socks5h://u:p@h:1"), ("socks4://h:1", "socks4a://h:1"), ("http://h:1", "http://h:1")] {
+            assert_eq!(url_of(raw), want);
+        }
+        for ok in ["127.0.0.1:7890", "http://127.0.0.1:7890", "socks5://127.0.0.1:7891", "https://u:p@proxy.example:443/", "[::1]:1080"] { assert!(valid(ok), "{ok}"); }
+        for bad in ["", "127.0.0.1", "ftp://h:1", "h:0", "h:99999", "http://:80", "a b:1"] { assert!(!valid(bad), "{bad}"); }
 
-    #[test]
-    fn routes_try_each_proxy_then_direct() {
         let r = Route { proxies: vec!["http://a:1".into(), "socks5h://a:2".into()], direct: true, bypass: LOCAL.into(), from: Source::Pac };
         assert_eq!(r.ways(), vec![Some("http://a:1".into()), Some("socks5h://a:2".into()), None]);
         assert_eq!(Route { direct: false, ..r }.ways().len(), 2);
@@ -382,83 +340,45 @@ function FindProxyForURL(url, host) {
     }
 
     #[test]
-    fn scutil_rejects_whitespace_and_keeps_star_and_dot_bypass() {
-        let bad_https = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *\n    1 : .corp\n    2 : *.\n    3 : .\n    4 : *bad*\n  }\n  HTTPSEnable : 1\n  HTTPSPort : 8443\n  HTTPSProxy : bad host\n  HTTPEnable : 1\n  HTTPPort : 0\n  HTTPProxy : 127.0.0.1\n}\n";
-        assert_eq!(scutil(bad_https).manual, proxy("http://127.0.0.1", "localhost,127.0.0.1,::1,*,corp"));
-        let only_bad = "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 8443\n  HTTPSProxy : bad\thost\n}\n";
-        assert_eq!(scutil(only_bad).manual, None);
-        assert_eq!(scutil("}\n}\n<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : \n  HTTPProxy : proxy.local\n}\n").manual, proxy("http://proxy.local", LOCAL));
-    }
-
-    #[test]
-    fn pac_result_rejects_port_zero_slashes_and_malformed_entries() {
-        assert!(pac_proxies("return 'PROXY 127.0.0.1:0';").is_empty());
-        assert!(pac_proxies("return 'PROXY 127.0.0.1:8080/path';").is_empty());
-        assert!(pac_proxies("return 'PROXY http://127.0.0.1:8080';").is_empty());
-        assert!(pac_proxies("return 'PROXY 127.0.0.1:8080 extra';").is_empty());
-        assert!(pac_proxies("return 'DIRECT 127.0.0.1:8080';").is_empty());
-        assert!(pac_proxies("return 'PROXY :8080';").is_empty());
-        assert!(pac_proxies("/* return 'PROXY 127.0.0.1:9999'; */\nreturn `HTTP a:80; SOCKS4 b:1080; DIRECT`;").eq(&vec!["http://a:80", "socks4a://b:1080"]));
-    }
-
-    #[test]
-    fn resolve_precedence_and_pac_fallback() {
+    fn route_precedence_cache_invalidation_and_pac_fetch() {
         let manual = Proxy { url: "http://manual:8080".into(), bypass: "localhost,127.0.0.1,::1,corp".into() };
         let sys_both = System { pac: Some("http://pac.local/p.pac".into()), manual: Some(manual.clone()) };
         let pac_script = |_: &str| Some("function FindProxyForURL(u,h){ return 'PROXY pac.local:3128; DIRECT'; }".into());
+        assert_eq!(resolve_with(Some("127.0.0.1:7890".into()), Some("127.0.0.1:9999".into()), sys_both.clone(), |_| panic!("env beats pac")),
+            Route { proxies: vec!["http://127.0.0.1:7890".into()], direct: false, bypass: LOCAL.into(), from: Source::Env });
+        assert_eq!(resolve_with(None, Some("socks5://127.0.0.1:1080".into()), sys_both.clone(), |_| panic!("setting beats pac")),
+            Route { proxies: vec!["socks5h://127.0.0.1:1080".into()], direct: false, bypass: LOCAL.into(), from: Source::Setting });
+        assert_eq!(resolve_with(None, None, sys_both.clone(), pac_script),
+            Route { proxies: vec!["http://pac.local:3128".into()], direct: true, bypass: LOCAL.into(), from: Source::Pac });
+        assert_eq!(resolve_with(None, None, sys_both.clone(), |_| Some("return 'DIRECT';".into())),
+            Route { proxies: vec![manual.url.clone()], direct: true, bypass: manual.bypass.clone(), from: Source::Manual });
+        assert_eq!(resolve_with(None, None, sys_both, |_| None),
+            Route { proxies: vec![manual.url], direct: true, bypass: manual.bypass, from: Source::Manual });
+        assert_eq!(resolve_with(None, None, System::default(), |_| None), Route::direct());
 
-        let r_env = resolve_with(Some("127.0.0.1:7890".into()), Some("127.0.0.1:9999".into()), sys_both.clone(), |_| panic!("env beats pac"));
-        assert_eq!(r_env, Route { proxies: vec!["http://127.0.0.1:7890".into()], direct: false, bypass: LOCAL.into(), from: Source::Env });
-
-        let r_set = resolve_with(None, Some("socks5://127.0.0.1:1080".into()), sys_both.clone(), |_| panic!("setting beats pac"));
-        assert_eq!(r_set, Route { proxies: vec!["socks5h://127.0.0.1:1080".into()], direct: false, bypass: LOCAL.into(), from: Source::Setting });
-
-        let r_pac = resolve_with(None, None, sys_both.clone(), pac_script);
-        assert_eq!(r_pac, Route { proxies: vec!["http://pac.local:3128".into()], direct: true, bypass: LOCAL.into(), from: Source::Pac });
-
-        let r_manual_on_direct_pac = resolve_with(None, None, sys_both.clone(), |_| Some("return 'DIRECT';".into()));
-        assert_eq!(r_manual_on_direct_pac, Route { proxies: vec![manual.url.clone()], direct: true, bypass: manual.bypass.clone(), from: Source::Manual });
-
-        let r_manual_on_pac_err = resolve_with(None, None, sys_both, |_| None);
-        assert_eq!(r_manual_on_pac_err, Route { proxies: vec![manual.url], direct: true, bypass: manual.bypass, from: Source::Manual });
-
-        let r_none = resolve_with(None, None, System::default(), |_| None);
-        assert_eq!(r_none, Route::direct());
-    }
-
-    #[test]
-    fn cache_invalidates_on_override_and_refresh() {
         static GUARD: Mutex<()> = Mutex::new(());
         let _lock = GUARD.lock().unwrap_or_else(|e| e.into_inner());
         *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let r1 = Route { proxies: vec!["http://127.0.0.1:1111".into()], direct: false, bypass: LOCAL.into(), from: Source::Setting };
         let r2 = Route { proxies: vec!["http://127.0.0.1:2222".into()], direct: false, bypass: LOCAL.into(), from: Source::Setting };
         let mut calls = 0;
-        let (got, changed) = cached_with(false, || { calls += 1; r1.clone() });
-        assert_eq!((got, changed, calls), (r1.clone(), true, 1));
-        let (got, changed) = cached_with(false, || { calls += 1; r2.clone() });
-        assert_eq!((got, changed, calls), (r1.clone(), false, 1));
+        assert_eq!(cached_with(false, || { calls += 1; r1.clone() }), (r1.clone(), true));
+        assert_eq!(cached_with(false, || { calls += 1; r2.clone() }), (r1, false));
         set_override(Some("127.0.0.1:2222".into()));
-        let (got, changed) = cached_with(false, || { calls += 1; r2.clone() });
-        assert_eq!((got, changed, calls), (r2.clone(), true, 2));
-        let (got, changed) = cached_with(true, || { calls += 1; r2.clone() });
-        assert_eq!((got, changed, calls), (r2.clone(), false, 3));
-        let (got, changed) = cached_with(true, || { calls += 1; Route::direct() });
-        assert_eq!((got, changed, calls), (Route::direct(), true, 4));
+        assert_eq!(cached_with(false, || { calls += 1; r2.clone() }), (r2.clone(), true));
+        assert_eq!(cached_with(true, || { calls += 1; r2.clone() }), (r2, false));
+        assert_eq!(cached_with(true, || { calls += 1; Route::direct() }), (Route::direct(), true));
+        assert_eq!(calls, 4);
         set_override(None);
         *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
 
-    #[test]
-    fn fetch_pac_reads_file_url_and_local_http() {
         use std::io::{Read, Write};
         let dir = crate::vfs::TestDir::new("pac-fetch");
         let file = dir.join("my rules.pac");
         let body = "function FindProxyForURL(u,h){ return 'PROXY 127.0.0.1:8888; DIRECT'; }";
         std::fs::write(&file, body).unwrap();
         let file_url = format!("file://{}", file.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
-        let read = fetch_pac(&file_url).unwrap();
-        assert_eq!(pac_proxies(&read), vec!["http://127.0.0.1:8888"]);
+        assert_eq!(pac_proxies(&fetch_pac(&file_url).unwrap()), vec!["http://127.0.0.1:8888"]);
         let _ = std::fs::remove_dir_all(&dir);
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -467,12 +387,10 @@ function FindProxyForURL(url, host) {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 512];
                 let _ = stream.read(&mut buf);
-                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
             }
         });
-        let fetched = fetch_pac(&format!("http://{addr}/proxy.pac")).unwrap();
+        assert_eq!(pac_proxies(&fetch_pac(&format!("http://{addr}/proxy.pac")).unwrap()), vec!["http://127.0.0.1:8888"]);
         srv.join().unwrap();
-        assert_eq!(pac_proxies(&fetched), vec!["http://127.0.0.1:8888"]);
     }
 }

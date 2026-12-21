@@ -643,69 +643,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_toc_line_prints_the_headings() {
+    fn html_export_security_csp_sanitization_and_toc() {
         let html = |md: &str| to_html(&crate::markdown::parse_file(md, "t", None), &Options { sub_pages: &[], style: crate::themes::active() });
         let h = html("[TOC]\n\n# One\n\n## Two & more\n\ntext\n");
-        assert!(!h.contains("[TOC]"), "{h}");
-        assert!(h.contains("padding-inline-start:0em\">One</div>") && h.contains("padding-inline-start:1.5em\">Two &amp; more</div>"), "{h}");
+        assert!(!h.contains("[TOC]") && h.contains("padding-inline-start:0em\">One</div>") && h.contains("padding-inline-start:1.5em\">Two &amp; more</div>"));
         assert!(html("[TOC]\n\ntext\n").contains("[TOC]"));
-    }
+        let h2 = html("[TOC]\n\n# One\n\n[toc]\n\n```\n[TOC]\n```\n");
+        assert_eq!((h2.matches("padding-inline-start:0em\">One</div>").count(), h2.matches("[TOC]").count()), (2, 1));
+        assert!(!html("[TOC]\n\n# a \\<img src=x onerror=alert(1)\\>\n").contains("<img src=x"));
 
-    #[test]
-    fn toc_lines_print_safely_wherever_they_stand() {
-        let html = |md: &str| to_html(&crate::markdown::parse_file(md, "t", None), &Options { sub_pages: &[], style: crate::themes::active() });
-        let h = html("[TOC]\n\n# One\n\n[toc]\n\n```\n[TOC]\n```\n");
-        assert_eq!(h.matches("padding-inline-start:0em\">One</div>").count(), 2, "{h}");
-        assert_eq!(h.matches("[TOC]").count(), 1, "{h}");
-        let h = html("[TOC]\n\n# a \\<img src=x onerror=alert(1)\\>\n");
-        assert!(!h.contains("<img src=x"), "{h}");
-    }
-
-    #[test]
-    fn exports_reject_active_data_and_unsafe_links() {
-        assert!(data_uri("data:text/html;base64,PHNjcmlwdD4=").is_none());
-        assert!(data_uri("data:image/svg+xml;base64,PHN2Zz4=").is_none());
-        assert!(data_uri("data:image/png;base64,\" onerror=\"alert(1)").is_none());
+        for bad in ["data:text/html;base64,PHNjcmlwdD4=", "data:image/svg+xml;base64,PHN2Zz4=", "data:image/png;base64,\" onerror=\"alert(1)"] {
+            assert!(data_uri(bad).is_none(), "{bad}");
+        }
         assert!(data_uri("data:image/png;base64,aGVsbG8=").is_some());
         let mut text = RichText::default();
         text.push("click", Marks { link: Some("javascript:alert(1)".into()), ..Default::default() });
-        assert_eq!(inline(&text, crate::themes::active()), "click");
-        assert_eq!(esc("'`\"<>"), "&#39;&#96;&quot;&lt;&gt;");
-    }
+        assert_eq!((inline(&text, crate::themes::active()).as_str(), esc("'`\"<>").as_str()), ("click", "&#39;&#96;&quot;&lt;&gt;"));
 
-    #[test]
-    fn exports_pictures_from_outside_the_library() {
         let dir = fdl_core::vfs::TestDir::new("html-outside-pic");
         std::fs::create_dir_all(&*dir).unwrap();
         let mut png = vec![];
         image::DynamicImage::new_rgba8(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         std::fs::write(dir.join("p.png"), &png).unwrap();
         std::fs::write(dir.join("secret.txt"), b"not a picture").unwrap();
-        let uri = data_uri(&dir.join("p.png").to_string_lossy()).unwrap();
-        assert!(uri.starts_with("data:image/png;base64,"), "{uri}");
-        assert!(data_uri(&dir.join("secret.txt").to_string_lossy()).is_none());
-        assert!(data_uri(&dir.join("gone.png").to_string_lossy()).is_none());
-    }
+        assert!(data_uri(&dir.join("p.png").to_string_lossy()).unwrap().starts_with("data:image/png;base64,"));
+        assert!(data_uri(&dir.join("secret.txt").to_string_lossy()).is_none() && data_uri(&dir.join("gone.png").to_string_lossy()).is_none());
 
-    #[test]
-    fn exports_forbid_scripts_and_odd_vertical_align() {
         let cell = |v: &str| TableCell { blocks: vec![Block::new(BlockKind::Text, RichText::plain("x"))], bg: None, valign: Some(v.into()), colspan: 1, rowspan: 1 };
         let table = Table { col_widths: vec![100., 100.], header_rows: 0, header_col: false, caption: None, rows: vec![vec![cell("center"), cell("top\"><img src=x onerror=alert(1)><x \"")]], nowrap: vec![] };
-        let doc = Document { title: RichText::plain("T"), blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() };
-        let h = to_html(&doc, &Options { sub_pages: &[], style: crate::themes::active() });
+        let h = to_html(&Document { title: RichText::plain("T"), blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() }, &Options { sub_pages: &[], style: crate::themes::active() });
         assert!(h.contains("<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'; base-uri 'none'\">"));
-        assert!(h.contains("vertical-align:middle;"));
-        assert!(!h.contains("onerror") && !h.contains("vertical-align:top"), "{h}");
+        assert!(h.contains("vertical-align:middle;") && !h.contains("onerror") && !h.contains("vertical-align:top"));
     }
 
     #[test]
-    fn renders_blocks_and_marks() {
+    fn html_export_blocks_annotations_alignment_and_rtl_logical_css() {
         let mut t = RichText::plain("a ");
         t.push("b", Marks { bold: true, text_color: Some(ColorName("red".into())), ..Default::default() });
+        let mut just = Block::new(BlockKind::Text, RichText::plain("x"));
+        just.align = Align::Justify;
+        let mut ann = RichText::default();
+        ann.push("key", Marks { annotation: Some(Annotation::new(AnnotationKind::Circle, Some("blue".into()))), ..Default::default() });
+        let ann_html = inline(&ann, &Style::plain(true));
+        assert!(ann_html.contains("data-mark=\"circle\"") && ann_html.contains("data-mark-color=\"blue\"") && ann_html.contains("border-radius:999px"));
+
         let doc = Document {
             title: RichText::plain("T"),
             blocks: vec![
-                Block::new(BlockKind::Text, t),
+                Block::new(BlockKind::Text, t), just,
                 Block::new(BlockKind::Ordered { seq: None }, RichText::plain("x")),
                 Block::new(BlockKind::Ordered { seq: None }, RichText::plain("y")),
                 Block::new(BlockKind::SubPageList, RichText::default()),
@@ -714,10 +699,26 @@ mod tests {
             ..Default::default()
         };
         let h = to_html(&doc, &Options { sub_pages: &["子页".into()], style: crate::themes::active() });
-        assert!(h.contains("a <b><span style=\"color:#cb0424;\">b</span></b>"));
-        assert!(h.contains(">2.</span>"));
-        assert!(h.contains("📄 子页"));
-        assert!(h.contains("href=\"https://e.x\""));
+        for needle in ["a <b><span style=\"color:#cb0424;\">b</span></b>", "<div class=\"b\" dir=\"auto\" style=\"text-align:justify\">x</div>", ">2.</span>", "📄 子页", "href=\"https://e.x\""] {
+            assert!(h.contains(needle), "{needle}");
+        }
+
+        let mut quote = Block::new(BlockKind::Quote, RichText::default());
+        quote.children.push(Block::new(BlockKind::Text, RichText::plain("اقتباس عربي")));
+        let mut callout = Block::new(BlockKind::Callout { emoji: "💡".into(), bg: None, border: None, text_color: None, md: None }, RichText::default());
+        callout.children.push(Block::new(BlockKind::Text, RichText::plain("تنبيه مهم")));
+        let mut list = Block::new(BlockKind::Ordered { seq: None }, RichText::plain("عنصر أول"));
+        list.children.push(Block::new(BlockKind::Ordered { seq: None }, RichText::plain("عنصر فرعي")));
+        let rtl = Document {
+            title: RichText::plain("ملاحظة عربية"),
+            blocks: vec![Block::new(BlockKind::Text, RichText::plain("فقرة عربية")), quote, callout, list, Block::new(BlockKind::code("Rust"), RichText::plain("// تعليق"))],
+            ..Default::default()
+        };
+        let rh = to_html(&rtl, &Options { sub_pages: &[], style: crate::themes::active() });
+        assert_eq!((html_lang(crate::settings::Lang::Zh), html_lang(crate::settings::Lang::Ar)), ("zh-CN", "ar"));
+        for needle in [format!("<html lang=\"{}\">", html_lang(crate::settings::lang())), "border-inline-start:".into(), "padding-inline-start:".into(), "margin-inline-end:".into(), "text-align: start;".into(), "<h1 class=\"title\" dir=\"auto\">ملاحظة عربية</h1>".into(), "<div class=\"b\" dir=\"auto\">فقرة عربية</div>".into(), "<div class=\"quote\" dir=\"rtl\">".into(), "<div class=\"callout\" dir=\"rtl\"".into(), "<div class=\"li\" dir=\"rtl\">".into(), "<pre dir=\"ltr\">".into()] {
+            assert!(rh.contains(&needle), "{needle}");
+        }
     }
 
     #[test]
@@ -729,72 +730,14 @@ mod tests {
         assert!(literal(CSS).contains("font: 15px/22px -apple-system, \"SF Pro Text\", \"PingFang SC\", sans-serif;"));
         let (notion, _, _) = themes::parse(include_str!("../assets/themes/notion.css"), &[]).unwrap();
         let css = crate::theme::light(|| sheet(&notion));
-        assert!(css.contains("body { margin: 0; color: #37352f; font: 16px/24px"), "{css}");
-        assert!(css.contains("h1.title { font-size: 40px; line-height: 48px;"));
-        assert!(css.contains(".h1 { font-size: 30px; line-height: 39px; font-weight: 600; margin-top: 32px; margin-bottom: 4px; }"));
-        assert!(css.contains(".b { margin: 8px 0; min-height: 24px; }"));
+        for needle in ["body { margin: 0; color: #37352f; font: 16px/24px", "h1.title { font-size: 40px; line-height: 48px;", ".h1 { font-size: 30px; line-height: 39px; font-weight: 600; margin-top: 32px; margin-bottom: 4px; }", ".b { margin: 8px 0; min-height: 24px; }"] {
+            assert!(css.contains(needle), "{needle}");
+        }
         assert!(!css.contains("max-width: 708px") && !css.contains('$'));
         let mut text = RichText::default();
         text.push("red", Marks { text_color: Some(ColorName("red".into())), ..Default::default() });
         assert!(inline(&text, &notion).contains("color:#d44c47;"));
-        let feishu = Style::plain(true);
-        let css = crate::theme::light(|| sheet(&feishu));
-        assert!(css.contains(".box.on { background: transparent;"), "{css}");
-        assert!(css.contains("h1.title { font-size: 34px;") && css.contains(".h1 { font-size: 26px;"), "{css}");
-        assert!(css.contains("hr{height:0;background:none;border-top:1px solid"));
-    }
-
-    #[test]
-    fn exports_justified_paragraphs() {
-        let mut p = Block::new(BlockKind::Text, RichText::plain("x"));
-        p.align = Align::Justify;
-        let doc = Document { title: RichText::plain("T"), blocks: vec![p], ..Default::default() };
-        let h = to_html(&doc, &Options { sub_pages: &[], style: crate::themes::active() });
-        assert!(h.contains("<div class=\"b\" dir=\"auto\" style=\"text-align:justify\">x</div>"), "{h}");
-    }
-
-    #[test]
-    fn exports_annotated_spans_with_data_mark_and_fallback_css() {
-        let mut text = RichText::default();
-        text.push("key", Marks { annotation: Some(Annotation::new(AnnotationKind::Circle, Some("blue".into()))), ..Default::default() });
-        let out = inline(&text, &Style::plain(true));
-        assert!(out.contains("data-mark=\"circle\""), "{out}");
-        assert!(out.contains("data-mark-color=\"blue\""), "{out}");
-        assert!(out.contains("border-radius:999px"), "{out}");
-    }
-
-    #[test]
-    fn exports_rtl_direction_and_logical_css() {
-        let mut quote = Block::new(BlockKind::Quote, RichText::default());
-        quote.children.push(Block::new(BlockKind::Text, RichText::plain("اقتباس عربي")));
-        let mut callout = Block::new(BlockKind::Callout { emoji: "💡".into(), bg: None, border: None, text_color: None, md: None }, RichText::default());
-        callout.children.push(Block::new(BlockKind::Text, RichText::plain("تنبيه مهم")));
-        let mut list = Block::new(BlockKind::Ordered { seq: None }, RichText::plain("عنصر أول"));
-        list.children.push(Block::new(BlockKind::Ordered { seq: None }, RichText::plain("عنصر فرعي")));
-        let doc = Document {
-            title: RichText::plain("ملاحظة عربية"),
-            blocks: vec![
-                Block::new(BlockKind::Text, RichText::plain("فقرة عربية")),
-                quote,
-                callout,
-                list,
-                Block::new(BlockKind::code("Rust"), RichText::plain("// تعليق")),
-            ],
-            ..Default::default()
-        };
-        let h = to_html(&doc, &Options { sub_pages: &[], style: crate::themes::active() });
-        assert!(h.contains(&format!("<html lang=\"{}\">", html_lang(crate::settings::lang()))));
-        assert_eq!(html_lang(crate::settings::Lang::Zh), "zh-CN");
-        assert_eq!(html_lang(crate::settings::Lang::Ar), "ar");
-        assert!(h.contains("border-inline-start:"));
-        assert!(h.contains("padding-inline-start:"));
-        assert!(h.contains("margin-inline-end:"));
-        assert!(h.contains("text-align: start;"));
-        assert!(h.contains("<h1 class=\"title\" dir=\"auto\">ملاحظة عربية</h1>"));
-        assert!(h.contains("<div class=\"b\" dir=\"auto\">فقرة عربية</div>"));
-        assert!(h.contains("<div class=\"quote\" dir=\"rtl\">"));
-        assert!(h.contains("<div class=\"callout\" dir=\"rtl\""));
-        assert!(h.contains("<div class=\"li\" dir=\"rtl\">"));
-        assert!(h.contains("<pre dir=\"ltr\">"));
+        let fcss = crate::theme::light(|| sheet(&Style::plain(true)));
+        assert!(fcss.contains(".box.on { background: transparent;") && fcss.contains("h1.title { font-size: 34px;") && fcss.contains(".h1 { font-size: 26px;") && fcss.contains("hr{height:0;background:none;border-top:1px solid"));
     }
 }

@@ -27,7 +27,6 @@ pub enum E2eeAct {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum Keep { Mine, Theirs, Both }
 
 pub struct Cloud {
@@ -62,7 +61,6 @@ macro_rules! real {
     }};
 }
 
-#[allow(dead_code)]
 impl Cloud {
     pub fn status(cx: &App) -> &CloudStatus { &cx.global::<Cloud>().status }
 
@@ -87,10 +85,6 @@ impl Cloud {
 
     fn set(cx: &mut App, f: impl FnOnce(&mut CloudStatus)) { cx.update_global::<Cloud, _>(|c, _| f(&mut c.status)) }
 
-    pub fn ready(cx: &App) -> bool {
-        if cx.global::<Cloud>().fake { return true }
-        desktop::ready(cx)
-    }
     pub fn sign_out(cx: &mut App) {
         if cx.global::<Cloud>().fake { Self::set(cx, |s| { *s = CloudStatus { folders: s.folders.iter().cloned().map(|mut f| { f.library = None; f.state = SyncState::Off; f }).collect(), setup: Some(Setup::Choose), ..Default::default() } }); return }
         real!(cx, backend::sign_out(cx));
@@ -234,11 +228,6 @@ impl Cloud {
     pub fn version(key: &str, sha: &str, cx: &mut App) -> Task<anyhow::Result<Vec<u8>>> {
         if !cx.global::<Cloud>().fake { return backend::version(key, sha, cx) }
         let _ = (key, sha);
-        cx.background_spawn(async { Ok(vec![]) })
-    }
-    pub fn version_at(key: &str, commit: &str, path: &str, cx: &mut App) -> Task<anyhow::Result<Vec<u8>>> {
-        if !cx.global::<Cloud>().fake { return backend::version_at(key, commit, path, cx) }
-        let _ = (key, commit, path);
         cx.background_spawn(async { Ok(vec![]) })
     }
 

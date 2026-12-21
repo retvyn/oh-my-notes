@@ -23,7 +23,6 @@ pub fn round(v: f64, precision: i32, f: RoundFn) -> f64 {
     apply(f, (v + f64::EPSILON) * m) / m
 }
 pub fn round_to_step(v: f64, step: f64, f: RoundFn) -> f64 { let k = 1. / step; apply(f, v * k) / k }
-pub fn average(a: f64, b: f64) -> f64 { (a + b) / 2. }
 pub fn is_close_to(a: f64, b: f64, precision: f64) -> bool { (a - b).abs() < precision }
 
 pub fn normalize_radians(a: f64) -> f64 { if a < 0. { a % (2. * PI) + 2. * PI } else { a % (2. * PI) } }
@@ -55,7 +54,6 @@ pub fn point_scale_from_origin(p: Point, mid: Point, k: f64) -> Point { point_tr
 pub fn is_point_within_bounds(p: Point, q: Point, r: Point) -> bool {
     q[0] <= p[0].max(r[0]) && q[0] >= p[0].min(r[0]) && q[1] <= p[1].max(r[1]) && q[1] >= p[1].min(r[1])
 }
-pub fn is_point(p: &[f64]) -> bool { p.len() == 2 && !p[0].is_nan() && !p[1].is_nan() }
 
 pub fn vector(x: f64, y: f64) -> Vector { [x, y] }
 pub fn vector_from_point(p: Point, origin: Point) -> Vector { [p[0] - origin[0], p[1] - origin[1]] }
@@ -78,7 +76,6 @@ pub fn range_intersection([a0, a1]: Range, [b0, b1]: Range) -> Option<Range> {
     let (s, e) = (a0.max(b0), a1.min(b1));
     (s <= e).then_some([s, e])
 }
-pub fn range_inclusive(start: f64, end: f64) -> Range { [start, end] }
 
 pub fn lines_intersect_at(a: Line, b: Line) -> Option<Point> {
     let (a1, b1) = (a[1][1] - a[0][1], a[0][0] - a[1][0]);
@@ -90,7 +87,6 @@ pub fn lines_intersect_at(a: Line, b: Line) -> Option<Point> {
     Some([(c1 * b2 - c2 * b1) / d, (a1 * c2 - a2 * c1) / d])
 }
 
-pub fn is_line_segment(s: &[&[f64]]) -> bool { s.len() == 2 && is_point(s[0]) && is_point(s[1]) }
 pub fn segments_intersect_at(a: Segment, b: Segment) -> Option<Point> {
     let (a0, a1, b0, b1) = (a[0], a[1], b[0], b[1]);
     let r = vector_subtract(a1, a0);
@@ -181,31 +177,6 @@ pub fn convex_hull(points: &[Point]) -> Vec<Point> {
     hull.extend(half(&mut sorted.iter().rev().copied()));
     if hull.len() >= 3 { hull } else { points.to_vec() }
 }
-pub fn simplify_convex_polygon(poly: &[Point], angle_threshold: f64) -> Vec<Point> {
-    let n = poly.len();
-    if n < 3 { return poly.to_vec(); }
-    let turn_at = |i: usize| {
-        let (prev, cur, next) = (poly[(i + n - 1) % n], poly[i], poly[(i + 1) % n]);
-        let a_in = (cur[1] - prev[1]).atan2(cur[0] - prev[0]);
-        let a_out = (next[1] - cur[1]).atan2(next[0] - cur[0]);
-        normalize_turn(a_out - a_in).abs()
-    };
-    let mut start = 0;
-    for i in 1..n { if turn_at(i) > turn_at(start) { start = i } }
-    let (mut out, mut acc) = (vec![], 0.);
-    for k in 0..n {
-        let i = (start + k) % n;
-        acc += turn_at(i);
-        if acc >= angle_threshold { out.push(poly[i]); acc = 0.; }
-    }
-    if out.len() >= 3 { out } else { poly.to_vec() }
-}
-fn normalize_turn(mut a: f64) -> f64 {
-    while a > PI { a -= 2. * PI }
-    while a < -PI { a += 2. * PI }
-    a
-}
-
 
 pub fn triangle_includes_point([a, b, c]: Triangle, p: Point) -> bool {
     let sign = |p1: Point, p2: Point, p3: Point| (p1[0] - p3[0]) * (p2[1] - p3[1]) - (p2[0] - p3[0]) * (p1[1] - p3[1]);
@@ -216,12 +187,6 @@ pub fn triangle_includes_point([a, b, c]: Triangle, p: Point) -> bool {
 }
 
 pub fn ellipse(center: Point, half_width: f64, half_height: f64) -> Ellipse { Ellipse { center, half_width, half_height } }
-pub fn ellipse_includes_point(p: Point, e: Ellipse) -> bool {
-    let nx = (p[0] - e.center[0]) / e.half_width;
-    let ny = (p[1] - e.center[1]) / e.half_height;
-    nx * nx + ny * ny <= 1.
-}
-pub fn ellipse_touches_point(p: Point, e: Ellipse, threshold: f64) -> bool { ellipse_distance_from_point(p, e) <= threshold }
 pub fn ellipse_distance_from_point(p: Point, e: Ellipse) -> f64 {
     let (a, b) = (e.half_width, e.half_height);
     let t = vector_add(p, vector_scale(e.center, -1.));
@@ -267,21 +232,6 @@ pub fn ellipse_segment_intercept_points(e: Ellipse, s: Segment) -> Vec<Point> {
         if (0. ..=1.).contains(&t) { out.push(at(t)) }
     }
     out
-}
-pub fn ellipse_line_intersection_points(e: Ellipse, [g, h]: Line) -> Vec<Point> {
-    let [cx, cy] = e.center;
-    let (x1, y1, x2, y2) = (g[0] - cx, g[1] - cy, h[0] - cx, h[1] - cy);
-    let (w2, h2) = (e.half_width.powi(2), e.half_height.powi(2));
-    let a = (x2 - x1).powi(2) / w2 + (y2 - y1).powi(2) / h2;
-    let b = 2. * (x1 * (x2 - x1) / w2 + y1 * (y2 - y1) / h2);
-    let c = x1.powi(2) / w2 + y1.powi(2) / h2 - 1.;
-    let disc = (b.powi(2) - 4. * a * c).sqrt();
-    let t1 = (-b + disc) / (2. * a);
-    let t2 = (-b - disc) / (2. * a);
-    let cand: Vec<Point> = [[x1 + t1 * (x2 - x1) + cx, y1 + t1 * (y2 - y1) + cy], [x1 + t2 * (x2 - x1) + cx, y1 + t2 * (y2 - y1) + cy]]
-        .into_iter().filter(|p| !p[0].is_nan() && !p[1].is_nan()).collect();
-    if cand.len() == 2 && points_equal(cand[0], cand[1], PRECISION) { return vec![cand[0]]; }
-    cand
 }
 
 #[allow(clippy::excessive_precision)]

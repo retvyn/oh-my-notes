@@ -1163,7 +1163,7 @@ impl R<'_> {
                                         ),
                                 )
                             })
-                            .when(mermaid || md_lang, |d| {
+                            .when(!folded && (mermaid || md_lang), |d| {
                                 let label = if mermaid {
                                     if pres.view_btn_shows_preview { crate::settings::tr("显示图表", "Show diagram") } else { crate::settings::tr("隐藏图表", "Hide diagram") }
                                 } else if pres.view_btn_shows_preview {
@@ -1232,7 +1232,6 @@ struct CodePresentation {
     view_btn_shows_preview: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn code_source_revealed_state(
     read_only: bool,
     in_block_mode: bool,
@@ -1267,7 +1266,7 @@ fn code_presentation(
             show_mermaid: false,
             mermaid_below: false,
             show_markdown: false,
-            view_btn_shows_preview: show_code,
+            view_btn_shows_preview: if md_lang && has_md_preview { show_code || reveal } else { show_code },
         };
     }
     if mermaid {
@@ -1305,7 +1304,6 @@ struct CodeViewToggle {
     checkpoint: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_code_view_toggle(
     is_md: bool,
     non_empty: bool,
@@ -1451,7 +1449,7 @@ impl R<'_> {
 impl Editor {
     fn toggle_diagram(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
         let Some((is_md, show_code, non_empty, has_md_preview)) = self.core.block(id).and_then(|b| match &b.kind {
-            BlockKind::Code { lang, show_code, .. } => {
+            BlockKind::Code { lang, show_code, .. } if !b.folded => {
                 let is_md = is_markdown_lang(lang);
                 let non_empty = !b.text.text.trim().is_empty();
                 let has_md = is_md && non_empty && has_markdown_preview(&b.text.text);
@@ -1666,7 +1664,6 @@ fn sync_items_state(
     keys.push(header_key);
     let mut by_block = std::mem::take(st.item_by_block);
     by_block.clear();
-    #[allow(clippy::too_many_arguments)]
     fn rows(
         list: &[Block],
         orders: &rustc_hash::FxHashMap<BlockId, String>,
@@ -3019,6 +3016,18 @@ mod rtl_tests {
                             "markdown code block must never render raw source and preview simultaneously (folded={folded}, show_code={show_code}, reveal={reveal}, has_md_preview={has_md_preview})"
                         );
                         assert!(!p.show_mermaid && !p.mermaid_below);
+                        if has_md_preview {
+                            for caret_in in [false, true] {
+                                for read_only in [false, true] {
+                                    let plan = super::plan_code_view_toggle(true, true, true, show_code, reveal, caret_in, read_only);
+                                    assert_eq!(
+                                        p.view_btn_shows_preview,
+                                        !plan.next_show_code,
+                                        "button label must match toggle intent (folded={folded}, show_code={show_code}, reveal={reveal}, caret_in={caret_in}, read_only={read_only})"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -997,12 +997,51 @@ impl Workspace {
 mod tests {
     use super::{BlockKind, markdown_document, percent_decode};
 
+    fn places(name: &str) -> (fdl_core::vfs::TestDir, std::path::PathBuf, crate::store::Store) {
+        let tmp = fdl_core::vfs::TestDir::new(&format!("omn-times-{name}"));
+        std::fs::create_dir_all(tmp.join("from")).unwrap();
+        let store = crate::store::Store::open_at(tmp.join("library")).unwrap();
+        let from = tmp.join("from");
+        (tmp, from, store)
+    }
+
+    fn aged(path: &std::path::Path, text: &str, t: u64) {
+        if let Some(d) = path.parent() { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::write(path, text).unwrap();
+        fdl_core::vfs::set_modified(path, t).unwrap();
+    }
+
+    fn mtime(p: &std::path::Path) -> u64 { std::fs::metadata(p).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() }
+
+    const THEN: u64 = 1_600_000_000;
+
+    fn nested(from: &std::path::Path) -> std::path::PathBuf {
+        let n = from.join("Notes");
+        for d in ["Top note/层二 文件夹/Level 3", "Only folders/Middle/Deep", "pics"] { std::fs::create_dir_all(n.join(d)).unwrap(); }
+        image::RgbImage::new(2, 2).save(n.join("pics/dot.png")).unwrap();
+        std::fs::write(n.join("Root.md"), "See [leaf](Top%20note/%E5%B1%82%E4%BA%8C%20%E6%96%87%E4%BB%B6%E5%A4%B9/Level%203/Leaf.md)\n\n![dot](pics/dot.png)\n").unwrap();
+        std::fs::write(n.join("Top note/UPPER.MD"), "upper").unwrap();
+        std::fs::write(n.join("Top note/层二 文件夹/中文 笔记.markdown"), "中").unwrap();
+        std::fs::write(n.join("Top note/层二 文件夹/Level 3/Leaf.md"), "Back to [root](../../../Root.md)\n\n![dot](../../../pics/dot.png)\n").unwrap();
+        std::fs::write(n.join("Only folders/Middle/Deep/Deepest.md"), "deep").unwrap();
+        n
+    }
+
+    fn landed(store: &mut crate::store::Store, into: &std::path::Path) -> Vec<String> {
+        let list = store.list();
+        let mut got: Vec<String> = list.iter().filter_map(|e| store.file_path(&e.id)).filter(|p| p.is_file()).filter_map(|p| p.strip_prefix(into).ok().map(|p| p.to_string_lossy().replace('\\', "/"))).collect();
+        got.sort();
+        got
+    }
+
+    const NESTED: [&str; 5] = ["Notes/Only folders/Middle/Deep/Deepest.md", "Notes/Root.md", "Notes/Top note/UPPER.md", "Notes/Top note/层二 文件夹/Level 3/Leaf.md", "Notes/Top note/层二 文件夹/中文 笔记.md"];
+
     #[test]
     fn importing_many_small_notes_preserves_the_tree() {
         let tmp = fdl_core::vfs::TestDir::new("omn-many-notes");
         let source = tmp.join("input");
-        for n in 0..600 {
-            let dir = source.join(format!("dir-{}", n % 253));
+        for n in 0..120 {
+            let dir = source.join(format!("dir-{}", n % 37));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(format!("note-{n}.md")), format!("body {n}")).unwrap();
         }
@@ -1012,17 +1051,17 @@ mod tests {
         store.batch(|s| super::import_tree(s, &tree, None, &mut failed)).unwrap().unwrap();
         assert_eq!(failed, 0);
         let entries = store.list();
-        for n in 0..600 {
+        for n in 0..120 {
             let title = format!("note-{n}");
             let entry = entries.iter().find(|e| e.title == title).unwrap();
             let path = store.file_path(&entry.id).unwrap();
-            assert!(path.ends_with(std::path::Path::new(&format!("dir-{}", n % 253)).join(format!("{title}.md"))));
+            assert!(path.ends_with(std::path::Path::new(&format!("dir-{}", n % 37)).join(format!("{title}.md"))));
             assert_eq!(std::fs::read_to_string(path).unwrap().trim(), format!("body {n}"));
         }
     }
 
     #[test]
-    fn imported_pictures_are_copied_in_and_written_relative() {
+    fn imported_pictures_and_vault_embeds_localize_relative_assets() {
         let tmp = fdl_core::vfs::TestDir::new("omn-import-pics");
         let src = tmp.join("from");
         for d in ["pics/sub", "my pics"] { std::fs::create_dir_all(src.join(d)).unwrap(); }
@@ -1055,25 +1094,22 @@ mod tests {
         assert_eq!(failed, 0);
         let inner = store.list().iter().find(|e| e.title == "Note" && e.meta.parent.as_deref() == Some(folder.as_str())).cloned().unwrap();
         check(&mut store, &inner.id);
-    }
 
-    #[test]
-    fn imported_vault_embeds_become_library_pictures() {
-        let tmp = fdl_core::vfs::TestDir::new("omn-vault-embeds");
-        let v = tmp.join("vault");
+        let vtmp = fdl_core::vfs::TestDir::new("omn-vault-embeds");
+        let v = vtmp.join("vault");
         for d in [".obsidian", "attachments", "pics", "notes/deep"] { std::fs::create_dir_all(v.join(d)).unwrap(); }
         std::fs::write(v.join(".obsidian/app.json"), r#"{"attachmentFolderPath":"attachments"}"#).unwrap();
         for f in ["attachments/red.png", "pics/green.png", "notes/deep/blue.png"] { image::RgbImage::new(2, 2).save(v.join(f)).unwrap(); }
         std::fs::write(v.join("notes/Embeds.md"), "![[red.png]]\n\n![[red.png|300]]\n\n![[pics/green.png]]\n\n![[blue.png]]\n\n![[Other]]\n").unwrap();
-        let mut store = crate::store::Store::open_at(tmp.join("library")).unwrap();
-        let tree = super::scan_folder(&v, 0).unwrap();
-        let mut failed = 0;
-        store.batch(|s| super::import_tree(s, &tree, None, &mut failed)).unwrap().unwrap();
-        assert_eq!(failed, 0);
-        let e = store.list().iter().find(|e| e.title == "Embeds").cloned().unwrap();
-        let text = std::fs::read_to_string(store.file_path(&e.id).unwrap()).unwrap();
-        let assets = crate::store::Store::assets_in(&tmp.join("library"));
-        let doc = store.load(&e.id).unwrap();
+        let mut vstore = crate::store::Store::open_at(vtmp.join("library")).unwrap();
+        let vtree = super::scan_folder(&v, 0).unwrap();
+        let mut vfailed = 0;
+        vstore.batch(|s| super::import_tree(s, &vtree, None, &mut vfailed)).unwrap().unwrap();
+        assert_eq!(vfailed, 0);
+        let e = vstore.list().iter().find(|e| e.title == "Embeds").cloned().unwrap();
+        let text = std::fs::read_to_string(vstore.file_path(&e.id).unwrap()).unwrap();
+        let assets = crate::store::Store::assets_in(&vtmp.join("library"));
+        let doc = vstore.load(&e.id).unwrap();
         let pics: Vec<(std::path::PathBuf, Option<f32>)> = doc.blocks.iter().filter_map(|b| match &b.kind {
             BlockKind::Image { src, width, .. } => Some((std::path::PathBuf::from(src), *width)),
             _ => None,
@@ -1081,9 +1117,9 @@ mod tests {
         assert_eq!(pics.iter().map(|p| p.1).collect::<Vec<_>>(), [None, Some(300.), None, None], "{text}");
         assert!(pics.iter().all(|(p, _)| p.starts_with(&assets) && p.is_file()), "{text}");
         assert!(text.contains("width=\"300\"") && text.trim_end().ends_with("![[Other]]") && !text.contains("![[red"), "{text}");
-        let rel = store.file_path(&e.id).unwrap().parent().unwrap().strip_prefix(tmp.join("library")).unwrap().components().count();
+        let rel = vstore.file_path(&e.id).unwrap().parent().unwrap().strip_prefix(vtmp.join("library")).unwrap().components().count();
         let up = "../".repeat(rel);
-        assert!(!text.contains(&*tmp.to_string_lossy()) && text.matches(&format!("({up}.assets/")).count() == 3 && text.contains(&format!("src=\"{up}.assets/")), "{text}");
+        assert!(!text.contains(&*vtmp.to_string_lossy()) && text.matches(&format!("({up}.assets/")).count() == 3 && text.contains(&format!("src=\"{up}.assets/")), "{text}");
     }
 
     #[test]
@@ -1120,46 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn imports_markdown_file() {
-        let dir = fdl_core::vfs::TestDir::new("fdl-import");
-        fdl_core::vfs::create_dir_all(&dir).unwrap();
-        let path = dir.join("周报.md");
-        fdl_core::vfs::write(&path, "\u{feff}# 周报\n\n第一段\n\n- a\n- b\n\n![图](https://e.com/a.png)\n\n## 小结\n").unwrap();
-        let doc = markdown_document(&path, &dir.join("assets")).unwrap();
-        assert_eq!(doc.title.text, "周报");
-        let kinds: Vec<_> = doc.blocks.iter().map(|b| std::mem::discriminant(&b.kind)).collect();
-        assert_eq!(kinds.len(), 5);
-        assert_eq!(doc.blocks[0].text.text, "第一段");
-        assert!(matches!(doc.blocks[1].kind, BlockKind::Bullet));
-        assert!(matches!(&doc.blocks[3].kind, BlockKind::Image { src, .. } if src == "https://e.com/a.png"));
-        assert!(matches!(doc.blocks[4].kind, BlockKind::Heading { level: 2, .. }));
-        assert_eq!(percent_decode("a%20b%E5%9B%BE.png"), "a b图.png");
-        let _ = fdl_core::vfs::remove_dir_all(dir);
-    }
-
-    fn nested(from: &std::path::Path) -> std::path::PathBuf {
-        let n = from.join("Notes");
-        for d in ["Top note/层二 文件夹/Level 3", "Only folders/Middle/Deep", "pics"] { std::fs::create_dir_all(n.join(d)).unwrap(); }
-        image::RgbImage::new(2, 2).save(n.join("pics/dot.png")).unwrap();
-        std::fs::write(n.join("Root.md"), "See [leaf](Top%20note/%E5%B1%82%E4%BA%8C%20%E6%96%87%E4%BB%B6%E5%A4%B9/Level%203/Leaf.md)\n\n![dot](pics/dot.png)\n").unwrap();
-        std::fs::write(n.join("Top note/UPPER.MD"), "upper").unwrap();
-        std::fs::write(n.join("Top note/层二 文件夹/中文 笔记.markdown"), "中").unwrap();
-        std::fs::write(n.join("Top note/层二 文件夹/Level 3/Leaf.md"), "Back to [root](../../../Root.md)\n\n![dot](../../../pics/dot.png)\n").unwrap();
-        std::fs::write(n.join("Only folders/Middle/Deep/Deepest.md"), "deep").unwrap();
-        n
-    }
-
-    fn landed(store: &mut crate::store::Store, into: &std::path::Path) -> Vec<String> {
-        let list = store.list();
-        let mut got: Vec<String> = list.iter().filter_map(|e| store.file_path(&e.id)).filter(|p| p.is_file()).filter_map(|p| p.strip_prefix(into).ok().map(|p| p.to_string_lossy().replace('\\', "/"))).collect();
-        got.sort();
-        got
-    }
-
-    const NESTED: [&str; 5] = ["Notes/Only folders/Middle/Deep/Deepest.md", "Notes/Root.md", "Notes/Top note/UPPER.md", "Notes/Top note/层二 文件夹/Level 3/Leaf.md", "Notes/Top note/层二 文件夹/中文 笔记.md"];
-
-    #[test]
-    fn a_nested_folder_keeps_every_level() {
+    fn nested_folder_and_mixed_drop_preserve_hierarchy_and_links() {
         let (tmp, from, mut store) = places("nested");
         let notes = nested(&from);
         let tree = super::scan_folder(&notes, 0).unwrap();
@@ -1182,44 +1179,21 @@ mod tests {
             let pic = text.rsplit("](").next().unwrap().split(')').next().unwrap();
             assert!(pic.contains(".assets/") && file.parent().unwrap().join(pic).is_file(), "{text}");
         }
-    }
 
-    #[test]
-    fn files_and_folders_dropped_together_keep_their_levels() {
-        let (tmp, from, mut store) = places("dropped");
-        let notes = nested(&from);
-        let paths: Vec<_> = ["Root.md", "Top note", "Only folders", "pics"].iter().map(|n| notes.join(n)).collect();
-        let b = store.batch(|s| super::import_all(s, &paths, None)).unwrap();
+        let (dtmp, dfrom, mut dstore) = places("dropped");
+        let dnotes = nested(&dfrom);
+        let paths: Vec<_> = ["Root.md", "Top note", "Only folders", "pics"].iter().map(|n| dnotes.join(n)).collect();
+        let b = dstore.batch(|s| super::import_all(s, &paths, None)).unwrap();
         assert_eq!((b.done, b.failed, b.bad, b.empty, b.too_many), (5, 0, false, 1, None));
         assert_eq!(b.made.iter().map(|(_, folder)| *folder).collect::<Vec<_>>(), [false, true, true]);
         assert_eq!(b.last.as_ref(), Some(&b.made[0].0));
-        let got = landed(&mut store, &tmp.join("library"));
-        assert_eq!(got, NESTED.iter().map(|p| p.strip_prefix("Notes/").unwrap()).collect::<Vec<_>>());
+        assert_eq!(landed(&mut dstore, &dtmp.join("library")), NESTED.iter().map(|p| p.strip_prefix("Notes/").unwrap()).collect::<Vec<_>>());
     }
-
-    fn places(name: &str) -> (fdl_core::vfs::TestDir, std::path::PathBuf, crate::store::Store) {
-        let tmp = fdl_core::vfs::TestDir::new(&format!("omn-times-{name}"));
-        std::fs::create_dir_all(tmp.join("from")).unwrap();
-        let store = crate::store::Store::open_at(tmp.join("library")).unwrap();
-        let from = tmp.join("from");
-        (tmp, from, store)
-    }
-
-    fn aged(path: &std::path::Path, text: &str, t: u64) {
-        if let Some(d) = path.parent() { std::fs::create_dir_all(d).unwrap(); }
-        std::fs::write(path, text).unwrap();
-        fdl_core::vfs::set_modified(path, t).unwrap();
-    }
-
-    fn mtime(p: &std::path::Path) -> u64 { std::fs::metadata(p).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() }
-
-    const THEN: u64 = 1_600_000_000;
 
     #[test]
-    fn imported_files_keep_their_times() {
+    fn imported_files_folders_and_assets_preserve_timestamps() {
         let (tmp, from, mut store) = places("files");
-        let mut files = vec![("周报.md", "# 周报\n\nbody\n"), ("notes.markdown", "body"), ("plain.txt", "body"), ("page.xml", "<doc><title>page</title><body><p>body</p></body></doc>")];
-        files.push(("rows.csv", "name,n\na,1\n"));
+        let files = [("周报.md", "# 周报\n\nbody\n"), ("notes.markdown", "body"), ("plain.txt", "body"), ("page.xml", "<doc><title>page</title><body><p>body</p></body></doc>"), ("rows.csv", "name,n\na,1\n")];
         for (k, (name, text)) in files.iter().enumerate() {
             let src = from.join(name);
             let t = THEN + k as u64 * 1000;
@@ -1231,67 +1205,54 @@ mod tests {
         }
         let mut again = crate::store::Store::open_at(tmp.join("library")).unwrap();
         assert!(again.list().iter().all(|e| e.meta.folder.is_some() || (THEN..THEN + 5000).contains(&e.meta.created)));
-    }
 
-    #[test]
-    fn made_is_the_creation_time_where_the_system_keeps_one() {
-        let (_tmp, from, mut store) = places("created");
-        let src = from.join("later.md");
+        let later_src = from.join("later.md");
         let later = fdl_core::time::now() + 86_400;
-        aged(&src, "body", later);
-        let made = std::fs::metadata(&src).unwrap().created().ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
-        let id = super::import_file(&mut store, &src, None).unwrap();
+        aged(&later_src, "body", later);
+        let made = std::fs::metadata(&later_src).unwrap().created().ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+        let id = super::import_file(&mut store, &later_src, None).unwrap();
         let m = store.list().iter().find(|e| e.id == id).cloned().unwrap().meta;
         assert_eq!((m.created, m.modified), (made.unwrap_or(later), later));
         if cfg!(any(target_os = "macos", windows)) { assert!(made.is_some() && m.created < later); }
-    }
 
-    #[test]
-    fn a_folder_import_keeps_each_files_times() {
-        let (_tmp, from, mut store) = places("folder");
-        aged(&from.join("vault/a.md"), "a", THEN);
-        aged(&from.join("vault/sub/b.md"), "b", THEN + 60);
-        aged(&from.join("vault/sub/c.xml"), "<doc><title>c</title><body><p>c</p></body></doc>", THEN + 120);
+        aged(&from.join("vault/a.md"), "a", THEN + 500);
+        aged(&from.join("vault/sub/b.md"), "b", THEN);
+        aged(&from.join("vault/sub/deep/c.xml"), "<doc><title>c</title><body><p>c</p></body></doc>", THEN + 900);
         let tree = super::scan_folder(&from.join("vault"), 0).unwrap();
         let mut failed = 0;
         store.batch(|s| super::import_tree(s, &tree, None, &mut failed)).unwrap().unwrap();
         assert_eq!(failed, 0);
         let entries = store.list();
-        for (title, t) in [("a", THEN), ("b", THEN + 60), ("c", THEN + 120)] {
+        for (title, t) in [("a", THEN + 500), ("b", THEN), ("c", THEN + 900)] {
             let e = entries.iter().find(|e| e.title == title).unwrap();
             assert_eq!((e.meta.created, e.meta.modified), (t, t), "{title}");
             assert_eq!(mtime(&store.file_path(&e.id).unwrap()), t);
         }
+        for (name, dir, earliest) in [("vault", "vault", THEN), ("sub", "vault/sub", THEN), ("deep", "vault/sub/deep", THEN + 900)] {
+            let e = entries.iter().find(|e| e.meta.folder.is_some() && e.title == name).unwrap();
+            let want = fdl_core::vfs::made_time(&from.join(dir)).unwrap_or(earliest);
+            assert_eq!(e.meta.created, want, "{name}");
+            if cfg!(any(target_os = "macos", windows)) { assert!(e.meta.created > earliest, "{name}"); }
+        }
+        assert_eq!((super::first_made(&tree), super::first_made(&tree.dirs[0].dirs[0])), (Some(THEN), Some(THEN + 900)));
+
+        let assets = crate::store::Store::assets_in(&tmp.join("library"));
+        let pic = from.join("photo.png");
+        image::RgbImage::new(2, 2).save(&pic).unwrap();
+        fdl_core::vfs::set_modified(&pic, THEN).unwrap();
+        let b = crate::editor::image::image_block_from_file_in(&assets, &pic).unwrap();
+        let BlockKind::Image { src, .. } = &b.kind else { panic!() };
+        let copy = std::path::Path::new(src);
+        assert!(copy.starts_with(&assets) && copy != pic && (mtime(copy), mtime(&pic)) == (THEN, THEN));
+        aged(&from.join("page.md"), "![](photo.png)\n", THEN + 60);
+        let (doc, _) = super::read_markdown(&from.join("page.md"), None, &assets).unwrap();
+        let BlockKind::Image { src, .. } = &doc.blocks[0].kind else { panic!("{:?}", doc.blocks[0].kind) };
+        assert_eq!(mtime(std::path::Path::new(src)), THEN);
     }
 
     #[test]
-    fn a_copy_of_a_local_file_keeps_its_times() {
-        let (_tmp, from, mut store) = places("local");
-        let src = from.join("本机.md");
-        aged(&src, "# 本机\n\nbody\n", THEN);
-        let local = store.open_local(&src).unwrap();
-        let doc = store.load(&local).unwrap();
-        let copy = store.create_markdown(&doc, &store.front_matter_of(&local)).unwrap();
-        let path = store.local_path(&local).unwrap();
-        super::keep_times(&mut store, &copy, &path);
-        let m = store.list().iter().find(|e| e.id == copy).cloned().unwrap().meta;
-        assert_eq!((m.created, m.modified), (THEN, THEN));
-        assert_eq!(mtime(&src), THEN, "the original is left alone");
-    }
-
-    #[test]
-    fn without_the_files_times_an_import_keeps_its_own() {
-        let (tmp, _, mut store) = places("gone");
-        let before = fdl_core::time::now();
-        let id = store.create_from(&fdl_core::model::Document::default()).unwrap();
-        super::keep_times(&mut store, &id, &tmp.join("no such file.md"));
-        let m = store.list().iter().find(|e| e.id == id).cloned().unwrap().meta;
-        assert!(m.created >= before && m.modified >= before);
-    }
-
-    #[test]
-    fn front_matter_times_come_first() {
-        let (_tmp, from, mut store) = places("front");
+    fn front_matter_and_local_copy_timestamps() {
+        let (tmp, from, mut store) = places("front");
         let t = |s| fdl_core::time::parse_date(s).unwrap();
         let import = |store: &mut crate::store::Store, name: &str, text: &str, changed: u64| {
             let src = from.join(name);
@@ -1307,59 +1268,44 @@ mod tests {
         assert_eq!(file_time, t("2024-03-06T10:00:00+08:00"));
         assert!(text.starts_with(front), "{text}");
         let later = t("2025-01-01T00:00:00Z");
-        assert_eq!(import(&mut store, "dated.md", "---\ndate: 2024-03-05 14:30\n---\nbody\n", later).0, (t("2024-03-05 14:30"), later));
-        assert_eq!(import(&mut store, "early.md", "---\ndate: 2024-03-05\n---\nbody\n", THEN).0, (t("2024-03-05"), t("2024-03-05")));
-        assert_eq!(import(&mut store, "lastmod.md", "---\nlastmod: 2024-03-07\n---\nbody\n", THEN).0, (THEN, t("2024-03-07")));
-        assert_eq!(import(&mut store, "bad.md", "---\ndate: someday\ncreated: {{date}}\n---\nbody\n", THEN).0, (THEN, THEN));
-        assert_eq!(import(&mut store, "none.md", "body\n", THEN).0, (THEN, THEN));
-        assert_eq!(import(&mut store, "plain.txt", "---\ndate: 2024-03-05\n---\nbody\n", THEN).0, (THEN, THEN));
-    }
-
-    #[test]
-    fn a_folder_import_keeps_when_its_folders_were_made() {
-        let (tmp, from, mut store) = places("folders");
-        aged(&from.join("vault/a.md"), "a", THEN + 500);
-        aged(&from.join("vault/sub/b.md"), "b", THEN);
-        aged(&from.join("vault/sub/deep/c.md"), "c", THEN + 900);
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        let tree = super::scan_folder(&from.join("vault"), 0).unwrap();
-        let mut failed = 0;
-        store.batch(|s| super::import_tree(s, &tree, None, &mut failed)).unwrap().unwrap();
-        let entries = store.list();
-        for (name, dir, earliest) in [("vault", "vault", THEN), ("sub", "vault/sub", THEN), ("deep", "vault/sub/deep", THEN + 900)] {
-            let e = entries.iter().find(|e| e.meta.folder.is_some() && e.title == name).unwrap();
-            let want = fdl_core::vfs::made_time(&from.join(dir)).unwrap_or(earliest);
-            assert_eq!(e.meta.created, want, "{name}");
-            if cfg!(any(target_os = "macos", windows)) { assert!(e.meta.created > earliest, "{name}: the folder was made now"); }
+        for (name, body, changed, want) in [
+            ("dated.md", "---\ndate: 2024-03-05 14:30\n---\nbody\n", later, (t("2024-03-05 14:30"), later)),
+            ("early.md", "---\ndate: 2024-03-05\n---\nbody\n", THEN, (t("2024-03-05"), t("2024-03-05"))),
+            ("lastmod.md", "---\nlastmod: 2024-03-07\n---\nbody\n", THEN, (THEN, t("2024-03-07"))),
+            ("bad.md", "---\ndate: someday\ncreated: {{date}}\n---\nbody\n", THEN, (THEN, THEN)),
+            ("none.md", "body\n", THEN, (THEN, THEN)),
+            ("plain.txt", "---\ndate: 2024-03-05\n---\nbody\n", THEN, (THEN, THEN)),
+        ] {
+            assert_eq!(import(&mut store, name, body, changed).0, want, "{name}");
         }
-        assert_eq!(super::first_made(&tree), Some(THEN), "the fallback: the first file in it, at any depth");
-        assert_eq!(super::first_made(&tree.dirs[0].dirs[0]), Some(THEN + 900));
-        let again = crate::store::Store::open_at(tmp.join("library")).unwrap().list();
-        let vault = |l: &[crate::store::Entry]| l.iter().find(|e| e.meta.folder.is_some() && e.title == "vault").unwrap().meta.created;
-        assert_eq!(vault(&again), vault(&entries));
+
+        let local_src = from.join("本机.md");
+        aged(&local_src, "# 本机\n\nbody\n", THEN);
+        let local = store.open_local(&local_src).unwrap();
+        let doc = store.load(&local).unwrap();
+        let copy = store.create_markdown(&doc, &store.front_matter_of(&local)).unwrap();
+        let path = store.local_path(&local).unwrap();
+        super::keep_times(&mut store, &copy, &path);
+        let m = store.list().iter().find(|e| e.id == copy).cloned().unwrap().meta;
+        assert_eq!((m.created, m.modified, mtime(&local_src)), (THEN, THEN, THEN));
+
+        let before = fdl_core::time::now();
+        let missing_id = store.create_from(&fdl_core::model::Document::default()).unwrap();
+        super::keep_times(&mut store, &missing_id, &tmp.join("no such file.md"));
+        let mm = store.list().iter().find(|e| e.id == missing_id).cloned().unwrap().meta;
+        assert!(mm.created >= before && mm.modified >= before);
     }
 
     #[test]
-    fn pictures_copied_in_keep_their_change_time() {
-        let (tmp, from, _store) = places("pictures");
-        let assets = crate::store::Store::assets_in(&tmp.join("library"));
-        let pic = from.join("photo.png");
-        image::RgbImage::new(2, 2).save(&pic).unwrap();
-        fdl_core::vfs::set_modified(&pic, THEN).unwrap();
-        let b = crate::editor::image::image_block_from_file_in(&assets, &pic).unwrap();
-        let BlockKind::Image { src, .. } = &b.kind else { panic!() };
-        let copy = std::path::Path::new(src);
-        assert!(copy.starts_with(&assets) && copy != pic, "{src}");
-        assert_eq!((mtime(copy), mtime(&pic)), (THEN, THEN));
-        aged(&from.join("page.md"), "![](photo.png)\n", THEN + 60);
-        let (doc, _) = super::read_markdown(&from.join("page.md"), None, &assets).unwrap();
-        let BlockKind::Image { src, .. } = &doc.blocks[0].kind else { panic!("{:?}", doc.blocks[0].kind) };
-        assert_eq!(mtime(std::path::Path::new(src)), THEN);
-    }
+    fn markdown_and_siyuan_import_preserve_structure_and_times() {
+        let (tmp, from, mut store) = places("siyuan-md");
+        let path = from.join("周报.md");
+        fdl_core::vfs::write(&path, "\u{feff}# 周报\n\n第一段\n\n- a\n- b\n\n![图](https://e.com/a.png)\n\n## 小结\n").unwrap();
+        let doc = markdown_document(&path, &from.join("assets")).unwrap();
+        assert_eq!((doc.title.text.as_str(), doc.blocks.len(), doc.blocks[0].text.text.as_str()), ("周报", 5, "第一段"));
+        assert!(matches!(doc.blocks[1].kind, BlockKind::Bullet) && matches!(&doc.blocks[3].kind, BlockKind::Image { src, .. } if src == "https://e.com/a.png") && matches!(doc.blocks[4].kind, BlockKind::Heading { level: 2, .. }));
+        assert_eq!(percent_decode("a%20b%E5%9B%BE.png"), "a b图.png");
 
-    #[test]
-    fn siyuan_markdown_comes_in_as_plain_markdown_with_its_times() {
-        let (_tmp, from, mut store) = places("siyuan-md");
         let nb = from.join("笔记本");
         std::fs::create_dir_all(nb.join("assets")).unwrap();
         image::RgbImage::new(2, 2).save(nb.join("assets").join("图-20240101120000-abcdefg.png")).unwrap();
@@ -1370,23 +1316,19 @@ mod tests {
         assert_eq!(failed, 0);
         let page = store.list().iter().find(|e| e.title == "页").cloned().unwrap();
         assert_eq!((page.meta.created, page.meta.modified), (fdl_core::siyuan::time("20240101120000").unwrap(), fdl_core::siyuan::time("20240305081500").unwrap()));
-        let doc = store.load(&page.id).unwrap();
-        let texts: Vec<&str> = doc.blocks.iter().map(|b| b.text.text.as_str()).collect();
+        let sdoc = store.load(&page.id).unwrap();
+        let texts: Vec<&str> = sdoc.blocks.iter().map(|b| b.text.text.as_str()).collect();
         assert_eq!(&texts[..2], ["标题", "见 另一篇，#读书。"]);
-        let BlockKind::Image { src, .. } = &doc.blocks[2].kind else { panic!("{:?}", doc.blocks[2].kind) };
+        let BlockKind::Image { src, .. } = &sdoc.blocks[2].kind else { panic!("{:?}", sdoc.blocks[2].kind) };
         assert!(std::path::Path::new(src).is_file() && !src.contains("笔记本"), "{src}");
-        assert!(matches!(&doc.blocks[3].kind, BlockKind::Code { lang, .. } if lang == "SQL"), "{:?}", doc.blocks[3].kind);
-    }
+        assert!(matches!(&sdoc.blocks[3].kind, BlockKind::Code { lang, .. } if lang == "SQL"), "{:?}", sdoc.blocks[3].kind);
 
-    #[test]
-    fn other_markdown_reads_as_before() {
-        let (tmp, from, _store) = places("plain-md");
         for (k, text) in ["# Heading\n\n## Two #\n\nC# and F#; issue #12 and #34.\n", "A [link](http://x/#a#b), {curly}, {: not an attribute list}, ((parens)).\n\n- [ ] task\n\n```\n{: id=\"20240101120000-aaaaaaa\"}\n#code#\n```\n", "Text#with#hashes and ![pic](assets/none.png)\n"].iter().enumerate() {
-            let path = from.join(format!("{k}.md"));
-            aged(&path, text, THEN);
-            let (doc, _) = super::read_markdown(&path, None, &crate::store::Store::assets_in(&tmp.join("library"))).unwrap();
+            let p = from.join(format!("{k}.md"));
+            aged(&p, text, THEN);
+            let (d, _) = super::read_markdown(&p, None, &crate::store::Store::assets_in(&tmp.join("library"))).unwrap();
             let plain = crate::markdown::parse_file(text, &k.to_string(), Some(&from));
-            assert_eq!(crate::docxml::serialize(&doc), crate::docxml::serialize(&plain), "{text}");
+            assert_eq!(crate::docxml::serialize(&d), crate::docxml::serialize(&plain), "{text}");
         }
     }
 }

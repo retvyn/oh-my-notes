@@ -1289,20 +1289,48 @@ mod sort_tests {
     fn ids(v: &[Entry]) -> Vec<&str> { v.iter().map(|e| e.id.as_str()).collect() }
 
     #[test]
-    fn manual_unless_picked() {
-        assert!(crate::app::Workspace::sorts_by_hand(&crate::store::Settings::default()), "never set: 手动排序");
-        let s: crate::store::Settings = serde_json::from_str(r#"{"home_sort":"visited","home_sort_dir":"asc"}"#).unwrap();
-        assert!(!crate::app::Workspace::sorts_by_hand(&s), "a 最近访问时间 picked stays");
-        assert_eq!((s.page_sort.as_deref(), s.page_sort_dir.as_deref()), (Some("visited"), Some("asc")));
-        for (key, sort) in [("manual", PageSort::Manual), ("visited", PageSort::Visited), ("modified", PageSort::Modified), ("created", PageSort::Created), ("title", PageSort::Title)] {
-            assert_eq!(PageSort::of(key), sort);
-            assert_eq!(sort.key(), key, "saved back as it was read");
+    fn sort_keys_persistence_and_settings_compat() {
+        use crate::store::{FolderSort, Settings};
+        assert!(crate::app::Workspace::sorts_by_hand(&Settings::default()));
+        let s: Settings = serde_json::from_str(r#"{"home_sort":"visited","home_sort_dir":"asc"}"#).unwrap();
+        assert!(!crate::app::Workspace::sorts_by_hand(&s) && (s.page_sort.as_deref(), s.page_sort_dir.as_deref()) == (Some("visited"), Some("asc")));
+        for (key, sort) in [("manual", PageSort::Manual), ("visited", PageSort::Visited), ("modified", PageSort::Modified), ("created", PageSort::Created), ("title", PageSort::Title), ("kind", PageSort::Kind)] {
+            assert_eq!((PageSort::of(key), sort.key()), (sort, key));
         }
-        assert_eq!(PageSort::of("something newer"), PageSort::Manual);
+        assert_eq!((PageSort::of("something newer"), PageSort::Kind.default_dir(), PageSort::Kind.directional()), (PageSort::Manual, SortDir::Asc, true));
+
+        let old: Settings = serde_json::from_str(r#"{"home_sort":"title","home_folders_first":false}"#).unwrap();
+        let off: Settings = serde_json::from_str(r#"{"folders_first":false}"#).unwrap();
+        assert_eq!((old.page_folders_first, off.page_folders_first), (None, Some(false)));
+        assert!(serde_json::to_string(&Settings { page_folders_first: Some(true), ..Default::default() }).unwrap().contains(r#""folders_first":true"#));
+        for (json, grid) in [(r#"{}"#, true), (r#"{"home_list":true}"#, false), (r#"{"page_phone_list":true}"#, false), (r#"{"home_list":true,"page_phone_list":true}"#, false)] {
+            assert_eq!(super::grid_of(&serde_json::from_str(json).unwrap()), grid, "{json}");
+        }
+
+        let (entries, mut fp) = tree_fixture();
+        let saved = Settings { folder_sorts: fp.saved_sorts.clone(), ..Default::default() };
+        assert_eq!(parse_folder_sorts(&saved.folder_sorts), *fp.overrides);
+        let mut junk = Settings::default();
+        junk.folder_sorts.insert("gone".into(), FolderSort { sort: Some("title".into()), dir: Some("asc".into()) });
+        junk.folder_sorts.insert("odd".into(), FolderSort { sort: Some("by-magic".into()), dir: Some("asc".into()) });
+        junk.folder_sorts.insert("sideways".into(), FolderSort { sort: Some("created".into()), dir: Some("up".into()) });
+        let parsed = parse_folder_sorts(&junk.folder_sorts);
+        assert_eq!((parsed.get("odd"), parsed.get("sideways")), (None, Some(&SortSpec { field: PageSort::Created, dir: SortDir::Desc })));
+        fp.saved_sorts = junk.folder_sorts.clone();
+        fp.overrides = std::rc::Rc::new(parsed);
+        fp.set_override("sideways", Some(SortSpec { field: PageSort::Title, dir: SortDir::Asc }));
+        fp.set_override("gone", None);
+        assert_eq!((fp.saved_sorts.get("odd"), fp.saved_sorts.get("sideways").and_then(|s| s.sort.as_deref()), fp.saved_sorts.contains_key("gone")),
+            (junk.folder_sorts.get("odd"), Some("title"), false));
+        fp.set_override("stale-folder", Some(SortSpec { field: PageSort::Modified, dir: SortDir::Asc }));
+        for parent in [None, Some("a"), Some("b"), Some("c"), Some("d")] {
+            assert_ne!(fp.effective_order(parent, &entries).field, PageSort::Modified);
+        }
     }
 
     #[test]
-    fn an_opened_page_keeps_its_place_until_shown_again() {
+    fn sort_entries_fields_kinds_ties_top_rows_and_visit_hold() {
+        use crate::store::DocKind;
         let visited = Order { field: PageSort::Visited, dir: SortDir::Desc, folders_first: false };
         let mut v = vec![page("a", "A", 0, 0, 1, false), page("b", "B", 0, 0, 2, false), page("c", "C", 0, 0, 3, false)];
         for (e, t) in v.iter_mut().zip([30, 20, 10]) { e.meta.opened = t; }
@@ -1313,11 +1341,11 @@ mod sort_tests {
         let g = held_generation();
         hold(&v[2]);
         hold(&other);
-        assert!(held_generation() > g, "the cached orders are redone");
+        assert!(held_generation() > g);
         v[2].meta.opened = 99;
         hold(&v[2]);
         sort_entries(&mut v, visited);
-        assert_eq!(ids(&v), ["a", "b", "c"], "no reordering on the spot, nor after a second open");
+        assert_eq!(ids(&v), ["a", "b", "c"]);
         release_visits(Some("q"));
         sort_entries(&mut v, visited);
         assert_eq!(ids(&v), ["a", "b", "c"]);
@@ -1325,123 +1353,67 @@ mod sort_tests {
         sort_entries(&mut v, visited);
         assert_eq!(ids(&v), ["c", "a", "b"]);
         release_visits(None);
-    }
 
-    #[test]
-    fn directions_apply_to_every_field() {
-        let mut v = vec![
-            page("a", "Banana", 20, 200, 3, false),
-            page("b", "Apple", 10, 100, 2, false),
-            page("c", "Cherry", 30, 300, 1, false),
-        ];
-        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["c", "a", "b"]);
-        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(ids(&v), ["b", "a", "c"]);
-        sort_entries(&mut v, Order { field: PageSort::Created, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["c", "a", "b"]);
-        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(ids(&v), ["b", "a", "c"]);
-        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["c", "a", "b"]);
-        let mut v = vec![page("a", "第10章", 1, 1, 1, false), page("b", "第2章", 1, 1, 2, false), page("c", "banana", 1, 1, 3, false), page("d", "Apple", 1, 1, 4, false)];
-        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(ids(&v), ["d", "c", "b", "a"]);
-        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["a", "b", "c", "d"]);
-    }
+        let mut v = vec![page("a", "Banana", 20, 200, 3, false), page("b", "Apple", 10, 100, 2, false), page("c", "Cherry", 30, 300, 1, false)];
+        for (ord, want) in [
+            (Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false }, ["c", "a", "b"]),
+            (Order { field: PageSort::Modified, dir: SortDir::Asc, folders_first: false }, ["b", "a", "c"]),
+            (Order { field: PageSort::Created, dir: SortDir::Desc, folders_first: false }, ["c", "a", "b"]),
+            (Order { field: PageSort::Title, dir: SortDir::Asc, folders_first: false }, ["b", "a", "c"]),
+            (Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false }, ["c", "a", "b"]),
+            (Order { field: PageSort::Manual, dir: SortDir::Desc, folders_first: false }, ["c", "b", "a"]),
+        ] { sort_entries(&mut v, ord); assert_eq!(ids(&v), want, "{ord:?}"); }
+        let mut nat = vec![page("a", "第10章", 1, 1, 1, false), page("b", "第2章", 1, 1, 2, false), page("c", "banana", 1, 1, 3, false), page("d", "Apple", 1, 1, 4, false)];
+        sort_entries(&mut nat, Order { field: PageSort::Title, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&nat), ["d", "c", "b", "a"]);
+        sort_entries(&mut nat, Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(ids(&nat), ["a", "b", "c", "d"]);
 
-    #[test]
-    fn kinds_group_then_sort_names() {
-        use crate::store::DocKind;
         let mut folder = page("folder", "Same", 0, 0, 1, true);
         let doc = page("doc", "Same", 0, 0, 2, false);
         let mut md = page("md", "Same", 0, 0, 3, false);
         let mut board = page("board", "Same", 0, 0, 4, false);
         let mut table = page("table", "Same", 0, 0, 5, false);
-        md.meta.markdown = true;
-        board.meta.kind = DocKind::Board;
-        table.meta.kind = DocKind::Table;
-        folder.meta.markdown = true;
-        let mut v = vec![table, board.clone(), md, doc, folder];
-        sort_entries(&mut v, Order { field: PageSort::Kind, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(ids(&v), ["folder", "doc", "md", "board", "table"]);
-        sort_entries(&mut v, Order { field: PageSort::Kind, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["table", "board", "md", "doc", "folder"]);
-        let other = page("board2", "图2", 0, 0, 0, false);
+        (md.meta.markdown, board.meta.kind, table.meta.kind, folder.meta.markdown) = (true, DocKind::Board, DocKind::Table, true);
+        let mut kv = vec![table, board.clone(), md, doc, folder];
+        sort_entries(&mut kv, Order { field: PageSort::Kind, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&kv), ["folder", "doc", "md", "board", "table"]);
+        sort_entries(&mut kv, Order { field: PageSort::Kind, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(ids(&kv), ["table", "board", "md", "doc", "folder"]);
         board.title = "图10".into();
-        let mut v = vec![board, other];
-        sort_entries(&mut v, Order { field: PageSort::Kind, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(ids(&v), ["board2", "board"]);
-        assert_eq!(PageSort::of(PageSort::Kind.key()), PageSort::Kind);
-        assert_eq!(PageSort::Kind.default_dir(), SortDir::Asc);
-        assert!(PageSort::Kind.directional());
-    }
+        let mut bk = vec![board, page("board2", "图2", 0, 0, 0, false)];
+        sort_entries(&mut bk, Order { field: PageSort::Kind, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&bk), ["board2", "board"]);
 
-    #[test]
-    fn manual_order_is_the_sidebar_order() {
-        let mut v = vec![
-            page("a", "A", 10, 10, 2, false),
-            page("b", "B", 99, 99, 1, false),
-            page("c", "C", 50, 50, 0, false),
-        ];
-        sort_entries(&mut v, Order { field: PageSort::Manual, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["c", "b", "a"]);
-    }
+        let mut tie = vec![page("a", "A", 10, 10, 2, false), page("b", "B", 10, 10, 1, false)];
+        sort_entries(&mut tie, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(ids(&tie), ["a", "b"]);
+        sort_entries(&mut tie, Order { field: PageSort::Modified, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&tie), ["b", "a"]);
 
-    #[test]
-    fn equal_values_keep_the_hand_order_reversed_going_down() {
-        let mut v = vec![page("a", "A", 10, 10, 2, false), page("b", "B", 10, 10, 1, false)];
-        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["a", "b"]);
-        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(ids(&v), ["b", "a"]);
-        let mut v = vec![page("a", "Same", 10, 10, 2, false), page("b", "Same", 20, 20, 1, false)];
-        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(ids(&v), ["b", "a"]);
-    }
+        let mut ff = vec![page("d", "Doc", 30, 30, 2, false), page("f", "Folder", 20, 20, 3, true)];
+        sort_entries(&mut ff, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(ids(&ff), ["d", "f"]);
+        sort_entries(&mut ff, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: true });
+        assert_eq!(ids(&ff), ["f", "d"]);
+        sort_entries(&mut ff, Order { field: PageSort::Manual, dir: SortDir::Desc, folders_first: true });
+        assert_eq!(ids(&ff), ["d", "f"]);
 
-    #[test]
-    fn folders_first_groups_only_when_asked() {
-        let mut v = vec![page("d", "Doc", 30, 30, 2, false), page("f", "Folder", 20, 20, 3, true)];
-        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["d", "f"]);
-        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: true });
-        assert_eq!(ids(&v), ["f", "d"]);
-        sort_entries(&mut v, Order { field: PageSort::Manual, dir: SortDir::Desc, folders_first: true });
-        assert_eq!(ids(&v), ["d", "f"]);
-    }
-
-    #[test]
-    fn folders_first_is_on_after_updating_from_before_its_default() {
-        let old: crate::store::Settings = serde_json::from_str(r#"{"home_sort":"title","home_folders_first":false}"#).unwrap();
-        assert_eq!(old.page_folders_first, None);
-        let off: crate::store::Settings = serde_json::from_str(r#"{"folders_first":false}"#).unwrap();
-        assert_eq!(off.page_folders_first, Some(false));
-        assert!(serde_json::to_string(&crate::store::Settings { page_folders_first: Some(true), ..Default::default() }).unwrap().contains(r#""folders_first":true"#));
-    }
-
-    #[test]
-    fn top_rows_sort_with_the_rest_of_the_root() {
         let row = |key: &str, title: &str, at: u64, modified: u64| {
             let mut e = page(&crate::shared_store::top_row(key), title, modified, 0, 0, true);
             (e.meta.parent, e.meta.top_order) = (None, Some(at));
             e
         };
-        let mut v = vec![row("b", "Alpha", 2, 0), row("a", "Zulu", 1, 0), page("x", "Middle", 5, 5, 0, false)];
-        sort_entries(&mut v, Order { field: PageSort::Manual, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(ids(&v), ["x", "top:a", "top:b"]);
-        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(ids(&v), ["top:b", "x", "top:a"], "Alpha, Middle, Zulu");
-        sort_entries(&mut v, Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["top:a", "x", "top:b"]);
-        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["x", "top:b", "top:a"]);
-        for (id, t) in [("top:b", 30), ("top:a", 9)] { v.iter_mut().find(|e| e.id == id).unwrap().meta.modified = t; }
-        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(ids(&v), ["top:b", "top:a", "x"], "30, 9, 5");
-        sort_entries(&mut v, Order { field: PageSort::Modified, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(ids(&v), ["x", "top:a", "top:b"], "5, 9, 30");
+        let mut tr = vec![row("b", "Alpha", 2, 0), row("a", "Zulu", 1, 0), page("x", "Middle", 5, 5, 0, false)];
+        sort_entries(&mut tr, Order { field: PageSort::Manual, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&tr), ["x", "top:a", "top:b"]);
+        sort_entries(&mut tr, Order { field: PageSort::Title, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&tr), ["top:b", "x", "top:a"]);
+        for (id, t) in [("top:b", 30), ("top:a", 9)] { tr.iter_mut().find(|e| e.id == id).unwrap().meta.modified = t; }
+        sort_entries(&mut tr, Order { field: PageSort::Modified, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(ids(&tr), ["top:b", "top:a", "x"]);
+        sort_entries(&mut tr, Order { field: PageSort::Modified, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(ids(&tr), ["x", "top:a", "top:b"]);
     }
 
     fn child(id: &str, title: &str, parent: Option<&str>, folder: bool, modified: u64, created: u64, place: u64) -> Entry {
@@ -1473,103 +1445,32 @@ mod sort_tests {
     }
 
     #[test]
-    fn folder_sorts_resolve_by_nearest_folder() {
-        let (entries, fp) = tree_fixture();
-        let order = |parent| fp.effective_order(parent, &entries);
-        assert_eq!(order(None), Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(order(Some("a")), Order { field: PageSort::Created, dir: SortDir::Asc, folders_first: false });
-        assert_eq!(order(Some("b")), Order { field: PageSort::Kind, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(order(Some("c")), Order { field: PageSort::Kind, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(order(Some("d")), Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
-        assert_eq!(fp.sort_owner(Some("c"), &entries), Some("b"));
-        assert_eq!(fp.sort_owner(Some("a"), &entries), Some("a"));
-        assert_eq!(fp.sort_owner(Some("d"), &entries), None);
-        let mut fp = fp;
+    fn folder_sort_overrides_inherit_match_sidebar_and_preserve_manual_order() {
+        let (entries, mut fp) = tree_fixture();
+        let before: Vec<_> = entries.iter().map(|e| (e.meta.order, e.meta.top_order, e.meta.place())).collect();
+        assert_eq!(fp.effective_order(None, &entries), Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(fp.effective_order(Some("a"), &entries), Order { field: PageSort::Created, dir: SortDir::Asc, folders_first: false });
+        assert_eq!(fp.effective_order(Some("b"), &entries), Order { field: PageSort::Kind, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(fp.effective_order(Some("c"), &entries), Order { field: PageSort::Kind, dir: SortDir::Desc, folders_first: false });
+        assert_eq!(fp.effective_order(Some("d"), &entries), Order { field: PageSort::Title, dir: SortDir::Desc, folders_first: false });
+        assert_eq!((fp.sort_owner(Some("c"), &entries), fp.sort_owner(Some("a"), &entries), fp.sort_owner(Some("d"), &entries)), (Some("b"), Some("a"), None));
+
+        let tree = crate::tree::Tree::with_overrides(&entries, Some(fp.order()), Some(&fp.overrides));
+        for parent in [None, Some("a"), Some("b"), Some("c"), Some("d")] {
+            let level = level_of(&entries, parent, fp.effective_order(parent, &entries));
+            assert_eq!(ids(&level), tree.children(parent).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), "{parent:?}");
+        }
+        assert_eq!(tree.children(Some("a")).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["n1", "b", "n2"]);
+        assert_eq!(entries.iter().map(|e| (e.meta.order, e.meta.top_order, e.meta.place())).collect::<Vec<_>>(), before);
+
         fp.folders_first = true;
         assert!(fp.effective_order(Some("a"), &entries).folders_first);
-    }
-
-    #[test]
-    fn manual_sort_uses_no_folder_sorts() {
-        let (entries, mut fp) = tree_fixture();
-        fp.sort = PageSort::Manual;
-        for parent in [None, Some("a"), Some("b"), Some("c")] {
-            assert_eq!(fp.effective_order(parent, &entries).field, PageSort::Manual, "overrides wait while 手动排序 is global");
-        }
-    }
-
-    #[test]
-    fn following_global_again_drops_the_folder_sort() {
-        let (entries, mut fp) = tree_fixture();
         fp.set_override("a", None);
-        assert_eq!(fp.effective_order(Some("a"), &entries).field, PageSort::Title, "a follows the global setting again");
-        assert_eq!(fp.effective_order(Some("b"), &entries).field, PageSort::Kind, "b keeps its own");
+        assert_eq!((fp.effective_order(Some("a"), &entries).field, fp.effective_order(Some("b"), &entries).field), (PageSort::Title, PageSort::Kind));
         let cyc = vec![child("x", "X", Some("y"), true, 0, 0, 0), child("y", "Y", Some("x"), true, 0, 0, 0)];
         assert_eq!(fp.effective_order(Some("x"), &cyc).field, PageSort::Title);
-    }
-
-    #[test]
-    fn a_folder_sort_survives_a_restart_and_ignores_junk() {
-        use crate::store::{FolderSort, Settings};
-        let (entries, fp) = tree_fixture();
-        let s = Settings { folder_sorts: fp.saved_sorts.clone(), ..Default::default() };
-        assert_eq!(parse_folder_sorts(&s.folder_sorts), *fp.overrides, "every field and direction comes back");
-        let old: Settings = serde_json::from_str(r#"{"home_sort":"title","home_sort_dir":"desc"}"#).unwrap();
-        for (json, grid) in [(r#"{}"#, true), (r#"{"home_list":true}"#, false), (r#"{"page_phone_list":true}"#, false), (r#"{"home_list":true,"page_phone_list":true}"#, false)] {
-            assert_eq!(super::grid_of(&serde_json::from_str(json).unwrap()), grid, "{json}");
-        }
-        assert!(old.folder_sorts.is_empty());
-        let mut junk = Settings::default();
-        junk.folder_sorts.insert("gone".into(), FolderSort { sort: Some("title".into()), dir: Some("asc".into()) });
-        junk.folder_sorts.insert("odd".into(), FolderSort { sort: Some("by-magic".into()), dir: Some("asc".into()) });
-        junk.folder_sorts.insert("sideways".into(), FolderSort { sort: Some("created".into()), dir: Some("up".into()) });
-        let parsed = parse_folder_sorts(&junk.folder_sorts);
-        assert_eq!(parsed.get("odd"), None, "an unknown field is not a sort");
-        assert_eq!(parsed.get("sideways"), Some(&SortSpec { field: PageSort::Created, dir: SortDir::Desc }), "an unknown direction is the field's first");
-        let mut fp = fp;
-        fp.saved_sorts = junk.folder_sorts.clone();
-        fp.overrides = std::rc::Rc::new(parsed);
-        fp.set_override("sideways", Some(SortSpec { field: PageSort::Title, dir: SortDir::Asc }));
-        fp.set_override("gone", None);
-        assert_eq!(fp.saved_sorts.get("odd"), junk.folder_sorts.get("odd"), "an order this build does not know is saved back");
-        assert_eq!(fp.saved_sorts.get("sideways").and_then(|s| s.sort.as_deref()), Some("title"));
-        assert!(!fp.saved_sorts.contains_key("gone"));
-        fp.set_override("stale-folder", Some(SortSpec { field: PageSort::Modified, dir: SortDir::Asc }));
-        for parent in [None, Some("a"), Some("b"), Some("c"), Some("d")] {
-            assert_ne!(fp.effective_order(parent, &entries).field, PageSort::Modified, "a folder not in the library changes nothing");
-        }
-    }
-
-    #[test]
-    fn the_sidebar_and_the_page_sort_a_folder_alike() {
-        let (entries, fp) = tree_fixture();
-        let order = fp.order();
-        let tree = crate::tree::Tree::with_overrides(&entries, Some(order), Some(&fp.overrides));
-        for parent in [Some("a"), Some("b"), Some("c"), Some("d")] {
-            let level = level_of(&entries, parent, fp.effective_order(parent, &entries));
-            let page: Vec<&str> = level.iter().map(|e| e.id.as_str()).collect();
-            let sidebar: Vec<&str> = tree.children(parent).iter().map(|e| e.id.as_str()).collect();
-            assert_eq!(page, sidebar, "same rows, same order under {parent:?}");
-        }
-        let top = level_of(&entries, None, fp.effective_order(None, &entries));
-        let page: Vec<&str> = top.iter().map(|e| e.id.as_str()).collect();
-        let sidebar: Vec<&str> = tree.children(None).iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(page, sidebar);
-        let under_a = tree.children(Some("a")).iter().map(|e| e.id.as_str()).collect::<Vec<_>>();
-        assert_eq!(under_a, ["n1", "b", "n2"], "创建时间 ascending: n1 10, folder b 50, n2 60");
-    }
-
-    #[test]
-    fn automatic_folder_sort_writes_no_hand_order() {
-        let (entries, fp) = tree_fixture();
-        let before: Vec<(Option<u64>, Option<u64>, (bool, u64, std::cmp::Reverse<u64>))> =
-            entries.iter().map(|e| (e.meta.order.into(), e.meta.top_order, e.meta.place())).collect();
-        let order = fp.effective_order(Some("a"), &entries);
-        let sorted = level_of(&entries, Some("a"), order);
-        assert_eq!(sorted.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["n1", "b", "n2"]);
-        let after: Vec<(Option<u64>, Option<u64>, (bool, u64, std::cmp::Reverse<u64>))> =
-            entries.iter().map(|e| (e.meta.order.into(), e.meta.top_order, e.meta.place())).collect();
-        assert_eq!(before, after, "the hand order on disk is untouched by an automatic sort");
+        fp.sort = PageSort::Manual;
+        for parent in [None, Some("a"), Some("b"), Some("c")] { assert_eq!(fp.effective_order(parent, &entries).field, PageSort::Manual); }
     }
 }
 

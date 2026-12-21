@@ -1,7 +1,7 @@
 use super::app_state::AppState;
 use super::bounds::*;
 use super::collision::*;
-use super::deconstruct::{deconstruct_diamond_element, deconstruct_rectanguloid_element, get_all_midpoints};
+use super::deconstruct::get_all_midpoints;
 use super::heading::*;
 use super::history::{ElementMap, HistoryHooks};
 use super::math::*;
@@ -957,87 +957,6 @@ pub fn get_global_fixed_points(arrow: &Element, map: &dyn ElementsMap) -> [Point
 
 pub fn get_arrow_local_fixed_points(arrow: &Element, map: &dyn ElementsMap) -> [Point; 2] {
     get_global_fixed_points(arrow, map).map(|p| point_from_absolute_coords(arrow, p, map))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side { Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left, TopLeft }
-
-fn sector_config(ty: ElementType) -> [(f64, f64, Side); 8] {
-    use Side::*;
-    let (edge, corner) = if matches!(ty, ElementType::Ellipse | ElementType::Diamond) { (15., 75.) } else { (75., 15.) };
-    [(0., edge, Right), (45., corner, BottomRight), (90., edge, Bottom), (135., corner, BottomLeft), (180., edge, Left), (225., corner, TopLeft), (270., edge, Top), (315., corner, TopRight)]
-}
-
-fn get_shape_side_adaptive([x, y]: [f64; 2], ty: ElementType) -> Side {
-    let mut a = (y - 0.5).atan2(x - 0.5);
-    if a < 0. { a += 2. * PI; }
-    let deg = a * 180. / PI;
-    let cfg = sector_config(ty);
-    for &(c, w, side) in &cfg {
-        let start = ((c - w / 2.) % 360. + 360.) % 360.;
-        let end = ((c + w / 2.) % 360. + 360.) % 360.;
-        if start <= end { if deg >= start && deg <= end { return side; } } else if deg >= start || deg <= end { return side; }
-    }
-    let mut best = (f64::INFINITY, cfg[0].2);
-    for &(c, _, side) in &cfg {
-        let mut d = (deg - c).abs();
-        if d > 180. { d = 360. - d; }
-        if d < best.0 { best = (d, side); }
-    }
-    best.1
-}
-
-pub fn get_binding_side_mid_point(binding: &FixedPointBinding, map: &dyn ElementsMap) -> Option<Point> {
-    use Side::*;
-    let b = live(map, &binding.element_id).filter(|b| b.is_bindable(true))?;
-    let center = element_center_point(b, map, 0., 0.);
-    let side = get_shape_side_adaptive(normalize_fixed_point(Some(binding.fixed_point)), b.ty());
-    const O: f64 = 0.01;
-    const D: f64 = O * 0.707;
-    let mid = |p: Point, q: Point| [(p[0] + q[0]) / 2., (p[1] + q[1]) / 2.];
-    let p = if b.ty() == ElementType::Diamond {
-        let (sides, corners) = deconstruct_diamond_element(b, 0.);
-        let (br, bl, tl, tr) = (sides[0], sides[1], sides[2], sides[3]);
-        match side {
-            Left => { let m = if corners.len() >= 3 { corners[2][1] } else { mid(bl[1], tl[0]) }; [m[0] - O, m[1]] }
-            Right => { let m = if !corners.is_empty() { corners[0][1] } else { mid(tr[1], br[0]) }; [m[0] + O, m[1]] }
-            Top => { let m = if corners.len() >= 4 { corners[3][1] } else { mid(tl[1], tr[0]) }; [m[0], m[1] - O] }
-            Bottom => { let m = if corners.len() >= 2 { corners[1][1] } else { mid(br[1], bl[0]) }; [m[0], m[1] + O] }
-            TopRight => { let m = mid(tr[0], tr[1]); [m[0] + D, m[1] - D] }
-            BottomRight => { let m = mid(br[0], br[1]); [m[0] + D, m[1] + D] }
-            BottomLeft => { let m = mid(bl[0], bl[1]); [m[0] - D, m[1] + D] }
-            TopLeft => { let m = mid(tl[0], tl[1]); [m[0] - D, m[1] - D] }
-        }
-    } else if b.ty() == ElementType::Ellipse {
-        let (cx, cy, rx, ry) = (b.x + b.width / 2., b.y + b.height / 2., b.width / 2., b.height / 2.);
-        let at = |a: f64, dx: f64, dy: f64| [cx + rx * a.cos() + dx, cy + ry * a.sin() + dy];
-        match side {
-            Top => [cx, cy - ry - O],
-            Right => [cx + rx + O, cy],
-            Bottom => [cx, cy + ry + O],
-            Left => [cx - rx - O, cy],
-            TopRight => at(-PI / 4., D, -D),
-            BottomRight => at(PI / 4., D, D),
-            BottomLeft => at(3. * PI / 4., -D, D),
-            TopLeft => at(-3. * PI / 4., -D, -D),
-        }
-    } else if b.is_rectangular() {
-        let (sides, corners) = deconstruct_rectanguloid_element(b, 0.);
-        let (top, right, bottom, left) = (sides[0], sides[1], sides[2], sides[3]);
-        let corner = |i: usize, dx: f64, dy: f64, fx: f64, fy: f64| match corners.get(i) { Some(c) => { let m = mid(c[0], c[3]); [m[0] + dx, m[1] + dy] } None => [fx, fy] };
-        let (x, y, w, h) = (b.x, b.y, b.width, b.height);
-        match side {
-            Top => { let m = mid(top[0], top[1]); [m[0], m[1] - O] }
-            Right => { let m = mid(right[0], right[1]); [m[0] + O, m[1]] }
-            Bottom => { let m = mid(bottom[0], bottom[1]); [m[0], m[1] + O] }
-            Left => { let m = mid(left[0], left[1]); [m[0] - O, m[1]] }
-            TopLeft => corner(0, -D, -D, x - O, y - O),
-            TopRight => corner(1, D, -D, x + w + O, y - O),
-            BottomRight => corner(2, D, D, x + w + O, y + h + O),
-            BottomLeft => corner(3, -D, D, x - O, y + h + O),
-        }
-    } else { return None };
-    Some(point_rotate_rads(p, center, b.angle))
 }
 
 pub fn repair_legacy_binding(arrow: &Element, s: StartOrEnd, bound: &Element, map: &dyn ElementsMap) -> Option<FixedPointBinding> {

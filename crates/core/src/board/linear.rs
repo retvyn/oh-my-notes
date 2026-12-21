@@ -5,7 +5,6 @@ use super::consts::DRAGGING_THRESHOLD;
 use super::deconstruct::deconstruct_linear_or_freedraw_element;
 use super::heading::{heading_is_horizontal, vector_to_heading};
 use super::math::*;
-use super::mutate::new_element_with;
 use super::scene::Scene;
 use super::shape::toggle_line_polygon_state;
 use super::size_helpers::get_locked_linear_cursor_align_size;
@@ -683,10 +682,6 @@ pub fn add_points(scene: &mut Scene, id: &str, added: &[Point], hooks: &dyn Bind
     update_points(id, scene, &np, [ox, oy], None, &ElbowOptions::default(), hooks);
 }
 
-pub fn renormalize_elbow_arrow(scene: &mut Scene, id: &str, hooks: &dyn BindingHooks) {
-    if live(scene, id).is_some_and(|e| e.is_elbow_arrow()) { mutate_elbow_arrow(scene, id, &ElbowUpdate::default(), &ElbowOptions::default(), hooks); }
-}
-
 pub fn delete_fixed_segment(scene: &mut Scene, id: &str, index: usize, hooks: &dyn BindingHooks) {
     let Some(f) = live(scene, id).and_then(|e| e.elbow()).and_then(|e| e.fixed_segments.clone()) else { return };
     let next = f.into_iter().filter(|s| s.index != index).collect();
@@ -903,14 +898,3 @@ pub fn can_toggle_linear_editor(selected: &[&Element], editor: Option<&LinearEle
 }
 
 pub fn toggle_linear_editor(editor: &LinearElementEditor) -> LinearElementEditor { LinearElementEditor { is_editing: !editor.is_editing, ..editor.clone() } }
-
-pub fn can_toggle_polygon(selected: &[&Element]) -> bool { !selected.is_empty() && selected.iter().all(|e| e.is_line() && pts(e).len() >= 4) }
-
-pub fn toggle_polygon(selected: &[&Element]) -> Option<Vec<Element>> {
-    if selected.iter().any(|e| !e.is_line()) { return None; }
-    let next = selected.iter().any(|e| !e.is_line_polygon());
-    Some(selected.iter().map(|e| new_element_with(e, |x| {
-        if !next { x.background_color = "transparent".into(); }
-        if let Some((poly, np)) = toggle_line_polygon_state(e, next) && let Kind::Line { polygon, linear } = &mut x.kind { *polygon = poly; linear.points = np; }
-    }, false)).collect())
-}

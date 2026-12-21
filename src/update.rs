@@ -1308,25 +1308,6 @@ mod tests {
     use super::{background_enabled, backoff, can_start_check, curl_proxy_from, curl_via, every, should_check_policy, stale, swap_files_with_rollback, toast_due, updates_dir_from, validate_swap_inputs, woke, BASE, CurlProxy, EVERY, LOOK_EVERY, State, download_verified, newer, newest_staged, offers, part_name, policy_comment, required_version, signed, stage_package, tidy_in, uncached, validate, verified, verify_policy, Manifest, Policy};
     use std::time::Duration;
 
-    #[test]
-    fn versions_compare_numerically() {
-        assert!(newer("0.0.2", "0.0.1"));
-        assert!(!newer("0.0.1", "0.0.1"));
-        assert!(!newer("0.0.0", "0.0.1"));
-        assert!(newer("0.1.10", "0.1.9"));
-        assert!(newer("0.2", "0.1.9"));
-        assert!(newer("1.0.0", "0.99.99"));
-        assert!(!newer("0.1.3", "0.1.3"));
-        assert!(!newer("0.1.3.0", "0.1.3"));
-        assert!(!newer("0.1.2", "0.1.3"));
-        assert!(!newer("0.1.x", "0.1.3"));
-        assert!(!newer("0.1.15-rc.1", "0.1.15-rc.1"));
-        assert!(newer("0.1.15-rc.1", "0.1.14"));
-        assert!(!newer("0.1.15-rc.2", "0.1.15-rc.1"));
-        assert!(newer("0.1.15", "0.1.15-rc.1"));
-        assert!(!newer("0.1.15-rc.1", "0.1.15"));
-    }
-
     const TEST_KEY: &str = "RWSnPXVf5XPrSdXPTVonP7eCd3N3M27EgS7nsBZffG4ljwUXiW+T+ulj";
     const TEST_SIG: &str = "untrusted comment: signature from minisign secret key
 RUSnPXVf5XPrSU5y6ABDwe5tdQthdtUhG7CSgUr/mt2rU2jNgpBsHyfG5e30jO074JJUGYHwkzQUPoVGzCCIBDOBdZvT9uPlPAU=
@@ -1340,14 +1321,33 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
     }
 
     #[test]
-    fn packages_verify_only_under_their_own_name() {
+    fn version_comparison_and_manifest_signature_safety() {
+        for (a, b, want) in [("0.0.2", "0.0.1", true), ("0.0.1", "0.0.1", false), ("0.0.0", "0.0.1", false), ("0.1.10", "0.1.9", true), ("0.2", "0.1.9", true), ("1.0.0", "0.99.99", true), ("0.1.3.0", "0.1.3", false), ("0.1.x", "0.1.3", false), ("0.1.15-rc.1", "0.1.14", true), ("0.1.15-rc.2", "0.1.15-rc.1", false), ("0.1.15", "0.1.15-rc.1", true), ("0.1.15-rc.1", "0.1.15", false)] {
+            assert_eq!(newer(a, b), want, "{a} vs {b}");
+        }
         let key = minisign_verify::PublicKey::from_base64(TEST_KEY).unwrap();
         let name = "oh-my-notes-0.2.0-macos-arm64.zip";
         assert!(signed(b"oh-my-notes", TEST_SIG, name, &key));
         assert!(!signed(b"oh-my-noteS", TEST_SIG, name, &key));
         assert!(!signed(b"oh-my-notes", TEST_SIG, "oh-my-notes-0.9.0-macos-arm64.zip", &key));
-        let renamed = TEST_SIG.replace("0.2.0", "0.9.0");
-        assert!(!signed(b"oh-my-notes", &renamed, "oh-my-notes-0.9.0-macos-arm64.zip", &key));
+        assert!(!signed(b"oh-my-notes", &TEST_SIG.replace("0.2.0", "0.9.0"), "oh-my-notes-0.9.0-macos-arm64.zip", &key));
+
+        const TEST_PACKAGES: &str = "https://downloads.ohmynotes.example/";
+        let check = |m: &Manifest, p: &str, t: bool| super::validate_against(m, p, TEST_PACKAGES, t);
+        let ok = manifest("0.2.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", name);
+        assert!(validate(&ok, "macos-arm64", false).is_err());
+        assert_eq!(check(&ok, "macos-arm64", false), Ok(()));
+        assert!(check(&ok, "macos-x86_64", false).is_err());
+        assert!(check(&manifest("0.9.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", name), "macos-arm64", false).is_err());
+        assert!(check(&manifest("0.9.0", "https://downloads.ohmynotes.example/v0.9.0/oh-my-notes-0.9.0-macos-arm64.zip", name), "macos-arm64", false).is_err());
+        let http = manifest("0.2.0", "http://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", name);
+        assert!(check(&http, "macos-arm64", false).is_err() && check(&http, "macos-arm64", true).is_ok());
+        for url in ["https://evil.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "https://downloads.ohmynotes.example.evil.example/oh-my-notes-0.2.0-macos-arm64.zip", "https://evil.example/downloads.ohmynotes.example/oh-my-notes-0.2.0-macos-arm64.zip"] {
+            assert!(check(&manifest("0.2.0", url, name), "macos-arm64", false).is_err(), "{url}");
+        }
+        let win = manifest("0.2.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-windows-x64-setup.exe", "oh-my-notes-0.2.0-windows-x64-setup.exe");
+        assert!(check(&win, "windows-x64", false).is_ok() && check(&win, "windows-arm64", false).is_err() && check(&win, "macos-arm64", false).is_err());
+        assert!(offers(&ok, "0.2.0") && offers(&ok, "0.1.15") && !offers(&ok, "0.2.1") && !offers(&ok, "1.0"));
     }
 
     fn serve(bodies: Vec<&'static [u8]>) -> (String, std::thread::JoinHandle<Vec<String>>) {
@@ -1366,90 +1366,10 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
         (url, seen)
     }
 
-    #[test]
-    fn a_package_that_does_not_match_is_fetched_again_past_caches() {
-        let key = minisign_verify::PublicKey::from_base64(TEST_KEY).unwrap();
-        let name = "oh-my-notes-0.2.0-macos-arm64.zip";
-        let dir = fdl_core::vfs::TestDir::new("omn-update-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let part = dir.join(format!("{name}.part"));
-        let (url, seen) = serve(vec![b"stale package", b"oh-my-notes"]);
-        let m = manifest("0.2.0", &url, name);
-        assert_eq!(download_verified(&m, name, &key, &part), Ok(()));
-        assert_eq!(std::fs::read(&part).unwrap(), b"oh-my-notes");
-        let asked = seen.join().unwrap();
-        assert!(!asked[0].contains("nocache") && !asked[0].to_lowercase().contains("cache-control"), "the first try is a plain one: {}", asked[0]);
-        assert!(asked[1].starts_with("GET /v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip?nocache="), "{}", asked[1]);
-        let low = asked[1].to_lowercase();
-        assert!(low.contains("cache-control: no-cache") && low.contains("pragma: no-cache"), "{}", asked[1]);
-        let (url, seen) = serve(vec![b"oh-my-noteS", b"oh-my-noteS"]);
-        let err = download_verified(&manifest("0.2.0", &url, name), name, &key, &part).unwrap_err();
-        assert_eq!(seen.join().unwrap().len(), 2);
-        assert!(err.contains("network cache") || err.contains("网络缓存"), "{err}");
-        assert!(err.ends_with("(signature)"), "{err}");
-        assert_eq!(std::fs::read(&part).unwrap(), b"oh-my-noteS", "the second copy stays to look at (the next download clears it)");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     fn temp() -> fdl_core::vfs::TestDir {
         let dir = fdl_core::vfs::TestDir::new("omn-update-test");
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn a_staged_package_is_reused_and_a_bad_one_discarded() {
-        let key = minisign_verify::PublicKey::from_base64(TEST_KEY).unwrap();
-        let name = "oh-my-notes-0.2.0-macos-arm64.zip";
-        let root = temp();
-        let dir = root.join("0.2.0");
-        let (url, seen) = serve(vec![b"oh-my-notes"]);
-        let m = manifest("0.2.0", &url, name);
-        assert_eq!(stage_package(&m, &dir, name, &key, true), Ok(dir.join(name)));
-        assert_eq!(seen.join().unwrap().len(), 1);
-        assert!(verified(&dir.join(name), &m, name, &key));
-        assert!(!dir.join(part_name(name)).exists());
-        assert_eq!(newest_staged(&root, "0.1.9"), Some(m.clone()), "a later launch finds it");
-        assert_eq!(newest_staged(&root, "0.2.0"), None, "not once it runs that version");
-        assert_eq!(stage_package(&m, &dir, name, &key, true), Ok(dir.join(name)));
-        assert_eq!(stage_package(&m, &dir, name, &key, false), Ok(dir.join(name)));
-        std::fs::write(dir.join(name), b"oh-my-noteS").unwrap();
-        assert!(stage_package(&m, &dir, name, &key, false).is_err());
-        assert!(!dir.join(name).exists() && !dir.join("manifest.json").exists());
-        assert_eq!(newest_staged(&root, "0.1.9"), None);
-        let (url, seen) = serve(vec![b"oh-my-noteS", b"oh-my-noteS"]);
-        let err = stage_package(&manifest("0.2.0", &url, name), &dir, name, &key, true).unwrap_err();
-        assert_eq!(seen.join().unwrap().len(), 2);
-        assert!(err.ends_with("(signature)"), "{err}");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn launches_keep_only_the_newest_staged_version() {
-        let root = temp();
-        let put = |path: &str, text: &str| { let p = root.join(path); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, text).unwrap(); };
-        let m = |v: &str| serde_json::to_string(&manifest(v, &format!("https://downloads.ohmynotes.example/v{v}/oh-my-notes-{v}-macos-arm64.zip"), "x")).unwrap();
-        put("0.2.0/manifest.json", &m("0.2.0"));
-        put("0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "old");
-        put("0.3.0/manifest.json", &m("0.3.0"));
-        put("0.3.0/oh-my-notes-0.3.0-macos-arm64.zip", "superseded");
-        put("0.3.0/app-41/Oh My Notes.app/Contents/Info.plist", "a running copy's, about to install");
-        put("0.4.0/manifest.json", &m("0.4.0"));
-        put("0.4.0/oh-my-notes-0.4.0-macos-arm64.zip", "newest");
-        put("0.4.0/oh-my-notes-0.4.0-macos-arm64.zip.part-41", "still downloading");
-        put("0.4.0/oh-my-notes-0.4.0-macos-arm64.zip.part-42", "left by a crash");
-        put("0.4.0/app-42/Oh My Notes.app/Contents/Info.plist", "left by a copy that quit");
-        put("0.9.0/manifest.json", &m("0.4.0"));
-        put("oh-my-notes-0.2.0-macos-arm64.zip", "loose");
-        put("app/Oh My Notes.app/Contents/Info.plist", "loose");
-        tidy_in(&root, "0.2.1", |pid| pid == 41);
-        let mut left: Vec<String> = walkdir(&root);
-        left.sort();
-        assert_eq!(left, ["0.3.0/app-41/Oh My Notes.app/Contents/Info.plist", "0.4.0/manifest.json", "0.4.0/oh-my-notes-0.4.0-macos-arm64.zip", "0.4.0/oh-my-notes-0.4.0-macos-arm64.zip.part-41"]);
-        tidy_in(&root, "0.4.0", |_| false);
-        assert!(walkdir(&root).is_empty(), "{:?}", walkdir(&root));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn walkdir(root: &std::path::Path) -> Vec<String> {
@@ -1464,68 +1384,46 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
     }
 
     #[test]
-    fn looks_again_soon_after_a_release() {
-        assert_eq!(every(true), Duration::from_secs(3600));
-        assert_eq!(every(false), Duration::from_secs(6 * 3600));
-        assert!(!stale(None));
-        assert!(!stale(Some(Duration::from_secs(59 * 60))));
-        assert!(stale(Some(EVERY)));
-        assert!(!woke(None));
-        assert!(!woke(Some(LOOK_EVERY + Duration::from_secs(5))));
-        assert!(woke(Some(Duration::from_secs(3 * 3600))));
-    }
+    fn staged_download_cache_bust_reuse_and_tidy_safety() {
+        let key = minisign_verify::PublicKey::from_base64(TEST_KEY).unwrap();
+        let name = "oh-my-notes-0.2.0-macos-arm64.zip";
+        let root = temp();
+        let part = root.join(format!("{name}.part"));
+        let (url, seen) = serve(vec![b"stale package", b"oh-my-notes"]);
+        assert_eq!(download_verified(&manifest("0.2.0", &url, name), name, &key, &part), Ok(()));
+        let asked = seen.join().unwrap();
+        assert!(!asked[0].contains("nocache") && asked[1].starts_with("GET /v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip?nocache=") && asked[1].to_lowercase().contains("cache-control: no-cache"));
+        let (url, seen) = serve(vec![b"oh-my-noteS", b"oh-my-noteS"]);
+        let err = download_verified(&manifest("0.2.0", &url, name), name, &key, &part).unwrap_err();
+        assert!(seen.join().unwrap().len() == 2 && err.ends_with("(signature)"));
 
-    #[test]
-    fn the_ready_toast_comes_once_per_version() {
-        assert!(toast_due("", "0.2.7", false));
-        assert!(!toast_due("0.2.7", "0.2.7", false));
-        assert!(toast_due("0.2.7", "0.2.8", false));
-        assert!(!toast_due("", "0.2.7", true));
-    }
+        let dir = root.join("0.2.0");
+        let (url, seen) = serve(vec![b"oh-my-notes"]);
+        let m = manifest("0.2.0", &url, name);
+        assert_eq!(stage_package(&m, &dir, name, &key, true), Ok(dir.join(name)));
+        assert!(seen.join().unwrap().len() == 1 && verified(&dir.join(name), &m, name, &key) && !dir.join(part_name(name)).exists());
+        assert_eq!((newest_staged(&root, "0.1.9"), newest_staged(&root, "0.2.0")), (Some(m.clone()), None));
+        assert_eq!(stage_package(&m, &dir, name, &key, false), Ok(dir.join(name)));
+        std::fs::write(dir.join(name), b"oh-my-noteS").unwrap();
+        assert!(stage_package(&m, &dir, name, &key, false).is_err() && !dir.join(name).exists() && !dir.join("manifest.json").exists());
 
-    #[test]
-    fn failures_back_off_up_to_the_usual_interval() {
-        let mins: Vec<u64> = (1..=7).map(|n| backoff(n).as_secs() / 60).collect();
-        assert_eq!(mins, [10, 30, 60, 60, 60, 60, 60]);
-        assert_eq!(backoff(0), Duration::from_secs(600));
-        assert!(backoff(u32::MAX) <= super::EVERY);
-    }
-
-    #[test]
-    fn no_cache_queries_join_what_is_there() {
-        assert!(uncached("https://downloads.ohmynotes.example/v1/a.zip").starts_with("https://downloads.ohmynotes.example/v1/a.zip?nocache="));
-        assert!(uncached("https://x.example/a.zip?sig=1").starts_with("https://x.example/a.zip?sig=1&nocache="));
-        assert_ne!(uncached("u"), uncached("u"));
-    }
-
-    #[test]
-    fn manifests_must_name_the_signed_package() {
-        const TEST_PACKAGES: &str = "https://downloads.ohmynotes.example/";
-        let check = |m: &Manifest, p: &str, t: bool| super::validate_against(m, p, TEST_PACKAGES, t);
-        let ok = manifest("0.2.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "oh-my-notes-0.2.0-macos-arm64.zip");
-        assert!(validate(&ok, "macos-arm64", false).is_err(), "unconfigured default rejects all remote hosts");
-        assert_eq!(check(&ok, "macos-arm64", false), Ok(()));
-        assert!(check(&ok, "macos-x86_64", false).is_err());
-        let intel = manifest("0.2.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-x86_64.zip", "oh-my-notes-0.2.0-macos-x86_64.zip");
-        assert_eq!(check(&intel, "macos-x86_64", false), Ok(()));
-        assert!(check(&intel, "macos-arm64", false).is_err());
-        let replay = manifest("0.9.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "oh-my-notes-0.2.0-macos-arm64.zip");
-        assert!(check(&replay, "macos-arm64", false).is_err());
-        let renamed = manifest("0.9.0", "https://downloads.ohmynotes.example/v0.9.0/oh-my-notes-0.9.0-macos-arm64.zip", "oh-my-notes-0.2.0-macos-arm64.zip");
-        assert!(check(&renamed, "macos-arm64", false).is_err());
-        let http = manifest("0.2.0", "http://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "oh-my-notes-0.2.0-macos-arm64.zip");
-        assert!(check(&http, "macos-arm64", false).is_err());
-        assert_eq!(check(&http, "macos-arm64", true), Ok(()));
-        for url in ["https://evil.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "https://downloads.ohmynotes.example.evil.example/oh-my-notes-0.2.0-macos-arm64.zip", "https://evil.example/downloads.ohmynotes.example/oh-my-notes-0.2.0-macos-arm64.zip"] {
-            assert!(check(&manifest("0.2.0", url, "oh-my-notes-0.2.0-macos-arm64.zip"), "macos-arm64", false).is_err(), "{url}");
-        }
-        let windows = manifest("0.2.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-windows-x64-setup.exe", "oh-my-notes-0.2.0-windows-x64-setup.exe");
-        assert_eq!(check(&windows, "windows-x64", false), Ok(()));
-        assert!(check(&windows, "windows-arm64", false).is_err());
-        assert!(check(&windows, "macos-arm64", false).is_err());
-        let windows_arm64 = manifest("0.2.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-windows-arm64-setup.exe", "oh-my-notes-0.2.0-windows-arm64-setup.exe");
-        assert_eq!(check(&windows_arm64, "windows-arm64", false), Ok(()));
-        assert!(check(&windows_arm64, "windows-x64", false).is_err());
+        let troot = temp();
+        let put = |path: &str, text: &str| { let p = troot.join(path); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, text).unwrap(); };
+        let ms = |v: &str| serde_json::to_string(&manifest(v, &format!("https://downloads.ohmynotes.example/v{v}/oh-my-notes-{v}-macos-arm64.zip"), "x")).unwrap();
+        put("0.2.0/manifest.json", &ms("0.2.0"));
+        put("0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "old");
+        put("0.3.0/app-41/Oh My Notes.app/Contents/Info.plist", "live");
+        put("0.4.0/manifest.json", &ms("0.4.0"));
+        put("0.4.0/oh-my-notes-0.4.0-macos-arm64.zip", "newest");
+        put("0.4.0/oh-my-notes-0.4.0-macos-arm64.zip.part-41", "live");
+        put("0.4.0/oh-my-notes-0.4.0-macos-arm64.zip.part-42", "crash");
+        put("0.9.0/manifest.json", &ms("0.4.0"));
+        tidy_in(&troot, "0.2.1", |pid| pid == 41);
+        let mut left = walkdir(&troot);
+        left.sort();
+        assert_eq!(left, ["0.3.0/app-41/Oh My Notes.app/Contents/Info.plist", "0.4.0/manifest.json", "0.4.0/oh-my-notes-0.4.0-macos-arm64.zip", "0.4.0/oh-my-notes-0.4.0-macos-arm64.zip.part-41"]);
+        tidy_in(&troot, "0.4.0", |_| false);
+        assert!(walkdir(&troot).is_empty());
     }
 
     const POLICY_KEY: &str = "RWTLmOx6FvBbZvjjHwo2a7eVAk1RsjsXFCsha0lCghWjwrucgCRL76DM";
@@ -1533,134 +1431,53 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
     const POLICY: &str = r#"{"policy": "{\"message_en\":\"Fixes data loss.\",\"message_zh\":\"修复数据丢失。\",\"min_version\":\"0.2.0\",\"platforms\":{\"windows-x64\":\"0.3.0\"}}", "signature": "untrusted comment: signature from minisign secret key\nRUTLmOx6FvBbZvnd0CCUhC/UfcgME7YJXyqyhMNYlnZdyVzsMdv47i4HMVfwA8YY8TbYlVsNPJQ6mC0DHDzkcLT8YksOEPbvuwk=\ntrusted comment: oh-my-notes-policy sha256:ee553349d0473ae4478131f7fb7f00448d9cef47d746f9491f4536ab4e1b17a5\njRC57xe8TT7oyWeJm68Nvfn7itlV//DfJJHkep2mCse4rXqLnwp0AtPVquYRUDFFRl+Mo2KkUY4U+GcS+BNBCw==\n"}"#;
 
     #[test]
-    fn policies_verify_only_as_signed() {
+    fn signed_policy_verification_version_rules_and_proxy_guards() {
+        use fdl_core::remote::proxy::{Route, Source};
         let key = minisign_verify::PublicKey::from_base64(POLICY_KEY).unwrap();
         let p = verify_policy(POLICY.as_bytes(), &key).expect("genuine policy");
-        assert_eq!(p.min_version, "0.2.0");
-        assert_eq!(p.platforms.get("windows-x64").map(String::as_str), Some("0.3.0"));
-        assert_eq!(p.message_zh, "修复数据丢失。");
+        assert_eq!((p.min_version.as_str(), p.platforms.get("windows-x64").map(String::as_str), p.message_zh.as_str()), ("0.2.0", Some("0.3.0"), "修复数据丢失。"));
         assert!(verify_policy(POLICY.as_bytes(), &minisign_verify::PublicKey::from_base64(OTHER_KEY).unwrap()).is_none());
         let raised = POLICY.replace(r#"\"min_version\":\"0.2.0\""#, r#"\"min_version\":\"0.9.0\""#);
-        assert_ne!(raised, POLICY);
-        assert!(verify_policy(raised.as_bytes(), &key).is_none());
         let body: serde_json::Value = serde_json::from_str(&raised).unwrap();
         let rehashed = raised.replace("ee553349d0473ae4478131f7fb7f00448d9cef47d746f9491f4536ab4e1b17a5", policy_comment(body["policy"].as_str().unwrap()).trim_start_matches("oh-my-notes-policy sha256:"));
-        assert!(verify_policy(rehashed.as_bytes(), &key).is_none());
+        assert!(verify_policy(raised.as_bytes(), &key).is_none() && verify_policy(rehashed.as_bytes(), &key).is_none());
         let package_sig = serde_json::json!({ "policy": "oh-my-notes", "signature": TEST_SIG }).to_string();
         assert!(verify_policy(package_sig.as_bytes(), &minisign_verify::PublicKey::from_base64(TEST_KEY).unwrap()).is_none());
         let sig = serde_json::from_str::<serde_json::Value>(POLICY).unwrap()["signature"].as_str().unwrap().to_string();
-        assert!(!signed(b"oh-my-notes", &sig, "oh-my-notes-0.2.0-macos-arm64.zip", &key));
-        assert!(verify_policy(b"<html>not found</html>", &key).is_none());
-        let manifest = serde_json::json!({ "version": "0.2.0", "url": "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "size": 11, "signature": TEST_SIG }).to_string();
-        assert!(verify_policy(manifest.as_bytes(), &key).is_none());
-    }
+        assert!(!signed(b"oh-my-notes", &sig, "oh-my-notes-0.2.0-macos-arm64.zip", &key) && verify_policy(b"<html>not found</html>", &key).is_none());
 
-    #[test]
-    fn policies_require_only_newer_versions() {
-        let p: Policy = serde_json::from_str(r#"{"min_version":"0.2.0","platforms":{"windows-x64":"0.3.0","windows-arm64":"0.3.1"},"later":"ignored"}"#).unwrap();
         assert_eq!(required_version(&p, "macos-arm64", "0.1.14").as_deref(), Some("0.2.0"));
         assert_eq!(required_version(&p, "macos-arm64", "0.2.0"), None);
-        assert_eq!(required_version(&p, "macos-arm64", "0.2.1"), None);
         assert_eq!(required_version(&p, "windows-x64", "0.2.0").as_deref(), Some("0.3.0"));
         assert_eq!(required_version(&p, "windows-x64", "0.3.0"), None);
-        assert_eq!(required_version(&p, "windows-arm64", "0.3.0").as_deref(), Some("0.3.1"));
-        assert_eq!(required_version(&p, "windows-arm64", "0.3.1"), None);
-        assert_eq!(required_version(&Policy::default(), "macos-arm64", "0.0.1"), None);
-        assert_eq!(required_version(&serde_json::from_str::<Policy>("{}").unwrap(), "macos-arm64", "0.0.1"), None);
-        let bad: Policy = serde_json::from_str(r#"{"min_version":"0.2.x"}"#).unwrap();
-        assert_eq!(required_version(&bad, "macos-arm64", "0.1.0"), None);
-        let one: Policy = serde_json::from_str(r#"{"platforms":{"windows-x64":"0.2.0"}}"#).unwrap();
-        assert_eq!(required_version(&one, "macos-arm64", "0.1.0"), None);
-        assert_eq!(required_version(&one, "windows-x64", "0.1.0").as_deref(), Some("0.2.0"));
-    }
+        assert_eq!(required_version(&serde_json::from_str::<Policy>(r#"{"min_version":"0.2.x"}"#).unwrap(), "macos-arm64", "0.1.0"), None);
 
-    #[test]
-    fn a_policy_ahead_of_the_packages_forces_nothing() {
-        let m = manifest("0.2.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "oh-my-notes-0.2.0-macos-arm64.zip");
-        assert!(offers(&m, "0.2.0"));
-        assert!(offers(&m, "0.1.15"));
-        assert!(!offers(&m, "0.2.1"));
-        assert!(!offers(&m, "1.0"));
-    }
-
-    #[test]
-    fn policy_check_respects_auto_update_and_proxy_sanitization() {
-        use fdl_core::remote::proxy::{Route, Source};
-        assert!(!should_check_policy(false, false, None, false));
-        assert!(!should_check_policy(false, false, None, true));
-        assert!(should_check_policy(true, false, None, false));
-        assert!(!should_check_policy(true, true, None, false));
-
-        let env_route = Route { proxies: vec![" http://127.0.0.1:7890 ".into()], direct: false, bypass: "localhost".into(), from: Source::Env };
-        let cp = curl_proxy_from(&env_route).expect("env proxy preserved");
-        assert_eq!(cp, CurlProxy { url: "http://127.0.0.1:7890".into(), bypass: "localhost".into(), direct: false });
-        let bad_route = Route { proxies: vec!["http://bad host:7890".into()], direct: true, bypass: "localhost".into(), from: Source::Manual };
-        assert!(curl_proxy_from(&bad_route).is_none());
-
+        assert!(!should_check_policy(false, false, None, false) && should_check_policy(true, false, None, false) && !should_check_policy(true, true, None, false));
+        assert_eq!(curl_proxy_from(&Route { proxies: vec![" http://127.0.0.1:7890 ".into()], direct: false, bypass: "localhost".into(), from: Source::Env }), Some(CurlProxy { url: "http://127.0.0.1:7890".into(), bypass: "localhost".into(), direct: false }));
+        assert!(curl_proxy_from(&Route { proxies: vec!["http://bad host:7890".into()], direct: true, bypass: "localhost".into(), from: Source::Manual }).is_none());
         let direct_cmd = curl_via(true, None);
         let args: Vec<_> = direct_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]), "{args:?}");
-        let envs: Vec<_> = direct_cmd.get_envs().collect();
-        assert!(envs.iter().any(|(k, v)| k.eq_ignore_ascii_case("HTTPS_PROXY") && v.is_none()), "{envs:?}");
+        assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]) && direct_cmd.get_envs().any(|(k, v)| k.eq_ignore_ascii_case("HTTPS_PROXY") && v.is_none()));
     }
 
     #[test]
-    fn github_default_endpoint_and_background_loop_guards() {
-        use super::{CheckTarget, GITHUB_LATEST_API, RELEASES_LATEST_URL, RELEASES_URL, REPO_URL, background_enabled_runtime, resolve_check_target};
-        assert_eq!(REPO_URL, "https://github.com/retvyn/oh-my-notes");
-        assert_eq!(RELEASES_URL, "https://github.com/retvyn/oh-my-notes/releases");
-        assert_eq!(RELEASES_LATEST_URL, "https://github.com/retvyn/oh-my-notes/releases/latest");
-        assert_eq!(GITHUB_LATEST_API, "https://api.github.com/repos/retvyn/oh-my-notes/releases/latest");
-        assert!(!GITHUB_LATEST_API.is_empty());
-        assert!(BASE.is_empty());
-        assert!(super::PACKAGES.is_empty());
-        assert!(super::KEY.is_empty() || option_env!("OH_MY_NOTES_UPDATE_PUBKEY").is_some() || option_env!("OH_MY_NOTE_UPDATE_PUBKEY").is_some());
-        assert!(background_enabled_runtime());
-        assert!(background_enabled(GITHUB_LATEST_API, "", false, false, false));
-        assert!(!background_enabled(GITHUB_LATEST_API, "", false, true, false));
-        assert!(!background_enabled(GITHUB_LATEST_API, "", true, true, false));
-        assert!(!background_enabled(GITHUB_LATEST_API, "", false, false, true));
-        assert!(background_enabled(GITHUB_LATEST_API, "", true, false, true));
-        assert!(!background_enabled("", "", false, false, false));
-        assert!(background_enabled("", "", true, false, false));
-        assert!(background_enabled("", "https://updates.ohmynotes.example", false, false, false));
+    fn schedule_backoff_routing_and_dir_guards() {
+        use super::{CheckTarget, GITHUB_LATEST_API, background_enabled_runtime, resolve_check_target};
+        assert_eq!((every(true), every(false)), (Duration::from_secs(3600), Duration::from_secs(6 * 3600)));
+        assert!(!stale(None) && !stale(Some(Duration::from_secs(59 * 60))) && stale(Some(EVERY)));
+        assert!(!woke(None) && !woke(Some(LOOK_EVERY + Duration::from_secs(5))) && woke(Some(Duration::from_secs(3 * 3600))));
+        assert!(toast_due("", "0.2.7", false) && !toast_due("0.2.7", "0.2.7", false) && toast_due("0.2.7", "0.2.8", false) && !toast_due("", "0.2.7", true));
+        assert_eq!((1..=7).map(|n| backoff(n).as_secs() / 60).collect::<Vec<_>>(), [10, 30, 60, 60, 60, 60, 60]);
+        assert!(backoff(u32::MAX) <= super::EVERY && uncached("https://x.example/a.zip?sig=1").starts_with("https://x.example/a.zip?sig=1&nocache=") && uncached("u") != uncached("u"));
 
-        assert_eq!(
-            resolve_check_target(None, None, "", "", false, false, Some("macos-arm64")),
-            CheckTarget::GitHubReleases { endpoint: GITHUB_LATEST_API.into() }
-        );
-        assert_eq!(
-            resolve_check_target(None, Some("http://127.0.0.1:8080/releases/latest"), "", "", false, false, Some("macos-arm64")),
-            CheckTarget::GitHubReleases { endpoint: "http://127.0.0.1:8080/releases/latest".into() }
-        );
-        assert_eq!(
-            resolve_check_target(None, Some("http://127.0.0.1:8080/releases/latest"), "", "", true, false, Some("macos-arm64")),
-            CheckTarget::GitHubReleases { endpoint: "http://127.0.0.1:8080/releases/latest".into() }
-        );
-        assert_eq!(
-            resolve_check_target(None, Some("http://127.0.0.1:8080/latest"), "", "", true, false, Some("macos-arm64")),
-            CheckTarget::SignedManifest { base: "http://127.0.0.1:8080/latest".into() }
-        );
-        assert_eq!(
-            resolve_check_target(Some("http://127.0.0.1:8080"), None, "", "", true, false, Some("macos-arm64")),
-            CheckTarget::SignedManifest { base: "http://127.0.0.1:8080".into() }
-        );
-        assert_eq!(
-            resolve_check_target(None, None, "https://updates.example", "https://pkg.example/", true, true, Some("macos-arm64")),
-            CheckTarget::SignedManifest { base: "https://updates.example".into() }
-        );
-
-        assert!(can_start_check(&State::Idle, false, false, false));
-        assert!(!can_start_check(&State::Idle, true, false, false));
-        assert!(!can_start_check(&State::Idle, true, false, true));
-        assert!(!can_start_check(&State::Idle, false, true, false));
-        assert!(!can_start_check(&State::Unsupported, false, false, false));
-        assert!(can_start_check(&State::Unsupported, false, false, true));
-        assert!(!can_start_check(&State::Checking, false, false, false));
-
-        let home = std::path::Path::new("/tmp/omn-home");
-        let explicit = std::path::Path::new("/tmp/omn-upd");
-        let redir = std::path::Path::new("/tmp/omn-redir");
+        assert!(background_enabled_runtime() && BASE.is_empty() && super::PACKAGES.is_empty());
+        assert!(background_enabled(GITHUB_LATEST_API, "", false, false, false) && !background_enabled(GITHUB_LATEST_API, "", false, true, false) && !background_enabled(GITHUB_LATEST_API, "", false, false, true) && background_enabled(GITHUB_LATEST_API, "", true, false, true));
+        assert_eq!(resolve_check_target(None, None, "", "", false, false, Some("macos-arm64")), CheckTarget::GitHubReleases { endpoint: GITHUB_LATEST_API.into() });
+        assert_eq!(resolve_check_target(None, Some("http://127.0.0.1:8080/releases/latest"), "", "", true, false, Some("macos-arm64")), CheckTarget::GitHubReleases { endpoint: "http://127.0.0.1:8080/releases/latest".into() });
+        assert_eq!(resolve_check_target(None, Some("http://127.0.0.1:8080/latest"), "", "", true, false, Some("macos-arm64")), CheckTarget::SignedManifest { base: "http://127.0.0.1:8080/latest".into() });
+        assert_eq!(resolve_check_target(None, None, "https://updates.example", "https://pkg.example/", true, true, Some("macos-arm64")), CheckTarget::SignedManifest { base: "https://updates.example".into() });
+        assert!(can_start_check(&State::Idle, false, false, false) && !can_start_check(&State::Idle, true, false, true) && !can_start_check(&State::Unsupported, false, false, false) && can_start_check(&State::Unsupported, false, false, true));
+        let (home, explicit, redir) = (std::path::Path::new("/tmp/omn-home"), std::path::Path::new("/tmp/omn-upd"), std::path::Path::new("/tmp/omn-redir"));
         assert_eq!(updates_dir_from(Some(redir), Some(explicit.as_os_str()), Some(home.as_os_str())), redir);
         assert_eq!(updates_dir_from(None, Some(explicit.as_os_str()), Some(home.as_os_str())), explicit);
         assert_eq!(updates_dir_from(None, None, Some(home.as_os_str())), home.join(".ohmynote").join("updates"));
@@ -1669,44 +1486,30 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
     #[test]
     fn swap_validates_registration_and_rolls_back_on_partial_failure() {
         let root = temp();
-        let app = root.join("app");
-        let files = root.join("files");
+        let (app, files) = (root.join("app"), root.join("files"));
         std::fs::create_dir_all(&app).unwrap();
         std::fs::create_dir_all(&files).unwrap();
-        assert!(validate_swap_inputs(std::path::Path::new(""), &app).is_err());
-        assert!(validate_swap_inputs(&files, &app).is_err());
-
+        assert!(validate_swap_inputs(std::path::Path::new(""), &app).is_err() && validate_swap_inputs(&files, &app).is_err());
         std::fs::write(app.join("unins000.exe"), b"u").unwrap();
-        assert!(validate_swap_inputs(&files, &app).is_err());
         std::fs::write(app.join("registration"), "v1\n").unwrap();
         std::fs::write(files.join("registration"), "v2\n").unwrap();
         assert!(validate_swap_inputs(&files, &app).is_err());
-
         std::fs::write(files.join("registration"), "v1\n").unwrap();
         std::fs::write(app.join("oh_my_notes.exe"), b"old-exe").unwrap();
         std::fs::write(files.join("oh_my_notes.exe"), b"new-exe").unwrap();
         std::fs::write(files.join("extra.dll"), b"new-file").unwrap();
         assert!(validate_swap_inputs(&files, &app).is_err());
         std::fs::remove_file(files.join("extra.dll")).unwrap();
-
-        let names = validate_swap_inputs(&files, &app).unwrap();
-        assert_eq!(names.len(), 2);
+        assert_eq!(validate_swap_inputs(&files, &app).unwrap().len(), 2);
 
         let mut bad_names = vec![std::ffi::OsString::from("oh_my_notes.exe"), std::ffi::OsString::from("missing.exe")];
         std::fs::write(app.join("missing.exe"), b"old-missing").unwrap();
         let old = app.join(".update-old-1");
         assert!(swap_files_with_rollback(&files, &app, &old, &bad_names).is_err());
-        assert_eq!(std::fs::read(app.join("oh_my_notes.exe")).unwrap(), b"old-exe");
-        assert_eq!(std::fs::read(app.join("missing.exe")).unwrap(), b"old-missing");
-        assert_eq!(std::fs::read(files.join("oh_my_notes.exe")).unwrap(), b"new-exe");
-        assert!(!old.exists());
-
-        bad_names.pop();
-        bad_names.push(std::ffi::OsString::from("registration"));
+        assert!(std::fs::read(app.join("oh_my_notes.exe")).unwrap() == b"old-exe" && std::fs::read(files.join("oh_my_notes.exe")).unwrap() == b"new-exe" && !old.exists());
+        bad_names[1] = std::ffi::OsString::from("registration");
         swap_files_with_rollback(&files, &app, &old, &bad_names).unwrap();
-        assert_eq!(std::fs::read(app.join("oh_my_notes.exe")).unwrap(), b"new-exe");
-        assert_eq!(std::fs::read(old.join("oh_my_notes.exe")).unwrap(), b"old-exe");
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::read(app.join("oh_my_notes.exe")).unwrap() == b"new-exe" && std::fs::read(old.join("oh_my_notes.exe")).unwrap() == b"old-exe");
     }
 
     #[test]

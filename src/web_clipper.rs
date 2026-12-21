@@ -350,7 +350,6 @@ impl Workspace {
         self.install_web_clipper(state, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_web_clipper_from_url(
         &mut self,
         url: String,

@@ -395,7 +395,6 @@ enum HeldPreviewVimAction {
     RunKeepingHold,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn classify_held_preview_vim_key(
     mode: VimMode,
     flash_active: bool,
@@ -466,7 +465,6 @@ enum VimCtrlDecision {
     Run,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decide_vim_ctrl(
     vim_enabled: bool,
     overlay_busy: bool,

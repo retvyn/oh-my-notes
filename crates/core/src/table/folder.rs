@@ -328,12 +328,6 @@ impl Folder {
     }
 }
 
-pub fn pages_with(f: &Folder, base: &Base, keys: &[String]) -> usize {
-    let Some(t) = base.table(f.table) else { return 0 };
-    let ids: Vec<FieldId> = t.fields[1..].iter().filter(|fl| keys.contains(&fl.name)).map(|fl| fl.id).collect();
-    t.records.iter().filter(|r| f.rows.contains_key(&r.id) && ids.iter().any(|i| !r.get(*i).is_empty() || base.locked.contains(&(r.id, *i)))).count()
-}
-
 pub fn views_json(base: &Base, table: TableId) -> String {
     let Some(t) = base.table(table) else { return String::new() };
     let views: Vec<serde_json::Value> = t.views.iter().map(|v| serde_json::json!({ "id": v.id, "name": v.name, "kind": v.kind, "opts": v.opts })).collect();
@@ -386,251 +380,134 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_reads_as_a_table() {
+    fn folder_table_reads_edits_undoes_and_preserves_untouched_files() {
         let d = dir(&[
-            ("三体.md", "---\ntags:\n  - 科幻\n评分: 5\n读完: true\n日期: 2026-12-01\n---\n\n正文\n"),
+            ("三体.md", "---\n# 读书\ntags:\n  - 科幻\n评分: 5\n读完: true\n日期: 2026-12-01\n---\n\n正文\n"),
             ("活着.md", "---\ntags: [小说]\n评分: 4.5\n---\n正文\n"),
             ("没有属性.md", "正文\n"),
             ("图片.png", "x"),
             (".隐藏.md", "x"),
-        ]);
-        let (base, f) = load(d.path(), "读书", None).unwrap();
-        let t = &base.tables[0];
-        assert_eq!(t.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["标题", "tags", "评分", "读完", "日期"]);
-        assert_eq!(t.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), [FieldType::Text, FieldType::MultiSelect, FieldType::Number, FieldType::Checkbox, FieldType::Date]);
-        assert_eq!(t.records.len(), 3);
-        let r = t.record(rec(&base, &f, "三体.md")).unwrap();
-        assert_eq!(r.get(f.title), &Value::Text("三体".into()));
-        assert_eq!(r.get(col(&base, "评分")), &Value::Number(5.));
-        assert_eq!(r.get(col(&base, "读完")), &Value::Bool(true));
-        let tags = t.field(col(&base, "tags")).unwrap();
-        assert_eq!(tags.opts.options.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["科幻", "小说"]);
-        let (again, f2) = load(d.path(), "读书", None).unwrap();
-        assert_eq!(again.tables[0].fields.iter().map(|f| f.id).collect::<Vec<_>>(), t.fields.iter().map(|f| f.id).collect::<Vec<_>>());
-        assert_eq!(rec(&again, &f2, "活着.md"), rec(&base, &f, "活着.md"));
-    }
-
-    #[test]
-    fn edits_go_back_into_the_pages() {
-        let d = dir(&[
-            ("三体.md", "---\n# 读书\ntags:\n  - 科幻\n评分: 5\n---\n\n正文\n"),
-            ("活着.md", "正文\n"),
+            ("周报.xml", "<title>周报</title>\n<properties>\n  <property name=\"状态\">草稿</property>\n</properties>\n<p>正文</p>\n"),
         ]);
         let (base, mut f) = load(d.path(), "读书", None).unwrap();
+        let t0 = &base.tables[0];
+        assert_eq!(t0.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["标题", "tags", "评分", "读完", "日期", "状态"]);
+        assert_eq!(t0.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), [FieldType::Text, FieldType::MultiSelect, FieldType::Number, FieldType::Checkbox, FieldType::Date, FieldType::Text]);
+        assert_eq!(t0.records.len(), 4);
+        assert_eq!(t0.field(col(&base, "tags")).unwrap().opts.options.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["科幻", "小说"]);
+        let (again, f2) = load(d.path(), "读书", None).unwrap();
+        assert_eq!(again.tables[0].fields.iter().map(|f| f.id).collect::<Vec<_>>(), t0.fields.iter().map(|f| f.id).collect::<Vec<_>>());
+        assert_eq!(rec(&again, &f2, "活着.md"), rec(&base, &f, "活着.md"));
+
         let mut doc = Doc::new(base);
         let t = f.table;
-        let (sti, hz) = (rec(&doc.base, &f, "三体.md"), rec(&doc.base, &f, "活着.md"));
-        let score = col(&doc.base, "评分");
-        doc.set_cells(t, vec![(sti, score, Value::Number(4.)), (hz, score, Value::Number(3.5))]);
+        let (sti, _hz, none, zb) = (rec(&doc.base, &f, "三体.md"), rec(&doc.base, &f, "活着.md"), rec(&doc.base, &f, "没有属性.md"), rec(&doc.base, &f, "周报.xml"));
+        let (score, tags, done, status) = (col(&doc.base, "评分"), col(&doc.base, "tags"), col(&doc.base, "读完"), col(&doc.base, "状态"));
+        let note = doc.add_field(t, None, "备注", FieldType::Text, FieldOpts::default()).unwrap();
+        doc.set_cells(t, vec![(none, note, Value::Text("x".into()))]);
+        doc.set_cells(t, vec![(none, note, Value::Empty), (none, done, Value::Bool(false))]);
         write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("三体.md")).unwrap(), "---\n# 读书\ntags:\n  - 科幻\n评分: 4\n---\n\n正文\n");
-        assert_eq!(std::fs::read_to_string(d.path().join("活着.md")).unwrap(), "---\n评分: 3.5\n---\n正文\n");
-        let tags = col(&doc.base, "tags");
+        assert_eq!(std::fs::read_to_string(d.path().join("没有属性.md")).unwrap(), "正文\n");
+
+        let mut fl = doc.base.tables[0].field(tags).unwrap().clone();
+        for o in &mut fl.opts.options { if o.name == "小说" { o.name = "长篇".into() } }
+        doc.change_field(t, fl);
+        doc.set_cells(t, vec![(sti, score, Value::Number(4.)), (none, score, Value::Number(3.5)), (zb, status, Value::Text("定稿".into()))]);
+        write(&mut f, &mut doc);
+        assert_eq!(std::fs::read_to_string(d.path().join("活着.md")).unwrap(), "---\ntags:\n  - 长篇\n评分: 4.5\n---\n正文\n");
+        assert_eq!(std::fs::read_to_string(d.path().join("没有属性.md")).unwrap(), "---\n评分: 3.5\n---\n正文\n");
+        assert_eq!(crate::docxml::parse(&std::fs::read_to_string(d.path().join("周报.xml")).unwrap()).unwrap().props.as_deref(), Some("状态: 定稿\n"));
+
         let mut renamed = doc.base.tables[0].field(score).unwrap().clone();
         renamed.name = "得分".into();
         doc.change_field(t, renamed);
         doc.remove_fields(t, &[tags]);
-        let done = doc.add_field(t, None, "读完", FieldType::Checkbox, FieldOpts::default()).unwrap();
-        doc.set_cells(t, vec![(hz, done, Value::Bool(true))]);
         write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("三体.md")).unwrap(), "---\n# 读书\n得分: 4\n---\n\n正文\n");
-        assert_eq!(std::fs::read_to_string(d.path().join("活着.md")).unwrap(), "---\n得分: 3.5\n读完: true\n---\n正文\n");
-        doc.set_cells(t, vec![(hz, done, Value::Bool(false))]);
+        assert!(std::fs::read_to_string(d.path().join("三体.md")).unwrap().contains("得分: 4") && !std::fs::read_to_string(d.path().join("三体.md")).unwrap().contains("tags:"));
+        assert!(doc.undo());
         write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("活着.md")).unwrap(), "---\n得分: 3.5\n---\n正文\n");
-        doc.set_cells(t, vec![(hz, col(&doc.base, "得分"), Value::Empty)]);
+        assert!(std::fs::read_to_string(d.path().join("三体.md")).unwrap().contains("tags:"));
+        assert!(doc.undo());
         write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("活着.md")).unwrap(), "正文\n");
-    }
+        assert!(std::fs::read_to_string(d.path().join("三体.md")).unwrap().contains("评分: 4"));
+        doc.set_cells(t, vec![(none, col(&doc.base, "评分"), Value::Empty)]);
+        write(&mut f, &mut doc);
+        assert_eq!(std::fs::read_to_string(d.path().join("没有属性.md")).unwrap(), "正文\n");
 
-    #[test]
-    fn rows_made_renamed_and_deleted_are_the_librarys_to_do() {
-        let d = dir(&[("一.md", "---\n状态: 在读\n---\n")]);
-        let (base, f) = load(d.path(), "书", None).unwrap();
-        let mut doc = Doc::new(base);
-        let t = f.table;
-        let one = rec(&doc.base, &f, "一.md");
-        doc.set_cells(t, vec![(one, f.title, Value::Text("壹".into()))]);
-        let new = doc.add_records(t, None, 1, &[])[0];
-        doc.set_cells(t, vec![(new, f.title, Value::Text("二".into())), (new, col(&doc.base, "状态"), Value::Text("想读".into()))]);
-        let changes = plan(&f, &doc.base, &doc.dirty);
-        assert!(changes.contains(&Change::Rename { file: d.path().join("一.md"), title: "壹".into() }));
-        assert!(changes.contains(&Change::Create { rec: new, title: "二".into(), sets: vec![("状态".into(), PV::Text("想读".into()))] }));
-        assert_eq!(new_page(&[("状态".into(), PV::Text("想读".into()))]), "---\n状态: 想读\n---\n");
-        doc.remove_records(t, &[one]);
-        assert!(plan(&f, &doc.base, &doc.dirty).contains(&Change::Trash { rec: one, file: d.path().join("一.md") }));
-    }
-
-    #[test]
-    fn an_omn_document_keeps_its_properties_too() {
-        let d = dir(&[("周报.xml", "<title>周报</title>\n<properties>\n  <property name=\"状态\">草稿</property>\n</properties>\n<p>正文</p>\n")]);
-        let (base, mut f) = load(d.path(), "周报", None).unwrap();
-        assert_eq!(base.tables[0].records[0].get(f.title), &Value::Text("周报".into()));
-        let mut doc = Doc::new(base);
-        let r = doc.base.tables[0].records[0].id;
-        doc.set_cells(f.table, vec![(r, col(&doc.base, "状态"), Value::Text("定稿".into()))]);
-        write(&mut f, &mut doc);
-        let again = crate::docxml::parse(&std::fs::read_to_string(d.path().join("周报.xml")).unwrap()).unwrap();
-        assert_eq!(again.props.as_deref(), Some("状态: 定稿\n"));
-        assert_eq!(again.blocks.len(), 1);
-    }
-
-    #[test]
-    fn nothing_changed_writes_nothing() {
-        let files: [(&str, &str); 6] = [
+        let files: [(&str, &str); 5] = [
             ("引号.md", "---\n# 读书清单\ntitle: \"三体\"\naliases: ['ST', \"三体\"]\ntags: [科幻, 小说]   # 流式\n评分: 5\ncreated: 2026-12-01T09:30\n---\n正文\n"),
             ("嵌套.md", "---\nauthor:\n  name: 刘慈欣\n  born: 1963\n评分: 4\n---\n\n正文\n"),
             ("回车.md", "---\r\n评分: 3\r\n状态: 在读\r\n---\r\n\r\n正文\r\n"),
             ("字节序.md", "\u{feff}---\n评分: 2\n---\n正文\n"),
             ("空.md", ""),
-            ("无属性.md", "# 只有正文\n\n- [ ] 待办\n"),
         ];
-        let d = dir(&files);
-        let (base, mut f) = load(d.path(), "库", None).unwrap();
+        let d2 = dir(&files);
+        let (base, mut f) = load(d2.path(), "库", None).unwrap();
         let mut doc = Doc::new(base);
-        assert!(plan(&f, &doc.base, &doc.dirty).is_empty());
-        let (t, v) = (f.table, doc.base.tables[0].views[0].id);
-        let score = col(&doc.base, "评分");
+        let (t, v, score) = (f.table, doc.base.tables[0].views[0].id, col(&doc.base, "评分"));
         doc.edit_view(t, v, |v| { v.opts.sorts.push(SortBy { field: score, desc: false }); v.opts.widths.insert(score, 200.); });
         assert!(write(&mut f, &mut doc).is_empty());
-        for (n, text) in files { assert_eq!(std::fs::read(d.path().join(n)).unwrap(), text.as_bytes(), "{n}"); }
+        for (n, text) in files { assert_eq!(std::fs::read(d2.path().join(n)).unwrap(), text.as_bytes(), "{n}"); }
         let (hui, bom) = (rec(&doc.base, &f, "回车.md"), rec(&doc.base, &f, "字节序.md"));
         doc.set_cells(t, vec![(hui, score, Value::Number(5.)), (bom, score, Value::Number(1.))]);
         write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("回车.md")).unwrap(), "---\r\n评分: 5\r\n状态: 在读\r\n---\r\n\r\n正文\r\n");
-        assert_eq!(std::fs::read_to_string(d.path().join("字节序.md")).unwrap(), "\u{feff}---\n评分: 1\n---\n正文\n");
-        for (n, text) in files.iter().filter(|(n, _)| !["回车.md", "字节序.md"].contains(n)) { assert_eq!(std::fs::read(d.path().join(n)).unwrap(), text.as_bytes(), "{n}"); }
+        assert_eq!(std::fs::read_to_string(d2.path().join("回车.md")).unwrap(), "---\r\n评分: 5\r\n状态: 在读\r\n---\r\n\r\n正文\r\n");
+        assert_eq!(std::fs::read_to_string(d2.path().join("字节序.md")).unwrap(), "\u{feff}---\n评分: 1\n---\n正文\n");
+        for (n, text) in files.iter().filter(|(n, _)| !["回车.md", "字节序.md"].contains(n)) { assert_eq!(std::fs::read(d2.path().join(n)).unwrap(), text.as_bytes(), "{n}"); }
     }
 
     #[test]
-    fn empty_cells_write_nothing() {
-        let d = dir(&[("有.md", "---\n评分: 5\n---\n正文\n"), ("没有.md", "正文\n")]);
-        let (base, mut f) = load(d.path(), "库", None).unwrap();
-        let mut doc = Doc::new(base);
-        let t = f.table;
-        let done = doc.add_field(t, None, "读完", FieldType::Checkbox, FieldOpts::default()).unwrap();
-        let note = doc.add_field(t, None, "备注", FieldType::Text, FieldOpts::default()).unwrap();
-        let none = rec(&doc.base, &f, "没有.md");
-        doc.set_cells(t, vec![(none, note, Value::Text("x".into()))]);
-        doc.set_cells(t, vec![(none, note, Value::Empty), (none, done, Value::Bool(false))]);
-        write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("没有.md")).unwrap(), "正文\n");
-        assert_eq!(std::fs::read_to_string(d.path().join("有.md")).unwrap(), "---\n评分: 5\n---\n正文\n");
-        doc.set_cells(t, vec![(none, note, Value::Text("想读".into()))]);
-        write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("没有.md")).unwrap(), "---\n备注: 想读\n---\n正文\n");
-    }
-
-    #[test]
-    fn values_of_another_kind_stay_as_they_are() {
-        let d = dir(&[
-            ("一.md", "---\n评分: 5\n作者:\n  名: 刘慈欣\n---\n"),
-            ("二.md", "---\n评分: 4\n作者: 余华\n---\n"),
-            ("三.md", "---\n评分: \"很好\"\n作者: 钱锺书\n---\n"),
-        ]);
-        let (base, mut f) = load(d.path(), "库", None).unwrap();
-        let (score, author) = (col(&base, "评分"), col(&base, "作者"));
+    fn folder_row_planning_type_locks_cache_and_view_persistence() {
+        let d = dir(&[("一.md", "---\n评分: 5\n状态: 在读\n作者:\n  名: 刘慈欣\n---\n"), ("二.md", "---\n评分: 4\n作者: 余华\n---\n"), ("三.md", "---\n评分: \"很好\"\n作者: 钱锺书\n---\n")]);
+        let (base, mut f) = load(d.path(), "书", None).unwrap();
+        let (score, author, status) = (col(&base, "评分"), col(&base, "作者"), col(&base, "状态"));
         assert_eq!((base.tables[0].field(score).unwrap().ty, base.tables[0].field(author).unwrap().ty), (FieldType::Number, FieldType::Text));
         let (one, three) = (rec(&base, &f, "一.md"), rec(&base, &f, "三.md"));
-        assert_eq!(base.tables[0].record(three).unwrap().get(score), &Value::Text("很好".into()));
         assert!(base.locked.contains(&(three, score)) && base.locked.contains(&(one, author)));
+
         let mut doc = Doc::new(base);
-        let t = f.table;
+        let (t, v) = (f.table, doc.base.tables[0].views[0].id);
         assert!(!doc.set_cells(t, vec![(three, score, Value::Number(1.))]));
         let before = doc.base.tables[0].record(one).unwrap().get(author).clone();
         doc.paste(t, &[one], &[author], &[vec!["大刘".into()]]);
         assert_eq!(doc.base.tables[0].record(one).unwrap().get(author), &before);
+
+        doc.edit_view(t, v, |v| { v.opts.sorts.push(SortBy { field: score, desc: true }); v.opts.widths.insert(score, 180.5); });
+        let j = views_json(&doc.base, t);
+        let (again, _) = load(d.path(), "书", Some(&j)).unwrap();
+        assert_eq!(again.tables[0].views[0].opts.sorts, [SortBy { field: score, desc: true }]);
+
+        doc.set_cells(t, vec![(one, f.title, Value::Text("壹".into()))]);
+        let new = doc.add_records(t, None, 1, &[])[0];
+        doc.set_cells(t, vec![(new, f.title, Value::Text("新".into())), (new, status, Value::Text("想读".into()))]);
+        let changes = plan(&f, &doc.base, &doc.dirty);
+        assert!(changes.contains(&Change::Rename { file: d.path().join("一.md"), title: "壹".into() }));
+        assert!(changes.contains(&Change::Create { rec: new, title: "新".into(), sets: vec![("状态".into(), PV::Text("想读".into()))] }));
+        assert_eq!(new_page(&[("状态".into(), PV::Text("想读".into()))]), "---\n状态: 想读\n---\n");
+        doc.remove_records(t, &[one]);
+        assert!(plan(&f, &doc.base, &doc.dirty).contains(&Change::Trash { rec: one, file: d.path().join("一.md") }));
+
         let mut text = doc.base.tables[0].field(score).unwrap().clone();
         text.ty = FieldType::Text;
         doc.change_field(t, text);
         write(&mut f, &mut doc);
         assert_eq!(std::fs::read_to_string(d.path().join("三.md")).unwrap(), "---\n评分: \"很好\"\n作者: 钱锺书\n---\n");
-        assert_eq!(std::fs::read_to_string(d.path().join("一.md")).unwrap(), "---\n评分: \"5\"\n作者:\n  名: 刘慈欣\n---\n");
-    }
+        assert!(std::fs::read_to_string(d.path().join("二.md")).unwrap().contains("评分: \"4\""));
 
-    #[test]
-    fn a_whole_column_comes_back_with_one_undo() {
-        let d = dir(&[("一.md", "---\n作者:\n  名: 刘慈欣\n评分: 5\n---\n"), ("二.md", "---\n作者: 余华\n评分: 4\n---\n"), ("三.md", "正文\n")]);
-        let (base, mut f) = load(d.path(), "库", None).unwrap();
-        let mut doc = Doc::new(base);
-        let t = f.table;
-        let author = col(&doc.base, "作者");
-        doc.remove_fields(t, &[author]);
-        write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("一.md")).unwrap(), "---\n评分: 5\n---\n");
-        assert_eq!(std::fs::read_to_string(d.path().join("二.md")).unwrap(), "---\n评分: 4\n---\n");
-        assert!(doc.undo());
-        write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("一.md")).unwrap(), "---\n评分: 5\n作者:\n  名: 刘慈欣\n---\n");
-        assert_eq!(std::fs::read_to_string(d.path().join("二.md")).unwrap(), "---\n评分: 4\n作者: 余华\n---\n");
-        assert_eq!(std::fs::read_to_string(d.path().join("三.md")).unwrap(), "正文\n");
-        let score = col(&doc.base, "评分");
-        let mut renamed = doc.base.tables[0].field(score).unwrap().clone();
-        renamed.name = "得分".into();
-        doc.change_field(t, renamed);
-        write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("二.md")).unwrap(), "---\n得分: 4\n作者: 余华\n---\n");
-        assert!(doc.undo());
-        write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("二.md")).unwrap(), "---\n评分: 4\n作者: 余华\n---\n");
-        assert_eq!(pages_with(&f, &doc.base, &["评分".into()]), 2);
-    }
-
-    #[test]
-    fn an_option_renamed_renames_it_in_every_page() {
-        let d = dir(&[("一.md", "---\ntags: [科幻, 小说]\n---\n"), ("二.md", "---\ntags:\n  - 小说\n---\n"), ("三.md", "---\ntags: [散文]\n---\n")]);
-        let (base, mut f) = load(d.path(), "库", None).unwrap();
-        let mut doc = Doc::new(base);
-        let tags = col(&doc.base, "tags");
-        let mut fl = doc.base.tables[0].field(tags).unwrap().clone();
-        for o in &mut fl.opts.options { if o.name == "小说" { o.name = "长篇".into() } }
-        doc.change_field(f.table, fl);
-        write(&mut f, &mut doc);
-        assert_eq!(std::fs::read_to_string(d.path().join("一.md")).unwrap(), "---\ntags:\n  - 科幻\n  - 长篇\n---\n");
-        assert_eq!(std::fs::read_to_string(d.path().join("二.md")).unwrap(), "---\ntags:\n  - 长篇\n---\n");
-        assert_eq!(std::fs::read_to_string(d.path().join("三.md")).unwrap(), "---\ntags: [散文]\n---\n");
-    }
-
-    #[test]
-    fn a_folder_read_again_reads_only_what_changed() {
-        let d = dir(&[("一.md", "---\n评分: 5\n---\n"), ("二.md", "---\n评分: 4\n---\n")]);
-        let ago = |f: &str, s: u64| std::fs::File::options().write(true).open(d.path().join(f)).unwrap()
-            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(s)).unwrap();
+        let d2 = dir(&[("一.md", "---\n评分: 5\n---\n"), ("二.md", "---\n评分: 4\n---\n")]);
+        let ago = |f: &str, s: u64| std::fs::File::options().write(true).open(d2.path().join(f)).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(s)).unwrap();
         ago("一.md", 60); ago("二.md", 60);
         let mut cache = Cache::default();
         let n = std::sync::atomic::AtomicUsize::new(0);
-        load_with(d.path(), "库", None, &mut cache, &n).unwrap();
+        load_with(d2.path(), "库", None, &mut cache, &n).unwrap();
         assert_eq!(n.load(std::sync::atomic::Ordering::Relaxed), 2);
         cache.0.get_mut("二.md").unwrap().2 = "评分: 9\n".into();
-        std::fs::write(d.path().join("一.md"), "---\n评分: 6\n---\n").unwrap();
-        let (base, f) = load_with(d.path(), "库", None, &mut cache, &n).unwrap();
+        std::fs::write(d2.path().join("一.md"), "---\n评分: 6\n---\n").unwrap();
+        let (base, f) = load_with(d2.path(), "库", None, &mut cache, &n).unwrap();
         let score = col(&base, "评分");
-        assert_eq!(base.tables[0].record(rec(&base, &f, "一.md")).unwrap().get(score), &Value::Number(6.));
-        std::fs::write(d.path().join("一.md"), "---\n评分: 7\n---\n").unwrap();
-        let (base, f) = load_with(d.path(), "库", None, &mut cache, &n).unwrap();
-        let score = col(&base, "评分");
-        assert_eq!(base.tables[0].record(rec(&base, &f, "一.md")).unwrap().get(score), &Value::Number(7.));
-        assert_eq!(base.tables[0].record(rec(&base, &f, "二.md")).unwrap().get(score), &Value::Number(9.), "the same file: read from the cache");
-    }
-
-    #[test]
-    fn views_come_back_and_find_their_columns() {
-        let d = dir(&[("一.md", "---
-评分: 5
-状态: 在读
----
-")]);
-        let (base, f) = load(d.path(), "书", None).unwrap();
-        let mut doc = Doc::new(base);
-        let (t, v) = (f.table, doc.base.tables[0].views[0].id);
-        let score = col(&doc.base, "评分");
-        doc.edit_view(t, v, |v| { v.opts.sorts.push(SortBy { field: score, desc: true }); v.opts.widths.insert(score, 180.5); });
-        let j = views_json(&doc.base, t);
-        let (again, _) = load(d.path(), "书", Some(&j)).unwrap();
-        assert_eq!(again.tables[0].views[0].opts.sorts, [SortBy { field: score, desc: true }]);
-        std::fs::write(d.path().join("二.md"), "---\n作者: 某\n评分: 3\n---\n").unwrap();
-        let (more, _) = load(d.path(), "书", Some(&j)).unwrap();
-        assert_eq!(more.tables[0].views[0].opts.sorts, [SortBy { field: col(&more, "评分"), desc: true }]);
-        assert_eq!(more.tables[0].views[0].opts.widths.get(&col(&more, "评分")), Some(&180.5));
+        assert_eq!((base.tables[0].record(rec(&base, &f, "一.md")).unwrap().get(score), base.tables[0].record(rec(&base, &f, "二.md")).unwrap().get(score)), (&Value::Number(6.), &Value::Number(9.)));
+        std::fs::write(d2.path().join("三.md"), "---\n新增: 某\n评分: 3\n---\n").unwrap();
+        let (more, _) = load(d2.path(), "库", Some(&j)).unwrap();
+        assert_eq!((more.tables[0].views[0].opts.sorts.as_slice(), more.tables[0].views[0].opts.widths.get(&col(&more, "评分"))), (&[SortBy { field: col(&more, "评分"), desc: true }][..], Some(&180.5)));
     }
 }

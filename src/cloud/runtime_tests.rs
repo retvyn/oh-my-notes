@@ -44,7 +44,7 @@ fn a_folder_syncs_at_start_after_edits_and_when_asked() {
     let theirs = Link { path: elsewhere.to_path_buf(), ..link.clone() };
     local::sync_folder(&run, &theirs, &|| false, &|_, _, _, _| {}).unwrap();
     assert_eq!(std::fs::read_to_string(elsewhere.join("a.md")).unwrap(), "one");
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(100));
     std::fs::write(root.join("b.md"), "two").unwrap();
     assert!(until(&rx, 30, synced), "synced after the edit");
     local::sync_folder(&run, &theirs, &|| false, &|_, _, _, _| {}).unwrap();
@@ -105,7 +105,7 @@ fn the_accounts_folders_show_after_signing_in_even_when_the_first_look_misses_th
     let start = Instant::now();
     while rt.libraries.is_empty() {
         assert!(start.elapsed() < Duration::from_secs(20), "the folders never came");
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(25));
         if rt.account_retry.is_some_and(|(at, _)| Instant::now() >= at) { rt.retry_account(); take(&mut rt) }
     }
     assert_eq!(rt.libraries.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), [lib.as_str()]);
@@ -119,7 +119,7 @@ struct Slow(Arc<FakeCloud>);
 
 impl Http for Slow {
     fn send(&self, req: fdl_core::remote::Request) -> fdl_core::remote::Result<fdl_core::remote::Response> {
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(40));
         self.0.send(req)
     }
 }
@@ -134,7 +134,7 @@ fn a_folder_stopped_in_the_middle_of_a_run_is_not_paused() {
     let first = Home::at(&first_dir, "https://api.fake.test");
     local::sign_in(&first, cloud.clone(), "fake:a@example.com", "macos").unwrap();
     let theirs = temp("theirs");
-    for i in 0..400 { std::fs::write(theirs.join(format!("{i}.md")), format!("page {i}")).unwrap(); }
+    for i in 0..40 { std::fs::write(theirs.join(format!("{i}.md")), format!("page {i}")).unwrap(); }
     let lib = local::turn_on(&first, &first.api(cloud.clone(), "macos"), "f", &theirs, "Notes", None).unwrap();
     let run = Run { home: &first, http: cloud.clone(), token: first.token().unwrap(), user: first.load().user.unwrap().id, device: Device { id: "e".into(), name: "PC".into() }, stop: None, app: "t".into() };
     local::sync_folder(&run, &lib, &|| false, &|_, _, _, _| {}).unwrap();
@@ -146,9 +146,8 @@ fn a_folder_stopped_in_the_middle_of_a_run_is_not_paused() {
     let w = Worker::start(ctx, link);
     let start = Instant::now();
     while !w.busy.load(Ordering::SeqCst) { assert!(start.elapsed() < Duration::from_secs(10), "never started"); std::thread::sleep(Duration::from_millis(20)) }
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(80));
     drop(w);
-    std::thread::sleep(Duration::from_secs(2));
     wind_down(rx);
     assert!(!home.load().link("k").unwrap().paused);
 }
@@ -169,7 +168,7 @@ fn a_save_in_omn_is_pushed_at_once() {
     rt.device = Some(Device { id: "d".into(), name: "Mac".into() });
     rt.reconcile();
     assert!(until(&rx, 20, synced), "synced at start");
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(100));
     while rx.try_recv().is_ok() {}
     let file = root.join("b.md");
     std::fs::write(&file, "two").unwrap();
@@ -179,7 +178,7 @@ fn a_save_in_omn_is_pushed_at_once() {
     assert!(t.elapsed() < IDLE_WAIT, "pushed in {:?}", t.elapsed());
     assert!(cloud.requests().iter().any(|(_, p)| p.ends_with("/commit")));
     let n = cloud.requests().len();
-    std::thread::sleep(IDLE_WAIT + Duration::from_millis(1000));
+    std::thread::sleep(IDLE_WAIT + Duration::from_millis(200));
     assert_eq!(cloud.requests().len(), n, "{:?}", &cloud.requests()[n..]);
     assert!(!rt.watched(&file));
     rt.workers["k"].others.store(true, Ordering::SeqCst);

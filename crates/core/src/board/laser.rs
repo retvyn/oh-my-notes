@@ -203,8 +203,6 @@ pub fn laser_size_mapping(c: SizeMapping, now: f64) -> f64 {
 pub struct LaserTrails { current: Option<LaserPointer>, past: Vec<LaserPointer> }
 
 impl LaserTrails {
-    pub fn has_current_trail(&self) -> bool { self.current.is_some() }
-
     pub fn is_active(&self) -> bool { self.current.is_some() || !self.past.is_empty() }
 
     pub fn start_path(&mut self, x: f64, y: f64, now: f64) {

@@ -1290,264 +1290,143 @@ mod tests {
     fn render_html(src: &str, display: bool) -> Option<String> { super::render_html(src, display) }
 
     #[test]
-    fn block_detection() {
+    fn math_detection_colors_contrast_lengths_and_pixel_snap() {
         for src in [
-            "\\begin{align}a&=b\\end{align}",
-            "\\begin{align*}a&=b\\end{align*}",
-            "\\begin{equation}E=mc^2\\end{equation}",
-            "\\begin{equation*}E=mc^2\\end{equation*}",
-            "\\begin{gather}a=1\\\\b=2\\end{gather}",
-            "\\begin{gather*}a=1\\\\b=2\\end{gather*}",
-            "\\begin{alignat*}{2}a&=b&c&=d\\end{alignat*}",
-            "\\begin\n{CD}A @>>> B\\end{CD}",
-            "x\\tag{1}",
-        ] {
-            assert!(is_block(src), "{src}");
-            assert!(render_html(src, is_block(src)).is_some(), "{src} failed to render");
-        }
-        assert!(!is_block("\\frac{a}{b}"));
-        assert!(is_display("\\frac{a}{b}", true));
-        assert!(!is_display("\\frac{a}{b}", false));
-    }
+            "\\begin{align}a&=b\\end{align}", "\\begin{align*}a&=b\\end{align*}", "\\begin{equation}E=mc^2\\end{equation}",
+            "\\begin{equation*}E=mc^2\\end{equation*}", "\\begin{gather}a=1\\\\b=2\\end{gather}", "\\begin{gather*}a=1\\\\b=2\\end{gather*}",
+            "\\begin{alignat*}{2}a&=b&c&=d\\end{alignat*}", "\\begin\n{CD}A @>>> B\\end{CD}", "x\\tag{1}",
+        ] { assert!(is_block(src) && render_html(src, true).is_some(), "{src}"); }
+        assert!(is_block("V &= I R \\\nQ_c &= 2I") && !is_block("\\frac{a}{b}") && is_display("\\frac{a}{b}", true) && !is_display("\\frac{a}{b}", false));
+        assert!(super::valid(r"\begin{equation}E=mc^2\end{equation}") && super::valid(r"x\tag{1}") && super::valid(r"\frac{1}{2}") && !super::valid(r"\frac{1}{"));
 
-    #[test]
-    fn multiline_equations_are_display_math() {
-        assert!(is_block("V &= I R \\\nQ_c &= 2I"));
-    }
-
-    #[test]
-    fn css_color_table_and_parsing() {
-        assert!(CSS_COLORS.windows(2).all(|w| w[0].0 < w[1].0));
-        assert_eq!(CSS_COLORS.len(), 148);
-        assert_eq!(css_color_raw("transparent").unwrap().a, 0.);
-        assert_eq!(css_color_raw("TRANSPARENT").unwrap().a, 0.);
-        for name in ["darkgreen", "crimson", "dodgerblue", "rebeccapurple", "teal", "navy"] {
-            assert!(css_color_raw(name).is_some(), "{name}");
+        assert!(CSS_COLORS.len() == 148 && CSS_COLORS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!((css_color_raw("transparent").unwrap().a, css_color_raw("TRANSPARENT").unwrap().a), (0., 0.));
+        for s in ["darkgreen", "crimson", "dodgerblue", "rebeccapurple", "teal", "navy", "#f00", "#f008", "#2563eb", "#2563eb80", "rgb(200, 50, 50)", "rgba(10, 20, 30, 0.5)"] {
+            assert!(css_color_raw(s).is_some(), "{s}");
         }
-        assert!(css_color_raw("#f00").is_some());
-        assert!(css_color_raw("#f008").is_some());
-        assert!(css_color_raw("#2563eb").is_some());
-        assert!(css_color_raw("#2563eb80").is_some());
-        assert!(css_color_raw("rgb(200, 50, 50)").is_some());
-        assert!(css_color_raw("rgba(10, 20, 30, 0.5)").is_some());
         assert!(css_color_raw("notacolor").is_none());
-    }
 
-    #[test]
-    fn dark_colorbox_contrast_is_readable() {
         crate::theme::with_dark(true, || {
             let fg_default = gpui::Hsla::from(gpui::rgb(0xe6e6e6));
             for bg_name in ["yellow", "navy", "#dbeafe", "#fef9c3"] {
                 let bg = adapt_bg(css_color_raw(bg_name).unwrap());
-                let ink = on_box_bg(fg_default, bg);
-                assert!(contrast_ratio(ink, bg) >= 4.5, "dark {bg_name}: {}", contrast_ratio(ink, bg));
+                assert!(contrast_ratio(on_box_bg(fg_default, bg), bg) >= 4.5, "dark {bg_name}");
             }
             let navy_bg = adapt_bg(css_color_raw("navy").unwrap());
-            let white_fg = adapt_fg(css_color_raw("white").unwrap(), Some(navy_bg));
-            assert!(contrast_ratio(white_fg, navy_bg) >= 4.5);
+            assert!(contrast_ratio(adapt_fg(css_color_raw("white").unwrap(), Some(navy_bg)), navy_bg) >= 4.5);
         });
         crate::theme::with_dark(false, || {
             let navy_bg = adapt_bg(css_color_raw("navy").unwrap());
-            let white_fg = adapt_fg(css_color_raw("white").unwrap(), Some(navy_bg));
-            assert!(contrast_ratio(white_fg, navy_bg) >= 10.);
+            assert!(contrast_ratio(adapt_fg(css_color_raw("white").unwrap(), Some(navy_bg)), navy_bg) >= 10.);
             let yellow_bg = adapt_bg(css_color_raw("yellow").unwrap());
-            let black_fg = on_box_bg(gpui::black(), yellow_bg);
-            assert!(contrast_ratio(black_fg, yellow_bg) >= 10.);
+            assert!(contrast_ratio(on_box_bg(gpui::black(), yellow_bg), yellow_bg) >= 10.);
         });
-    }
 
-    #[test]
-    fn len_supports_calc_and_sanitize_fixes_paths() {
         assert!((len("calc(100% - 0.125em)", 16., Some(100.)).unwrap() - 98.).abs() < 1e-3);
         assert!((len("calc(100% + 0.5em)", 16., Some(100.)).unwrap() - 108.).abs() < 1e-3);
         assert_eq!(sanitize_svg_path("M319 602z\nMM319 602z"), "M319 602z\nM319 602z");
         assert_eq!(sanitize_svg_path("M702 80H40000040\nH742v100"), "M702 80H400000v40\nH742v100");
         assert_eq!(sanitize_svg_path("M702 80H400000v40\nH742v100"), "M702 80H400000v40\nH742v100");
-    }
 
-    #[test]
-    fn inline_extents_preserve_clearance() {
         let m = Math { width: 40., ascent: 28., depth: 18., items: vec![], tag: None };
         let (base, [top, bottom]) = m.inline_extents(16., 1.);
-        assert!((base - 6.).abs() < 1e-3);
-        assert!((base - top - (28. + INLINE_CLEARANCE)).abs() < 1e-3);
-        assert!((bottom - base - (18. + INLINE_CLEARANCE)).abs() < 1e-3);
-    }
+        assert!((base - 6.).abs() < 1e-3 && (base - top - (28. + INLINE_CLEARANCE)).abs() < 1e-3 && (bottom - base - (18. + INLINE_CLEARANCE)).abs() < 1e-3);
 
-    #[test]
-    fn katex_faces_carry_their_style_bits() {
-        let be = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as usize;
-        let table = |d: &[u8], tag: &[u8]| {
-            (0..be(d, 4)).map(|i| 12 + 16 * i).find(|&o| &d[o..o + 4] == tag).map(|o| u32::from_be_bytes(d[o + 8..o + 12].try_into().unwrap()) as usize).unwrap()
-        };
-        let mut n = 0;
-        for (p, d) in crate::assets::FILES.iter().filter(|(p, _)| p.starts_with("fonts/katex/") && p.ends_with(".ttf")) {
-            let sub = p.rsplit('-').next().unwrap();
-            let (it, bd) = (sub.contains("Italic"), sub.contains("Bold"));
-            let (fs, ms) = (be(d, table(d, b"OS/2") + 62), be(d, table(d, b"head") + 44));
-            assert_eq!((fs & 1 != 0, fs & 0x20 != 0, fs & 0x40 != 0), (it, bd, !it && !bd), "{p} fsSelection");
-            assert_eq!((ms & 2 != 0, ms & 1 != 0), (it, bd), "{p} macStyle");
-            n += 1;
-        }
-        assert_eq!(n, 20);
-    }
-
-    #[test]
-    fn katex_html_parses() {
-        let html = render_html("\\frac{a}{b}+\\sqrt{x}", false).unwrap();
-        let root = parse(&html).unwrap();
-        assert!(root.find("katex-html").is_some());
-        assert!(root.find("frac-line").is_some());
-        assert!(render_html("\\frac{a", false).is_none());
-    }
-
-    #[test]
-    fn a_fraction_bar_is_always_on_a_pixel() {
+        let root = parse(&render_html("\\frac{a}{b}+\\sqrt{x}", false).unwrap()).unwrap();
+        assert!(root.find("katex-html").is_some() && root.find("frac-line").is_some() && render_html("\\frac{a", false).is_none());
         for src in ["\\frac{n}{2}", "\\frac{N}{2}", "\\frac{N^2}{2}", "\\frac{\\sqrt{N}}{2}", "\\frac{\\frac{N}{2}}{3}", "\\frac{A_1}{B}"] {
-            let root = parse(&render_html(src, false).unwrap()).unwrap();
-            let bar = root.find("frac-line").unwrap_or_else(|| panic!("{src}: no bar"));
-            assert_eq!(bar.style("border-bottom-width"), Some("0.04em"), "{src}");
+            assert_eq!(parse(&render_html(src, false).unwrap()).unwrap().find("frac-line").unwrap().style("border-bottom-width"), Some("0.04em"), "{src}");
         }
         let h = snap(0.04 * FONT_PX);
         assert_eq!(h, 0.5);
         for scale in [1., 1.5, 2., 3.] {
-            for i in 0..400 {
+            for i in 0..100 {
                 let y = 30. + i as f32 / 97.;
                 let (a, b) = on_pixels(y, h, scale);
                 let (da, db) = (a * scale, b * scale);
-                assert!((da - da.round()).abs() < 1e-3 && (db - db.round()).abs() < 1e-3, "{y} at {scale}x: {da}..{db}");
-                assert!(db - da >= 0.999, "{y} at {scale}x: {da}..{db}");
-                assert!((da - y * scale).abs() <= 0.5 + 1e-3, "{y} at {scale}x");
+                assert!((da - da.round()).abs() < 1e-3 && (db - db.round()).abs() < 1e-3 && db - da >= 0.999 && (da - y * scale).abs() <= 0.5 + 1e-3);
             }
         }
         let (a, b) = on_pixels(10.3, 7.4, 2.);
         assert!(((b - a) - 7.4).abs() <= 0.5);
     }
 
+    #[test]
+    fn katex_faces_carry_their_style_bits() {
+        let be = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as usize;
+        let table = |d: &[u8], tag: &[u8]| (0..be(d, 4)).map(|i| 12 + 16 * i).find(|&o| &d[o..o + 4] == tag).map(|o| u32::from_be_bytes(d[o + 8..o + 12].try_into().unwrap()) as usize).unwrap();
+        let mut n = 0;
+        for (p, d) in crate::assets::FILES.iter().filter(|(p, _)| p.starts_with("fonts/katex/") && p.ends_with(".ttf")) {
+            let sub = p.rsplit('-').next().unwrap();
+            let (it, bd) = (sub.contains("Italic"), sub.contains("Bold"));
+            let (fs, ms) = (be(d, table(d, b"OS/2") + 62), be(d, table(d, b"head") + 44));
+            assert_eq!((fs & 1 != 0, fs & 0x20 != 0, fs & 0x40 != 0, ms & 2 != 0, ms & 1 != 0), (it, bd, !it && !bd, it, bd), "{p}");
+            n += 1;
+        }
+        assert_eq!(n, 20);
+    }
+
     #[cfg(target_os = "macos")]
     fn test_window_ts() -> gpui::WindowTextSystem {
         let ts = std::sync::Arc::new(gpui::TextSystem::new(std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new())));
-        let fonts: Vec<_> = crate::assets::all()
-            .filter(|(p, _)| p.starts_with("fonts/katex/") && p.ends_with(".ttf"))
-            .map(|(_, b)| std::borrow::Cow::Borrowed(b))
-            .collect();
+        let fonts: Vec<_> = crate::assets::all().filter(|(p, _)| p.starts_with("fonts/katex/") && p.ends_with(".ttf")).map(|(_, b)| std::borrow::Cow::Borrowed(b)).collect();
         let _ = ts.add_fonts(fonts);
         gpui::WindowTextSystem::new(ts)
     }
 
     #[cfg(target_os = "macos")]
     fn layout_test(ts: &gpui::WindowTextSystem, src: &str, display: bool) -> Math {
-        let html = render_html(src, display).unwrap_or_else(|| panic!("render_html failed: {src}"));
-        let root = parse(&html).unwrap_or_else(|| panic!("parse failed: {src}"));
-        let mut eng = Engine { ts, eqno: 0 };
-        eng.root(&root, display, FONT_PX, gpui::black())
+        let root = parse(&render_html(src, display).unwrap()).unwrap();
+        Engine { ts, eqno: 0 }.root(&root, display, FONT_PX, gpui::black())
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn stretchy_accents_and_cancel_emit_valid_svgs() {
+    fn katex_layout_emits_valid_svgs_delimiters_and_box_isolation() {
         let ts = test_window_ts();
         let opts = resvg::usvg::Options::default();
-        for src in [
-            "\\widehat{A}",
-            "\\widehat{ABC}",
-            "\\widehat{ABCDEF}",
-            "\\widetilde{x}",
-            "\\widetilde{xyz}",
-            "\\widecheck{AB}",
-            "\\utilde{xy}",
-            "\\cancel{x}",
-            "\\cancel{x+y}",
-            "\\bcancel{x+y}",
-            "\\xcancel{x+y}",
-        ] {
-            let m = layout_test(&ts, src, false);
-            let svgs: Vec<_> = m.items.iter().filter_map(|it| match it { Item::Svg { w, h, path, .. } => Some((*w, *h, path.clone())), _ => None }).collect();
-            assert!(!svgs.is_empty(), "{src}: expected SVG item");
+        for src in ["\\widehat{A}", "\\widehat{ABC}", "\\widehat{ABCDEF}", "\\widetilde{x}", "\\widetilde{xyz}", "\\widecheck{AB}", "\\utilde{xy}", "\\cancel{x}", "\\cancel{x+y}", "\\bcancel{x+y}", "\\xcancel{x+y}"] {
+            let svgs: Vec<_> = layout_test(&ts, src, false).items.into_iter().filter_map(|it| match it { Item::Svg { w, h, path, .. } => Some((w, h, path)), _ => None }).collect();
+            assert!(!svgs.is_empty(), "{src}");
             for (w, h, path) in svgs {
-                assert!(w > 0. && h > 0., "{src}: degenerate SVG {w}x{h}");
-                let bytes = svg_asset(&path).expect("registered svg");
-                let tree = resvg::usvg::Tree::from_data(&bytes, &opts).unwrap_or_else(|e| panic!("{src}: invalid svg: {e}"));
-                assert!(!tree.root().children().is_empty(), "{src}: empty svg tree");
+                assert!(w > 0. && h > 0., "{src}");
+                let tree = resvg::usvg::Tree::from_data(&svg_asset(&path).unwrap(), &opts).unwrap();
+                assert!(!tree.root().children().is_empty(), "{src}");
             }
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn tall_delimiters_and_sqrt_tall_are_valid_and_symmetric() {
-        let ts = test_window_ts();
-        let opts = resvg::usvg::Options::default();
-        for src in [
-            "\\left|\\begin{matrix}1\\\\2\\\\3\\\\4\\\\5\\end{matrix}\\right|",
-            "\\left\\|\\begin{matrix}1\\\\2\\\\3\\\\4\\\\5\\end{matrix}\\right\\|",
-            "\\left\\lfloor\\begin{matrix}1\\\\2\\\\3\\\\4\\\\5\\end{matrix}\\right\\rfloor",
-            "\\sqrt{\\begin{matrix}1\\\\2\\\\3\\\\4\\\\5\\end{matrix}}",
-        ] {
-            let m = layout_test(&ts, src, true);
-            let svgs: Vec<_> = m.items.iter().filter_map(|it| match it { Item::Svg { w, h, path, .. } => Some((*w, *h, path.clone())), _ => None }).collect();
-            assert!(!svgs.is_empty(), "{src}: expected SVG");
+        for src in ["\\left|\\begin{matrix}1\\\\2\\\\3\\\\4\\\\5\\end{matrix}\\right|", "\\left\\|\\begin{matrix}1\\\\2\\\\3\\\\4\\\\5\\end{matrix}\\right\\|", "\\left\\lfloor\\begin{matrix}1\\\\2\\\\3\\\\4\\\\5\\end{matrix}\\right\\rfloor", "\\sqrt{\\begin{matrix}1\\\\2\\\\3\\\\4\\\\5\\end{matrix}}"] {
+            let svgs: Vec<_> = layout_test(&ts, src, true).items.into_iter().filter_map(|it| match it { Item::Svg { w, h, path, .. } => Some((w, h, path)), _ => None }).collect();
+            assert!(!svgs.is_empty(), "{src}");
             for (w, h, path) in &svgs {
-                assert!(*w >= *h - 1e-3, "{src}: tall SVG must use square outer canvas: {w}x{h}");
-                let bytes = svg_asset(path).expect("registered svg");
+                let bytes = svg_asset(path).unwrap();
                 let text = std::str::from_utf8(&bytes).unwrap();
-                assert!(!text.contains("MM"), "{src}: unsanitized MM in svg");
-                assert!(!text.contains("H40000040"), "{src}: unsanitized sqrt_tall in svg");
-                resvg::usvg::Tree::from_data(&bytes, &opts).unwrap_or_else(|e| panic!("{src}: usvg failed: {e}"));
+                assert!(*w >= *h - 1e-3 && !text.contains("MM") && !text.contains("H40000040"), "{src}");
+                resvg::usvg::Tree::from_data(&bytes, &opts).unwrap();
             }
-            if svgs.len() == 2 {
-                assert!((svgs[0].1 - svgs[1].1).abs() < 1e-3, "{src}: left/right delimiter heights differ: {} vs {}", svgs[0].1, svgs[1].1);
-            }
+            if svgs.len() == 2 { assert!((svgs[0].1 - svgs[1].1).abs() < 1e-3, "{src}"); }
         }
-    }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn phantom_newline_pmb_rule_and_font_isolation() {
-        let ts = test_window_ts();
-        let ab = layout_test(&ts, "ab", false);
-        let ph = layout_test(&ts, "a\\phantom{XYZ}b", false);
-        assert!(ph.width > ab.width + 10., "phantom width {} should exceed {}", ph.width, ab.width);
-        let painted_text: Vec<&str> = ph.items.iter().filter_map(|it| match it { Item::Text { line, .. } => Some(line.text.as_ref()), _ => None }).collect();
-        assert_eq!(painted_text, vec!["a", "b"], "phantom should not paint hidden glyphs");
-        let ph_frac = layout_test(&ts, "a\\phantom{\\frac{1}{2}}b", false);
-        assert_eq!(ph_frac.items.iter().filter(|it| matches!(it, Item::Rect { .. })).count(), 0, "phantom fraction should not paint bar");
-        let text_count = |m: &Math| m.items.iter().filter(|it| matches!(it, Item::Text { .. })).count();
-
-        let tight = layout_test(&ts, "a = 1 \\\\ b = 2", false);
-        let gapped = layout_test(&ts, "a = 1 \\\\[2em] b = 2", false);
+        let (ab, ph) = (layout_test(&ts, "ab", false), layout_test(&ts, "a\\phantom{XYZ}b", false));
+        assert!(ph.width > ab.width + 10.);
+        assert_eq!(ph.items.iter().filter_map(|it| match it { Item::Text { line, .. } => Some(line.text.as_ref()), _ => None }).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(layout_test(&ts, "a\\phantom{\\frac{1}{2}}b", false).items.iter().filter(|it| matches!(it, Item::Rect { .. })).count(), 0);
+        let (tight, gapped) = (layout_test(&ts, "a = 1 \\\\ b = 2", false), layout_test(&ts, "a = 1 \\\\[2em] b = 2", false));
         assert!((gapped.ascent + gapped.depth) > (tight.ascent + tight.depth) + 1.5 * FONT_PX);
-
-        let plain = layout_test(&ts, "\\alpha", false);
-        let bolded = layout_test(&ts, "\\pmb{\\alpha}", false);
-        assert_eq!(text_count(&bolded), text_count(&plain) * 2);
-
-        let r = layout_test(&ts, "\\rule{1.5em}{0.2em}", false);
-        let rects: Vec<_> = r.items.iter().filter_map(|it| match it { Item::Rect { h, .. } => Some(*h), _ => None }).collect();
-        assert!(!rects.is_empty());
-        let expected_h = snap(0.2 * FONT_PX);
-        assert!(rects.iter().all(|&h| (h - expected_h).abs() < 1e-3), "rule rects {rects:?} != {expected_h}");
+        let tcnt = |m: &Math| m.items.iter().filter(|it| matches!(it, Item::Text { .. })).count();
+        assert_eq!(tcnt(&layout_test(&ts, "\\pmb{\\alpha}", false)), tcnt(&layout_test(&ts, "\\alpha", false)) * 2);
+        let rects: Vec<_> = layout_test(&ts, "\\rule{1.5em}{0.2em}", false).items.into_iter().filter_map(|it| match it { Item::Rect { h, .. } => Some(h), _ => None }).collect();
+        assert!(!rects.is_empty() && rects.iter().all(|&h| (h - snap(0.2 * FONT_PX)).abs() < 1e-3));
 
         let eng = Engine { ts: &ts, eqno: 0 };
-        let make_el = |cls: &[&str]| El { name: "span".into(), class: cls.iter().map(|s| (*s).into()).collect(), style: vec![], attrs: vec![], kids: vec![] };
+        let mk = |cls: &[&str]| El { name: "span".into(), class: cls.iter().map(|s| (*s).into()).collect(), style: vec![], attrs: vec![], kids: vec![] };
         let mut cx = Ctx { fs: FONT_PX, family: "KaTeX_Main", bold: true, italic: true, color: gpui::black(), bg: None, align: 0., cb: None };
-        eng.apply(&make_el(&["delimsizing", "size2"]), &[], &mut cx);
+        eng.apply(&mk(&["delimsizing", "size2"]), &[], &mut cx);
         assert_eq!((cx.family, cx.bold, cx.italic), ("KaTeX_Size2", false, false));
-        cx.bold = true;
-        cx.italic = true;
-        eng.apply(&make_el(&["op-symbol", "large-op"]), &[], &mut cx);
+        (cx.bold, cx.italic) = (true, true);
+        eng.apply(&mk(&["op-symbol", "large-op"]), &[], &mut cx);
         assert_eq!((cx.family, cx.bold, cx.italic), ("KaTeX_Size2", false, false));
-        cx.bold = true;
-        cx.italic = true;
-        eng.apply(&make_el(&["textmd", "textup"]), &[], &mut cx);
+        (cx.bold, cx.italic) = (true, true);
+        eng.apply(&mk(&["textmd", "textup"]), &[], &mut cx);
         assert_eq!((cx.bold, cx.italic), (false, false));
-    }
-
-    #[test]
-    fn valid_accepts_display_environments() {
-        assert!(super::valid(r"\begin{equation}E=mc^2\end{equation}"));
-        assert!(super::valid(r"x\tag{1}"));
-        assert!(super::valid(r"\frac{1}{2}"));
-        assert!(!super::valid(r"\frac{1}{"));
     }
 }

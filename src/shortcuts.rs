@@ -92,187 +92,6 @@ fn load(keys: &str, like: &KeyBinding) -> Option<KeyBinding> {
     KeyBinding::load_unmapped(keys, like.action().boxed_clone(), like.predicate(), like.action_input(), HOST_OS).ok()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{migrate_quick_switch, pc_binding, store, stored, unparse};
-    use std::collections::BTreeMap;
-    #[test]
-    fn show_hide_app_has_no_key_until_set() {
-        use super::{is_global, TOGGLE_DEFAULT, TOGGLE_ID};
-        assert!(is_global(TOGGLE_ID) && TOGGLE_DEFAULT.is_empty());
-        let mut custom = BTreeMap::new();
-        assert_eq!(stored(&custom, TOGGLE_ID, TOGGLE_DEFAULT), "");
-        store(&mut custom, TOGGLE_ID, "ctrl-alt-q", TOGGLE_DEFAULT);
-        assert_eq!(stored(&custom, TOGGLE_ID, TOGGLE_DEFAULT), "ctrl-alt-q");
-        store(&mut custom, TOGGLE_ID, "", TOGGLE_DEFAULT);
-        assert!(custom.is_empty());
-    }
-    #[test]
-    fn a_cleared_key_is_off_until_reset() {
-        let mut custom = BTreeMap::new();
-        assert_eq!(stored(&custom, "global", "alt-space"), "alt-space");
-        store(&mut custom, "global", "", "alt-space");
-        assert_eq!(stored(&custom, "global", "alt-space"), "");
-        store(&mut custom, "global", "alt-space", "alt-space");
-        assert!(custom.is_empty());
-        assert_eq!(stored(&custom, "global", "alt-space"), "alt-space");
-        store(&mut custom, "global-last", "", "cmd-alt-space");
-        assert_eq!((stored(&custom, "global", "alt-space"), stored(&custom, "global-last", "cmd-alt-space")), ("alt-space".into(), String::new()));
-    }
-    #[test]
-    fn the_old_quick_note_switch_off_clears_its_key() {
-        let mut custom = BTreeMap::from([("global".to_string(), "ctrl-alt-n".to_string())]);
-        assert!(!migrate_quick_switch(&mut custom, true));
-        assert_eq!(custom["global"], "ctrl-alt-n");
-        assert!(migrate_quick_switch(&mut custom, false));
-        assert_eq!(custom["global"], "");
-        assert!(!migrate_quick_switch(&mut custom, false));
-        let mut fresh = BTreeMap::new();
-        assert!(migrate_quick_switch(&mut fresh, false));
-        assert_eq!(stored(&fresh, "global", "alt-space"), "");
-    }
-    use gpui::KeyBinding;
-    #[test]
-    fn pc_word_deletion_has_no_line_deletion_collision() {
-        use crate::editor::keymap::{DeleteWordBack, DeleteWordForward, DeleteToLineStart, Backspace};
-        for (binding, expected) in [
-            (KeyBinding::new("alt-backspace", DeleteWordBack, Some("Editor")), "ctrl-backspace"),
-            (KeyBinding::new("alt-delete", DeleteWordForward, Some("Editor")), "ctrl-delete"),
-        ] {
-            let mapped = pc_binding(binding).unwrap();
-            assert_eq!(unparse(&mapped.keystrokes()[0]), expected);
-        }
-        assert!(pc_binding(KeyBinding::new("cmd-backspace", DeleteToLineStart, Some("Editor"))).is_none());
-        assert!(pc_binding(KeyBinding::new("ctrl-backspace", Backspace, Some("Editor"))).is_none());
-    }
-    #[test]
-    fn board_keys_on_pc_are_excalidraws() {
-        use crate::board::keys::{AlignTop, FlowLeft, NavLeft, SelectAll, Undo};
-        for (binding, expected) in [
-            (KeyBinding::new("cmd-left", FlowLeft, Some("Board")), "ctrl-left"),
-            (KeyBinding::new("alt-left", NavLeft, Some("Board")), "alt-left"),
-            (KeyBinding::new("cmd-shift-up", AlignTop, Some("Board")), "ctrl-shift-up"),
-            (KeyBinding::new("cmd-a", SelectAll, Some("Board")), "ctrl-a"),
-            (KeyBinding::new("cmd-z", Undo, Some("Board")), "ctrl-z"),
-        ] {
-            assert_eq!(unparse(&pc_binding(binding).unwrap().keystrokes()[0]), expected);
-        }
-    }
-    #[test]
-    fn copy_and_inline_code_keep_distinct_pc_shortcuts() {
-        use crate::editor::keymap::{Copy, InlineCode};
-        let copy = pc_binding(KeyBinding::new("cmd-c", Copy, Some("Editor"))).unwrap();
-        let code = pc_binding(KeyBinding::new("cmd-ctrl-c", InlineCode, Some("Editor"))).unwrap();
-        assert_eq!(copy.keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["ctrl-c"]);
-        assert_eq!(code.keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["ctrl-shift-c"]);
-        assert_ne!(copy.keystrokes(), code.keystrokes());
-        let md = pc_binding(KeyBinding::new("cmd-shift-c", crate::editor::keymap::CopyMarkdown, Some("Editor"))).unwrap();
-        assert_eq!(md.keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["ctrl-shift-m"]);
-    }
-    #[test]
-    fn copy_path_keys() {
-        use crate::copy_path::{CopyPath, CopyRelativePath, KEYS};
-        let keys = |b: KeyBinding| pc_binding(b).unwrap().keystrokes().iter().map(|k| { let m = k.modifiers(); (m.control, m.alt, m.shift, m.platform, k.key().to_string()) }).collect::<Vec<_>>();
-        assert_eq!(keys(KeyBinding::new(KEYS[0], CopyPath, None)), [(false, true, true, false, "c".to_string())]);
-        assert_eq!(keys(KeyBinding::new(KEYS[1], CopyRelativePath, None)), [(false, true, true, false, "r".to_string())]);
-        assert!(!["cmd-alt-c", "cmd-shift-c", "cmd-ctrl-c"].contains(&KEYS[0]));
-    }
-    #[test]
-    fn vim_toggle_is_shift_j_on_every_platform() {
-        let vim = KeyBinding::new("cmd-shift-j", crate::editor::vim::ToggleVim, None);
-        assert_eq!(pc_binding(vim).unwrap().keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["ctrl-shift-j"]);
-        let md = pc_binding(KeyBinding::new("cmd-shift-c", crate::editor::keymap::CopyMarkdown, Some("Editor"))).unwrap();
-        assert_eq!(md.keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["ctrl-shift-m"]);
-        assert_eq!(super::keys("⌘ + Shift + J"), if cfg!(target_os = "macos") { "⌘ + Shift + J" } else { "Ctrl + Shift + J" });
-        assert_eq!(super::info("workspace::ToggleVim").map(|i| i.0), Some(2));
-    }
-    #[test]
-    fn toggle_outline_shortcut_maps_cleanly_on_pc() {
-        let binding = KeyBinding::new("cmd-alt-o", crate::modes::ToggleOutline, None);
-        let mapped = pc_binding(binding).unwrap();
-        assert_eq!(mapped.keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["alt-shift-o"]);
-        assert_eq!(super::info("workspace::ToggleOutline").map(|i| i.0), Some(1));
-    }
-    #[test]
-    fn pc_back_and_forward_are_alt_arrows() {
-        use crate::nav_history::{GoBack, GoForward};
-        let keys = |b: KeyBinding| pc_binding(b).unwrap().keystrokes().iter().map(unparse).collect::<Vec<_>>();
-        assert_eq!(keys(KeyBinding::new("cmd-[", GoBack, None)), ["ctrl-["]);
-        assert_eq!(keys(KeyBinding::new("cmd-]", GoForward, None)), ["ctrl-]"]);
-        assert_eq!(keys(KeyBinding::new("alt-left", GoBack, None)), ["alt-left"]);
-        assert_eq!(keys(KeyBinding::new("alt-right", GoForward, None)), ["alt-right"]);
-        assert_eq!(keys(KeyBinding::new("alt-up", crate::nav_history::GoUp, None)), ["alt-up"]);
-        assert_eq!(keys(KeyBinding::new("cmd-alt-b", crate::app::ToggleSidebar, None)), ["ctrl-alt-b"]);
-        for words in [KeyBinding::new("alt-left", crate::editor::keymap::WordLeft, Some("Editor")), KeyBinding::new("alt-right", crate::input::WordRight, Some("TextField"))] {
-            assert_ne!(pc_binding(words).unwrap().keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["alt-left"]);
-        }
-    }
-    #[test]
-    fn vim_ctrl_keys_stay_as_written_on_pcs() {
-        use crate::editor::keymap::{Escape, Undo, VimCtrlD, VimCtrlO};
-        let v = Some("EditorVim");
-        let keys = |b: KeyBinding| pc_binding(b).unwrap().keystrokes().iter().map(unparse).collect::<Vec<_>>();
-        assert_eq!(keys(KeyBinding::new("ctrl-d", VimCtrlD, v)), ["ctrl-d"]);
-        assert_eq!(keys(KeyBinding::new("ctrl-o", VimCtrlO, v)), ["ctrl-o"]);
-        assert_eq!(keys(KeyBinding::new("ctrl-[", Escape, v)), ["ctrl-["]);
-        assert_eq!(keys(KeyBinding::new("cmd-z", Undo, v)), ["ctrl-z"]);
-        use crate::editor::keymap::{ApplyColorPreset1, Bold, InlineCode};
-        for v in [v, Some("Editor")] {
-            assert_eq!(keys(KeyBinding::new("cmd-b", Bold, v)), ["ctrl-b"]);
-            assert_eq!(keys(KeyBinding::new("cmd-ctrl-c", InlineCode, v)), ["ctrl-shift-c"]);
-            assert_eq!(keys(KeyBinding::new("ctrl-alt-1", ApplyColorPreset1, v)), ["alt-shift-1"]);
-        }
-        assert!(pc_binding(KeyBinding::new("ctrl-d", crate::editor::keymap::Delete, Some("Editor"))).is_none());
-    }
-    #[test]
-    fn new_defaults_keep_custom_keys() {
-        use super::{Shortcuts, yield_to_custom, default_key};
-        use crate::{app::{ToggleSidebar, FocusSearch}, nav_history::{GoBack, GoForward}};
-        let base = vec![KeyBinding::new("cmd-alt-b", ToggleSidebar, None), KeyBinding::new("cmd-\\", ToggleSidebar, None), KeyBinding::new("cmd-[", GoBack, None), KeyBinding::new("cmd-]", GoForward, None), KeyBinding::new("cmd-j", FocusSearch, None)];
-        let custom = |pairs: &[(&str, &str)]| pairs.iter().map(|(a, k)| (a.to_string(), k.to_string())).collect::<std::collections::BTreeMap<_, _>>();
-        let mine = custom(&[("workspace::ToggleSidebar", "cmd-shift-s"), ("workspace::FocusSearch", "")]);
-        let s = Shortcuts { custom: yield_to_custom(&base, mine.clone()), base: base.clone() };
-        assert_eq!(s.custom, mine);
-        let host = |mac_key: &str| if cfg!(target_os = "macos") { mac_key.to_string() } else if cfg!(target_os = "windows") { mac_key.replace("cmd", "win") } else { mac_key.replace("cmd", "super") };
-        assert_eq!(default_key(&s, "workspace::ToggleSidebar"), host("alt-cmd-b"));
-        assert_eq!(default_key(&s, "nav_history::GoBack"), host("cmd-["));
-        let mine = custom(&[("workspace::FocusSearch", "cmd-[")]);
-        let s = Shortcuts { custom: yield_to_custom(&base, mine), base };
-        assert_eq!(s.custom, custom(&[("workspace::FocusSearch", "cmd-["), ("nav_history::GoBack", "")]));
-    }
-    #[test]
-    fn json_shortcuts_stay_clear_of_add_comment_and_altgr() {
-        use crate::editor::keymap::{AddComment, CompactJson, FormatJson};
-        let keys = |b: KeyBinding| pc_binding(b).unwrap().keystrokes().iter().map(unparse).collect::<Vec<_>>();
-        let fmt = keys(KeyBinding::new("alt-shift-m", FormatJson, Some("Editor")));
-        let cmp = keys(KeyBinding::new("alt-shift-n", CompactJson, Some("Editor")));
-        let comment = keys(KeyBinding::new("cmd-alt-m", AddComment, Some("Editor")));
-        assert_eq!(fmt, ["alt-shift-m"]);
-        assert_eq!(cmp, ["alt-shift-n"]);
-        assert_ne!(fmt, comment);
-        assert_ne!(cmp, comment);
-    }
-    #[test]
-    fn space_shortcuts_stay_clear_of_tabs_headings_and_color_presets() {
-        use super::{SwitchSpace1, SwitchSpace9};
-        use crate::editor::keymap::{ApplyColorPreset1, TurnH1};
-        use crate::tabs::{SelectLastTab, SelectTab1};
-        let keys = |b: KeyBinding| pc_binding(b).unwrap().keystrokes().iter().map(unparse).collect::<Vec<_>>();
-        let s1 = keys(KeyBinding::new("ctrl-cmd-1", SwitchSpace1, None));
-        let s9 = keys(KeyBinding::new("ctrl-cmd-9", SwitchSpace9, None));
-        let tab1 = keys(KeyBinding::new("cmd-1", SelectTab1, None));
-        let tab9 = keys(KeyBinding::new("cmd-9", SelectLastTab, None));
-        let h1 = keys(KeyBinding::new("cmd-alt-1", TurnH1, Some("Editor")));
-        let preset1 = keys(KeyBinding::new("ctrl-alt-1", ApplyColorPreset1, Some("Editor")));
-        assert_eq!(s1, ["alt-1"]);
-        assert_eq!(s9, ["alt-9"]);
-        assert_ne!(s1, tab1);
-        assert_ne!(s9, tab9);
-        assert_ne!(s1, h1);
-        assert_ne!(s1, preset1);
-        assert_eq!(super::info("workspace::SwitchSpace1").map(|i| i.0), Some(0));
-    }
-}
 pub fn windows_keys(s: &str) -> String {
     const SYMBOLS: [(&str, usize); 4] = [("⌘", 0), ("⌃", 1), ("⌥", 2), ("⇧", 3)];
     let modifier = |t: &str, first: bool| -> Option<(usize, usize)> {
@@ -786,26 +605,129 @@ impl Workspace {
 }
 
 #[cfg(test)]
-mod key_text_tests {
-    use super::windows_keys as w;
+mod tests {
+    use super::{migrate_quick_switch, pc_binding, store, stored, unparse, windows_keys as w};
+    use gpui::KeyBinding;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn custom_shortcut_storage_migration_and_conflict_resolution() {
+        use super::{Shortcuts, TOGGLE_DEFAULT, TOGGLE_ID, default_key, is_global, yield_to_custom};
+        use crate::{app::{FocusSearch, ToggleSidebar}, nav_history::{GoBack, GoForward}};
+        assert!(is_global(TOGGLE_ID) && TOGGLE_DEFAULT.is_empty());
+        let mut custom = BTreeMap::new();
+        assert_eq!(stored(&custom, TOGGLE_ID, TOGGLE_DEFAULT), "");
+        store(&mut custom, TOGGLE_ID, "ctrl-alt-q", TOGGLE_DEFAULT);
+        assert_eq!(stored(&custom, TOGGLE_ID, TOGGLE_DEFAULT), "ctrl-alt-q");
+        store(&mut custom, TOGGLE_ID, "", TOGGLE_DEFAULT);
+        assert!(custom.is_empty());
+
+        assert_eq!(stored(&custom, "global", "alt-space"), "alt-space");
+        store(&mut custom, "global", "", "alt-space");
+        assert_eq!(stored(&custom, "global", "alt-space"), "");
+        store(&mut custom, "global", "alt-space", "alt-space");
+        assert!(custom.is_empty() && stored(&custom, "global", "alt-space") == "alt-space");
+        store(&mut custom, "global-last", "", "cmd-alt-space");
+        assert_eq!((stored(&custom, "global", "alt-space"), stored(&custom, "global-last", "cmd-alt-space")), ("alt-space".into(), String::new()));
+
+        let mut old = BTreeMap::from([("global".to_string(), "ctrl-alt-n".to_string())]);
+        assert!(!migrate_quick_switch(&mut old, true) && old["global"] == "ctrl-alt-n");
+        assert!(migrate_quick_switch(&mut old, false) && old["global"].is_empty() && !migrate_quick_switch(&mut old, false));
+        let mut fresh = BTreeMap::new();
+        assert!(migrate_quick_switch(&mut fresh, false) && stored(&fresh, "global", "alt-space").is_empty());
+
+        let base = vec![KeyBinding::new("cmd-alt-b", ToggleSidebar, None), KeyBinding::new("cmd-\\", ToggleSidebar, None), KeyBinding::new("cmd-[", GoBack, None), KeyBinding::new("cmd-]", GoForward, None), KeyBinding::new("cmd-j", FocusSearch, None)];
+        let mk = |pairs: &[(&str, &str)]| pairs.iter().map(|(a, k)| (a.to_string(), k.to_string())).collect::<BTreeMap<_, _>>();
+        let mine = mk(&[("workspace::ToggleSidebar", "cmd-shift-s"), ("workspace::FocusSearch", "")]);
+        let s = Shortcuts { custom: yield_to_custom(&base, mine.clone()), base: base.clone() };
+        assert_eq!(s.custom, mine);
+        let host = |k: &str| if cfg!(target_os = "macos") { k.to_string() } else if cfg!(target_os = "windows") { k.replace("cmd", "win") } else { k.replace("cmd", "super") };
+        assert_eq!((default_key(&s, "workspace::ToggleSidebar"), default_key(&s, "nav_history::GoBack")), (host("alt-cmd-b"), host("cmd-[")));
+        let s = Shortcuts { custom: yield_to_custom(&base, mk(&[("workspace::FocusSearch", "cmd-[")])), base };
+        assert_eq!(s.custom, mk(&[("workspace::FocusSearch", "cmd-["), ("nav_history::GoBack", "")]));
+    }
+
+    #[test]
+    fn pc_keybinding_mapping_avoids_collisions_across_contexts() {
+        use super::{SwitchSpace1, SwitchSpace9};
+        use crate::board::keys::{AlignTop, FlowLeft, NavLeft, SelectAll, Undo as BoardUndo};
+        use crate::copy_path::{CopyPath, CopyRelativePath, KEYS};
+        use crate::editor::keymap::*;
+        use crate::nav_history::{GoBack, GoForward, GoUp};
+        use crate::tabs::{SelectLastTab, SelectTab1};
+
+        let map1 = |b: KeyBinding| unparse(&pc_binding(b).unwrap().keystrokes()[0]);
+        for (binding, expected) in [
+            (KeyBinding::new("alt-backspace", DeleteWordBack, Some("Editor")), "ctrl-backspace"),
+            (KeyBinding::new("alt-delete", DeleteWordForward, Some("Editor")), "ctrl-delete"),
+            (KeyBinding::new("cmd-left", FlowLeft, Some("Board")), "ctrl-left"),
+            (KeyBinding::new("alt-left", NavLeft, Some("Board")), "alt-left"),
+            (KeyBinding::new("cmd-shift-up", AlignTop, Some("Board")), "ctrl-shift-up"),
+            (KeyBinding::new("cmd-a", SelectAll, Some("Board")), "ctrl-a"),
+            (KeyBinding::new("cmd-z", BoardUndo, Some("Board")), "ctrl-z"),
+            (KeyBinding::new("cmd-c", Copy, Some("Editor")), "ctrl-c"),
+            (KeyBinding::new("cmd-ctrl-c", InlineCode, Some("Editor")), "ctrl-shift-c"),
+            (KeyBinding::new("cmd-shift-c", CopyMarkdown, Some("Editor")), "ctrl-shift-m"),
+            (KeyBinding::new(KEYS[0], CopyPath, None), "alt-shift-c"),
+            (KeyBinding::new(KEYS[1], CopyRelativePath, None), "alt-shift-r"),
+            (KeyBinding::new("cmd-shift-j", crate::editor::vim::ToggleVim, None), "ctrl-shift-j"),
+            (KeyBinding::new("cmd-alt-o", crate::modes::ToggleOutline, None), "alt-shift-o"),
+            (KeyBinding::new("cmd-[", GoBack, None), "ctrl-["),
+            (KeyBinding::new("cmd-]", GoForward, None), "ctrl-]"),
+            (KeyBinding::new("alt-left", GoBack, None), "alt-left"),
+            (KeyBinding::new("alt-right", GoForward, None), "alt-right"),
+            (KeyBinding::new("alt-up", GoUp, None), "alt-up"),
+            (KeyBinding::new("cmd-alt-b", crate::app::ToggleSidebar, None), "ctrl-alt-b"),
+            (KeyBinding::new("ctrl-d", VimCtrlD, Some("EditorVim")), "ctrl-d"),
+            (KeyBinding::new("ctrl-o", VimCtrlO, Some("EditorVim")), "ctrl-o"),
+            (KeyBinding::new("ctrl-[", Escape, Some("EditorVim")), "ctrl-["),
+            (KeyBinding::new("cmd-z", Undo, Some("EditorVim")), "ctrl-z"),
+            (KeyBinding::new("cmd-b", Bold, Some("EditorVim")), "ctrl-b"),
+            (KeyBinding::new("cmd-ctrl-c", InlineCode, Some("EditorVim")), "ctrl-shift-c"),
+            (KeyBinding::new("ctrl-alt-1", ApplyColorPreset1, Some("EditorVim")), "alt-shift-1"),
+            (KeyBinding::new("ctrl-alt-1", ApplyColorPreset1, Some("Editor")), "alt-shift-1"),
+            (KeyBinding::new("alt-shift-m", FormatJson, Some("Editor")), "alt-shift-m"),
+            (KeyBinding::new("alt-shift-n", CompactJson, Some("Editor")), "alt-shift-n"),
+            (KeyBinding::new("ctrl-cmd-1", SwitchSpace1, None), "alt-1"),
+            (KeyBinding::new("ctrl-cmd-9", SwitchSpace9, None), "alt-9"),
+        ] { assert_eq!(map1(binding), expected, "{expected}"); }
+
+        assert!(pc_binding(KeyBinding::new("cmd-backspace", DeleteToLineStart, Some("Editor"))).is_none());
+        assert!(pc_binding(KeyBinding::new("ctrl-backspace", Backspace, Some("Editor"))).is_none());
+        assert!(pc_binding(KeyBinding::new("ctrl-d", Delete, Some("Editor"))).is_none());
+        assert!(!["cmd-alt-c", "cmd-shift-c", "cmd-ctrl-c"].contains(&KEYS[0]));
+        for words in [KeyBinding::new("alt-left", WordLeft, Some("Editor")), KeyBinding::new("alt-right", crate::input::WordRight, Some("TextField"))] {
+            assert_ne!(map1(words), "alt-left");
+        }
+        assert_ne!(map1(KeyBinding::new("alt-shift-m", FormatJson, Some("Editor"))), map1(KeyBinding::new("cmd-alt-m", AddComment, Some("Editor"))));
+        let s1 = map1(KeyBinding::new("ctrl-cmd-1", SwitchSpace1, None));
+        let s9 = map1(KeyBinding::new("ctrl-cmd-9", SwitchSpace9, None));
+        assert!(s1 != map1(KeyBinding::new("cmd-1", SelectTab1, None)) && s9 != map1(KeyBinding::new("cmd-9", SelectLastTab, None)));
+        assert!(s1 != map1(KeyBinding::new("cmd-alt-1", TurnH1, Some("Editor"))) && s1 != map1(KeyBinding::new("ctrl-alt-1", ApplyColorPreset1, Some("Editor"))));
+        assert_eq!((super::info("workspace::ToggleVim").map(|i| i.0), super::info("workspace::ToggleOutline").map(|i| i.0), super::info("workspace::SwitchSpace1").map(|i| i.0)), (Some(2), Some(1), Some(0)));
+        assert_eq!(super::keys("⌘ + Shift + J"), if cfg!(target_os = "macos") { "⌘ + Shift + J" } else { "Ctrl + Shift + J" });
+    }
+
     #[test]
     fn mac_key_text_reads_as_windows_keys() {
-        assert_eq!(w("<code>⌘ ⌥ 1</code>"), "<code>Ctrl+Alt+1</code>");
-        assert_eq!(w("<code>⌘ +</code> / <code>⌘ -</code>"), "<code>Ctrl++</code> / <code>Ctrl+-</code>");
-        assert_eq!(w("<code>⌘ ⇧ &gt;</code>"), "<code>Ctrl+Shift+&gt;</code>");
-        assert_eq!(w("<code>⌃ ⇧ ↑</code>, <code>⇧ Tab</code>, <code>⌘ Enter</code>"), "<code>Ctrl+Shift+↑</code>, <code>Shift+Tab</code>, <code>Ctrl+Enter</code>");
-        assert_eq!(w("⌘ + Shift + 7"), "Ctrl + Shift + 7");
-        assert_eq!(w("⌘ + Control + C"), "Ctrl + Shift + C");
-        assert_eq!(w("⌘ ⌃ C"), "Ctrl+Shift+C");
-        assert_eq!(w("搜索(⌘ + J)"), "搜索(Ctrl + J)");
-        assert_eq!(w("⌘ + click"), "Ctrl + click");
-        assert_eq!(w("⌘ + 点击"), "Ctrl + 点击");
-        assert_eq!(w("⌘ + ⌥ + Home"), "Ctrl + Alt + Home");
-        assert_eq!(w("⌘C / ⌘X / ⌘V"), "Ctrl+C / Ctrl+X / Ctrl+V");
-        assert_eq!(w("⌘⇧← / ⌘⇧↓"), "Shift+Home / Ctrl+Shift+End");
-        assert_eq!(w("按 ⌘ N 新建，⌘ ,"), "按 Ctrl+N 新建，Ctrl+,");
-        assert_eq!(w("Quick new (⌘N)"), "Quick new (Ctrl+N)");
-        assert_eq!(w("On macOS, <code>⌘ ⌃ ⇧ 4</code>"), "On macOS, <code>⌘ ⌃ ⇧ 4</code>");
-        assert_eq!(w("Shift + Tab and Control"), "Shift + Tab and Control");
+        for (src, want) in [
+            ("<code>⌘ ⌥ 1</code>", "<code>Ctrl+Alt+1</code>"),
+            ("<code>⌘ +</code> / <code>⌘ -</code>", "<code>Ctrl++</code> / <code>Ctrl+-</code>"),
+            ("<code>⌘ ⇧ &gt;</code>", "<code>Ctrl+Shift+&gt;</code>"),
+            ("<code>⌃ ⇧ ↑</code>, <code>⇧ Tab</code>, <code>⌘ Enter</code>", "<code>Ctrl+Shift+↑</code>, <code>Shift+Tab</code>, <code>Ctrl+Enter</code>"),
+            ("⌘ + Shift + 7", "Ctrl + Shift + 7"),
+            ("⌘ + Control + C", "Ctrl + Shift + C"),
+            ("⌘ ⌃ C", "Ctrl+Shift+C"),
+            ("搜索(⌘ + J)", "搜索(Ctrl + J)"),
+            ("⌘ + click", "Ctrl + click"),
+            ("⌘ + 点击", "Ctrl + 点击"),
+            ("⌘ + ⌥ + Home", "Ctrl + Alt + Home"),
+            ("⌘C / ⌘X / ⌘V", "Ctrl+C / Ctrl+X / Ctrl+V"),
+            ("⌘⇧← / ⌘⇧↓", "Shift+Home / Ctrl+Shift+End"),
+            ("按 ⌘ N 新建，⌘ ,", "按 Ctrl+N 新建，Ctrl+,"),
+            ("Quick new (⌘N)", "Quick new (Ctrl+N)"),
+            ("On macOS, <code>⌘ ⌃ ⇧ 4</code>", "On macOS, <code>⌘ ⌃ ⇧ 4</code>"),
+            ("Shift + Tab and Control", "Shift + Tab and Control"),
+        ] { assert_eq!(w(src), want, "{src}"); }
     }
 }

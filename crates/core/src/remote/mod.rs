@@ -2,6 +2,7 @@ pub mod cloud;
 pub mod crypt;
 pub mod dropbox;
 pub mod engine;
+#[cfg(test)]
 mod fake;
 pub mod gdrive;
 #[cfg(not(any(target_family = "wasm", target_os = "ios")))]
@@ -18,6 +19,7 @@ pub mod webdav;
 
 #[cfg(not(any(target_family = "wasm", target_os = "ios")))]
 pub use ureq_http::UreqHttp;
+#[cfg(test)]
 pub use fake::FakeRemote;
 #[cfg(not(any(target_family = "wasm", target_os = "ios")))]
 pub use gh::{Gh, GhCommand, GhStatus, SystemGh};

@@ -305,21 +305,6 @@ pub fn is_element_in_frame(e: &Element, elements: &[Element], map: &dyn Elements
     false
 }
 
-pub fn should_apply_frame_clip(e: &Element, frame: &Element, fs: &FrameState, elements: &[Element], map: &dyn ElementsMap, mut checked_groups: Option<&mut FxHashMap<String, bool>>) -> bool {
-    if !fs.clip || !is_frame_clippable(e, map) { return false; }
-    let record = |v: bool, cg: &mut Option<&mut FxHashMap<String, bool>>| { if let Some(c) = cg { for g in &e.group_ids { c.insert(g.clone(), v); } } v };
-    if e.frame_id.as_deref() == Some(frame.id.as_str()) {
-        let v = is_element_in_frame(e, elements, map, fs, Some(frame), checked_groups.as_deref_mut());
-        return record(v, &mut checked_groups);
-    }
-    if is_element_intersecting_frame(e, frame, map) || is_element_containing_frame(e, frame, map) { return record(true, &mut checked_groups); }
-    if fs.being_dragged && !e.group_ids.is_empty() && !elements_are_in_frame_bounds(&[e], frame, map) {
-        let v = is_element_in_frame(e, elements, map, fs, Some(frame), checked_groups.as_deref_mut());
-        return record(v, &mut checked_groups);
-    }
-    false
-}
-
 pub const DEFAULT_FRAME_NAME: &str = "Frame";
 pub const DEFAULT_AI_FRAME_NAME: &str = "AI Frame";
 

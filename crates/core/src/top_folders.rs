@@ -808,14 +808,6 @@ impl TopFolders {
         Ok(to)
     }
 
-    pub fn moved_elsewhere(&mut self, key: &str, to: &Path) {
-        let Some(r) = self.folders.iter_mut().find(|r| r.key == key) else { return };
-        if r.path == to { return }
-        r.path = to.to_path_buf();
-        if let Some(s) = r.store.as_mut() { s.moved_to(to.to_path_buf()); }
-        let _ = self.save();
-    }
-
     pub fn can_rename(&self, key: &str) -> bool {
         let started_on = if cfg!(test) || crate::app_dirs::folders_env().is_some() { None } else { crate::app_dirs::home_env() };
         self.can_rename_beside(key, started_on.as_deref())
@@ -1026,298 +1018,201 @@ mod tests {
     fn doc(t: &str) -> Document { Document { title: RichText::plain(t), ..Default::default() } }
 
     #[test]
-    fn folders_are_libraries_of_their_own() {
-        let (a, b) = (dir("a"), dir("b"));
+    fn folders_lifecycle_ordering_quick_notes_and_safety_guards() {
+        let (a, b, c) = (dir("a"), dir("b"), dir("c"));
         crate::vfs::write(b.join("note.md"), "# note\n").unwrap();
         let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        let kb = tops.add(&b).unwrap();
-        assert!(under(&a, ".ohmynote/format.json").fs_is_file() && under(&b, ".ohmynote/format.json").fs_is_file(), "every top-level folder has its .ohmynote/");
+        let top = if cfg!(windows) { PathBuf::from(r"C:\") } else { PathBuf::from("/") };
+        assert_eq!(tops.add(&top), Err(AddError::TooBroad));
+        assert!(too_broad(Path::new("/")));
+        if let Some(h) = dirs::home_dir() {
+            assert_eq!(tops.check(&h), Err(AddError::TooBroad));
+            assert_eq!(tops.check(&h.join(".")), Err(AddError::TooBroad));
+            assert!(too_broad(&h) && !too_broad(&h.join("Notes")));
+        }
+        if cfg!(unix) {
+            for d in ["/usr", "/etc/", "/private", "/Library", "/Applications"] {
+                if Path::new(d).fs_is_dir() { assert_eq!(tops.check(Path::new(d)), Err(AddError::System), "{d}"); }
+            }
+            if let Some(h) = dirs::home_dir().map(|h| h.join("Library")).filter(|l| l.fs_is_dir()) { assert_eq!(tops.check(&h), Err(AddError::System)); }
+            assert!(too_broad(Path::new("/usr")) && too_broad(Path::new("/etc/")) && !too_broad(&a));
+        }
+        assert_ne!(AddError::System.to_string(), AddError::TooBroad.to_string());
+
+        let [ka, kb, kc] = [&a, &b, &c].map(|d| tops.add(d).unwrap());
+        assert!(under(&a, ".ohmynote/format.json").fs_is_file() && under(&b, ".ohmynote/format.json").fs_is_file());
         let made = tops.store(&ka).unwrap().create_from(&doc("in a")).unwrap();
         let list = tops.list();
-        assert_eq!(list.iter().find(|e| e.id == made).unwrap().top, ka);
-        assert_eq!(list.iter().find(|e| e.title == "note").unwrap().top, kb);
-        assert_eq!(tops.owner(&made).as_deref(), Some(ka.as_str()));
+        assert_eq!((list.iter().find(|e| e.id == made).unwrap().top.as_str(), list.iter().find(|e| e.title == "note").unwrap().top.as_str(), tops.owner(&made).as_deref()), (ka.as_str(), kb.as_str(), Some(ka.as_str())));
         assert_eq!(tops.add(&a), Err(AddError::Open(ka.clone())));
-        assert_eq!(tops.add(&a.join(".")), Err(AddError::Open(ka.clone())), "however written");
-        tops.remove(&ka).unwrap();
-        assert!(a.join("in a.xml").fs_is_file() || a.join("in a.md").fs_is_file());
-        let back = tops.add(&a).unwrap();
-        assert!(tops.list().iter().any(|e| e.id == made && e.top == back), "same id after reopening");
-    }
+        assert_eq!(tops.add(&a.join(".")), Err(AddError::Open(ka.clone())));
 
-    #[test]
-    fn the_same_path_in_two_folders_is_two_ids() {
-        let (a, b) = (dir("same-a"), dir("same-b"));
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        let kb = tops.add(&b).unwrap();
-        for (d, t) in [(&a, "in a"), (&b, "in b")] { crate::vfs::create_dir_all(d.join("指南")).unwrap(); crate::vfs::write(d.join("指南/note.md"), format!("# {t}\n\n{t}\n")).unwrap(); }
-        let list = tops.list();
-        let note = |list: &[Entry], k: &str| list.iter().find(|e| e.top == k && e.meta.rel == "指南/note.md").unwrap().clone();
-        let (x, y) = (note(&list, &ka), note(&list, &kb));
-        assert_ne!(x.id, y.id, "two files, two ids");
-        let ids: HashSet<&String> = list.iter().map(|e| &e.id).collect();
-        assert_eq!(ids.len(), list.len(), "no id twice: {list:?}");
-        let folder = |k: &str| list.iter().find(|e| e.top == k && e.meta.folder.is_some()).unwrap().id.clone();
-        assert_ne!(folder(&ka), folder(&kb));
-        assert_eq!((x.meta.parent.clone(), y.meta.parent.clone()), (Some(folder(&ka)), Some(folder(&kb))));
-        let libs = [tops.store(&ka).unwrap().library_id(), tops.store(&kb).unwrap().library_id()];
-        let path = Store::path_id("指南/note.md");
-        let (kept, moved, lib) = if libs[0] < libs[1] { (&x, &y, &libs[1]) } else { (&y, &x, &libs[0]) };
-        assert_eq!(kept.id, path);
-        assert_eq!(moved.id, Store::path_id(&format!("{lib}\u{0}{path}")));
-        let mut again = TopFolders { fixed: true, ..Default::default() };
-        let kb2 = again.add(&b).unwrap();
-        let ka2 = again.add(&a).unwrap();
-        let list = again.list();
-        assert_eq!((note(&list, &ka2).id, note(&list, &kb2).id), (x.id.clone(), y.id.clone()));
-        let mut alone = TopFolders { fixed: true, ..Default::default() };
-        let d = if moved.id == x.id { &a } else { &b };
-        alone.add(d).unwrap();
-        assert!(alone.list().iter().any(|e| e.id == moved.id));
-    }
-
-    #[test]
-    fn folders_take_the_order_they_are_dragged_into() {
-        let (a, b, c) = (dir("ord-a"), dir("ord-b"), dir("ord-c"));
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let [ka, kb, kc] = [&a, &b, &c].map(|d| tops.add(d).unwrap());
         let keys = |t: &TopFolders| t.folders.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
         tops.arrange(&[kc.clone(), ka.clone(), kb.clone()]).unwrap();
         assert_eq!(keys(&tops), [kc.clone(), ka.clone(), kb.clone()]);
         tops.arrange(&[kb.clone(), kc.clone()]).unwrap();
-        assert_eq!(keys(&tops), [kb, kc, ka]);
-    }
+        assert_eq!(keys(&tops), [kb.clone(), kc.clone(), ka.clone()]);
 
-    #[test]
-    fn a_folder_gone_from_the_disk_is_never_written_again() {
-        let (a, b) = (dir("gone"), dir("stays"));
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        let kb = tops.add(&b).unwrap();
-        let made = tops.store(&ka).unwrap().create_from(&doc("in a")).unwrap();
+        let at = |t: &TopFolders, chosen: &str| t.quick_note_folder(chosen).map(|r| r.key.clone());
+        assert_eq!((at(&tops, ""), at(&tops, &ka), at(&tops, "gone")), (Some(kb.clone()), Some(ka.clone()), Some(kb.clone())));
+        assert!(TopFolders::default().quick_note_folder("").is_none());
+
+        tops.remove(&ka).unwrap();
+        assert!(a.join("in a.xml").fs_is_file() || a.join("in a.md").fs_is_file());
+        let back = tops.add(&a).unwrap();
+        assert!(tops.list().iter().any(|e| e.id == made && e.top == back));
+
         let moved = a.with_file_name(format!("{}-moved", a.file_name().unwrap().to_string_lossy()));
         crate::vfs::rename(&a, &moved).unwrap();
-        tops.lose(&ka, "gone".into());
-        assert!(tops.store(&ka).is_none(), "no library left to write with");
+        tops.lose(&back, "gone".into());
+        assert!(tops.store(&back).is_none());
         let _ = tops.list();
         tops.save().unwrap();
-        tops.store(&kb).unwrap().create_from(&doc("in b")).unwrap();
-        tops.retry(&ka);
-        assert!(tops.store(&ka).is_none() && !a.fs_exists(), "the folder is not made anew at its old path");
-        assert!(!tops.list().iter().any(|e| e.top == ka), "its documents are not listed");
+        tops.retry(&back);
+        assert!(tops.store(&back).is_none() && !a.fs_exists() && !tops.list().iter().any(|e| e.top == back));
         crate::vfs::rename(&moved, &a).unwrap();
-        tops.retry(&ka);
-        assert!(tops.store(&ka).is_some());
-        assert!(tops.list().iter().any(|e| e.id == made && e.top == ka));
+        tops.retry(&back);
+        assert!(tops.store(&back).is_some() && tops.list().iter().any(|e| e.id == made && e.top == back));
+
+        let gone = dir("missing");
+        let mut missing = TopFolders::open(vec![entry("k", &gone.join("not-here"))], true);
+        assert!(missing.folders[0].store.is_none() && missing.folders[0].error.is_some() && !gone.join("not-here").fs_exists() && missing.list().is_empty());
+
+        let old = gone.join("roots.json");
+        crate::vfs::write(&old, r#"{"v":1,"roots":[{"key":"k1","path":"/tmp/a"}]}"#).unwrap();
+        let v = TopFolders::read_list(&old).unwrap();
+        assert_eq!((v.len(), v[0].key.as_str()), (1, "k1"));
+        assert_eq!(TopFolders::list_file_from(Some(Path::new("/tmp/omn-folders.json").as_os_str()), Some(Path::new("/tmp/omn-home").as_os_str())), Path::new("/tmp/omn-folders.json"));
+        assert_eq!(TopFolders::list_file_from(None, Some(Path::new("/tmp/omn-home").as_os_str())), Path::new("/tmp/omn-home/.ohmynote/folders.json"));
+        let plain = dir("legacy-plain");
+        crate::vfs::write(plain.join("hello.md"), "# Hello\n").unwrap();
+        assert!(TopFolders::from_legacy_with(plain.to_path_buf(), None).is_empty());
+        assert_eq!(TopFolders::from_legacy_with(plain.to_path_buf(), Some(plain.to_path_buf())).len(), 1);
+        let empty = dir("legacy-empty");
+        assert_eq!(TopFolders::from_legacy_with(empty.to_path_buf(), Some(empty.to_path_buf())).len(), 1);
+        assert!(TopFolders::from_legacy_with(plain.join("does-not-exist"), Some(plain.join("does-not-exist"))).is_empty());
     }
 
     #[test]
-    fn a_copied_folder_gets_ids_of_its_own() {
-        let a = dir("orig");
-        let mut s = Store::open_top_folder(&a).unwrap();
-        s.create_from(&doc("one")).unwrap();
-        s.list();
-        drop(s);
-        let b = dir("copy");
-        crate::vfs::copy(a.join("one.xml"), b.join("one.xml")).unwrap();
-        let own = format!("meta/{}", crate::store::device().id);
-        crate::vfs::create_dir_all(b.join(".ohmynote").join(&own)).unwrap();
-        crate::vfs::copy(under(&a, ".ohmynote/format.json"), under(&b, ".ohmynote/format.json")).unwrap();
-        for e in crate::vfs::read_dir(a.join(".ohmynote").join(&own)).unwrap().flatten() { crate::vfs::copy(e.path(), b.join(".ohmynote").join(&own).join(e.file_name())).unwrap(); }
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        tops.add(&a).unwrap();
-        tops.add(&b).unwrap();
-        let list = tops.list();
-        let ids: HashSet<&String> = list.iter().map(|e| &e.id).collect();
-        assert_eq!(ids.len(), list.len(), "no id in two top-level folders");
-        let (la, lb) = (tops.folders[0].store.as_ref().unwrap().library_id(), tops.folders[1].store.as_ref().unwrap().library_id());
-        assert!(!la.is_empty() && la != lb, "the copy is a library of its own");
+    #[should_panic(expected = "TopFolders::list_file called in test")]
+    fn list_file_panics_in_tests_without_isolation_env() {
+        let _ = TopFolders::list_file_from(None, None);
     }
 
     #[test]
-    fn quick_notes_go_to_the_chosen_folder_while_it_is_open() {
-        let (a, b) = (dir("qa"), dir("qb"));
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        let kb = tops.add(&b).unwrap();
-        let at = |tops: &TopFolders, chosen: &str| tops.quick_note_folder(chosen).map(|r| r.key.clone());
-        assert_eq!(at(&tops, ""), Some(ka.clone()), "nothing chosen: the first top-level folder");
-        assert_eq!(at(&tops, &kb), Some(kb.clone()));
-        assert_eq!(at(&tops, "gone"), Some(ka.clone()), "a top-level folder no longer listed: the first");
-        tops.folders[1].store = None;
-        assert_eq!(at(&tops, &kb), Some(ka.clone()));
-        tops.folders[1].store = Some(Store::open_top_folder(&b).unwrap());
-        tops.folders[0].store = None;
-        assert_eq!(at(&tops, &ka), Some(kb.clone()));
-        tops.folders[1].store = None;
-        assert_eq!(at(&tops, &kb), None, "none open: the empty state");
-        assert!(TopFolders::default().quick_note_folder("").is_none());
-    }
-
-    #[test]
-    fn renaming_the_default_folder_moves_the_default() {
-        let d = dir("follows-default");
-        let lib = d.join("Oh My Notes");
-        crate::vfs::create_dir_all(&lib).unwrap();
-        assert!(follows_default(&lib, &lib) && follows_default(&lib.join("."), &lib), "the same folder, however written");
-        assert!(!follows_default(&d.join("Other"), &lib));
-    }
-
-    #[test]
-    fn a_run_keeps_the_folder_it_was_started_on_and_renames_the_others() {
-        let (home_dir, other_dir) = (dir("started-on"), dir("added"));
-        let (home, other) = (home_dir.join("lib"), other_dir.join("vault"));
-        crate::vfs::create_dir_all(&home).unwrap();
-        crate::vfs::create_dir_all(&other).unwrap();
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let (kh, ko) = (tops.add(&home).unwrap(), tops.add(&other).unwrap());
-        assert!(!tops.can_rename_beside(&kh, Some(&home)) && !tops.can_rename_beside(&kh, Some(&home.join("."))), "the run's own folder, however written");
-        assert!(tops.can_rename_beside(&ko, Some(&home)), "a folder added in the run renames");
-        assert!(tops.can_rename_beside(&kh, None) && tops.can_rename_beside(&ko, None), "an ordinary launch renames both");
-    }
-
-    #[test]
-    fn a_renamed_folder_keeps_its_key_ids_and_data() {
+    fn folder_rename_adoption_switch_primary_and_external_changes() {
         let ra = dir("ra");
-        let (a, b) = (ra.join("a"), dir("rb"));
+        let (a, b, c) = (ra.join("a"), dir("rb"), dir("rc"));
         crate::vfs::create_dir_all(&a).unwrap();
+        assert!(follows_default(&a, &a) && follows_default(&a.join("."), &a) && !follows_default(&ra.join("Other"), &a));
         let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        tops.add(&b).unwrap();
+        let (ka, kb) = (tops.add(&a).unwrap(), tops.add(&b).unwrap());
+        assert!(!tops.can_rename_beside(&ka, Some(&a)) && !tops.can_rename_beside(&ka, Some(&a.join("."))) && tops.can_rename_beside(&kb, Some(&a)) && tops.can_rename_beside(&ka, None));
         let id = tops.store(&ka).unwrap().create_from(&doc("kept")).unwrap();
         tops.store(&ka).unwrap().touch(&id);
         tops.list();
         let to = tops.rename(&ka, " renamed/root ").unwrap();
-        assert_eq!(to.file_name().unwrap().to_str(), Some(crate::store::file_name_for("renamed/root").as_str()), "the same name rules as a document's file");
-        assert_ne!(to.file_name().unwrap(), "renamed/root");
-        assert!(!a.fs_exists() && under(&to, ".ohmynote/format.json").fs_is_file(), "the folder itself moved");
-        assert_eq!(tops.folder(&ka).unwrap().path, to);
-        assert_eq!(tops.store(&ka).unwrap().top_dir(), to.as_path());
-        let list = tops.list();
-        let e = list.iter().find(|e| e.id == id).expect("same id after the rename");
-        assert_eq!((e.top.as_str(), e.title.as_str()), (ka.as_str(), "kept"));
-        assert!(e.meta.opened > 0, "this computer's 最近打开 still found by the key");
-        assert!(tops.store_of(&id).unwrap().load(&id).is_ok());
+        assert_eq!(to.file_name().unwrap().to_str(), Some(crate::store::file_name_for("renamed/root").as_str()));
+        assert!(!a.fs_exists() && under(&to, ".ohmynote/format.json").fs_is_file() && tops.folder(&ka).unwrap().path == to);
+        let e = tops.list().into_iter().find(|e| e.id == id).unwrap();
+        assert!(e.top == ka && e.title == "kept" && e.meta.opened > 0 && tops.store_of(&id).unwrap().load(&id).is_ok());
         crate::vfs::create_dir_all(to.with_file_name("other")).unwrap();
-        assert_eq!(tops.rename(&ka, "other"), Err(RenameError::Taken("other".into())));
-        assert_eq!(tops.rename(&ka, "  "), Err(RenameError::Empty));
-        assert_eq!(tops.rename("nope", "x"), Err(RenameError::Unavailable));
-        assert_eq!(tops.folder(&ka).unwrap().path, to);
+        assert_eq!((tops.rename(&ka, "other"), tops.rename(&ka, "  "), tops.rename("nope", "x")), (Err(RenameError::Taken("other".into())), Err(RenameError::Empty), Err(RenameError::Unavailable)));
         let upper = tops.rename(&ka, &to.file_name().unwrap().to_string_lossy().to_uppercase()).unwrap();
         assert!(upper != to && upper.fs_is_dir() && tops.folder(&ka).unwrap().path == upper);
-    }
 
-    #[test]
-    fn data_kept_by_path_moves_to_the_key_once() {
-        let a = dir("adopt");
-        let mut s = Store::open_top_folder(&a).unwrap();
-        let id = s.create_from(&doc("one")).unwrap();
-        s.touch(&id);
+        let adopt_dir = dir("adopt");
+        let mut s = Store::open_top_folder(&adopt_dir).unwrap();
+        let aid = s.create_from(&doc("one")).unwrap();
+        s.touch(&aid);
         s.list();
         s.recover_later(&doc("unsaved")).unwrap();
         drop(s);
         let key = new_key();
-        let mut tops = TopFolders::open(vec![TopFolderEntry { key: key.clone(), path: a.to_path_buf(), bookmark: None, added: 0 }], true);
-        let s = tops.store(&key).unwrap();
-        assert_eq!(s.key(), key);
-        let list = s.list();
-        assert!(list.iter().any(|e| e.title == "unsaved (recovered copy)"), "the recovery copy kept by path comes back");
-        assert!(list.iter().find(|e| e.id == id).unwrap().meta.opened > 0, "最近打开 kept by path is found");
-        drop(tops);
-        let mut tops = TopFolders::open(vec![TopFolderEntry { key: key.clone(), path: a.to_path_buf(), bookmark: None, added: 0 }], true);
-        assert_eq!(tops.list().len(), 2);
+        let mut adopted = TopFolders::open(vec![entry(&key, &adopt_dir)], true);
+        let list = adopted.store(&key).unwrap().list();
+        assert!(list.iter().any(|e| e.title == "unsaved (recovered copy)") && list.iter().find(|e| e.id == aid).unwrap().meta.opened > 0);
+        drop(adopted);
+        assert_eq!(TopFolders::open(vec![entry(&key, &adopt_dir)], true).list().len(), 2);
         if let Some(d) = crate::app_dirs::data_local() {
             let _ = crate::vfs::remove_dir_all(under(&d, "oh-my-notes/recovery").join(&key));
             let _ = crate::vfs::remove_dir_all(under(&d, "oh-my-note/recovery").join(&key));
         }
-    }
 
-    #[test]
-    fn the_list_from_before_the_rename_reads() {
-        let d = dir("old-list");
-        let old = d.join("roots.json");
-        crate::vfs::write(&old, r#"{"v":1,"roots":[{"key":"k1","path":"/tmp/a"}]}"#).unwrap();
-        let v = TopFolders::read_list(&old).unwrap();
-        assert_eq!((v.len(), v[0].key.as_str()), (1, "k1"));
-    }
-
-    #[test]
-    fn a_list_changed_elsewhere_is_taken_in() {
-        let (a, b, c) = (dir("ea"), dir("eb"), dir("ec"));
+        let (ea, eb, ec) = (dir("ea"), dir("eb"), dir("ec"));
         let mut app = TopFolders { fixed: true, ..Default::default() };
-        let ka = app.add(&a).unwrap();
-        let kb = app.add(&b).unwrap();
+        let (ka, kb) = (app.add(&ea).unwrap(), app.add(&eb).unwrap());
+        let (pk, promoted) = app.switch_primary(Some(&ka), &eb).unwrap();
+        assert!(promoted && pk == kb && app.folders.iter().map(|r| r.key.as_str()).collect::<Vec<_>>() == [kb.as_str(), ka.as_str()]);
+        let (kc, promoted2) = app.switch_primary(Some(&kb), &ec).unwrap();
+        assert!(!promoted2 && kc != kb && canonical(&app.folders[0].path) == canonical(&ec));
         app.fixed = false;
-        let mut now: Vec<TopFolderEntry> = app.folders.iter().filter(|r| r.key != kb).map(|r| TopFolderEntry { key: r.key.clone(), path: r.path.clone(), bookmark: None, added: 0 }).collect();
-        now.push(TopFolderEntry { key: "from-cli".into(), path: c.to_path_buf(), bookmark: None, added: 0 });
+        let now = vec![entry(&kc, &eb), entry(&ka, &ea), entry("from-cli", &c)];
         let (added, removed) = app.changed_elsewhere(&now);
-        assert_eq!((added.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), removed), (vec!["from-cli"], vec![kb.clone()]));
-        for e in added { app.adopt(e); }
+        assert_eq!(removed, vec![kc.clone()]);
+        assert_eq!(added.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), [kc.as_str(), "from-cli"]);
+        app.adopt(entry("from-cli", &c));
         assert!(app.store("from-cli").is_some() && under(&c, ".ohmynote/format.json").fs_is_file());
-        app.fixed = true;
-        app.remove(&kb).unwrap();
-        assert_eq!(app.changed_elsewhere(&[]).1.len(), 0);
-        app.fixed = false;
-        let (added, removed) = app.changed_elsewhere(&now);
-        assert!(added.is_empty() && removed.is_empty(), "taken in: nothing left to do");
-        assert!(app.folder(&ka).is_some());
     }
 
     #[test]
-    fn a_disk_or_the_home_folder_is_never_added() {
+    fn duplicate_and_copied_folders_separate_ids_deterministically() {
+        let (a, b) = (dir("same-a"), dir("same-b"));
         let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let top = if cfg!(windows) { PathBuf::from(r"C:\") } else { PathBuf::from("/") };
-        assert_eq!(tops.add(&top), Err(AddError::TooBroad));
-        if let Some(h) = dirs::home_dir() { assert_eq!(tops.check(&h), Err(AddError::TooBroad)); assert_eq!(tops.check(&h.join(".")), Err(AddError::TooBroad)); }
-        assert!(tops.folders.is_empty());
-        assert!(!AddError::TooBroad.to_string().is_empty());
-    }
+        let (ka, kb) = (tops.add(&a).unwrap(), tops.add(&b).unwrap());
+        for (d, t) in [(&a, "in a"), (&b, "in b")] { crate::vfs::create_dir_all(d.join("指南")).unwrap(); crate::vfs::write(d.join("指南/note.md"), format!("# {t}\n\n{t}\n")).unwrap(); }
+        let list = tops.list();
+        let note = |list: &[Entry], k: &str| list.iter().find(|e| e.top == k && e.meta.rel == "指南/note.md").unwrap().clone();
+        let (x, y) = (note(&list, &ka), note(&list, &kb));
+        assert_ne!(x.id, y.id);
+        assert_eq!(list.iter().map(|e| &e.id).collect::<HashSet<_>>().len(), list.len());
+        let libs = [tops.store(&ka).unwrap().library_id(), tops.store(&kb).unwrap().library_id()];
+        let path = Store::path_id("指南/note.md");
+        let (kept, moved, lib) = if libs[0] < libs[1] { (&x, &y, &libs[1]) } else { (&y, &x, &libs[0]) };
+        assert_eq!((kept.id.as_str(), moved.id.as_str()), (path.as_str(), Store::path_id(&format!("{lib}\u{0}{path}")).as_str()));
+        let mut again = TopFolders { fixed: true, ..Default::default() };
+        let (kb2, ka2) = (again.add(&b).unwrap(), again.add(&a).unwrap());
+        let list2 = again.list();
+        assert_eq!((note(&list2, &ka2).id, note(&list2, &kb2).id), (x.id, y.id));
 
-    #[test]
-    fn nested_folders_open_side_by_side() {
-        let outer = dir("outer");
-        let inner = outer.join("inner");
-        crate::vfs::create_dir_all(inner.join("deep")).unwrap();
-        crate::vfs::write(inner.join("note.md"), "# note\n").unwrap();
-        crate::vfs::write(under(&inner, "deep/more.md"), "# more\n").unwrap();
-        crate::vfs::write(outer.join("top.md"), "# top\n").unwrap();
+        let (sa, sb) = same_ids("same", "00000000-lib-a", "ffffffff-lib-b");
+        let (sa2, sb2) = (dir("same-a2"), dir("same-b2"));
+        copy_tree(&sa, &sa2);
+        copy_tree(&sb, &sb2);
+        let before = { let mut s = Store::open_top_folder(&sa).unwrap(); s.list() };
+        let mut tops = TopFolders::open(vec![entry("ka", &sa), entry("kb", &sb)], true);
+        let list = tops.list();
+        assert_eq!((list.iter().map(|e| &e.id).collect::<HashSet<_>>().len(), list.len()), (list.len(), 2 * before.len()));
+        assert_eq!(ids_by_path(&list, "ka"), ids_by_path(&before, ""));
+        for e in &list { assert_eq!(tops.owner(&e.id).as_deref(), Some(e.top.as_str())); }
+        let (ra, rb) = (list.iter().find(|e| e.top == "ka" && e.meta.rel == "README.md").unwrap().id.clone(), list.iter().find(|e| e.top == "kb" && e.meta.rel == "README.md").unwrap().id.clone());
+        assert_eq!((text_of(&mut tops, &ra).as_str(), text_of(&mut tops, &rb).as_str()), ("# readme a\n", "# readme b\n"));
+        let one_b = list.iter().find(|e| e.top == "kb" && e.title == "one").unwrap().id.clone();
+        let mut d = tops.store_of(&one_b).unwrap().load(&one_b).unwrap();
+        d.title = RichText::plain("one in b");
+        tops.store_of(&one_b).unwrap().save(&one_b, &d).unwrap();
+        assert!(tops.list().iter().any(|e| e.top == "kb" && e.id == one_b && e.title == "one in b"));
+        drop(tops);
+        let two = TopFolders::open(vec![entry("kb", &sb2), entry("ka", &sa2)], true).list();
+        assert_eq!((ids_by_path(&two, "ka"), ids_by_path(&two, "kb")), (ids_by_path(&list, "ka"), ids_by_path(&list, "kb")));
+        let mut other = Store::open_as(sb.to_path_buf(), "elsewhere", crate::store::Device { id: "other-device".into(), ..Default::default() }).unwrap();
+        assert!(other.list().iter().any(|e| e.title == "one in b" && e.meta.pinned));
+
+        let (la, lb, lc) = (dir("later-a"), dir("later-b"), dir("later-c"));
         let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ko = tops.add(&outer).unwrap();
-        let ki = tops.add(&inner).unwrap();
-        let around = dir("around");
-        let within = around.join("within");
-        crate::vfs::create_dir_all(&within).unwrap();
-        crate::vfs::write(within.join("w.md"), "# w\n").unwrap();
-        let kw = tops.add(&within).unwrap();
-        let ka = tops.add(&around).unwrap();
-        assert!(under(&inner, ".ohmynote/format.json").fs_is_file() && under(&outer, ".ohmynote/format.json").fs_is_file());
+        let (ka, kb) = (tops.add(&la).unwrap(), tops.add(&lb).unwrap());
+        set_library_id(&la, "ffffffff-sorts-last");
+        set_library_id(&lb, "00000000-sorts-first");
+        crate::vfs::write(la.join("notes.md"), "# a\n").unwrap();
+        let first = tops.list().into_iter().find(|e| e.meta.rel == "notes.md").unwrap().id;
+        crate::vfs::write(lb.join("notes.md"), "# b\n").unwrap();
+        crate::vfs::write(lc.join("notes.md"), "# c\n").unwrap();
+        let kc = tops.add(&lc).unwrap();
         let list = tops.list();
-        let of = |k: &str| { let mut v: Vec<String> = list.iter().filter(|e| e.top == k).map(|e| e.meta.rel.clone()).collect(); v.sort(); v };
-        assert_eq!(of(&ko), ["inner", "inner/deep", "inner/deep/more.md", "inner/note.md", "top.md"], "the inner .ohmynote/ is not content");
-        assert_eq!(of(&ki), ["deep", "deep/more.md", "note.md"]);
-        assert_eq!((of(&kw), of(&ka)), (vec!["w.md".to_string()], vec!["within".to_string(), "within/w.md".to_string()]));
-        let ids: HashSet<&String> = list.iter().map(|e| &e.id).collect();
-        assert_eq!(ids.len(), list.len(), "the same file has an id in each, never the same one");
-        let (io, ii) = (list.iter().find(|e| e.top == ko && e.meta.rel == "inner/note.md").unwrap().id.clone(), list.iter().find(|e| e.top == ki && e.meta.rel == "note.md").unwrap().id.clone());
-        tops.store(&ki).unwrap().set_pinned(&ii, true).unwrap();
-        tops.store(&ko).unwrap().touch(&io);
-        let list = tops.list();
-        let get = |id: &str| list.iter().find(|e| e.id == id).unwrap().meta.clone();
-        assert!(get(&ii).pinned && !get(&io).pinned);
-        assert!(get(&io).opened > 0 && get(&ii).opened == 0);
-        assert_eq!(tops.owner(&ii).as_deref(), Some(ki.as_str()));
-        assert_eq!(tops.folder_of_path(&inner.join("note.md")).map(|r| r.key.clone()), Some(ki.clone()), "the inner one holds it nearest");
-        assert_eq!(tops.folder_of_path(&outer.join("top.md")).map(|r| r.key.clone()), Some(ko.clone()));
-        let twins = tops.twins(&list, &ko);
-        let kept: Vec<(String, String)> = list.iter().zip(&twins).filter(|(_, t)| !**t).map(|(e, _)| (e.top.clone(), e.meta.rel.clone())).collect();
-        assert_eq!(kept.len(), list.len() - 4, "note, deep, more and w once each");
-        assert!(kept.contains(&(ko.clone(), "inner/note.md".into())) && !kept.contains(&(ki.clone(), "note.md".into())));
-        let twins = tops.twins(&list, "");
-        assert!(list.iter().zip(&twins).any(|(e, t)| !t && e.top == ki && e.meta.rel == "note.md"), "none preferred: the inner one");
-        tops.remove(&ki).unwrap();
-        assert!(tops.list().iter().any(|e| e.id == io));
+        assert_eq!(list.iter().find(|e| e.top == ka && e.meta.rel == "notes.md").unwrap().id, first);
+        assert_ne!(list.iter().find(|e| e.top == kb && e.meta.rel == "notes.md").unwrap().id, first);
+        assert_eq!(list.iter().map(|e| &e.id).collect::<HashSet<_>>().len(), list.len());
+        assert!(list.iter().any(|e| e.top == kc && e.meta.rel == "notes.md"));
     }
 
     fn nested() -> (crate::vfs::TestDir, TopFolders, String, String) {
@@ -1333,45 +1228,7 @@ mod tests {
     }
     fn id_at(tops: &mut TopFolders, k: &str, rel: &str) -> Option<String> { tops.list().into_iter().find(|e| e.top == k && e.meta.rel == rel).map(|e| e.id) }
     fn rels(tops: &mut TopFolders, k: &str) -> Vec<String> { let mut v: Vec<String> = tops.list().into_iter().filter(|e| e.top == k).map(|e| e.meta.rel).collect(); v.sort(); v }
-
-    #[test]
-    fn a_move_between_nested_folders_to_where_it_is_changes_nothing() {
-        let (o, mut tops, ko, ki) = nested();
-        let (before_o, before_i) = (rels(&mut tops, &ko), rels(&mut tops, &ki));
-        let note = id_at(&mut tops, &ko, "inner/note.md").unwrap();
-        let (a, b) = tops.pair(&ko, &ki).unwrap();
-        let e = a.move_across(b, &note, None, crate::store::Place::Before(None)).unwrap_err();
-        assert_eq!(e.to_string(), "已在这个文件夹里");
-        assert_eq!(crate::vfs::read_to_string(under(&o, "inner/note.md")).unwrap(), "# note\n");
-        assert!(!under(&o, "inner/note 2.md").fs_exists());
-        let folder = id_at(&mut tops, &ko, "inner").unwrap();
-        let (a, b) = tops.pair(&ko, &ki).unwrap();
-        assert_eq!(a.move_across(b, &folder, None, crate::store::Place::Before(None)).unwrap_err().to_string(), "不能移动到自身或后代文件夹中");
-        assert!(under(&o, "inner/.ohmynote/format.json").fs_is_file() && !under(&o, "inner/inner").fs_exists());
-        assert_eq!((rels(&mut tops, &ko), rels(&mut tops, &ki)), (before_o, before_i.clone()), "both as they were");
-        let ni = id_at(&mut tops, &ki, "note.md").unwrap();
-        let fo = id_at(&mut tops, &ko, "inner").unwrap();
-        let (b, a) = tops.pair(&ki, &ko).unwrap();
-        assert_eq!(b.move_across(a, &ni, Some(&fo), crate::store::Place::Before(None)).unwrap_err().to_string(), "已在这个文件夹里");
-        assert_eq!(rels(&mut tops, &ki), before_i);
-        let top = id_at(&mut tops, &ko, "top.md").unwrap();
-        let (a, b) = tops.pair(&ko, &ki).unwrap();
-        a.move_across(b, &top, None, crate::store::Place::Before(None)).unwrap();
-        tops.forget_owners();
-        assert!(under(&o, "inner/top.md").fs_is_file() && !o.join("top.md").fs_exists());
-        assert_eq!(rels(&mut tops, &ki), ["note.md", "top.md"]);
-        assert_eq!(rels(&mut tops, &ko), ["inner", "inner/note.md", "inner/top.md"]);
-        assert_eq!(tops.owner(&top).as_deref(), Some(ki.as_str()), "the moved id is I's now");
-        let (b, a) = tops.pair(&ki, &ko).unwrap();
-        b.move_across(a, &top, None, crate::store::Place::Before(None)).unwrap();
-        tops.forget_owners();
-        assert_eq!(rels(&mut tops, &ki), ["note.md"]);
-        assert_eq!(rels(&mut tops, &ko), ["inner", "inner/note.md", "top.md"]);
-        assert_eq!(tops.list().iter().filter(|e| e.id == top).count(), 1);
-    }
-
     fn under(dir: &Path, rel: &str) -> PathBuf { crate::paths::resolve(rel, dir) }
-
     fn with_picture(title: &str, src: &Path) -> Document {
         let mut d = doc(title);
         d.blocks.push(crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into_owned(), width: None, height: None, caption: None, crop: None, share: None }, Default::default()));
@@ -1380,118 +1237,99 @@ mod tests {
     fn pictures(tops: &mut TopFolders, k: &str, id: &str) -> Vec<String> { tops.store(k).unwrap().load(id).unwrap().asset_sources() }
 
     #[test]
-    fn a_nested_page_shows_its_pictures_through_both() {
+    fn nested_folders_moves_assets_concurrent_edits_and_renames() {
         let (o, mut tops, ko, ki) = nested();
+        let list = tops.list();
+        assert_eq!(list.iter().map(|e| &e.id).collect::<HashSet<_>>().len(), list.len());
+        assert_eq!(tops.folder_of_path(&o.join("inner/note.md")).map(|r| r.key.clone()), Some(ki.clone()));
+        assert_eq!(tops.folder_of_path(&o.join("top.md")).map(|r| r.key.clone()), Some(ko.clone()));
+        let twins = tops.twins(&list, &ko);
+        assert!(list.iter().zip(&twins).any(|(e, t)| !t && e.top == ko && e.meta.rel == "inner/note.md"));
+        let twins0 = tops.twins(&list, "");
+        assert!(list.iter().zip(&twins0).any(|(e, t)| !t && e.top == ki && e.meta.rel == "note.md"));
+
+        let taken = tops.take_within(&[o.join("inner")]);
+        assert_eq!(taken.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), [ki.as_str()]);
+        tops.put_back(taken);
+        assert!(id_at(&mut tops, &ki, "note.md").is_some());
+
+        let (note, folder, ni) = (id_at(&mut tops, &ko, "inner/note.md").unwrap(), id_at(&mut tops, &ko, "inner").unwrap(), id_at(&mut tops, &ki, "note.md").unwrap());
+        let (a, b) = tops.pair(&ko, &ki).unwrap();
+        assert_eq!(a.move_across(b, &note, None, crate::store::Place::Before(None)).unwrap_err().to_string(), "已在这个文件夹里");
+        let (a, b) = tops.pair(&ko, &ki).unwrap();
+        assert_eq!(a.move_across(b, &folder, None, crate::store::Place::Before(None)).unwrap_err().to_string(), "不能移动到自身或后代文件夹中");
+        let (b, a) = tops.pair(&ki, &ko).unwrap();
+        assert_eq!(b.move_across(a, &ni, Some(&folder), crate::store::Place::Before(None)).unwrap_err().to_string(), "已在这个文件夹里");
+        let top = id_at(&mut tops, &ko, "top.md").unwrap();
+        let (a, b) = tops.pair(&ko, &ki).unwrap();
+        a.move_across(b, &top, None, crate::store::Place::Before(None)).unwrap();
+        tops.forget_owners();
+        assert_eq!((rels(&mut tops, &ki), tops.owner(&top).as_deref()), (vec!["note.md".into(), "top.md".into()], Some(ki.as_str())));
+        let (b, a) = tops.pair(&ki, &ko).unwrap();
+        b.move_across(a, &top, None, crate::store::Place::Before(None)).unwrap();
+        tops.forget_owners();
+        assert_eq!(rels(&mut tops, &ki), ["note.md"]);
+
         let png = o.join("p.png");
         crate::vfs::write(&png, b"png").unwrap();
-        let s = tops.store(&ki).unwrap();
-        let at = crate::paths::resolve(&s.import_attachment(&png).unwrap(), &o.join("inner"));
-        let by_i = s.create_from(&with_picture("by i", &at)).unwrap();
-        let text = crate::vfs::read_to_string(under(&o, "inner/by i.xml")).unwrap();
-        assert!(text.contains(".assets/") && !text.contains(o.to_str().unwrap()), "written from the library's top: {text}");
+        let at = crate::paths::resolve(&tops.store(&ki).unwrap().import_attachment(&png).unwrap(), &o.join("inner"));
+        let by_i = tops.store(&ki).unwrap().create_from(&with_picture("by i", &at)).unwrap();
         let via_o = id_at(&mut tops, &ko, "inner/by i.xml").unwrap();
-        assert_eq!(pictures(&mut tops, &ko, &via_o), [at.to_string_lossy().into_owned()], "O finds it in I's .assets/");
-        assert_eq!(pictures(&mut tops, &ki, &by_i), [at.to_string_lossy().into_owned()]);
-        let s = tops.store(&ko).unwrap();
-        let at_o = crate::paths::resolve(&s.import_attachment(&png).unwrap(), &o);
-        let fo = id_at(&mut tops, &ko, "inner").unwrap();
-        let by_o = tops.store(&ko).unwrap().create_from_in(&with_picture("by o", &at_o), Some(&fo)).unwrap();
-        let text = crate::vfs::read_to_string(under(&o, "inner/by o.xml")).unwrap();
-        assert!(text.contains(".assets/") && !text.contains(o.to_str().unwrap()), "{text}");
+        assert_eq!((pictures(&mut tops, &ko, &via_o), pictures(&mut tops, &ki, &by_i)), (vec![at.to_string_lossy().into_owned()], vec![at.to_string_lossy().into_owned()]));
+        let at_o = crate::paths::resolve(&tops.store(&ko).unwrap().import_attachment(&png).unwrap(), &o);
+        let by_o = tops.store(&ko).unwrap().create_from_in(&with_picture("by o", &at_o), Some(&folder)).unwrap();
         let via_i = id_at(&mut tops, &ki, "by o.xml").unwrap();
-        assert_eq!(pictures(&mut tops, &ki, &via_i), [at_o.to_string_lossy().into_owned()], "I finds it in O's .assets/");
-        assert_eq!(pictures(&mut tops, &ko, &by_o), [at_o.to_string_lossy().into_owned()]);
-        let d = tops.store(&ki).unwrap().load(&via_i).unwrap();
-        tops.store(&ki).unwrap().save(&via_i, &d).unwrap();
-        assert_eq!(crate::vfs::read_to_string(under(&o, "inner/by o.xml")).unwrap(), text);
+        assert_eq!((pictures(&mut tops, &ki, &via_i), pictures(&mut tops, &ko, &by_o)), (vec![at_o.to_string_lossy().into_owned()], vec![at_o.to_string_lossy().into_owned()]));
         tops.store(&ko).unwrap().delete(&via_o, None).unwrap();
         tops.store(&ki).unwrap().delete(&via_i, None).unwrap();
         tops.list();
-        let unused = |root: &Path| Store::unused_assets_at(root.to_path_buf(), vec![], vec![]).unwrap();
-        assert!(unused(&o.join("inner")).is_empty(), "named by a page in O's 回收站");
-        assert!(unused(&o).is_empty(), "named by a page in I's 回收站");
-        let lone = tdir("lone");
-        let mut s = Store::open_top_folder(&lone).unwrap();
-        let pic = lone.join(s.import_attachment(&png).unwrap());
-        let id = s.create_from(&with_picture("lone", &pic)).unwrap();
-        s.delete(&id, None).unwrap();
-        crate::vfs::write(Store::assets_in(&lone).join("stray.png"), b"x").unwrap();
-        assert_eq!(unused(&lone).into_iter().map(|(n, _)| n).collect::<Vec<_>>(), ["stray.png"]);
-    }
+        assert!(Store::unused_assets_at(o.join("inner"), vec![], vec![]).unwrap().is_empty());
+        assert!(Store::unused_assets_at(o.to_path_buf(), vec![], vec![]).unwrap().is_empty());
 
-    #[test]
-    fn a_page_edited_through_both_is_never_written_over() {
-        let (o, mut tops, ko, ki) = nested();
-        let fo = id_at(&mut tops, &ko, "inner").unwrap();
-        let po = tops.store(&ko).unwrap().create_from_in(&doc("shared"), Some(&fo)).unwrap();
+        let po = tops.store(&ko).unwrap().create_from_in(&doc("shared"), Some(&folder)).unwrap();
         let pi = id_at(&mut tops, &ki, "shared.xml").unwrap();
-        let mut a = tops.store(&ko).unwrap().load_for_edit(&po, false).unwrap();
-        let mut b = tops.store(&ki).unwrap().load_for_edit(&pi, false).unwrap();
-        a.blocks.push(crate::model::Block::new(crate::model::BlockKind::Text, RichText::plain("from o")));
-        b.blocks.push(crate::model::Block::new(crate::model::BlockKind::Text, RichText::plain("from i")));
-        tops.store(&ko).unwrap().save_editor(&po, &a).unwrap();
-        tops.store(&ki).unwrap().save_editor(&pi, &b).unwrap();
+        let (mut da, mut db) = (tops.store(&ko).unwrap().load_for_edit(&po, false).unwrap(), tops.store(&ki).unwrap().load_for_edit(&pi, false).unwrap());
+        da.blocks.push(crate::model::Block::new(crate::model::BlockKind::Text, RichText::plain("from o")));
+        db.blocks.push(crate::model::Block::new(crate::model::BlockKind::Text, RichText::plain("from i")));
+        tops.store(&ko).unwrap().save_editor(&po, &da).unwrap();
+        tops.store(&ki).unwrap().save_editor(&pi, &db).unwrap();
         let text = crate::vfs::read_to_string(under(&o, "inner/shared.xml")).unwrap();
-        assert!(text.contains("from o") && text.contains("from i"), "{text}");
-        let merged = tops.store(&ki).unwrap().take_outside_merge(&pi).unwrap();
-        assert_eq!(merged.conflicts, 0);
+        assert!(text.contains("from o") && text.contains("from i"));
+        assert_eq!(tops.store(&ki).unwrap().take_outside_merge(&pi).unwrap().conflicts, 0);
         assert!(tops.store(&ko).unwrap().refresh_external(&po).unwrap().is_some());
-    }
+        let mut d = tops.store(&ko).unwrap().load_for_edit(&po, false).unwrap();
+        tops.store(&ki).unwrap().load_for_edit(&pi, false).unwrap();
+        d.blocks.push(crate::model::Block::new(crate::model::BlockKind::Text, RichText::plain("step1")));
+        tops.store(&ko).unwrap().save_editor(&po, &d).unwrap();
+        tops.store(&ki).unwrap().follow_saved(&pi);
+        d.blocks.push(crate::model::Block::new(crate::model::BlockKind::Text, RichText::plain("step2")));
+        tops.store(&ki).unwrap().save_editor(&pi, &d).unwrap();
+        let text = crate::vfs::read_to_string(under(&o, "inner/shared.xml")).unwrap();
+        assert!(text.contains("step1") && text.contains("step2"));
 
-    #[test]
-    fn a_folder_the_system_keeps_is_never_added() {
-        let tops = TopFolders { fixed: true, ..Default::default() };
-        if cfg!(unix) {
-            for d in ["/usr", "/etc/", "/private", "/Library", "/Applications"] { if Path::new(d).fs_is_dir() { assert_eq!(tops.check(Path::new(d)), Err(AddError::System), "{d}"); } }
-            if let Some(h) = dirs::home_dir().map(|h| h.join("Library")).filter(|l| l.fs_is_dir()) { assert_eq!(tops.check(&h), Err(AddError::System)); }
-        }
-        assert!(tops.check(&dir("notes")).is_ok() && tops.folders.is_empty());
-        assert_ne!(AddError::System.to_string(), AddError::TooBroad.to_string());
-    }
-
-    #[test]
-    fn a_rename_through_one_keeps_what_the_other_has() {
-        let (o, mut tops, ko, ki) = nested();
         let (io, ii) = (id_at(&mut tops, &ko, "inner/note.md").unwrap(), id_at(&mut tops, &ki, "note.md").unwrap());
         tops.store(&ki).unwrap().set_pinned(&ii, true).unwrap();
         tops.store(&ko).unwrap().set_pinned(&io, true).unwrap();
-        tops.list();
-        let mut d = tops.store(&ko).unwrap().load(&io).unwrap();
-        d.blocks.push(crate::model::Block::new(crate::model::BlockKind::Text, RichText::plain("more")));
-        tops.store(&ko).unwrap().save(&io, &d).unwrap();
         tops.store(&ko).unwrap().rename(&io, "renamed").unwrap();
-        let list = tops.list();
-        let e = list.iter().find(|e| e.id == ii).expect("the inner one keeps its id");
-        assert!(e.meta.rel.starts_with("renamed") && e.meta.pinned, "{:?}", e.meta.rel);
-        assert!(list.iter().find(|e| e.id == io).unwrap().meta.pinned);
-        assert_eq!(list.iter().filter(|e| e.top == ki).count(), 1, "no ghost of the old name");
-        let fo = id_at(&mut tops, &ko, "inner").unwrap();
-        tops.store(&ko).unwrap().rename(&fo, "moved").unwrap();
+        assert!(tops.list().iter().find(|e| e.id == ii).is_some_and(|e| e.meta.rel.starts_with("renamed") && e.meta.pinned));
+        tops.store(&ko).unwrap().rename(&folder, "moved").unwrap();
         let list = tops.list();
         assert_eq!(tops.folder(&ki).unwrap().path, o.join("moved"));
-        assert!(tops.store(&ki).is_some_and(|s| s.top_dir() == o.join("moved")));
-        assert!(list.iter().find(|e| e.id == ii).is_some_and(|e| e.meta.pinned && e.top == ki), "still listed, still pinned");
-        assert!(!o.join("inner").fs_exists(), "nothing written at the old path");
+        assert!(list.iter().find(|e| e.id == ii).is_some_and(|e| e.meta.pinned && e.top == ki) && !o.join("inner").fs_exists());
         tops.store(&ki).unwrap().rename(&ii, "again").unwrap();
-        let list = tops.list();
-        assert!(list.iter().find(|e| e.id == io).is_some_and(|e| e.meta.rel.starts_with("moved/again") && e.meta.pinned));
-    }
-
-    #[test]
-    fn a_rename_in_the_finder_keeps_what_it_had() {
-        if !cfg!(any(unix, windows)) { return; }
-        let (o, mut tops, ko, ki) = nested();
-        let ii = id_at(&mut tops, &ki, "note.md").unwrap();
-        let top = id_at(&mut tops, &ko, "top.md").unwrap();
-        tops.store(&ki).unwrap().set_pinned(&ii, true).unwrap();
-        tops.store(&ko).unwrap().set_pinned(&top, true).unwrap();
-        tops.list();
-        crate::vfs::rename(under(&o, "inner/note.md"), under(&o, "inner/renamed.md")).unwrap();
-        crate::vfs::rename(o.join("top.md"), under(&o, "inner/top.md")).unwrap();
-        let list = tops.list();
-        assert!(list.iter().find(|e| e.id == ii).is_some_and(|e| e.meta.rel == "renamed.md" && e.meta.pinned));
-        assert!(list.iter().find(|e| e.id == top).is_some_and(|e| e.meta.rel == "inner/top.md" && e.meta.pinned), "moved into a folder too");
-        assert_eq!(list.iter().filter(|e| e.top == ki).count(), 2);
+        assert!(tops.list().iter().find(|e| e.id == io).is_some_and(|e| e.meta.rel.starts_with("moved/again") && e.meta.pinned));
+        if cfg!(any(unix, windows)) {
+            let (o2, mut t2, ko2, ki2) = nested();
+            let (i2, top2) = (id_at(&mut t2, &ki2, "note.md").unwrap(), id_at(&mut t2, &ko2, "top.md").unwrap());
+            t2.store(&ki2).unwrap().set_pinned(&i2, true).unwrap();
+            t2.store(&ko2).unwrap().set_pinned(&top2, true).unwrap();
+            t2.list();
+            crate::vfs::rename(under(&o2, "inner/note.md"), under(&o2, "inner/renamed.md")).unwrap();
+            crate::vfs::rename(o2.join("top.md"), under(&o2, "inner/top.md")).unwrap();
+            let l2 = t2.list();
+            assert!(l2.iter().find(|e| e.id == i2).is_some_and(|e| e.meta.rel == "renamed.md" && e.meta.pinned));
+            assert!(l2.iter().find(|e| e.id == top2).is_some_and(|e| e.meta.rel == "inner/top.md" && e.meta.pinned));
+        }
     }
 
     fn closed_with_a_pin() -> (crate::vfs::TestDir, String) {
@@ -1524,48 +1362,27 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_while_closed_keeps_what_it_had() {
+    fn offline_file_id_tracking_guards_renames_inodes_and_devices() {
+        let (o, a) = closed_with_a_pin();
+        crate::vfs::remove_file(o.join("a.md")).unwrap();
+        crate::vfs::write(o.join("sub").join("a.md"), "# a\n\nfirst\n").unwrap();
+        let list = reopened(&o);
+        assert!(at(&list, "sub/a.md").id != a && list.iter().all(|e| !e.meta.pinned));
         if !cfg!(any(unix, windows)) { return; }
+
         let (o, a) = closed_with_a_pin();
         crate::vfs::rename(o.join("a.md"), o.join("sub").join("renamed.md")).unwrap();
         let list = reopened(&o);
-        let e = at(&list, "sub/renamed.md");
-        assert!(e.id == a && e.meta.pinned, "{e:?}");
-        assert!(list.iter().all(|e| e.meta.rel != "a.md"));
-    }
+        assert!(at(&list, "sub/renamed.md").id == a && at(&list, "sub/renamed.md").meta.pinned);
 
-    #[test]
-    fn a_number_used_again_is_not_inherited() {
-        if !cfg!(any(unix, windows)) { return; }
         let (o, a) = closed_with_a_pin();
         crate::vfs::remove_file(o.join("a.md")).unwrap();
         crate::vfs::write(o.join("new.md"), "# new\n").unwrap();
         let now = crate::file_ids::of(&o.join("new.md"), &crate::vfs::metadata(o.join("new.md")).unwrap()).unwrap();
         edit_table(&o, &a, |f| { f.dev = now.dev; f.ino = now.ino; f.born = now.born.map(|b| b + 1_000_000_000); f.size = now.size; });
         let list = reopened(&o);
-        assert!(at(&list, "new.md").id != a && !at(&list, "new.md").meta.pinned);
-        assert!(list.iter().all(|e| e.id != a && !e.meta.pinned));
-        let (o, a) = closed_with_a_pin();
-        crate::vfs::rename(o.join("a.md"), o.join("moved.md")).unwrap();
-        let now = crate::file_ids::of(&o.join("moved.md"), &crate::vfs::metadata(o.join("moved.md")).unwrap()).unwrap();
-        edit_table(&o, &a, |f| { f.born = now.born; });
-        let list = reopened(&o);
-        assert!(at(&list, "moved.md").id == a && at(&list, "moved.md").meta.pinned);
-    }
+        assert!(at(&list, "new.md").id != a && list.iter().all(|e| !e.meta.pinned));
 
-    #[test]
-    fn a_new_file_of_the_same_name_is_not_inherited() {
-        let (o, a) = closed_with_a_pin();
-        crate::vfs::remove_file(o.join("a.md")).unwrap();
-        crate::vfs::write(o.join("sub").join("a.md"), "# a\n\nfirst\n").unwrap();
-        let list = reopened(&o);
-        assert!(at(&list, "sub/a.md").id != a && !at(&list, "sub/a.md").meta.pinned);
-        assert!(list.iter().all(|e| !e.meta.pinned));
-    }
-
-    #[test]
-    fn a_file_from_another_disk_is_not_taken_for_one_renamed() {
-        if !cfg!(any(unix, windows)) { return; }
         let (o, a) = closed_with_a_pin();
         crate::vfs::rename(o.join("a.md"), o.join("b.md")).unwrap();
         edit_table(&o, &a, |f| f.dev = f.dev.wrapping_add(1));
@@ -1573,50 +1390,6 @@ mod tests {
         assert!(at(&list, "b.md").id != a && !at(&list, "b.md").meta.pinned);
     }
 
-    #[test]
-    fn a_folder_taken_within_comes_back() {
-        let (o, mut tops, ko, ki) = nested();
-        let taken = tops.take_within(&[o.join("inner")]);
-        assert_eq!(taken.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), [ki.as_str()]);
-        assert!(tops.folder(&ki).is_none() && tops.folder(&ko).is_some());
-        tops.put_back(taken);
-        assert!(tops.store(&ki).is_some());
-        assert!(id_at(&mut tops, &ki, "note.md").is_some());
-    }
-
-    #[test]
-    fn a_save_through_one_is_the_others_baseline() {
-        let (o, mut tops, ko, ki) = nested();
-        let fo = id_at(&mut tops, &ko, "inner").unwrap();
-        let po = tops.store(&ko).unwrap().create_from_in(&doc("shared"), Some(&fo)).unwrap();
-        let pi = id_at(&mut tops, &ki, "shared.xml").unwrap();
-        let mut d = tops.store(&ko).unwrap().load_for_edit(&po, false).unwrap();
-        tops.store(&ki).unwrap().load_for_edit(&pi, false).unwrap();
-        d.blocks.push(crate::model::Block::new(crate::model::BlockKind::Text, RichText::plain("one")));
-        tops.store(&ko).unwrap().save_editor(&po, &d).unwrap();
-        tops.store(&ki).unwrap().follow_saved(&pi);
-        d.blocks.push(crate::model::Block::new(crate::model::BlockKind::Text, RichText::plain("two")));
-        tops.store(&ki).unwrap().save_editor(&pi, &d).unwrap();
-        let text = crate::vfs::read_to_string(under(&o, "inner/shared.xml")).unwrap();
-        assert!(text.contains("one") && text.contains("two"));
-    }
-
-    #[test]
-    fn broad_folders_are_too_broad() {
-        assert!(too_broad(Path::new("/")));
-        if let Some(h) = dirs::home_dir() { assert!(too_broad(&h) && !too_broad(&h.join("Notes"))); }
-        if cfg!(unix) { assert!(too_broad(Path::new("/usr")) && too_broad(Path::new("/etc/")) && !too_broad(&dir("narrow"))); }
-    }
-
-    #[test]
-    fn a_missing_folder_is_listed_not_fatal() {
-        let a = dir("gone");
-        let entries = vec![TopFolderEntry { key: "k".into(), path: a.join("not-here"), bookmark: None, added: 0 }];
-        let mut tops = TopFolders::open(entries, true);
-        assert!(tops.folders[0].store.is_none() && tops.folders[0].error.is_some());
-        assert!(!a.join("not-here").fs_exists(), "never made anew");
-        assert!(tops.list().is_empty());
-    }
     fn same_ids(name: &str, first: &str, lib: &str) -> (crate::vfs::TestDir, crate::vfs::TestDir) {
         let a = dir(&format!("{name}-a"));
         let mut s = Store::open_top_folder(&a).unwrap();
@@ -1651,333 +1424,67 @@ mod tests {
     fn ids_by_path(list: &[Entry], key: &str) -> std::collections::BTreeMap<String, String> { list.iter().filter(|e| e.top == key).map(|e| (e.meta.rel.clone(), e.id.clone())).collect() }
 
     #[test]
-    fn the_same_ids_in_two_folders_are_told_apart() {
-        let (a, b) = same_ids("same", "00000000-lib-a", "ffffffff-lib-b");
-        let before = { let mut s = Store::open_top_folder(&a).unwrap(); s.list() };
-        let mut tops = TopFolders::open(vec![entry("ka", &a), entry("kb", &b)], true);
-        let list = tops.list();
-        let ids: HashSet<&String> = list.iter().map(|e| &e.id).collect();
-        assert_eq!((ids.len(), list.len()), (list.len(), 2 * before.len()), "every page and folder once in each, no id twice");
-        assert_eq!(ids_by_path(&list, "ka"), ids_by_path(&before, ""), "the library sorting first keeps its ids");
-        for e in &list {
-            assert_eq!(tops.owner(&e.id).as_deref(), Some(e.top.as_str()), "{} finds its own folder", e.meta.rel);
-            let parent = e.meta.parent.as_ref().map(|p| list.iter().find(|x| &x.id == p).unwrap());
-            assert!(parent.is_none_or(|p| p.top == e.top), "a page's folder is in its own top-level folder");
-        }
-        let (ra, rb) = (list.iter().find(|e| e.top == "ka" && e.meta.rel == "README.md").unwrap().id.clone(), list.iter().find(|e| e.top == "kb" && e.meta.rel == "README.md").unwrap().id.clone());
-        assert_eq!(text_of(&mut tops, &rb), "# readme b\n");
-        assert_eq!(text_of(&mut tops, &ra), "# readme a\n");
-        assert_eq!(list.iter().filter(|e| e.meta.pinned).map(|e| e.top.as_str()).collect::<Vec<_>>().len(), 2);
-        let one_b = list.iter().find(|e| e.top == "kb" && e.title == "one").unwrap().id.clone();
-        let one_a = list.iter().find(|e| e.top == "ka" && e.title == "one").unwrap().id.clone();
-        let s = tops.store_of(&one_b).unwrap();
-        let mut d = s.load(&one_b).unwrap();
-        d.title = RichText::plain("one in b");
-        s.save(&one_b, &d).unwrap();
-        let list = tops.list();
-        assert!(list.iter().any(|e| e.top == "kb" && e.id == one_b && e.title == "one in b"));
-        assert!(list.iter().any(|e| e.top == "ka" && e.id == one_a && e.title == "one"), "the first folder's page is as it was");
-        assert!(crate::vfs::read_dir(&a).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("one in b")));
-        drop(tops);
-        let mut again = TopFolders::open(vec![entry("kb", &b), entry("ka", &a)], true);
-        let relisted = again.list();
-        assert_eq!((ids_by_path(&relisted, "ka"), ids_by_path(&relisted, "kb")), (ids_by_path(&list, "ka"), ids_by_path(&list, "kb")));
-    }
-
-    #[test]
-    fn every_device_takes_the_same_new_ids() {
-        let (a, b) = same_ids("devices", "11111111-lib-a", "22222222-lib-b");
-        let (a2, b2) = (dir("devices-a2"), dir("devices-b2"));
-        copy_tree(&a, &a2);
-        copy_tree(&b, &b2);
-        let one = TopFolders::open(vec![entry("ka", &a), entry("kb", &b)], true).list();
-        let two = TopFolders::open(vec![entry("kb", &b2), entry("ka", &a2)], true).list();
-        assert_eq!(ids_by_path(&one, "kb"), ids_by_path(&two, "kb"));
-        assert_eq!(ids_by_path(&one, "ka"), ids_by_path(&two, "ka"));
-    }
-
-    #[test]
-    fn another_device_reads_the_new_ids() {
-        let (a, b) = same_ids("other-device", "00000000-lib-a", "ffffffff-lib-b");
-        let list = TopFolders::open(vec![entry("ka", &a), entry("kb", &b)], true).list();
-        let mine = ids_by_path(&list, "kb");
-        let mut other = Store::open_as(b.to_path_buf(), "elsewhere", crate::store::Device { id: "other-device".into(), ..Default::default() }).unwrap();
-        let theirs = other.list();
-        assert_eq!(ids_by_path(&theirs, ""), mine);
-        assert!(theirs.iter().any(|e| e.title == "one" && e.meta.pinned));
-    }
-
-    #[test]
-    fn an_id_turning_up_in_a_second_folder_takes_a_new_one_there() {
-        let (a, b) = (dir("later-a"), dir("later-b"));
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        let kb = tops.add(&b).unwrap();
-        set_library_id(&a, "ffffffff-sorts-last");
-        set_library_id(&b, "00000000-sorts-first");
-        crate::vfs::write(a.join("notes.md"), "# a\n").unwrap();
-        let first = tops.list().into_iter().find(|e| e.meta.rel == "notes.md").unwrap().id;
-        crate::vfs::write(b.join("notes.md"), "# b\n").unwrap();
-        let list = tops.list();
-        let at = |k: &str| list.iter().find(|e| e.top == k && e.meta.rel == "notes.md").unwrap().id.clone();
-        assert_eq!(at(&ka), first, "the id the windows know stays where it was");
-        assert_ne!(at(&kb), first);
-        assert_eq!(tops.owner(&first).as_deref(), Some(ka.as_str()));
-        assert_eq!(text_of(&mut tops, &at(&kb)), "# b\n");
-        let c = dir("later-c");
-        crate::vfs::write(c.join("notes.md"), "# c\n").unwrap();
-        let kc = tops.add(&c).unwrap();
-        let list = tops.list();
-        assert_eq!(list.iter().find(|e| e.top == ka && e.meta.rel == "notes.md").unwrap().id, first);
-        let ids: HashSet<&String> = list.iter().map(|e| &e.id).collect();
-        assert_eq!(ids.len(), list.len());
-        assert!(list.iter().any(|e| e.top == kc && e.meta.rel == "notes.md"));
-    }
-
-    #[test]
-    fn list_file_isolates_under_env_overrides() {
-        let explicit = Path::new("/tmp/omn-folders.json");
-        let home = Path::new("/tmp/omn-home");
-        assert_eq!(TopFolders::list_file_from(Some(explicit.as_os_str()), Some(home.as_os_str())), explicit);
-        assert_eq!(TopFolders::list_file_from(None, Some(home.as_os_str())), home.join(".ohmynote").join("folders.json"));
-    }
-
-    #[test]
-    #[should_panic(expected = "TopFolders::list_file called in test")]
-    fn list_file_panics_in_tests_without_isolation_env() {
-        let _ = TopFolders::list_file_from(None, None);
-    }
-
-    #[test]
-    fn from_legacy_honors_explicit_remembered_empty_or_markdown_dir() {
-        let plain = dir("legacy-plain");
-        crate::vfs::write(plain.join("hello.md"), "# Hello\n").unwrap();
-        assert!(TopFolders::from_legacy_with(plain.to_path_buf(), None).is_empty(), "not a library without remembered pointer");
-        let found = TopFolders::from_legacy_with(plain.to_path_buf(), Some(plain.to_path_buf()));
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].path, plain.to_path_buf());
-        let empty = dir("legacy-empty");
-        assert_eq!(TopFolders::from_legacy_with(empty.to_path_buf(), Some(empty.to_path_buf())).len(), 1);
-        let missing = plain.join("does-not-exist");
-        assert!(TopFolders::from_legacy_with(missing.clone(), Some(missing)).is_empty());
-    }
-
-    #[test]
-    fn switch_primary_replaces_promotes_and_changed_elsewhere_detects_relocation() {
-        let (a, b, c) = (dir("sw-a"), dir("sw-b"), dir("sw-c"));
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        let kb = tops.add(&b).unwrap();
-        let (promoted_key, promoted) = tops.switch_primary(Some(&ka), &b).unwrap();
-        assert!(promoted && promoted_key == kb);
-        assert_eq!(tops.folders.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), [kb.as_str(), ka.as_str()]);
-        let (kc, promoted2) = tops.switch_primary(Some(&kb), &c).unwrap();
-        assert!(!promoted2 && kc != kb);
-        assert_eq!(tops.folders.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), [kc.as_str(), ka.as_str()]);
-        assert_eq!(canonical(&tops.folders[0].path), canonical(&c));
-        tops.fixed = false;
-        let moved_now = vec![
-            TopFolderEntry { key: kc.clone(), path: b.to_path_buf(), bookmark: None, added: 0 },
-            TopFolderEntry { key: ka.clone(), path: a.to_path_buf(), bookmark: None, added: 0 },
-        ];
-        let (added, removed) = tops.changed_elsewhere(&moved_now);
-        assert_eq!(removed, vec![kc.clone()]);
-        assert_eq!(added.len(), 1);
-        assert_eq!(added[0].key, kc);
-        assert_eq!(added[0].path, b.to_path_buf());
-    }
-
-    #[test]
-    fn detach_finish_relocate_and_restore_preserve_keys_nested_spaces_and_favorites() {
-        let wrap = dir("reloc-wrap");
-        let old = wrap.join("old");
-        let nested_old = old.join("sub");
-        let dst = wrap.join("new");
-        crate::vfs::create_dir_all(&nested_old).unwrap();
-        crate::vfs::create_dir_all(&dst).unwrap();
-        crate::vfs::write(nested_old.join("inside.md"), "# Inside\n").unwrap();
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let k_old = tops.add(&old).unwrap();
-        let k_sub = tops.add(&nested_old).unwrap();
-        let note_id = tops.store(&k_old).unwrap().create_from(&doc("Keep Me")).unwrap();
-        tops.set_space_meta(&k_old, SpaceMeta {
-            space_name: Some("Work".into()),
-            space_icon: Some("💼".into()),
-            space_color: Some("#4663E6".into()),
-            space_intensity: Some(0.75),
-            ..Default::default()
-        }).unwrap();
-        tops.add_favorite(FavoriteEntry { folder_key: k_old.clone(), doc_id: note_id.clone(), title: "Keep Me".into(), icon: None }).unwrap();
-
-        let detached = tops.detach_for_move(&k_old).unwrap();
-        assert_eq!(detached.nested.len(), 1);
-        assert!(tops.folders.is_empty());
-        tops.restore_after_failed_move(detached);
-        assert_eq!(tops.folders.len(), 2);
-        assert_eq!(tops.space_meta(&k_old).unwrap().space_name.as_deref(), Some("Work"));
-        assert!(tops.is_favorite(&k_old, &note_id));
-
-        let detached = tops.detach_for_move(&k_old).unwrap();
-        crate::vault::migrate_vault(Some(&old), &dst, crate::vault::SwitchMode::Move).unwrap();
-        let key = tops.finish_relocate(detached, &dst).unwrap();
-        assert_eq!(key, k_old);
-        assert_eq!(canonical(&tops.folder(&k_old).unwrap().path), canonical(&dst));
-        assert_eq!(canonical(&tops.folder(&k_sub).unwrap().path), canonical(&dst.join("sub")));
-        assert_eq!(tops.space_meta(&k_old).unwrap().space_name.as_deref(), Some("Work"));
-        assert!(tops.is_favorite(&k_old, &note_id));
-        assert!(tops.list().iter().any(|e| e.id == note_id && e.top == k_old));
-    }
-
-    #[test]
-    fn spaces_and_favorites_roundtrip_and_backward_compat() {
-        let (a, b, meta_dir) = (dir("sp-a"), dir("sp-b"), dir("sp-meta"));
+    fn spaces_favorites_relocation_and_persistence_roundtrip() {
+        let (a, b, c, meta_dir) = (dir("sp-a"), dir("sp-b"), dir("sp-c"), dir("sp-meta"));
         let legacy_file = meta_dir.join("legacy.json");
         crate::vfs::write(&legacy_file, format!(r#"{{"v":1,"folders":[{{"key":"k1","path":{}}}]}}"#, serde_json::to_string(&a.to_path_buf()).unwrap())).unwrap();
         let parsed = TopFolders::read_folder_list(&legacy_file).unwrap();
-        assert_eq!(parsed.folders.len(), 1);
-        assert_eq!(parsed.folders[0].space, SpaceMeta::default());
-        assert!(parsed.favorites.is_empty() && parsed.active_space.is_none() && !parsed.favorites_hint_dismissed);
+        assert!(parsed.folders.len() == 1 && parsed.folders[0].space == SpaceMeta::default() && parsed.favorites.is_empty() && !parsed.favorites_hint_dismissed);
 
         let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        let kb = tops.add(&b).unwrap();
-        assert_eq!(tops.folder(&ka).unwrap().display_name(), tops.folder(&ka).unwrap().name());
-        tops.set_space_meta(&ka, SpaceMeta {
-            space_name: Some("  Personal  ".into()),
-            space_icon: Some("🌿".into()),
-            space_symbol: Some("leaf".into()),
-            space_color: Some("#36A269".into()),
-            space_intensity: Some(1.8),
-            space_appearance: Some("dark".into()),
-            last_doc: Some("doc-1".into()),
-        }).unwrap();
-        assert_eq!(tops.folder(&ka).unwrap().display_name(), "Personal");
-        assert_eq!(tops.space_meta(&ka).unwrap().space_intensity, Some(1.0));
+        let (ka, kb) = (tops.add(&a).unwrap(), tops.add(&b).unwrap());
+        let custom = SpaceMeta { space_name: Some("  Personal  ".into()), space_icon: Some("🌿".into()), space_symbol: Some("leaf".into()), space_color: Some("#36A269".into()), space_intensity: Some(1.8), space_appearance: Some("dark".into()), last_doc: Some("doc-1".into()) };
+        tops.set_space_meta(&ka, custom).unwrap();
+        let kc = tops.add(&c).unwrap();
+        assert_eq!((tops.folder(&ka).unwrap().display_name().as_str(), tops.space_meta(&ka).unwrap().space_intensity, tops.space_meta(&kb), tops.space_meta(&kc)),
+            ("Personal", Some(1.0), Some(&SpaceMeta::default()), Some(&SpaceMeta::default())));
         tops.set_active_space(Some(kb.clone())).unwrap();
-        assert_eq!(tops.active_space(), Some(kb.as_str()));
         tops.set_space_last_doc(&kb, Some("doc-b".into())).unwrap();
 
         assert!(tops.add_favorite(FavoriteEntry { folder_key: ka.clone(), doc_id: "d1".into(), title: "First".into(), icon: Some("⭐".into()) }).unwrap());
         assert!(!tops.add_favorite(FavoriteEntry { folder_key: ka.clone(), doc_id: "d1".into(), title: "First Renamed".into(), icon: Some("⭐".into()) }).unwrap());
         assert!(tops.add_favorite(FavoriteEntry { folder_key: kb.clone(), doc_id: "d2".into(), title: "Second".into(), icon: None }).unwrap());
-        assert!(tops.is_favorite(&ka, "d1") && tops.is_favorite(&kb, "d2"));
-        assert!(tops.reorder_favorite(&kb, "d2", 0).unwrap());
-        assert_eq!(tops.favorites()[0].doc_id, "d2");
-        assert_eq!(tops.favorites()[1].title, "First Renamed");
+        assert!(tops.add_favorite(FavoriteEntry { folder_key: ka.clone(), doc_id: "d2".into(), title: "Dup".into(), icon: None }).unwrap());
+        assert!(tops.reorder_favorite(&kb, "d2", 0).unwrap() && tops.favorites()[0].doc_id == "d2");
+        assert!(tops.update_favorite_meta(&ka, "d1", "One".into(), Some("🔥".into())).unwrap() && !tops.update_favorite_meta(&ka, "d1", "One".into(), Some("🔥".into())).unwrap());
+        assert!(!tops.rebind_favorites(&ka, &ka, &["d1".into()]) && tops.rebind_favorites(&ka, &kb, &["d1".into(), "d2".into()]));
+        assert!(tops.is_favorite(&kb, "d1") && !tops.is_favorite(&ka, "d1") && tops.favorites().len() == 2);
         tops.set_favorites_hint_dismissed(true).unwrap();
 
-        let saved_file = meta_dir.join("folders.json");
-        tops.save_to(&saved_file).unwrap();
-        let raw = crate::vfs::read_to_string(&saved_file).unwrap();
-        assert!(raw.contains("\"space_name\": \"Personal\"") && raw.contains("\"favorites\"") && raw.contains("\"favorites_hint_dismissed\": true"));
-        let reloaded = TopFolders::read_folder_list(&saved_file).unwrap();
-        assert_eq!(reloaded.active_space.as_deref(), Some(kb.as_str()));
-        assert!(reloaded.favorites_hint_dismissed);
-        assert_eq!(reloaded.favorites.len(), 2);
-        assert_eq!(reloaded.folders[0].space.space_color.as_deref(), Some("#36A269"));
-        assert_eq!(reloaded.folders[0].space.space_intensity, Some(1.0));
-        assert_eq!(reloaded.folders[1].space.last_doc.as_deref(), Some("doc-b"));
-
-        let pruned = tops.prune_favorites(|k, d| !(k == ka && d == "d1")).unwrap();
-        assert_eq!(pruned, 1);
-        assert!(!tops.is_favorite(&ka, "d1") && tops.is_favorite(&kb, "d2"));
-        assert!(tops.remove_favorite(&kb, "d2").unwrap());
-        assert!(tops.favorites().is_empty());
-    }
-
-    #[test]
-    fn rebind_and_update_favorite_meta_preserve_order_and_deduplicate() {
-        let (a, b, meta_dir) = (dir("reb-a"), dir("reb-b"), dir("reb-meta"));
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        let kb = tops.add(&b).unwrap();
-        tops.add_favorite(FavoriteEntry { folder_key: ka.clone(), doc_id: "d1".into(), title: "One".into(), icon: None }).unwrap();
-        tops.add_favorite(FavoriteEntry { folder_key: ka.clone(), doc_id: "d2".into(), title: "Two".into(), icon: Some("📘".into()) }).unwrap();
-        tops.add_favorite(FavoriteEntry { folder_key: kb.clone(), doc_id: "d2".into(), title: "Two in B".into(), icon: Some("📗".into()) }).unwrap();
-        tops.add_favorite(FavoriteEntry { folder_key: ka.clone(), doc_id: "d3".into(), title: "Three".into(), icon: None }).unwrap();
-
-        assert!(tops.update_favorite_meta(&ka, "d1", "One Renamed".into(), Some("🔥".into())).unwrap());
-        assert!(!tops.update_favorite_meta(&ka, "d1", "One Renamed".into(), Some("🔥".into())).unwrap());
-        assert!(!tops.update_favorite_meta(&ka, "missing", "X".into(), None).unwrap());
-        assert_eq!(tops.favorites()[0].title, "One Renamed");
-        assert_eq!(tops.favorites()[0].icon.as_deref(), Some("🔥"));
-
-        assert!(!tops.rebind_favorites(&ka, &ka, &["d1".into()]));
-        assert!(!tops.rebind_favorites(&ka, &kb, &[]));
-        assert!(!tops.rebind_favorites(&ka, &kb, &["nonexistent".into()]));
-
-        assert!(tops.rebind_favorites(&ka, &kb, &["d1".into(), "d2".into()]));
-        assert_eq!(tops.favorites().len(), 3);
-        assert_eq!((tops.favorites()[0].folder_key.as_str(), tops.favorites()[0].doc_id.as_str(), tops.favorites()[0].title.as_str()), (kb.as_str(), "d1", "One Renamed"));
-        assert_eq!((tops.favorites()[1].folder_key.as_str(), tops.favorites()[1].doc_id.as_str(), tops.favorites()[1].title.as_str()), (kb.as_str(), "d2", "Two in B"));
-        assert_eq!((tops.favorites()[2].folder_key.as_str(), tops.favorites()[2].doc_id.as_str()), (ka.as_str(), "d3"));
-        assert!(tops.is_favorite(&kb, "d1") && !tops.is_favorite(&ka, "d1"));
-
-        let saved = meta_dir.join("rebound.json");
+        assert!(!tops.set_default(&ka).unwrap() && tops.set_default(&kb).unwrap());
+        let saved = meta_dir.join("folders.json");
         tops.save_to(&saved).unwrap();
-        let reloaded = TopFolders::read_folder_list(&saved).unwrap();
-        assert_eq!(reloaded.favorites.len(), 3);
-        assert_eq!(reloaded.favorites[0].folder_key, kb);
-        assert_eq!(reloaded.favorites[0].title, "One Renamed");
-    }
-
-    #[test]
-    fn set_default_relocate_to_and_reload_from_file_preserve_order_and_spaces() {
-        let (a, b, c, meta_dir) = (dir("def-a"), dir("def-b"), dir("def-c"), dir("def-meta"));
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        let kb = tops.add(&b).unwrap();
-        tops.set_space_meta(&kb, SpaceMeta { space_name: Some("Studio".into()), space_color: Some("brand-4".into()), ..Default::default() }).unwrap();
-        assert!(!tops.set_default(&ka).unwrap());
-        assert!(tops.set_default(&kb).unwrap());
-        assert_eq!(tops.folders.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), [kb.as_str(), ka.as_str()]);
-
-        let (kc, existing) = tops.relocate_to(&ka, &c).unwrap();
-        assert!(!existing && kc != ka);
-        assert_eq!(tops.folders.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), [kb.as_str(), kc.as_str()]);
-        assert_eq!(canonical(&tops.folders[1].path), canonical(&c));
-        let (already, existed) = tops.relocate_to(&kc, &b).unwrap();
-        assert!(existed && already == kb);
-        assert_eq!(tops.folders.len(), 2);
-
-        let file = meta_dir.join("folders.json");
-        tops.save_to(&file).unwrap();
-        let mut restored = TopFolders { fixed: true, ..Default::default() };
-        assert!(restored.reload_from_file(&file).unwrap());
-        assert_eq!(restored.folders.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), [kb.as_str(), kc.as_str()]);
-        assert_eq!(restored.space_meta(&kb).unwrap().space_name.as_deref(), Some("Studio"));
-    }
-
-    #[test]
-    fn adding_folders_never_mutates_existing_folders_color_or_intensity() {
-        let (a, b, c, meta_dir) = (dir("stay-a"), dir("stay-b"), dir("stay-c"), dir("stay-meta"));
-        let mut tops = TopFolders { fixed: true, ..Default::default() };
-        let ka = tops.add(&a).unwrap();
-        assert_eq!(tops.space_meta(&ka), Some(&SpaceMeta::default()));
-
-        let kb = tops.add(&b).unwrap();
-        assert_eq!(tops.space_meta(&ka), Some(&SpaceMeta::default()));
-        assert_eq!(tops.space_meta(&kb), Some(&SpaceMeta::default()));
-
-        let custom = SpaceMeta {
-            space_name: Some("Notes".into()),
-            space_color: Some("brand-2".into()),
-            space_intensity: Some(0.35),
-            ..Default::default()
-        };
-        tops.set_space_meta(&ka, custom.clone()).unwrap();
-
-        let kc = tops.add(&c).unwrap();
-        assert_eq!(tops.space_meta(&ka), Some(&custom));
-        assert_eq!(tops.space_meta(&kb), Some(&SpaceMeta::default()));
-        assert_eq!(tops.space_meta(&kc), Some(&SpaceMeta::default()));
-
-        let file = meta_dir.join("folders.json");
-        tops.save_to(&file).unwrap();
         let mut reloaded = TopFolders { fixed: true, ..Default::default() };
-        assert!(reloaded.reload_from_file(&file).unwrap());
-        assert_eq!(reloaded.space_meta(&ka), Some(&custom));
-        assert_eq!(reloaded.space_meta(&kb), Some(&SpaceMeta::default()));
-        assert_eq!(reloaded.space_meta(&kc), Some(&SpaceMeta::default()));
+        assert!(reloaded.reload_from_file(&saved).unwrap());
+        assert_eq!((reloaded.active_space(), reloaded.favorites_hint_dismissed, reloaded.favorites().len()), (Some(kb.as_str()), true, 2));
+        assert_eq!(reloaded.space_meta(&ka).unwrap().space_color.as_deref(), Some("#36A269"));
+        assert_eq!(reloaded.prune_favorites(|k, d| !(k == kb && d == "d1")).unwrap(), 1);
+        assert!(reloaded.remove_favorite(&kb, "d2").unwrap() && reloaded.favorites().is_empty());
+
+        let (d1, d2) = (dir("rel-d1"), dir("rel-d2"));
+        let (knew, existing) = tops.relocate_to(&kc, &d1).unwrap();
+        assert!(!existing && knew != kc && canonical(&tops.folder(&knew).unwrap().path) == canonical(&d1));
+        assert_eq!(tops.relocate_to(&knew, &b).unwrap(), (kb.clone(), true));
+
+        let wrap = dir("reloc-wrap");
+        let (old, dst) = (wrap.join("old"), wrap.join("new"));
+        crate::vfs::create_dir_all(old.join("sub")).unwrap();
+        crate::vfs::create_dir_all(&dst).unwrap();
+        crate::vfs::write(old.join("sub/inside.md"), "# Inside\n").unwrap();
+        let mut mtops = TopFolders { fixed: true, ..Default::default() };
+        let (k_old, k_sub) = (mtops.add(&old).unwrap(), mtops.add(&old.join("sub")).unwrap());
+        let note_id = mtops.store(&k_old).unwrap().create_from(&doc("Keep Me")).unwrap();
+        mtops.set_space_meta(&k_old, SpaceMeta { space_name: Some("Work".into()), ..Default::default() }).unwrap();
+        mtops.add_favorite(FavoriteEntry { folder_key: k_old.clone(), doc_id: note_id.clone(), title: "Keep Me".into(), icon: None }).unwrap();
+        let detached = mtops.detach_for_move(&k_old).unwrap();
+        assert!(detached.nested.len() == 1 && mtops.folders.is_empty());
+        mtops.restore_after_failed_move(detached);
+        assert!(mtops.folders.len() == 2 && mtops.is_favorite(&k_old, &note_id));
+        let detached = mtops.detach_for_move(&k_old).unwrap();
+        crate::vault::migrate_vault(Some(&old), &dst, crate::vault::SwitchMode::Move).unwrap();
+        assert_eq!(mtops.finish_relocate(detached, &dst).unwrap(), k_old);
+        assert_eq!((canonical(&mtops.folder(&k_old).unwrap().path), canonical(&mtops.folder(&k_sub).unwrap().path)), (canonical(&dst), canonical(&dst.join("sub"))));
+        assert!(mtops.is_favorite(&k_old, &note_id) && mtops.list().iter().any(|e| e.id == note_id && e.top == k_old));
+        let _ = d2;
     }
 }

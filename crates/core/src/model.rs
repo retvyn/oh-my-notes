@@ -106,19 +106,6 @@ impl AnnotationKind {
             Self::Box => "orange",
         }
     }
-
-    pub fn is_under(self) -> bool {
-        matches!(self, Self::Highlight)
-    }
-
-    pub fn pad_em(self) -> f32 {
-        match self {
-            Self::Circle => 0.25,
-            Self::Bracket => 0.35,
-            Self::Box => 0.4,
-            _ => 0.0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

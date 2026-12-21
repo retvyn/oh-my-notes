@@ -1261,78 +1261,55 @@ const FEISHU_DESCRIPTION: &str = "飞书文档的正文样式：16 / 26，标题
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn doc_zoom_steps() {
-        use super::{doc_pref_for, doc_zoom_step as z};
-        assert_eq!(z(16., 16., true), 17.);
-        assert_eq!(z(18., 16., true), 20.);
-        assert_eq!(z(20., 16., false), 18.);
-        assert_eq!(z(28., 16., true), 28.);
-        assert_eq!(z(12., 16., false), 12.);
-        assert_eq!(z(19., 16., true), 20.);
-        assert_eq!(z(15., 15.5, true), 15.5);
-        assert_eq!(doc_pref_for(16., 16.), "");
-        assert_eq!(doc_pref_for(18., 16.), "large");
-        assert_eq!(doc_pref_for(22., 16.), "22");
-    }
+    use super::*;
 
     #[test]
-    fn doc_size_presets_and_custom() {
+    fn doc_typography_size_zoom_and_font_selection() {
+        assert_eq!(doc_zoom_step(16., 16., true), 17.);
+        assert_eq!(doc_zoom_step(18., 16., true), 20.);
+        assert_eq!(doc_zoom_step(20., 16., false), 18.);
+        assert_eq!(doc_zoom_step(28., 16., true), 28.);
+        assert_eq!(doc_zoom_step(12., 16., false), 12.);
+        assert_eq!(doc_zoom_step(19., 16., true), 20.);
+        assert_eq!(doc_zoom_step(15., 15.5, true), 15.5);
+        assert_eq!((doc_pref_for(16., 16.), doc_pref_for(18., 16.), doc_pref_for(22., 16.)), ("".into(), "large".into(), "22".into()));
         for (pref, pt) in [("small", 15.), ("", 16.), ("large", 18.), ("xlarge", 20.), ("17", 17.), ("12", 12.), ("24", 24.)] {
-            assert_eq!(super::doc_size_pt(pref, 16.), pt, "{pref:?}");
+            assert_eq!(doc_size_pt(pref, 16.), pt, "{pref:?}");
         }
-        assert_eq!(super::custom_size("small"), None);
-        assert_eq!(super::custom_size("30"), None);
-        assert_eq!(super::custom_size(" 18 "), Some(18.));
-    }
-
-    #[test]
-    fn document_size_scales_by_the_body_step() {
-        assert_eq!((doc_step(""), doc_step("huge")), (0, 0));
-        assert_eq!(scale_len(55.25, 16., 0), 55.25);
+        assert_eq!((custom_size("small"), custom_size("30"), custom_size(" 18 ")), (None, None, Some(18.)));
+        assert_eq!((doc_step(""), doc_step("huge"), scale_len(55.25, 16., 0)), (0, 0, 55.25));
         assert_eq!([doc_step("small"), doc_step("large"), doc_step("xlarge")].map(|s| scale_len(15., 15., s)), [14., 17., 19.]);
-        assert_eq!(scale_len(22., 15., doc_step("large")), 25.);
-        assert_eq!(scale_len(28., 15., doc_step("xlarge")), 35.);
-        assert_eq!(scale_len(13., 16., doc_step("small")), 12.);
-    }
-
-    #[test]
-    fn document_font_covers_prose_not_code() {
+        assert_eq!((scale_len(22., 15., doc_step("large")), scale_len(28., 15., doc_step("xlarge")), scale_len(13., 16., doc_step("small"))), (25., 35., 12.));
         let st = Style::plain(true);
         for key in ["page.font", "title.font", "h1.font", "h6.font", "h9.font"] {
-            assert_eq!(pick_font(Some("Georgia"), &st, key), "Georgia", "{key}");
-            assert_eq!(pick_font(None, &st, key), st.font(key), "{key}");
+            assert_eq!((pick_font(Some("Georgia"), &st, key), pick_font(None, &st, key)), ("Georgia", st.font(key)));
         }
         assert_eq!(pick_font(Some("Georgia"), &st, "pre.font"), st.font("pre.font"));
         assert_ne!(st.font("pre.font"), "Georgia");
     }
 
-    use super::*;
-
     #[test]
-    fn bundled_themes_are_complete_and_clean() {
+    fn bundled_themes_complete_and_match_generated_base_css() {
         for (id, css) in BUNDLED {
             let (_, m, warn) = parse(css, &[]).unwrap_or_else(|e| panic!("{id}: {e}"));
-            assert!(m.name.is_some(), "{id}: name");
-            assert!(warn.is_empty(), "{id}: {warn:?}");
+            assert!(m.name.is_some() && warn.is_empty(), "{id}: {warn:?}");
             let feishu = id == "feishu";
             let rules = rules(css);
             for p in PROPS.iter().filter(|p| !matches!(if feishu { p.feishu } else { p.craft }, Def::Unused)) {
                 assert!(rules.iter().any(|r| r.sels.iter().any(|s| s == p.sel) && r.decls.iter().any(|(n, _)| n == p.prop)), "{id} lacks {} {{ {} }}", p.sel, p.prop);
             }
         }
-    }
-
-    #[test]
-    fn base_files_match_the_code() {
         for (i, feishu, name, name_en, description) in [(0, false, "Craft", "Craft", CRAFT_DESCRIPTION), (1, true, "飞书", "Feishu", FEISHU_DESCRIPTION)] {
             let expected = base_css(feishu, name, name_en, description);
             let actual: Vec<_> = BUNDLED[i].1.lines().collect();
             let generated: Vec<_> = expected.lines().collect();
             for line in 0..actual.len().max(generated.len()) {
-                assert_eq!(actual.get(line), generated.get(line), "{} theme line {} differs; regenerate with cargo test --release write_base_css -- --ignored", BUNDLED[i].0, line + 1);
+                assert_eq!(actual.get(line), generated.get(line), "{} line {}", BUNDLED[i].0, line + 1);
             }
         }
+        let (a, ..) = parse(BUNDLED[2].1, &[]).unwrap();
+        let (b, m, _) = parse(&BUNDLED[2].1.replacen("--theme-name: \"Notion\"", "--theme-name: \"X\"", 1), &[]).unwrap();
+        assert_eq!((m.name.as_deref(), a.num("h1.size")), (Some("X"), b.num("h1.size")));
     }
 
     #[test]
@@ -1344,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn text_colors_on_either_base() {
+    fn theme_css_parsing_bases_compat_and_warnings() {
         for base in ["craft", "feishu"] {
             let plain = parse(&format!(":root {{ --theme-base: {base}; }}"), &[]).unwrap().0;
             assert!(["h1.color", "h6.color", "strong.color", "em.color", "code.color"].iter().all(|k| plain.color(k).is_none()), "{base}");
@@ -1354,16 +1331,11 @@ mod tests {
             for (k, v) in [("h1.color", 0xcc0000), ("h3.color", 0x00cc00), ("strong.color", 0x0000cc), ("em.color", 0xcc00cc), ("code.color", 0xcccc00)] {
                 assert_eq!(st.color(k), Some(crate::theme::adapt(crate::theme::c(v))), "{base} {k}");
             }
-            assert!(st.color("h2.color").is_none());
-            assert_eq!((st.num("code.pad"), st.num("code.radius")), (6., 2.));
+            assert!(st.color("h2.color").is_none() && (st.num("code.pad"), st.num("code.radius")) == (6., 2.));
         }
         assert_eq!((Style::plain(true).num("code.pad"), Style::plain(true).num("code.radius")), (2., 4.));
-    }
 
-    #[test]
-    fn feishu_base_takes_the_themes_values() {
-        let css = r#"
-            :root { --theme-base: feishu; --callout-light-green: #eef6f8; --callout-light-blue: #f1f3f9; --border-green: #7fa7b5; --border-blue: #8a96c4; --token-primary: #4f6d8a; }
+        let fcss = r#":root { --theme-base: feishu; --callout-light-green: #eef6f8; --callout-light-blue: #f1f3f9; --border-green: #7fa7b5; --border-blue: #8a96c4; --token-primary: #4f6d8a; }
             .callout { border-radius: 3px; border-width: 2px; padding: 10px 12px; }
             li::marker { color: #6b7f99; }
             blockquote { border-left: 3px solid #999; color: #555; font-style: italic; }
@@ -1372,51 +1344,30 @@ mod tests {
             hr { border-top: 2px dashed #aaa; }
             .task { width: 18px; border-radius: 2px; }
             table { border-radius: 6px; }
-            strong { font-weight: 600; }
-        "#;
-        let (st, _, warn) = parse(css, &[]).unwrap();
-        assert!(st.feishu);
-        assert!(warn.is_empty(), "{warn:?}");
+            strong { font-weight: 600; }"#;
+        let (st, _, warn) = parse(fcss, &[]).unwrap();
+        assert!(st.feishu && warn.is_empty(), "{warn:?}");
         let c = |v| Some(crate::theme::adapt(crate::theme::c(v)));
         for (kind, name, v) in [("callout", "light-green", 0xeef6f8), ("callout", "light-blue", 0xf1f3f9), ("border", "green", 0x7fa7b5), ("border", "blue", 0x8a96c4)] {
-            assert_eq!(st.palette(kind, name), c(v), "{kind}.{name}");
-            assert_eq!(st.named(kind, name), c(v), "{kind}.{name}");
+            assert_eq!((st.palette(kind, name), st.named(kind, name)), (c(v), c(v)), "{kind}.{name}");
         }
-        assert_eq!(st.color("bullet.color"), c(0x6b7f99).map(|x| crate::theme::lift(x, 3.)));
-        assert_eq!(st.color("number.color"), st.color("bullet.color"));
+        assert_eq!((st.color("bullet.color"), st.color("number.color")), (c(0x6b7f99).map(|x| crate::theme::lift(x, 3.)), c(0x6b7f99).map(|x| crate::theme::lift(x, 3.))));
         assert_eq!([st.num("callout.radius"), st.num("callout.border"), st.num("callout.pad-y"), st.num("callout.pad-x")], [3., 2., 10., 12.]);
         assert_eq!((st.num("quote.bar"), st.color("quote.color"), st.flag("quote.italic")), (3., c(0x555555), true));
         assert_eq!((st.color("pre.bg"), st.num("pre.radius"), st.num("pre.size"), st.flag("pre.numbers")), (c(0xfafafa), 4., 13., false));
         assert_eq!((st.line("hr.style"), st.num("hr.width"), st.color("hr.color")), (LineStyle::Dashed, 2., c(0xaaaaaa)));
-        assert_eq!((st.num("task.size"), st.num("task.radius"), st.num("table.radius"), st.num("strong.weight")), (18., 2., 6., 600.));
-        assert_eq!(st.token("primary"), crate::theme::adapt(crate::theme::c(0x4f6d8a)));
-        let plain = Style::plain(true);
-        assert_eq!(plain.named("callout", "light-orange"), crate::feishu_theme::callout_bg("light-orange"));
-        assert_eq!(plain.color("bullet.color"), Some(crate::theme::lift(plain.token("primary"), 3.)));
-        assert_eq!([plain.num("callout.radius"), plain.num("callout.border"), plain.num("callout.pad-y"), plain.num("callout.pad-x")], [8., 1., 16., 16.]);
-        assert_eq!((plain.num("quote.bar"), plain.num("quote.indent"), plain.color("quote.color")), (2., 14., Some(plain.token("text_caption"))));
-        assert_eq!((plain.line("hr.style"), plain.num("hr.width"), plain.color("hr.color")), (LineStyle::Solid, 1., Some(plain.token("line_divider"))));
-        assert_eq!((plain.color("pre.bg"), plain.color("pre.border"), plain.num("pre.radius")), (Some(plain.token("bg_overlay")), Some(plain.token("line_border")), 8.));
-        assert_eq!((plain.num("task.size"), plain.num("task.radius"), plain.color("task.check")), (16., 4., Some(plain.token("primary_500"))));
-    }
+        assert_eq!((st.num("task.size"), st.num("task.radius"), st.num("table.radius"), st.num("strong.weight"), st.token("primary")), (18., 2., 6., 600., crate::theme::adapt(crate::theme::c(0x4f6d8a))));
 
-    #[test]
-    fn older_feishu_copies_keep_their_look() {
         let old = ":root { --theme-base: feishu; }\npre { font-family: Menlo; color: #4c4d50; background-color: #fbfbfb; border-color: #eaebeb; }\n.line-numbers { color: #c2c2c3; background-color: #f8f8f8; }\nblockquote { border-left-color: #bbbfc4; }\n.task { border-color: #00000038; }\nhr { border-top-color: #1f222580; }\n";
         let (st, _, warn) = parse(old, &[]).unwrap();
-        assert!(warn.iter().all(|w| !w.contains("pre") && !w.contains("hr") && !w.contains(".task")), "{warn:?}");
+        assert!(warn.iter().all(|w| !w.contains("pre") && !w.contains("hr") && !w.contains(".task")));
         let plain = Style::plain(true);
         for key in ["pre.color", "pre.bg", "pre.border", "pre.number-color", "task.border", "hr.color", "bullet.color", "quote.color"] {
             assert_eq!(st.color(key), plain.color(key), "{key}");
         }
-        let mine = old.replacen("background-color: #fbfbfb", "background-color: #fdfdfd", 1);
-        assert_eq!(parse(&mine, &[]).unwrap().0.color("pre.bg"), Some(crate::theme::adapt(crate::theme::c(0xfdfdfd))));
-    }
+        assert_eq!(parse(&old.replacen("background-color: #fbfbfb", "background-color: #fdfdfd", 1), &[]).unwrap().0.color("pre.bg"), c(0xfdfdfd));
 
-    #[test]
-    fn css_values() {
-        let css = r#"
-            /* comment */
+        let css = r#"/* comment */
             :root { --theme-name: "T"; --accent: hsl(254, 80%, 68%); --color-red: #d44c47; --token-block-hover: rgba(0,0,0,.05); --token-scrollbar-thumb: #00000038; --token-no-such: red; --mine: 1px; }
             .page, body { font-size: 16px; line-height: 1.5; font-family: "No Such", -apple-system, sans-serif; }
             h1 { font-size: 1.875em; line-height: 1.3; margin-top: 2em; font-weight: 600; }
@@ -1425,92 +1376,48 @@ mod tests {
             hr { border-top: 1px solid #e0e0e0; }
             .callout { padding: 16px 16px 16px 12px; }
             @media (prefers-color-scheme: dark) { .page { color: white; } }
-            .made-up { color: red; }
-        "#;
+            .made-up { color: red; }"#;
         let (st, m, warn) = parse(css, &["Inter".into()]).unwrap();
-        assert_eq!(m.name.as_deref(), Some("T"));
-        assert_eq!(st.num("page.line"), 24.);
-        assert_eq!(st.font("page.font"), SYSTEM);
-        assert_eq!((st.num("h1.size"), st.num("h1.line"), st.num("h1.mt")), (30., 39., 60.));
-        assert_eq!(st.num("quote.bar"), 3.);
-        assert!(st.color("quote.bar-color").is_some());
-        assert!(st.flag("a.underline") && st.color("a.underline-color").is_some());
-        assert_eq!(st.line("hr.style"), LineStyle::Solid);
-        assert_eq!((st.num("callout.pad-y"), st.num("callout.pad-x")), (16., 12.));
-        assert!(st.palette("color", "red").is_some());
-        assert!(st.tokens[TOKENS.iter().position(|t| *t == "block_hover").unwrap()].is_some());
-        assert_eq!(warn.len(), 3, "{warn:?}");
-        assert!(warn.iter().any(|w| w.starts_with("--token-no-such")), "{warn:?}");
-        assert!(warn.iter().any(|w| w.starts_with("@media")), "{warn:?}");
-        assert!(warn.iter().any(|w| w == ".made-up { color }"), "{warn:?}");
+        assert_eq!((m.name.as_deref(), st.num("page.line"), st.font("page.font")), (Some("T"), 24., SYSTEM));
+        assert_eq!((st.num("h1.size"), st.num("h1.line"), st.num("h1.mt"), st.num("quote.bar"), st.line("hr.style")), (30., 39., 60., 3., LineStyle::Solid));
+        assert!(st.color("quote.bar-color").is_some() && st.flag("a.underline") && st.color("a.underline-color").is_some() && st.palette("color", "red").is_some());
+        assert_eq!((st.num("callout.pad-y"), st.num("callout.pad-x"), warn.len()), (16., 12., 3));
+        assert!(warn.iter().any(|w| w.starts_with("--token-no-such")) && warn.iter().any(|w| w.starts_with("@media")) && warn.iter().any(|w| w == ".made-up { color }"));
     }
 
     #[test]
-    fn copies_keep_their_values() {
-        let (a, ..) = parse(BUNDLED[2].1, &[]).unwrap();
-        let renamed = BUNDLED[2].1.replacen("--theme-name: \"Notion\"", "--theme-name: \"X\"", 1);
-        let (b, m, _) = parse(&renamed, &[]).unwrap();
-        assert_eq!(m.name.as_deref(), Some("X"));
-        assert_eq!(a.num("h1.size"), b.num("h1.size"));
-    }
-
-    #[test]
-    fn paper_presets_cover_all_five_palettes_in_light_and_dark() {
-        assert_eq!(PaperPreset::ALL.len(), 5);
-        assert_eq!(PaperPreset::Default.palette(false), None);
-        assert_eq!(PaperPreset::Default.palette(true), None);
+    fn paper_presets_and_space_surface_tokens_light_and_dark() {
+        assert_eq!((PaperPreset::ALL.len(), PaperPreset::Default.palette(false), PaperPreset::Default.palette(true)), (5, None, None));
         let st = Style::plain(true);
-        for preset in [PaperPreset::Warm, PaperPreset::Sepia, PaperPreset::Sage, PaperPreset::Slate] {
-            assert_eq!(PaperPreset::parse(preset.id()), preset);
-            assert!(!preset.label(false).is_empty() && !preset.label(true).is_empty());
-            for dark in [false, true] {
-                let p = preset.palette(dark).unwrap();
-                crate::theme::with_dark(dark, || {
-                    with_paper_preset(preset, || {
-                        assert_eq!(st.color("page.bg"), Some(paper_rgb(p.paper)), "{preset:?} dark={dark}");
-                        assert_eq!(st.color("page.color"), Some(paper_rgb(p.text)), "{preset:?} dark={dark}");
-                        assert_eq!(st.color("pre.bg"), Some(paper_rgb(p.code_fill)), "{preset:?} dark={dark}");
-                        assert_eq!(st.color("pre.gutter"), Some(paper_rgb(p.table_header)), "{preset:?} dark={dark}");
-                        assert_eq!(st.color("quote.bar-color"), Some(paper_rgb(p.quote_bar)), "{preset:?} dark={dark}");
-                        let bg_i = TOKENS.iter().position(|t| *t == "bg_body").unwrap();
-                        assert_eq!(color(bg_i), Some(paper_rgb(p.paper)));
-                        let paper_l = space_theme::luminance(p.paper);
-                        let text_l = space_theme::luminance(p.text);
-                        if dark {
-                            assert!(paper_l < 0.2 && text_l > 0.75, "{preset:?} dark luma");
-                        } else {
-                            assert!(paper_l > 0.85 && text_l < 0.25, "{preset:?} light luma");
-                        }
-                    });
-                });
-            }
-        }
-    }
-
-    #[test]
-    fn active_space_surface_propagates_to_editor_tokens_when_paper_default() {
-        let prev_dark = crate::theme::space_dark_override();
-        let prev_tint = crate::theme::active_space_tint();
-        let prev_int = crate::theme::active_space_intensity();
-        let (craft, _, _) = parse(BUNDLED[0].1, &[]).unwrap();
         let bg_i = TOKENS.iter().position(|t| *t == "bg_body").unwrap();
         let link_i = TOKENS.iter().position(|t| *t == "link").unwrap();
+        for preset in [PaperPreset::Warm, PaperPreset::Sepia, PaperPreset::Sage, PaperPreset::Slate] {
+            assert!(PaperPreset::parse(preset.id()) == preset && !preset.label(false).is_empty() && !preset.label(true).is_empty());
+            for dark in [false, true] {
+                let p = preset.palette(dark).unwrap();
+                crate::theme::with_dark(dark, || with_paper_preset(preset, || {
+                    assert_eq!((st.color("page.bg"), st.color("page.color"), st.color("pre.bg"), st.color("pre.gutter"), st.color("quote.bar-color"), color(bg_i)),
+                        (Some(paper_rgb(p.paper)), Some(paper_rgb(p.text)), Some(paper_rgb(p.code_fill)), Some(paper_rgb(p.table_header)), Some(paper_rgb(p.quote_bar)), Some(paper_rgb(p.paper))));
+                    let (paper_l, text_l) = (space_theme::luminance(p.paper), space_theme::luminance(p.text));
+                    if dark { assert!(paper_l < 0.2 && text_l > 0.75); } else { assert!(paper_l > 0.85 && text_l < 0.25); }
+                }));
+            }
+        }
+        let (prev_dark, prev_tint, prev_int) = (crate::theme::space_dark_override(), crate::theme::active_space_tint(), crate::theme::active_space_intensity());
+        let (craft, _, _) = parse(BUNDLED[0].1, &[]).unwrap();
         with_paper_preset(PaperPreset::Default, || {
             for dark in [false, true] {
                 crate::theme::set_space_dark_override(Some(dark));
                 crate::theme::set_active_space_theme(Some((0xF29BBB, 0.75)));
                 let expected = space_theme::space_surface(0xF29BBB, 0.75, dark);
-                assert_eq!(craft.color("page.bg"), Some(paper_rgb(expected.paper)));
-                assert_eq!(color(bg_i), Some(paper_rgb(expected.paper)));
-                assert_eq!(color(link_i), Some(paper_rgb(expected.accent)));
+                assert_eq!((craft.color("page.bg"), color(bg_i), color(link_i)), (Some(paper_rgb(expected.paper)), Some(paper_rgb(expected.paper)), Some(paper_rgb(expected.accent))));
             }
         });
         with_paper_preset(PaperPreset::Sepia, || {
             crate::theme::set_space_dark_override(Some(false));
             crate::theme::set_active_space_theme(Some((0xF29BBB, 0.75)));
             let sepia = PaperPreset::Sepia.palette(false).unwrap();
-            assert_eq!(craft.color("page.bg"), Some(paper_rgb(sepia.paper)));
-            assert_eq!(color(bg_i), Some(paper_rgb(sepia.paper)));
+            assert_eq!((craft.color("page.bg"), color(bg_i)), (Some(paper_rgb(sepia.paper)), Some(paper_rgb(sepia.paper))));
         });
         crate::theme::set_space_dark_override(prev_dark);
         crate::theme::set_active_space_theme(prev_tint.map(|c| (c, prev_int)));

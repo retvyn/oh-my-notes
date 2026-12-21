@@ -514,18 +514,16 @@ mod tests {
     }
 
     #[test]
-    fn inspect_classifies_empty_existing_library_obsidian_and_other_dirs() {
+    fn inspect_classifies_targets_and_rejects_unsafe_or_nested_dirs() {
         let (cur, _) = make_library("cur", &["Alpha"]);
         let empty = dir("empty");
         crate::vfs::write(empty.join(".DS_Store"), b"junk").unwrap();
         let t = inspect_target(Some(&cur), &empty).unwrap();
-        assert_eq!(t.kind, TargetKind::Empty);
-        assert!(t.can_migrate && !t.nested && t.source_has_notes);
+        assert_eq!((t.kind, t.can_migrate, t.nested, t.source_has_notes), (TargetKind::Empty, true, false, true));
 
         let (existing_lib, _) = make_library("existing-lib", &["One", "Two"]);
         let t = inspect_target(Some(&cur), &existing_lib).unwrap();
-        assert_eq!(t.kind, TargetKind::ExistingLibrary { notes: 2, format: crate::store::FORMAT });
-        assert!(!t.can_migrate);
+        assert_eq!((t.kind, t.can_migrate), (TargetKind::ExistingLibrary { notes: 2, format: crate::store::FORMAT }, false));
 
         let obsidian = dir("obsidian");
         crate::vfs::create_dir_all(obsidian.join(".obsidian")).unwrap();
@@ -533,24 +531,18 @@ mod tests {
         crate::vfs::write(obsidian.join("welcome.md"), "# Welcome\n").unwrap();
         crate::vfs::write(obsidian.join("sub/second.md"), "# Second\n").unwrap();
         let t = inspect_target(Some(&cur), &obsidian).unwrap();
-        assert_eq!(t.kind, TargetKind::ExistingNotes { notes: 2, obsidian: true });
-        assert!(!t.can_migrate);
+        assert_eq!((t.kind, t.can_migrate), (TargetKind::ExistingNotes { notes: 2, obsidian: true }, false));
+        assert_eq!(migrate_vault(None, &obsidian, SwitchMode::DirectOpen).unwrap(), MoveReport::default());
+        assert!(!obsidian.join(INTERNAL).fs_exists() && crate::vfs::read_to_string(obsidian.join("welcome.md")).unwrap() == "# Welcome\n");
 
         let plain_md = dir("plain-md");
         crate::vfs::write(plain_md.join("notes.md"), "# Hi\n").unwrap();
-        let t = inspect_target(Some(&cur), &plain_md).unwrap();
-        assert_eq!(t.kind, TargetKind::ExistingNotes { notes: 1, obsidian: false });
+        assert_eq!(inspect_target(Some(&cur), &plain_md).unwrap().kind, TargetKind::ExistingNotes { notes: 1, obsidian: false });
 
         let other = dir("other");
         crate::vfs::write(other.join("photo.bin"), b"1234").unwrap();
-        let t = inspect_target(Some(&cur), &other).unwrap();
-        assert_eq!(t.kind, TargetKind::OtherFiles { entries: 1, big: false });
-        assert!(!t.can_migrate);
-    }
+        assert_eq!(inspect_target(Some(&cur), &other).unwrap().kind, TargetKind::OtherFiles { entries: 1, big: false });
 
-    #[test]
-    fn inspect_rejects_same_not_dir_broad_system_and_corrupt_or_newer_format() {
-        let (cur, _) = make_library("reject-cur", &["A"]);
         assert_eq!(inspect_target(Some(&cur), &cur), Err(VaultError::SameDirectory));
         assert_eq!(inspect_target(Some(&cur), &cur.join(".")), Err(VaultError::SameDirectory));
         assert_eq!(inspect_target(Some(&cur), &cur.join("missing")), Err(VaultError::NotDirectory));
@@ -560,86 +552,69 @@ mod tests {
 
         let root = if cfg!(windows) { PathBuf::from(r"C:\") } else { PathBuf::from("/") };
         assert_eq!(inspect_target(Some(&cur), &root), Err(VaultError::TooBroad));
-        if let Some(h) = dirs::home_dir() {
-            assert_eq!(inspect_target(Some(&cur), &h), Err(VaultError::TooBroad));
-        }
+        if let Some(h) = dirs::home_dir() { assert_eq!(inspect_target(Some(&cur), &h), Err(VaultError::TooBroad)); }
         let fake_home = dir("fake-home");
-        let fake_desktop = fake_home.join("Desktop");
-        let fake_downloads = fake_home.join("Downloads");
+        let (fake_desktop, fake_downloads) = (fake_home.join("Desktop"), fake_home.join("Downloads"));
         crate::vfs::create_dir_all(&fake_desktop).unwrap();
         crate::vfs::create_dir_all(&fake_downloads).unwrap();
-        assert_eq!(check_broad_with(&fake_home, Some(&fake_home), Some(&fake_desktop), Some(&fake_downloads)), Some(VaultError::TooBroad));
-        assert_eq!(check_broad_with(&fake_desktop, Some(&fake_home), Some(&fake_desktop), Some(&fake_downloads)), Some(VaultError::TooBroad));
-        assert_eq!(check_broad_with(&fake_downloads, Some(&fake_home), Some(&fake_desktop), Some(&fake_downloads)), Some(VaultError::TooBroad));
+        for d in [fake_home.path(), fake_desktop.as_path(), fake_downloads.as_path()] {
+            assert_eq!(check_broad_with(d, Some(&fake_home), Some(&fake_desktop), Some(&fake_downloads)), Some(VaultError::TooBroad));
+        }
         if cfg!(unix) {
             for s in ["/usr", "/etc", "/System"] {
                 if Path::new(s).fs_is_dir() { assert_eq!(inspect_target(Some(&cur), Path::new(s)), Err(VaultError::SystemFolder), "{s}"); }
             }
         }
+        assert_eq!(windows_system_roots(|_| None), (PathBuf::from(r"C:\Windows"), [PathBuf::from(r"C:\Windows"), PathBuf::from(r"C:\Program Files"), PathBuf::from(r"C:\Program Files (x86)"), PathBuf::from(r"C:\ProgramData")]));
+        assert_eq!(windows_system_roots(|k| match k { "SystemRoot" => Some(r"D:\WinNT".into()), "ProgramFiles" => Some(r"E:\Apps".into()), "ProgramFiles(x86)" => Some(r"E:\Apps32".into()), "ProgramData" => Some(r"D:\Data".into()), _ => None }),
+            (PathBuf::from(r"D:\WinNT"), [PathBuf::from(r"D:\WinNT"), PathBuf::from(r"E:\Apps"), PathBuf::from(r"E:\Apps32"), PathBuf::from(r"D:\Data")]));
 
         let corrupt = dir("corrupt");
         crate::vfs::create_dir_all(corrupt.join(INTERNAL)).unwrap();
         crate::vfs::write(corrupt.join(INTERNAL).join("format.json"), b"{bad-json").unwrap();
         assert!(matches!(inspect_target(Some(&cur), &corrupt), Err(VaultError::CorruptFormat(_))));
-
         let newer = dir("newer");
         crate::vfs::create_dir_all(newer.join(INTERNAL)).unwrap();
         crate::vfs::write(newer.join(INTERNAL).join("format.json"), format!(r#"{{"format":{},"id":999}}"#, crate::store::FORMAT + 5)).unwrap();
         assert_eq!(inspect_target(Some(&cur), &newer), Err(VaultError::NewerFormat));
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn inspect_rejects_non_writable_directory() {
-        use std::os::unix::fs::PermissionsExt;
-        let ro = dir("readonly");
-        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
-        struct Restore(PathBuf);
-        impl Drop for Restore { fn drop(&mut self) { let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755)); } }
-        let _restore = Restore(ro.to_path_buf());
-        if probe_writable(&ro).is_err() {
-            assert!(matches!(inspect_target(None, &ro), Err(VaultError::NotWritable { denied: true, .. })));
-            assert!(matches!(migrate_vault(None, &ro, SwitchMode::DirectOpen), Err(VaultError::NotWritable { denied: true, .. })));
+        let outer = dir("nest-outer");
+        let inner = outer.join("sub").join("inner");
+        crate::vfs::create_dir_all(&inner).unwrap();
+        Store::open_top_folder(&outer).unwrap().create_from(&doc("Root")).unwrap();
+        assert!(inspect_target(Some(&outer), &inner).unwrap().nested);
+        assert!(inspect_target(Some(&inner), &outer).unwrap().nested);
+        assert_eq!(migrate_vault(Some(&outer), &inner, SwitchMode::Move), Err(VaultError::NestedMigration));
+        assert_eq!(migrate_vault(Some(&outer), &inner, SwitchMode::Copy), Err(VaultError::NestedMigration));
+        assert_eq!(migrate_vault(Some(&inner), &outer, SwitchMode::Move), Err(VaultError::NestedMigration));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = dir("readonly");
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            struct Restore(PathBuf);
+            impl Drop for Restore { fn drop(&mut self) { let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755)); } }
+            let _restore = Restore(ro.to_path_buf());
+            if probe_writable(&ro).is_err() {
+                assert!(matches!(inspect_target(None, &ro), Err(VaultError::NotWritable { denied: true, .. })));
+                assert!(matches!(migrate_vault(None, &ro, SwitchMode::DirectOpen), Err(VaultError::NotWritable { denied: true, .. })));
+            }
         }
     }
 
     #[test]
-    fn inspect_and_migrate_block_nested_ancestor_and_descendant() {
-        let outer = dir("nest-outer");
-        let inner = outer.join("sub").join("inner");
-        crate::vfs::create_dir_all(&inner).unwrap();
-        let mut s = Store::open_top_folder(&outer).unwrap();
-        s.create_from(&doc("Root")).unwrap();
-        drop(s);
-        let t_in = inspect_target(Some(&outer), &inner).unwrap();
-        assert!(t_in.nested && !t_in.can_migrate);
-        assert_eq!(migrate_vault(Some(&outer), &inner, SwitchMode::Move), Err(VaultError::NestedMigration));
-        assert_eq!(migrate_vault(Some(&outer), &inner, SwitchMode::Copy), Err(VaultError::NestedMigration));
-        let t_out = inspect_target(Some(&inner), &outer).unwrap();
-        assert!(t_out.nested && !t_out.can_migrate);
-        assert_eq!(migrate_vault(Some(&inner), &outer, SwitchMode::Move), Err(VaultError::NestedMigration));
-    }
-
-    #[test]
-    fn direct_open_touches_zero_files() {
-        let obsidian = dir("direct-obs");
-        crate::vfs::create_dir_all(obsidian.join(".obsidian")).unwrap();
-        crate::vfs::write(obsidian.join("note.md"), "# Untouched\n").unwrap();
-        let rep = migrate_vault(None, &obsidian, SwitchMode::DirectOpen).unwrap();
-        assert_eq!(rep, MoveReport::default());
-        assert!(!obsidian.join(INTERNAL).fs_exists());
-        assert_eq!(crate::vfs::read_to_string(obsidian.join("note.md")).unwrap(), "# Untouched\n");
-    }
-
-    #[test]
-    fn copy_vault_copies_contents_and_renews_library_id() {
+    fn copy_vault_renews_library_id_and_checkpoints_wal_sqlite() {
         let (src, old_id) = make_library("copy-src", &["Note A", "Note B"]);
         crate::vfs::create_dir_all(src.join("Folder")).unwrap();
         crate::vfs::write(src.join("Folder/sub.md"), "# Sub\n").unwrap();
         crate::vfs::create_dir_all(src.join(crate::store::ASSETS)).unwrap();
         crate::vfs::write(src.join(crate::store::ASSETS).join("pic.png"), b"png-bytes").unwrap();
+        let conn = rusqlite::Connection::open(src.join("table.sqlite")).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE rows (v TEXT); INSERT INTO rows VALUES ('wal-row');").unwrap();
         let dst = dir("copy-dst");
         let rep = migrate_vault(Some(&src), &dst, SwitchMode::Copy).unwrap();
+        drop(conn);
         assert!(!rep.cross_device && rep.leftover_source && rep.entries_moved >= 4);
         let new_id = rep.renewed_library_id.expect("renewed library_id");
         assert_ne!(new_id, old_id);
@@ -648,102 +623,43 @@ mod tests {
         assert_eq!(crate::vfs::read_to_string(dst.join("Folder/sub.md")).unwrap(), "# Sub\n");
         assert_eq!(crate::vfs::read(dst.join(crate::store::ASSETS).join("pic.png")).unwrap(), b"png-bytes");
         assert_eq!(migrate_vault(Some(&src), &dst, SwitchMode::Copy), Err(VaultError::TargetNotEmpty));
+        let _ = std::fs::remove_file(dst.join("table.sqlite-wal"));
+        let _ = std::fs::remove_file(dst.join("table.sqlite-shm"));
+        let val: String = rusqlite::Connection::open(dst.join("table.sqlite")).unwrap().query_row("SELECT v FROM rows", [], |r| r.get(0)).unwrap();
+        assert_eq!(val, "wal-row");
     }
 
     #[test]
-    fn move_vault_same_volume_moves_all_and_removes_empty_source() {
-        let root = dir("move-wrap");
-        let src = root.join("src");
-        let dst = root.join("dst");
-        crate::vfs::create_dir_all(&src).unwrap();
-        crate::vfs::create_dir_all(&dst).unwrap();
-        let mut s = Store::open_top_folder(&src).unwrap();
-        s.create_from(&doc("Moved Note")).unwrap();
-        let lib_id = s.library_id();
-        s.list();
-        drop(s);
-        crate::vfs::write(src.join("plain.md"), "# Plain\n").unwrap();
-        let rep = migrate_vault(Some(&src), &dst, SwitchMode::Move).unwrap();
-        assert!(!rep.cross_device && !rep.leftover_source && rep.renewed_library_id.is_none());
-        assert!(!src.fs_exists(), "empty source dir tidied up");
-        assert_eq!(crate::vfs::read_to_string(dst.join("plain.md")).unwrap(), "# Plain\n");
-        let mut s2 = Store::open_top_folder(&dst).unwrap();
-        assert_eq!(s2.library_id(), lib_id);
-        assert!(s2.list().iter().any(|e| e.title == "Moved Note"));
-    }
-
-    #[test]
-    fn move_vault_rolls_back_on_midway_failure() {
+    fn move_vault_same_volume_cross_device_and_rollback_safety() {
         let _reset = FaultReset;
+        for (name, force_xdev) in [("same", false), ("xdev", true)] {
+            let root = dir(&format!("move-{name}"));
+            let (src, dst) = (root.join("src"), root.join("dst"));
+            crate::vfs::create_dir_all(&src).unwrap();
+            crate::vfs::create_dir_all(&dst).unwrap();
+            let mut s = Store::open_top_folder(&src).unwrap();
+            s.create_from(&doc("Moved Note")).unwrap();
+            let lib_id = s.library_id();
+            s.list();
+            drop(s);
+            crate::vfs::write(src.join("plain.md"), "# Plain\n").unwrap();
+            FORCE_CROSS_DEVICE.with(|f| f.set(force_xdev));
+            let rep = migrate_vault(Some(&src), &dst, SwitchMode::Move).unwrap();
+            FORCE_CROSS_DEVICE.with(|f| f.set(false));
+            assert_eq!((rep.cross_device, rep.leftover_source, rep.renewed_library_id.is_none(), src.fs_exists()), (force_xdev, false, true, false), "{name}");
+            assert_eq!(crate::vfs::read_to_string(dst.join("plain.md")).unwrap(), "# Plain\n");
+            let mut s2 = Store::open_top_folder(&dst).unwrap();
+            assert!(s2.library_id() == lib_id && s2.list().iter().any(|e| e.title == "Moved Note"));
+        }
+
         let (src, lib_id) = make_library("rollback-src", &["First", "Second"]);
         crate::vfs::write(src.join("a.md"), "# A\n").unwrap();
         crate::vfs::write(src.join("z.md"), "# Z\n").unwrap();
         let dst = dir("rollback-dst");
         FAIL_RENAME_AT.with(|f| f.set(Some(2)));
         RENAME_CALLS.with(|c| c.set(0));
-        let err = migrate_vault(Some(&src), &dst, SwitchMode::Move).unwrap_err();
-        assert!(matches!(err, VaultError::Io(_)));
-        assert!(dir_is_effectively_empty(&dst).unwrap(), "destination cleaned after rollback");
-        assert!(src.join("a.md").fs_is_file() && src.join("z.md").fs_is_file());
+        assert!(matches!(migrate_vault(Some(&src), &dst, SwitchMode::Move), Err(VaultError::Io(_))));
+        assert!(dir_is_effectively_empty(&dst).unwrap() && src.join("a.md").fs_is_file() && src.join("z.md").fs_is_file());
         assert_eq!(Store::open_top_folder(&src).unwrap().library_id(), lib_id);
-    }
-
-    #[test]
-    fn move_vault_falls_back_to_copy_verify_cleanup_on_cross_device() {
-        let _reset = FaultReset;
-        let root = dir("xdev-wrap");
-        let src = root.join("src");
-        let dst = root.join("dst");
-        crate::vfs::create_dir_all(&src).unwrap();
-        crate::vfs::create_dir_all(&dst).unwrap();
-        let mut s = Store::open_top_folder(&src).unwrap();
-        s.create_from(&doc("Cross Disk")).unwrap();
-        let lib_id = s.library_id();
-        s.list();
-        drop(s);
-        crate::vfs::write(src.join("extra.md"), "# Extra\n").unwrap();
-        FORCE_CROSS_DEVICE.with(|f| f.set(true));
-        let rep = migrate_vault(Some(&src), &dst, SwitchMode::Move).unwrap();
-        assert!(rep.cross_device && !rep.leftover_source);
-        assert!(!src.fs_exists());
-        assert_eq!(crate::vfs::read_to_string(dst.join("extra.md")).unwrap(), "# Extra\n");
-        let mut s2 = Store::open_top_folder(&dst).unwrap();
-        assert_eq!(s2.library_id(), lib_id);
-        assert!(s2.list().iter().any(|e| e.title == "Cross Disk"));
-    }
-
-    #[test]
-    fn copy_vault_checkpoints_wal_sqlite_before_copying() {
-        let (src, _) = make_library("copy-wal-src", &["Note"]);
-        let db = src.join("table.sqlite");
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE rows (v TEXT); INSERT INTO rows VALUES ('wal-row');").unwrap();
-        let dst = dir("copy-wal-dst");
-        migrate_vault(Some(&src), &dst, SwitchMode::Copy).unwrap();
-        drop(conn);
-        let _ = std::fs::remove_file(dst.join("table.sqlite-wal"));
-        let _ = std::fs::remove_file(dst.join("table.sqlite-shm"));
-        let dst_conn = rusqlite::Connection::open(dst.join("table.sqlite")).unwrap();
-        let val: String = dst_conn.query_row("SELECT v FROM rows", [], |r| r.get(0)).unwrap();
-        assert_eq!(val, "wal-row");
-    }
-
-    #[test]
-    fn windows_system_roots_respects_env_and_falls_back() {
-        let (w_def, all_def) = windows_system_roots(|_| None);
-        assert_eq!(w_def, PathBuf::from(r"C:\Windows"));
-        assert_eq!(all_def[1], PathBuf::from(r"C:\Program Files"));
-        assert_eq!(all_def[2], PathBuf::from(r"C:\Program Files (x86)"));
-        assert_eq!(all_def[3], PathBuf::from(r"C:\ProgramData"));
-
-        let (w_env, all_env) = windows_system_roots(|k| match k {
-            "SystemRoot" => Some(r"D:\WinNT".into()),
-            "ProgramFiles" => Some(r"E:\Apps".into()),
-            "ProgramFiles(x86)" => Some(r"E:\Apps32".into()),
-            "ProgramData" => Some(r"D:\Data".into()),
-            _ => None,
-        });
-        assert_eq!(w_env, PathBuf::from(r"D:\WinNT"));
-        assert_eq!(all_env, [PathBuf::from(r"D:\WinNT"), PathBuf::from(r"E:\Apps"), PathBuf::from(r"E:\Apps32"), PathBuf::from(r"D:\Data")]);
     }
 }

@@ -171,13 +171,6 @@ impl OhMyNotesCloud {
         }
     }
 
-    pub fn seal_copy(&self, parent: Option<&str>, plain: &Commit, plain_id: &str, changes: &[(String, Option<Vec<u8>>)]) -> Result<Sha> {
-        let mut objs = vec![];
-        let id = self.seal_copy_pending(parent, plain, plain_id, changes, &mut objs)?;
-        self.upload_pending(&objs)?;
-        Ok(id)
-    }
-
     pub fn seal_copy_pending(&self, parent: Option<&str>, plain: &Commit, plain_id: &str, changes: &[(String, Option<Vec<u8>>)], out: &mut Vec<(Sha, Kind, Vec<u8>)>) -> Result<Sha> {
         let Codec::Sealed(v) = &self.codec else { return Err(Error::Other("not an encrypted library".into())) };
         let base_tree = match parent { Some(p) => Some(self.commit_obj(p)?.tree), None => None };

@@ -93,6 +93,7 @@ impl PairUi for Ui {
     }
     fn cancelled(&self) -> bool { self.stop.load(Ordering::SeqCst) }
     fn pace(&self) -> Option<Duration> {
+        if cfg!(test) { return Some(Duration::from_millis(50)) }
         Some(if FRONT.load(Ordering::Relaxed) { Duration::from_millis(2500) } else { Duration::from_secs(10) })
     }
 }

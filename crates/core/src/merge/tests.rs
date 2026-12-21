@@ -14,128 +14,81 @@ fn clean(m: Merge) -> Document {
 }
 
 #[test]
-fn edits_to_different_paragraphs_both_land() {
-    let base = paras(&["一", "二", "三", "四"]);
-    let ours = paras(&["一 改", "二", "三", "四"]);
-    let theirs = paras(&["一", "二", "三", "四 改了"]);
-    assert_eq!(xml(&clean(merge3(&base, &ours, &theirs))), xml(&paras(&["一 改", "二", "三", "四 改了"])));
+fn disjoint_edits_containers_titles_and_comments_merge_cleanly() {
+    let cases = [
+        (paras(&["一", "二", "三", "四"]), paras(&["一 改", "二", "三", "四"]), paras(&["一", "二", "三", "四 改了"]), paras(&["一 改", "二", "三", "四 改了"])),
+        (paras(&["开头", "中间", "结尾"]), paras(&["开头", "新加的一段", "中间", "结尾"]), paras(&["开头", "中间", "结尾，补一句"]), paras(&["开头", "新加的一段", "中间", "结尾，补一句"])),
+        (paras(&["一"]), paras(&["一", "Mac 上加的"]), paras(&["一", "iPad 上加的"]), paras(&["一", "Mac 上加的", "iPad 上加的"])),
+        (paras(&["一", "二"]), paras(&["一", "二 改"]), paras(&["一", "二 改"]), paras(&["一", "二 改"])),
+        (paras(&["一", "二", "三"]), paras(&["一", "二", "三 改"]), paras(&["一", "三"]), paras(&["一", "三 改"])),
+        (
+            doc("<title>t</title>\n<blockquote><p>甲</p><p>乙</p></blockquote>\n<callout emoji=\"💡\"><p>丙</p></callout>\n"),
+            doc("<title>t</title>\n<blockquote><p>甲 改</p><p>乙</p></blockquote>\n<callout emoji=\"💡\"><p>丙</p></callout>\n"),
+            doc("<title>t</title>\n<blockquote><p>甲</p><p>乙 改</p></blockquote>\n<callout emoji=\"🔥\"><p>丙</p></callout>\n"),
+            doc("<title>t</title>\n<blockquote><p>甲 改</p><p>乙 改</p></blockquote>\n<callout emoji=\"🔥\"><p>丙</p></callout>\n"),
+        ),
+        (
+            doc("<title>t</title>\n<ul><li>项<ul><li>子一</li></ul></li></ul>\n"),
+            doc("<title>t</title>\n<ul><li>项 改<ul><li>子一</li></ul></li></ul>\n"),
+            doc("<title>t</title>\n<ul><li>项<ul><li>子一</li><li>子二</li></ul></li></ul>\n"),
+            doc("<title>t</title>\n<ul><li>项 改<ul><li>子一</li><li>子二</li></ul></li></ul>\n"),
+        ),
+        (
+            doc("<title>旧</title>\n<p>x</p>\n"),
+            doc("<title>新</title>\n<p>x</p>\n"),
+            doc("<title icon=\"📌\">旧</title>\n<p>x</p>\n"),
+            doc("<title icon=\"📌\">新</title>\n<p>x</p>\n"),
+        ),
+    ];
+    for (i, (base, ours, theirs, want)) in cases.iter().enumerate() {
+        assert_eq!(xml(&clean(merge3(base, ours, theirs))), xml(want), "case {i}");
+    }
+
+    let thread = |id: &str, replies: &str| format!("<comment id=\"{id}\"><reply id=\"r1{id}\" author=\"甲\" at=\"2026-12-06T09:00:00.000Z\">在</reply>{replies}</comment>");
+    let base = doc(&format!("<title>t</title>\n<p>今天<span comment-ids=\"cold\">天气</span>很好，我们去公园。</p>\n<comments>{}</comments>\n", thread("cold", "")));
+    let ours = doc(&format!("<title>t</title>\n<p>今天<span comment-ids=\"cold\">天气</span>很好，我们去<span comment-ids=\"cnew\">公园</span>。</p>\n<comments>{}{}</comments>\n",
+        thread("cold", ""), thread("cnew", "")));
+    let theirs = doc(&format!("<title>t</title>\n<p>今天上海<span comment-ids=\"cold\">天气</span>很好，我们去公园。</p>\n<comments>{}</comments>\n",
+        thread("cold", "<reply id=\"r2\" author=\"乙\" at=\"2026-12-06T10:00:00.000Z\">好</reply>")));
+    let m = clean(merge3(&base, &ours, &theirs));
+    assert_eq!(m.blocks[0].text.text, "今天上海天气很好，我们去公园。");
+    let t = crate::comments::anchor_texts(&m);
+    assert_eq!((t["cold"].as_str(), t["cnew"].as_str()), ("天气", "公园"));
+    assert_eq!(m.comments.iter().map(|t| t.replies.len()).collect::<Vec<_>>(), [2, 1]);
 }
 
 #[test]
-fn an_insert_on_one_side_and_an_edit_on_the_other() {
-    let base = paras(&["开头", "中间", "结尾"]);
-    let ours = paras(&["开头", "新加的一段", "中间", "结尾"]);
-    let theirs = paras(&["开头", "中间", "结尾，补一句"]);
-    assert_eq!(xml(&clean(merge3(&base, &ours, &theirs))), xml(&paras(&["开头", "新加的一段", "中间", "结尾，补一句"])));
-}
-
-#[test]
-fn both_appending_keeps_both_ours_first() {
-    let base = paras(&["一"]);
-    let ours = paras(&["一", "Mac 上加的"]);
-    let theirs = paras(&["一", "iPad 上加的"]);
-    assert_eq!(xml(&clean(merge3(&base, &ours, &theirs))), xml(&paras(&["一", "Mac 上加的", "iPad 上加的"])));
-}
-
-#[test]
-fn the_same_edit_on_both_sides_is_no_conflict() {
-    let base = paras(&["一", "二"]);
-    let both = paras(&["一", "二 改"]);
-    assert_eq!(xml(&clean(merge3(&base, &both, &both))), xml(&both));
-}
-
-#[test]
-fn both_editing_one_paragraph_keeps_ours_and_says_where() {
-    let base = paras(&["一", "今天天气好", "三"]);
-    let ours = paras(&["一", "今天上海天气好", "三"]);
-    let theirs = paras(&["一", "今天天气好！", "三 改"]);
-    let Merge::Conflicts { merged, regions } = merge3(&base, &ours, &theirs) else { panic!() };
+fn conflicts_preserve_ours_report_regions_and_keep_doc_valid() {
+    let Merge::Conflicts { merged, regions } = merge3(&paras(&["一", "今天天气好", "三"]), &paras(&["一", "今天上海天气好", "三"]), &paras(&["一", "今天天气好！", "三 改"])) else { panic!() };
     assert_eq!(xml(&merged), xml(&paras(&["一", "今天上海天气好", "三 改"])));
     assert!(matches!(regions.as_slice(), [Conflict::Blocks { parent, start: 1, len: 1, .. }] if parent.is_empty()), "{regions:?}");
-}
 
-#[test]
-fn removing_what_the_other_side_edited_is_a_conflict() {
-    let base = paras(&["一", "二", "三"]);
     let ours = paras(&["一", "三"]);
-    let theirs = paras(&["一", "二 改过", "三"]);
-    let Merge::Conflicts { merged, regions } = merge3(&base, &ours, &theirs) else { panic!() };
+    let Merge::Conflicts { merged, regions } = merge3(&paras(&["一", "二", "三"]), &ours, &paras(&["一", "二 改过", "三"])) else { panic!() };
     assert_eq!(xml(&merged), xml(&ours));
     assert!(matches!(regions.as_slice(), [Conflict::Blocks { parent, start: 1, len: 0, .. }] if parent.is_empty()), "{regions:?}");
-}
 
-#[test]
-fn removing_an_untouched_paragraph_is_taken() {
-    let base = paras(&["一", "二", "三"]);
-    let ours = paras(&["一", "二", "三 改"]);
-    let theirs = paras(&["一", "三"]);
-    assert_eq!(xml(&clean(merge3(&base, &ours, &theirs))), xml(&paras(&["一", "三 改"])));
-}
-
-#[test]
-fn edits_inside_one_container_merge_child_by_child() {
-    let base = doc("<title>t</title>\n<blockquote><p>甲</p><p>乙</p></blockquote>\n<callout emoji=\"💡\"><p>丙</p></callout>\n");
-    let ours = doc("<title>t</title>\n<blockquote><p>甲 改</p><p>乙</p></blockquote>\n<callout emoji=\"💡\"><p>丙</p></callout>\n");
-    let theirs = doc("<title>t</title>\n<blockquote><p>甲</p><p>乙 改</p></blockquote>\n<callout emoji=\"🔥\"><p>丙</p></callout>\n");
-    let want = doc("<title>t</title>\n<blockquote><p>甲 改</p><p>乙 改</p></blockquote>\n<callout emoji=\"🔥\"><p>丙</p></callout>\n");
-    assert_eq!(xml(&clean(merge3(&base, &ours, &theirs))), xml(&want));
-}
-
-#[test]
-fn a_list_items_text_and_its_children_merge_apart() {
-    let base = doc("<title>t</title>\n<ul><li>项<ul><li>子一</li></ul></li></ul>\n");
-    let ours = doc("<title>t</title>\n<ul><li>项 改<ul><li>子一</li></ul></li></ul>\n");
-    let theirs = doc("<title>t</title>\n<ul><li>项<ul><li>子一</li><li>子二</li></ul></li></ul>\n");
-    let want = doc("<title>t</title>\n<ul><li>项 改<ul><li>子一</li><li>子二</li></ul></li></ul>\n");
-    assert_eq!(xml(&clean(merge3(&base, &ours, &theirs))), xml(&want));
-}
-
-#[test]
-fn a_nested_conflict_points_into_its_parent() {
-    let base = doc("<title>t</title>\n<p>前</p>\n<blockquote><p>甲</p></blockquote>\n");
-    let ours = doc("<title>t</title>\n<p>前</p>\n<blockquote><p>甲 我</p></blockquote>\n");
-    let theirs = doc("<title>t</title>\n<p>前</p>\n<blockquote><p>甲 你</p></blockquote>\n");
-    let Merge::Conflicts { regions, .. } = merge3(&base, &ours, &theirs) else { panic!() };
+    let Merge::Conflicts { regions, .. } = merge3(
+        &doc("<title>t</title>\n<p>前</p>\n<blockquote><p>甲</p></blockquote>\n"),
+        &doc("<title>t</title>\n<p>前</p>\n<blockquote><p>甲 我</p></blockquote>\n"),
+        &doc("<title>t</title>\n<p>前</p>\n<blockquote><p>甲 你</p></blockquote>\n"),
+    ) else { panic!() };
     assert!(matches!(regions.as_slice(), [Conflict::Blocks { parent, start: 0, len: 1, .. }] if *parent == vec![1]), "{regions:?}");
-}
 
-#[test]
-fn a_head_that_takes_no_children_keeps_ours_whole() {
-    let base = doc("<title>t</title>\n<p>甲</p>\n");
     let ours = doc("<title>t</title>\n<pre lang=\"text\"><code>甲</code></pre>\n");
-    let theirs = doc("<title>t</title>\n<p>甲<p>缩进的</p></p>\n");
-    let m = merge3(&base, &ours, &theirs);
+    let m = merge3(&doc("<title>t</title>\n<p>甲</p>\n"), &ours, &doc("<title>t</title>\n<p>甲<p>缩进的</p></p>\n"));
     assert!(matches!(m, Merge::Conflicts { .. }));
     assert_eq!(xml(m.document()), xml(&ours));
-}
 
-#[test]
-fn title_icon_and_cover_merge_field_by_field() {
-    let base = doc("<title>旧</title>\n<p>x</p>\n");
-    let ours = doc("<title>新</title>\n<p>x</p>\n");
-    let theirs = doc("<title icon=\"📌\">旧</title>\n<p>x</p>\n");
-    assert_eq!(xml(&clean(merge3(&base, &ours, &theirs))), xml(&doc("<title icon=\"📌\">新</title>\n<p>x</p>\n")));
-    let other = doc("<title>另一个</title>\n<p>x</p>\n");
-    let Merge::Conflicts { merged, regions } = merge3(&base, &ours, &other) else { panic!() };
+    let Merge::Conflicts { merged, regions } = merge3(&doc("<title>旧</title>\n<p>x</p>\n"), &doc("<title>新</title>\n<p>x</p>\n"), &doc("<title>另一个</title>\n<p>x</p>\n")) else { panic!() };
     assert_eq!((merged.title.text.as_str(), regions), ("新", vec![Conflict::Title]));
-}
 
-#[test]
-fn everything_removed_leaves_one_empty_paragraph() {
-    let base = paras(&["一", "二"]);
-    let ours = paras(&["一"]);
     let mut theirs = paras(&["二"]);
     theirs.blocks[0] = Block::new(BlockKind::Text, RichText::plain("二"));
-    let m = merge3(&base, &ours, &theirs);
-    assert_eq!(m.document().blocks.len(), 1);
-}
+    assert_eq!(merge3(&paras(&["一", "二"]), &paras(&["一"]), &theirs).document().blocks.len(), 1);
 
-#[test]
-fn moving_a_paragraph_the_other_side_edited_is_a_conflict_not_a_loss() {
-    let base = paras(&["一", "二", "三", "四"]);
     let ours = paras(&["二", "三", "四", "一"]);
-    let theirs = paras(&["一 改", "二", "三", "四"]);
-    let m = merge3(&base, &ours, &theirs);
+    let m = merge3(&paras(&["一", "二", "三", "四"]), &ours, &paras(&["一 改", "二", "三", "四"]));
     assert!(matches!(m, Merge::Conflicts { .. }));
     assert_eq!(xml(m.document()), xml(&ours));
 }
@@ -283,19 +236,4 @@ fn random_disjoint_edits_merge_to_both_applied() {
         let (b, o, t, want) = (d(base.clone()), d(apply(&[&ops[0]])), d(apply(&[&ops[1]])), d(apply(&[&ops[0], &ops[1]])));
         assert_eq!(xml(&clean(merge3(&b, &o, &t))), xml(&want), "seed {seed}");
     }
-}
-
-#[test]
-fn a_comment_on_one_side_and_an_edit_on_the_other_merge() {
-    let thread = |id: &str, replies: &str| format!("<comment id=\"{id}\"><reply id=\"r1{id}\" author=\"甲\" at=\"2026-12-06T09:00:00.000Z\">在</reply>{replies}</comment>");
-    let base = doc(&format!("<title>t</title>\n<p>今天<span comment-ids=\"cold\">天气</span>很好，我们去公园。</p>\n<comments>{}</comments>\n", thread("cold", "")));
-    let ours = doc(&format!("<title>t</title>\n<p>今天<span comment-ids=\"cold\">天气</span>很好，我们去<span comment-ids=\"cnew\">公园</span>。</p>\n<comments>{}{}</comments>\n",
-        thread("cold", ""), thread("cnew", "")));
-    let theirs = doc(&format!("<title>t</title>\n<p>今天上海<span comment-ids=\"cold\">天气</span>很好，我们去公园。</p>\n<comments>{}</comments>\n",
-        thread("cold", "<reply id=\"r2\" author=\"乙\" at=\"2026-12-06T10:00:00.000Z\">好</reply>")));
-    let m = clean(merge3(&base, &ours, &theirs));
-    assert_eq!(m.blocks[0].text.text, "今天上海天气很好，我们去公园。");
-    let t = crate::comments::anchor_texts(&m);
-    assert_eq!((t["cold"].as_str(), t["cnew"].as_str()), ("天气", "公园"));
-    assert_eq!(m.comments.iter().map(|t| t.replies.len()).collect::<Vec<_>>(), [2, 1]);
 }

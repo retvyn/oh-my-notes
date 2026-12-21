@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const IDLE_WAIT: Duration = Duration::from_millis(1500);
+const IDLE_WAIT: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_millis(1500) };
 const MOST: Duration = Duration::from_secs(30);
 const FULL_SCAN: Duration = Duration::from_secs(3600);
 const POLL: Duration = Duration::from_secs(60);
@@ -285,7 +285,11 @@ fn boot(home: Home, tx: Sender<Event>) {
     }).ok();
 }
 
-const ACCOUNT_RETRY: [Duration; 5] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60)];
+const ACCOUNT_RETRY: [Duration; 5] = if cfg!(test) {
+    [Duration::from_millis(40), Duration::from_millis(80), Duration::from_millis(150), Duration::from_millis(250), Duration::from_millis(400)]
+} else {
+    [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60)]
+};
 
 pub fn background(name: &str, f: impl FnOnce() + Send + 'static) { let _ = std::thread::Builder::new().name(name.into()).spawn(f); }
 
@@ -479,7 +483,10 @@ fn sync_loop(ctx: Ctx, link: Link, rx: Receiver<Cmd>, busy: Arc<AtomicBool>, pau
                 failures += 1;
                 if matches!(e, Error::Auth(_)) { let _ = ctx.events.send(Event::Expired); }
                 match local::retry_at(e, failures) {
-                    Some(at) => retry = Some(Instant::now() + Duration::from_millis(at.saturating_sub(fdl_core::remote::cloud::now()))),
+                    Some(at) => {
+                        let wait = Duration::from_millis(at.saturating_sub(fdl_core::remote::cloud::now()));
+                        retry = Some(Instant::now() + if cfg!(test) { wait.min(Duration::from_millis(250)) } else { wait });
+                    }
                     None => blocked = true,
                 }
                 log(&format!("cloud: {} didn't sync: {e}", link.path.display()));

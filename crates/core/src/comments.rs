@@ -655,38 +655,27 @@ mod tests {
     }
 
     #[test]
-    fn iso_round_trips() {
+    fn iso_ids_authors_and_anchor_spans_round_trip() {
         for ms in [0, 1_765_000_000_123, 951_782_400_000, 4_102_444_799_999] {
             assert_eq!(parse_iso(&iso(ms)), Some(ms), "{}", iso(ms));
         }
-        assert_eq!(iso(1_765_015_200_000), "2025-12-06T10:00:00.000Z");
-        assert_eq!(parse_iso("2025-12-06T18:00:00+08:00"), Some(1_765_015_200_000));
-        assert_eq!(parse_iso("nope"), None);
-    }
+        assert_eq!((iso(1_765_015_200_000).as_str(), parse_iso("2025-12-06T18:00:00+08:00"), parse_iso("nope")), ("2025-12-06T10:00:00.000Z", Some(1_765_015_200_000), None));
 
-    #[test]
-    fn ids_are_distinct_and_valid() {
         let a = new_id('c');
-        assert_eq!(a.len(), 13);
-        assert!(valid_id(&a) && a != new_id('c'));
-        assert!(!valid_id("a b") && !valid_id(""));
-    }
+        assert!(a.len() == 13 && valid_id(&a) && a != new_id('c') && !valid_id("a b") && !valid_id(""));
+        assert_eq!(system_author_from(|_| None), "Me");
+        assert_eq!(system_author_from(|_| Some("   ".into())), "Me");
+        assert_eq!(system_author_from(|k| (k == "USER").then(|| "alice".into())), "alice");
+        assert_eq!(system_author_from(|k| (k == "USERNAME").then(|| "bob".into())), "bob");
 
-    #[test]
-    fn spans_follow_marks_across_runs_and_blocks() {
         let mut doc = Document { blocks: vec![para("hello world"), para("second line")], ..Default::default() };
         mark(&mut doc, 0, 6..11, "c1");
         doc.blocks[0].text.update_marks(8..11, |m| m.bold = true);
         mark(&mut doc, 1, 0..6, "c1");
         mark(&mut doc, 1, 3..6, "c2");
-        let s = spans(&doc);
-        assert_eq!(s.iter().filter(|s| s.id == "c1").map(|s| s.range.clone().unwrap()).collect::<Vec<_>>(), [6..11, 0..6]);
-        assert_eq!(anchor_texts(&doc)["c1"], "world\nsecond");
-        assert_eq!(anchor_texts(&doc)["c2"], "ond");
-    }
+        assert_eq!(spans(&doc).iter().filter(|s| s.id == "c1").map(|s| s.range.clone().unwrap()).collect::<Vec<_>>(), [6..11, 0..6]);
+        assert_eq!((anchor_texts(&doc)["c1"].as_str(), anchor_texts(&doc)["c2"].as_str()), ("world\nsecond", "ond"));
 
-    #[test]
-    fn quotes_find_their_words_again() {
         let mut doc = Document { blocks: vec![para("the cat sat on the mat"), para("the cat ran")], ..Default::default() };
         mark(&mut doc, 1, 4..7, "c1");
         mark(&mut doc, 0, 0..3, "c2");
@@ -695,19 +684,14 @@ mod tests {
         strip(&mut plain, |_| true);
         assert!(anchored(&plain).is_empty());
         plain.blocks.insert(0, para("a new first line with the cat"));
-        let got = apply(&mut plain, &q);
-        assert_eq!(got.len(), 2);
+        assert_eq!(apply(&mut plain, &q).len(), 2);
         let t = anchor_texts(&plain);
         assert_eq!((t["c1"].as_str(), t["c2"].as_str()), ("cat", "the"));
         let s = spans(&plain);
         let c1 = s.iter().find(|s| s.id == "c1").unwrap();
-        assert_eq!((c1.block, c1.range.clone()), (plain.blocks[2].id, Some(4..7)), "the cat that ran, not the first one");
-        let mut gone = Document { blocks: vec![para("nothing here")], ..Default::default() };
-        assert!(apply(&mut gone, &q).is_empty());
-    }
+        assert_eq!((c1.block, c1.range.clone()), (plain.blocks[2].id, Some(4..7)));
+        assert!(apply(&mut Document { blocks: vec![para("nothing here")], ..Default::default() }, &q).is_empty());
 
-    #[test]
-    fn strip_and_refresh() {
         let mut doc = Document { blocks: vec![para("abc def")], ..Default::default() };
         doc.comments.push(Thread::new("abc".into(), false, "me", RichText::plain("x")));
         let id = doc.comments[0].id.clone();
@@ -716,8 +700,7 @@ mod tests {
         refresh_quotes(&mut doc);
         assert_eq!(doc.comments[0].quote, "aZZc");
         strip(&mut doc, |i| i == id);
-        assert_eq!(doc.blocks[0].text.runs.len(), 1);
-        assert_eq!(detached(&doc).len(), 1);
+        assert_eq!((doc.blocks[0].text.runs.len(), detached(&doc).len()), (1, 1));
     }
 
     fn th(id: &str, replies: &[(&str, u64)]) -> Thread {
@@ -726,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn reactions_merge_as_sets() {
+    fn threads_and_reactions_merge_three_ways() {
         let mut b = th("c1", &[("r1", 1)]);
         b.replies[0].reactions = vec![("👍".into(), "a".into())];
         let (mut o, mut t) = (b.clone(), b.clone());
@@ -736,10 +719,7 @@ mod tests {
         let m = merge3(&[b], &[o], &[t]);
         assert_eq!(m[0].replies[0].reactions, vec![("🎉".to_string(), "b".to_string()), ("👍".into(), "c".into())]);
         assert_eq!(reactions_of(&m[0].replies[0]), vec![("🎉".to_string(), vec!["b".to_string()]), ("👍".into(), vec!["c".into()])]);
-    }
 
-    #[test]
-    fn threads_merge_three_ways() {
         let base = vec![th("c1", &[("r1", 1)]), th("c2", &[("r2", 2)])];
         let mut ours = base.clone();
         ours[0].replies.push(th("x", &[("r3", 3)]).replies.remove(0));
@@ -758,56 +738,34 @@ mod tests {
     }
 
     #[test]
-    fn sidecars_merge_by_stamp_and_keep_tombstones() {
+    fn sidecars_merge_stamps_tombstones_and_reactions_backward_compat() {
         let mut doc = Document { blocks: vec![para("one two three")], ..Default::default() };
         doc.comments.push(Thread::new("two".into(), false, "me", RichText::plain("hi")));
         let id = doc.comments[0].id.clone();
         mark(&mut doc, 0, 4..7, &id);
         let a = Sidecar::after(&Sidecar::default(), &doc, 10);
+        assert!(!serde_json::to_string(&a).unwrap().contains("reactions"));
         let mut other = doc.clone();
         other.comments[0].replies.push(Reply::new("you", RichText::plain("yo")));
         let b = Sidecar::after(&a, &other, 20);
         let mut mine = doc.clone();
         mine.comments[0].solved = Some(Solved { by: "me".into(), at: 30 });
         let a2 = Sidecar::after(&a, &mine, 30);
-        let m = Sidecar::merged(&[a2.clone(), b.clone()]);
+        let m = Sidecar::merged(&[a2, b.clone()]);
         let (threads, anchors) = m.threads();
-        assert_eq!(threads[0].replies.len(), 2);
-        assert!(threads[0].solved.is_some());
-        assert_eq!(anchors[0].1.exact, "two");
+        assert_eq!((threads[0].replies.len(), threads[0].solved.is_some(), anchors[0].1.exact.as_str()), (2, true, "two"));
         let mut none = doc.clone();
         none.comments.clear();
-        let gone = Sidecar::after(&m, &none, 40);
-        assert!(Sidecar::merged(&[gone, b]).threads().0.is_empty());
-    }
+        assert!(Sidecar::merged(&[Sidecar::after(&m, &none, 40), b]).threads().0.is_empty());
 
-    #[test]
-    fn sidecar_keeps_reactions() {
-        let mut doc = Document { blocks: vec![para("one two")], ..Default::default() };
-        doc.comments.push(Thread::new("two".into(), false, "me", RichText::plain("hi")));
-        let id = doc.comments[0].id.clone();
-        mark(&mut doc, 0, 4..7, &id);
-        let plain = Sidecar::after(&Sidecar::default(), &doc, 10);
-        assert!(!serde_json::to_string(&plain).unwrap().contains("reactions"));
         doc.comments[0].replies[0].toggle_reaction("Claude", "👍");
-        let a = Sidecar::after(&plain, &doc, 20);
-        let json = serde_json::to_string(&a).unwrap();
-        let back: Sidecar = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.threads().0[0].replies[0].reactions, vec![("👍".to_string(), "Claude".to_string())]);
-        let mut other = doc.clone();
-        other.comments[0].replies[0].toggle_reaction("Claude", "👍");
-        let b = Sidecar::after(&a, &other, 30);
-        assert!(Sidecar::merged(&[a.clone(), b]).threads().0[0].replies[0].reactions.is_empty());
+        let r1 = Sidecar::after(&a, &doc, 20);
+        let json = serde_json::to_string(&r1).unwrap();
+        assert_eq!(serde_json::from_str::<Sidecar>(&json).unwrap().threads().0[0].replies[0].reactions, vec![("👍".to_string(), "Claude".to_string())]);
+        let mut untoggled = doc.clone();
+        untoggled.comments[0].replies[0].toggle_reaction("Claude", "👍");
+        assert!(Sidecar::merged(&[r1.clone(), Sidecar::after(&r1, &untoggled, 30)]).threads().0[0].replies[0].reactions.is_empty());
         let old = json.replace(r#","reactions":[[["👍","Claude"]],20]"#, "");
-        assert!(!old.contains("reactions"));
-        assert_eq!(serde_json::from_str::<Sidecar>(&old).unwrap().threads().0[0].replies.len(), 1);
-    }
-
-    #[test]
-    fn system_author_uses_env_and_neutral_fallback() {
-        assert_eq!(system_author_from(|_| None), "Me");
-        assert_eq!(system_author_from(|_| Some("   ".into())), "Me");
-        assert_eq!(system_author_from(|k| (k == "USER").then(|| "alice".into())), "alice");
-        assert_eq!(system_author_from(|k| (k == "USERNAME").then(|| "bob".into())), "bob");
+        assert!(!old.contains("reactions") && serde_json::from_str::<Sidecar>(&old).unwrap().threads().0[0].replies.len() == 1);
     }
 }

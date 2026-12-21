@@ -121,7 +121,6 @@ impl Editor {
         }).detach();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn open_base(&mut self, id: BlockId, path: &std::path::Path, dir: &std::path::Path, views: String, skipped: &[String], window: &mut Window, cx: &mut Context<Self>) {
         let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let state = BaseState::open_folder(dir, &name, Some(views), Some(path), cx);

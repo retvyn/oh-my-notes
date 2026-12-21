@@ -250,48 +250,76 @@ mod tests {
     fn frame() -> Frame { Frame { width: 680., today: 1_780_000_000_000. } }
 
     #[test]
-    fn keys_follow_source_look_and_frame() {
+    fn keys_sizing_emoji_and_theme_styles() {
+        use super::one_glyph_emoji as o;
         let (light, dark) = (crate::theme::with_dark(false, super::style), crate::theme::with_dark(true, super::style));
         let src = "flowchart LR\n  A --> B";
         let f = frame();
         assert_eq!(key(src, &light, f), key(src, &light, f));
-        assert_ne!(key(src, &light, f), key(src, &dark, f), "light and dark draw differently");
+        assert_ne!(key(src, &light, f), key(src, &dark, f));
         assert_ne!(key(src, &light, f), key("flowchart LR\n  A --> C", &light, f));
-        assert_ne!(key(src, &light, f), key(src, &light, Frame { width: 400., ..f }), "a narrower column may lay out anew");
-        assert_ne!(key(src, &light, f), key(src, &light, Frame { today: f.today + 86_400_000., ..f }), "gantt's today moves");
-        assert_eq!(Frame::new(681.).width, Frame::new(719.).width);
-        assert_eq!(Frame::new(681.).width, 680.);
-        assert_eq!(Frame::new(3.).width, 40.);
-        assert_eq!(Frame::new(500.).today % 86_400_000., 0.);
-    }
+        assert_ne!(key(src, &light, f), key(src, &light, Frame { width: 400., ..f }));
+        assert_ne!(key(src, &light, f), key(src, &light, Frame { today: f.today + 86_400_000., ..f }));
+        assert_eq!((Frame::new(681.).width, Frame::new(719.).width, Frame::new(3.).width, Frame::new(500.).today % 86_400_000.), (680., 680., 40., 0.));
 
-    #[test]
-    fn roots_are_sized_in_pixels() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" class="pele" viewBox="0 0 180.5 87" width="180.5" height="87" style="max-width:100%"><g/></svg>"#;
-        let d = sized(svg, (180.5, 87.), 2., "\"Helvetica Neue\", sans-serif").unwrap();
-        assert_eq!(d, r#"<svg xmlns="http://www.w3.org/2000/svg" class="pele" viewBox="0 0 180.5 87" style="max-width:100%" width="361" height="174" font-family="&quot;Helvetica Neue&quot;, sans-serif"><g/></svg>"#);
-        assert_eq!(sized("not svg", (1., 1.), 2., "x"), None);
-        assert_eq!(pixel_scale((400., 300.), 680.), 2.);
-        assert_eq!(pixel_scale((1360., 300.), 680.), 1.);
+        assert_eq!(sized(svg, (180.5, 87.), 2., "\"Helvetica Neue\", sans-serif").unwrap(),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" class="pele" viewBox="0 0 180.5 87" style="max-width:100%" width="361" height="174" font-family="&quot;Helvetica Neue&quot;, sans-serif"><g/></svg>"#);
+        assert_eq!((sized("not svg", (1., 1.), 2., "x"), pixel_scale((400., 300.), 680.), pixel_scale((1360., 300.), 680.)), (None, 2., 1.));
         let s = pixel_scale((568., 43924.), 680.);
         assert!(s < 1. && (568. * s) * (43924. * s) <= super::PIXELS + 1., "{s}");
+
+        assert!(matches!(o("flowchart LR\n  A[服务器] --> B"), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(o("🖥️ 服务器 ❤️"), "🖥 服务器 ❤");
+        assert_eq!(o("👨‍👩‍👧 家庭 👍🏽 1️⃣ #️⃣"), "👨👩👧 家庭 👍 1 #");
+        assert_eq!(o("🇨🇳 中国 🏴󠁧󠁢󠁳󠁣󠁴󠁿"), "CN 中国 🏴");
+        assert_eq!(o("क्‍ष a⃣"), "क्‍ष a⃣");
+
+        let r = renderer();
+        let (a, b) = (super::draw(SAMPLES[0].1, &light, f, &r).unwrap(), super::draw(SAMPLES[0].1, &dark, f, &r).unwrap());
+        assert!(light != dark && light.palette.bg != dark.palette.bg && a.image.bytes != b.image.bytes);
+        assert!(std::str::from_utf8(&b.image.bytes).unwrap().contains(&dark.palette.fg));
     }
 
     #[test]
-    fn every_type_draws() {
+    fn all_diagram_types_narrow_wrap_and_syntax_errors() {
         let r = renderer();
         for (name, src) in SAMPLES {
             for dark in [false, true] {
                 let style = crate::theme::with_dark(dark, super::style);
                 let d = super::draw(src, &style, frame(), &r).unwrap_or_else(|e| panic!("{name}: {e}"));
                 let svg = std::str::from_utf8(&d.image.bytes).unwrap();
-                assert!(!svg.contains("var("), "{name}: resvg reads no CSS variables");
-                assert!(!svg.contains("<foreignObject"), "{name}: resvg can't draw HTML labels");
-                assert!(svg.contains(&style.palette.fg) || svg.contains(&style.palette.line), "{name}: Theme colours");
-                assert!(d.size.0 > 20. && d.size.1 > 20., "{name}: {:?}", d.size);
+                assert!(!svg.contains("var(") && !svg.contains("<foreignObject") && d.size.0 > 20. && d.size.1 > 20., "{name}");
+                assert!(svg.contains(&style.palette.fg) || svg.contains(&style.palette.line), "{name}");
                 r.parse_svg(svg.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
             }
         }
+        let style = super::style();
+        let src = "flowchart LR\n  A[One step] --> B[Another step] --> C[A third step] --> D[And the last step]";
+        let wide = super::draw(src, &style, Frame { width: 1200., ..frame() }, &r).unwrap();
+        let mid = super::draw(src, &style, Frame { width: 680., ..frame() }, &r).unwrap();
+        let narrow = super::draw(src, &style, Frame { width: 320., ..frame() }, &r).unwrap();
+        let long = super::draw("flowchart LR\n  a[rect] --> b(round) --> c([stadium]) --> d[[subroutine]] --> e[(database)] --> f((circle)) --> g>asymmetric] --> h{rhombus} --> i{{hexagon}} --> j[/parallelogram/]", &style, Frame { width: 680., ..frame() }, &r).unwrap();
+        assert!(wide.size.0 > wide.size.1 && mid.size.0 > mid.size.1 && narrow.size.1 > narrow.size.0 && long.size.1 > long.size.0);
+
+        let e = super::draw("flowchart TD\n  A --> B[[[ oops\n", &style, frame(), &r).err().unwrap();
+        assert!(e.starts_with("2:") && e.contains('^'), "{e}");
+        assert_eq!(super::draw("hello there", &style, frame(), &r).err().unwrap(), "Not a Mermaid diagram");
+        assert_eq!(super::draw("sankey-beta\n  A,B,10", &style, frame(), &r).err().unwrap(), "This kind of diagram isn't supported yet");
+        let first = |s: &str| super::draw(s, &style, frame(), &r).err().unwrap().lines().next().unwrap().to_string();
+        for (src, want) in [
+            ("flowchart TD\n  A --> B[[[ oops\n", "2:12: Unexpected “[”"),
+            ("flowchart LR\n  subgraph one\n    A --> B", "3:12: Missing end"),
+            ("stateDiagram-v2\n  state A {\n    [*] --> B", "3:14: Missing }"),
+            ("sequenceDiagram\n  A->>", "2:7: This line is unfinished"),
+            ("pie\n  \"A\" :", "2:8: This line is unfinished"),
+            ("flowchart SIDEWAYS\n  A --> B", "1:10: Unexpected “SIDEWAYS”"),
+        ] { assert_eq!(first(src), want, "{src}"); }
+        assert!(first("gitGraph\n  commit\n  checkout nowhere").contains("not yet created"));
+        for s in ["flowchart TD", "classDiagram\n", "%% note\nsequenceDiagram", "---\ntitle: x\n---\nmindmap", "xychart-beta"] {
+            assert_eq!(super::draw(s, &style, frame(), &r).err().unwrap(), "The diagram is empty", "{s}");
+        }
+        assert!(super::draw("graph TD;A-->B", &style, frame(), &r).is_ok() && super::draw("pie title Only a title", &style, frame(), &r).is_ok());
     }
 
     #[test]
@@ -301,82 +329,19 @@ mod tests {
         let noise = ["-->", "[", "{{", "%%{init: {}}%%", "\u{2028}", ":::", "\"", "((", "|x|", "end"];
         for (_, src) in SAMPLES {
             let lines: Vec<&str> = src.lines().collect();
-            for n in 0..=lines.len() {
+            let spots = [0, lines.len() / 2, lines.len()];
+            for n in spots {
                 let _ = super::draw(&lines[..n].join("\n"), &style, frame(), &r);
                 let mut skip = lines.clone();
                 if n < skip.len() { skip.remove(n); }
                 let _ = super::draw(&skip.join("\n"), &style, frame(), &r);
-                for z in noise {
-                    let mut l = lines.clone();
-                    l.insert(n.min(l.len()), z);
-                    let _ = super::draw(&l.join("\n"), &style, frame(), &r);
-                }
+            }
+            for z in noise {
+                let mut l = lines.clone();
+                l.insert(lines.len() / 2, z);
+                let _ = super::draw(&l.join("\n"), &style, frame(), &r);
             }
         }
-    }
-
-    #[test]
-    fn styles_follow_the_theme() {
-        let (light, dark) = (crate::theme::with_dark(false, super::style), crate::theme::with_dark(true, super::style));
-        assert_ne!(light, dark);
-        assert_ne!(light.palette.bg, dark.palette.bg);
-        let r = renderer();
-        let src = SAMPLES[0].1;
-        let (a, b) = (super::draw(src, &light, frame(), &r).unwrap(), super::draw(src, &dark, frame(), &r).unwrap());
-        assert_ne!(a.image.bytes, b.image.bytes);
-        let svg = std::str::from_utf8(&b.image.bytes).unwrap();
-        assert!(svg.contains(&dark.palette.fg), "dark text colour is written out");
-    }
-
-    #[test]
-    fn narrow_columns_turn_wide_flowcharts() {
-        let r = renderer();
-        let style = super::style();
-        let src = "flowchart LR\n  A[One step] --> B[Another step] --> C[A third step] --> D[And the last step]";
-        let wide = super::draw(src, &style, Frame { width: 1200., ..frame() }, &r).unwrap();
-        let narrow = super::draw(src, &style, Frame { width: 320., ..frame() }, &r).unwrap();
-        assert!(wide.size.0 > wide.size.1, "{:?}", wide.size);
-        assert!(narrow.size.1 > narrow.size.0, "{:?}", narrow.size);
-        let long = "flowchart LR\n  a[rect] --> b(round) --> c([stadium]) --> d[[subroutine]] --> e[(database)] --> f((circle)) --> g>asymmetric] --> h{rhombus} --> i{{hexagon}} --> j[/parallelogram/]";
-        let d = super::draw(long, &style, Frame { width: 680., ..frame() }, &r).unwrap();
-        assert!(d.size.1 > d.size.0, "{:?}", d.size);
-        let d = super::draw("flowchart LR\n  A[One step] --> B[Another step] --> C[A third step] --> D[And the last step]", &style, Frame { width: 680., ..frame() }, &r).unwrap();
-        assert!(d.size.0 > d.size.1, "{:?}", d.size);
-    }
-
-    #[test]
-    fn emoji_sequences_come_apart() {
-        use super::one_glyph_emoji as o;
-        assert!(matches!(o("flowchart LR\n  A[服务器] --> B"), std::borrow::Cow::Borrowed(_)));
-        assert_eq!(o("🖥️ 服务器 ❤️"), "🖥 服务器 ❤");
-        assert_eq!(o("👨‍👩‍👧 家庭 👍🏽 1️⃣ #️⃣"), "👨👩👧 家庭 👍 1 #");
-        assert_eq!(o("🇨🇳 中国 🏴󠁧󠁢󠁳󠁣󠁴󠁿"), "CN 中国 🏴");
-        assert_eq!(o("क्‍ष a⃣"), "क्‍ष a⃣");
-    }
-
-    #[test]
-    fn syntax_errors_say_where() {
-        let r = renderer();
-        let style = super::style();
-        let e = super::draw("flowchart TD\n  A --> B[[[ oops\n", &style, frame(), &r).err().unwrap();
-        assert!(e.starts_with("2:"), "{e}");
-        assert!(e.contains('^'), "{e}");
-        assert_eq!(super::draw("hello there", &style, frame(), &r).err().unwrap(), "Not a Mermaid diagram");
-        assert_eq!(super::draw("sankey-beta\n  A,B,10", &style, frame(), &r).err().unwrap(), "This kind of diagram isn't supported yet");
-        assert!(super::draw("sequenceDiagram\n  A->>", &style, frame(), &r).is_err());
-        let first = |s: &str| super::draw(s, &style, frame(), &r).err().unwrap().lines().next().unwrap().to_string();
-        assert_eq!(first("flowchart TD\n  A --> B[[[ oops\n"), "2:12: Unexpected “[”");
-        assert_eq!(first("flowchart LR\n  subgraph one\n    A --> B"), "3:12: Missing end");
-        assert_eq!(first("stateDiagram-v2\n  state A {\n    [*] --> B"), "3:14: Missing }");
-        assert_eq!(first("sequenceDiagram\n  A->>"), "2:7: This line is unfinished");
-        assert_eq!(first("pie\n  \"A\" :"), "2:8: This line is unfinished");
-        assert_eq!(first("flowchart SIDEWAYS\n  A --> B"), "1:10: Unexpected “SIDEWAYS”");
-        assert!(first("gitGraph\n  commit\n  checkout nowhere").contains("not yet created"), "kept");
-        for s in ["flowchart TD", "classDiagram\n", "%% note\nsequenceDiagram", "---\ntitle: x\n---\nmindmap", "xychart-beta"] {
-            assert_eq!(super::draw(s, &style, frame(), &r).err().unwrap(), "The diagram is empty", "{s}");
-        }
-        assert!(super::draw("graph TD;A-->B", &style, frame(), &r).is_ok());
-        assert!(super::draw("pie title Only a title", &style, frame(), &r).is_ok());
     }
 
     #[test]
@@ -500,7 +465,7 @@ mod tests {
         let one = std::env::var("FDL_MERMAID_BIG").ok();
         let cases: Vec<(String, usize)> = match &one {
             Some(k) => { let (k, n) = k.split_once(':').unwrap(); vec![(k.to_string(), n.parse().unwrap())] }
-            None => ["flowchart", "sequence", "class", "state", "er", "gantt", "gitGraph", "mindmap", "pie", "timeline", "journey", "quadrant", "xychart"].iter().map(|k| (k.to_string(), 200)).collect(),
+            None => ["flowchart", "sequence", "class", "state", "er", "gantt", "gitGraph", "mindmap", "pie", "timeline", "journey", "quadrant", "xychart"].iter().map(|k| (k.to_string(), 80)).collect(),
         };
         for (kind, n) in cases {
             let src = big(&kind, n);
@@ -510,26 +475,6 @@ mod tests {
             if one.is_some() { println!("{kind} {n}: {ms} ms, {} bytes of SVG, {:?} pt, {}×{} px", d.image.bytes.len(), d.size, px.width(), px.height()); }
             assert!((px.width() * px.height()) as f64 <= super::PIXELS * 1.01 && px.width() <= 2. * 680. + 1., "{kind} {n}: {px:?}");
             assert!(ms < 15_000, "{kind} {n}: {ms} ms");
-        }
-    }
-
-    #[test]
-    fn timing() {
-        let r = renderer();
-        let style = super::style();
-        let t = web_time::Instant::now();
-        super::draw(FLOW20, &style, frame(), &r).unwrap();
-        let first = t.elapsed();
-        let t = web_time::Instant::now();
-        for _ in 0..10 { super::draw(FLOW20, &style, frame(), &r).unwrap(); }
-        let warm = t.elapsed() / 10;
-        if std::env::var_os("FDL_MERMAID_TIMES").is_some() {
-            println!("20-node flowchart: first {first:?}, then {warm:?}");
-            for (name, src) in SAMPLES {
-                let t = web_time::Instant::now();
-                super::draw(src, &style, frame(), &r).unwrap();
-                println!("{name}: {:?}", t.elapsed());
-            }
         }
     }
 

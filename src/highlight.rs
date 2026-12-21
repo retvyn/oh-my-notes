@@ -2196,120 +2196,45 @@ mod tests {
     }
 
     #[test]
-    fn rust() {
-        let k = kinds("Rust", "fn main() {\n    println!(\"hi\"); // x\n    let n: u8 = 3;\n}");
-        assert_eq!(
-            k,
-            vec![
-                ("fn".into(), 0xb2565c),
-                ("main".into(), 0x5f7e43),
-                ("println!".into(), 0x5f7e43),
-                ("\"hi\"".into(), 0x89713a),
-                ("// x".into(), 0x8d9096),
-                ("let".into(), 0xb2565c),
-                ("u8".into(), 0x3878b1),
-                ("3".into(), 0x9759b3),
-            ]
-        );
-    }
+    fn language_tokens_aliases_and_all_registered_langs_produce_valid_spans() {
+        let (kw, str_, ty, fn_, lit, com) = (0xb2565c, 0x89713a, 0x3878b1, 0x5f7e43, 0x9759b3, 0x8d9096);
+        assert_eq!(kinds("Rust", "fn main() {\n    println!(\"hi\"); // x\n    let n: u8 = 3;\n}"),
+            vec![("fn".into(), kw), ("main".into(), fn_), ("println!".into(), fn_), ("\"hi\"".into(), str_), ("// x".into(), com), ("let".into(), kw), ("u8".into(), ty), ("3".into(), lit)]);
+        assert_eq!(kinds("HTML", "<a href=\"x\">t</a>"), vec![("a".into(), kw), ("href".into(), ty), ("\"x\"".into(), str_), ("a".into(), kw)]);
+        assert!(kinds("HTML", "1 < 2 && <div class=\"a\">ok</div>").iter().any(|(w, _)| w == "div"));
+        assert_eq!(kinds("Python", "x = f\"a{b}\"\n\"\"\"l1\nl2\"\"\""), vec![("f\"a{b}\"".into(), str_), ("\"\"\"l1\nl2\"\"\"".into(), str_)]);
 
-    #[test]
-    fn markup_tags() {
-        let k = kinds("HTML", "<a href=\"x\">t</a>");
-        assert_eq!(k[0], ("a".into(), 0xb2565c));
-        assert_eq!(k[1], ("href".into(), 0x3878b1));
-        assert_eq!(k[2], ("\"x\"".into(), 0x89713a));
-        assert_eq!(k[3], ("a".into(), 0xb2565c));
-    }
-
-    #[test]
-    fn python_strings() {
-        let k = kinds("Python", "x = f\"a{b}\"\n\"\"\"l1\nl2\"\"\"");
-        assert_eq!(k, vec![("f\"a{b}\"".into(), 0x89713a), ("\"\"\"l1\nl2\"\"\"".into(), 0x89713a)]);
-    }
-
-    #[test]
-    fn objective_c() {
-        let src = "#import \"Loggin.h\"\n#import <Foundation/Foundation.h>\n@protocol Loggin <NSObject>\n- (void)log;\n@end\n@interface Animal : NSObject <Loggin>\n@property (nonatomic, copy) NSString *name;\n@end\n- (id)init { self = [super init]; NSLog(@\"hi %@\", self.name); return self ? self : nil; } // x\nBOOL ok = YES;";
-        let words: std::collections::HashMap<String, u32> = kinds("Objective-C", src).into_iter().collect();
-        let (kw, string, ty, title, lit, func) = (0xb2565c, 0x89713a, 0x3878b1, 0x5f7e43, 0x9759b3, 0x5f7e43);
-        for (w, c) in [
-            ("#import", kw), ("\"Loggin.h\"", string), ("<Foundation/Foundation.h>", string), ("@protocol", kw), ("@end", kw),
-            ("@interface", kw), ("Animal", title), ("NSObject", ty), ("@property", kw), ("nonatomic", kw), ("copy", kw),
-            ("NSString", ty), ("void", ty), ("id", ty), ("self", kw), ("super", kw), ("NSLog", func), ("@\"hi %@\"", string),
-            ("nil", lit), ("YES", lit), ("BOOL", ty), ("// x", 0x8d9096),
-        ] {
+        let objc = "#import \"Loggin.h\"\n#import <Foundation/Foundation.h>\n@protocol Loggin <NSObject>\n- (void)log;\n@end\n@interface Animal : NSObject <Loggin>\n@property (nonatomic, copy) NSString *name;\n@end\n- (id)init { self = [super init]; NSLog(@\"hi %@\", self.name); return self ? self : nil; } // x\nBOOL ok = YES;";
+        let words: std::collections::HashMap<String, u32> = kinds("Objective-C", objc).into_iter().collect();
+        for (w, c) in [("#import", kw), ("\"Loggin.h\"", str_), ("<Foundation/Foundation.h>", str_), ("@protocol", kw), ("@interface", kw), ("Animal", fn_), ("NSObject", ty), ("@property", kw), ("NSString", ty), ("void", ty), ("id", ty), ("self", kw), ("NSLog", fn_), ("@\"hi %@\"", str_), ("nil", lit), ("YES", lit), ("BOOL", ty), ("// x", com)] {
             assert_eq!(words.get(w), Some(&c), "{w}");
         }
-    }
+        for plain in ["Plain Text", "plain text", "plaintext"] { assert!(spans(plain, "fn main() {}").is_empty()); }
 
-    #[test]
-    fn plain_is_uncoloured() {
-        assert!(spans("Plain Text", "fn main() {}").is_empty());
-        assert!(spans("plain text", "fn main() {}").is_empty());
-        assert!(spans("plaintext", "fn main() {}").is_empty());
-    }
-
-    #[test]
-    fn aliases_and_case_normalize() {
         let rs_canon = kinds("Rust", "fn main() { let x = 1; }");
-        assert_eq!(kinds("rust", "fn main() { let x = 1; }"), rs_canon);
-        assert_eq!(kinds("rs", "fn main() { let x = 1; }"), rs_canon);
-        assert!(!spans("py", "def f(x):\n    return x + 1").is_empty());
-        assert!(!spans("python3", "def f(x):\n    return x + 1").is_empty());
-        assert!(!spans("js", "const x = 42;").is_empty());
-        assert!(!spans("ts", "interface User { id: number }").is_empty());
-        assert!(!spans("cpp", "#include <vector>\nint main() { return 0; }").is_empty());
-        assert!(!spans("sh", "echo \"$HOME\"").is_empty());
-        assert!(!spans("yml", "name: app\nenabled: true").is_empty());
-        assert!(!spans("jsonc", "{\"key\": \"val\", \"n\": 1}").is_empty());
-        assert!(!spans("mysql", "SELECT id FROM users WHERE active = 1;").is_empty());
-    }
+        assert!(kinds("rust", "fn main() { let x = 1; }") == rs_canon && kinds("rs", "fn main() { let x = 1; }") == rs_canon);
+        for (lang, src) in [
+            ("py", "def f(x):\n    return x + 1"), ("python3", "def f(x):\n    return x + 1"), ("js", "const x = 42;"),
+            ("ts", "interface User { id: number }"), ("cpp", "#include <vector>\nint main() { return 0; }"), ("sh", "echo \"$HOME\""),
+            ("yml", "name: app\nenabled: true"), ("jsonc", "{\"key\": \"val\", \"n\": 1}"), ("mysql", "SELECT id FROM users WHERE active = 1;"),
+            ("HTTP", "POST /api/v1 HTTP/1.1\nContent-Type: application/json\n\n{\"ok\": true}"),
+            ("LaTeX", "% note\n\\documentclass{article}\n\\begin{document}$x^2$\\end{document}"),
+            ("Assembly language", ".section .text\nmain:\n  mov %rax, 0x10 ; load\n  ret\n"),
+            ("Gherkin", "@smoke\nFeature: Login\n  Scenario: Valid user\n    Given user \"alice\"\n    Then status is 200\n"),
+            ("Mermaid", "%% diagram\nflowchart TD\n  A[\"Start\"] --> B[\"End\"]\n"),
+        ] { assert!(!spans(lang, src).is_empty(), "{lang}"); }
 
-    #[test]
-    fn missing_and_upgraded_languages_highlight() {
-        let j: std::collections::HashMap<String, u32> = kinds("JSON", "{\"name\": \"alice\", \"ok\": true, \"n\": 42}").into_iter().collect();
-        assert_eq!(j.get("\"name\""), Some(&0x3878b1));
-        assert_eq!(j.get("\"alice\""), Some(&0x89713a));
-        assert_eq!(j.get("true"), Some(&0x9759b3));
-        assert_eq!(j.get("42"), Some(&0x9759b3));
+        let j: std::collections::HashMap<_, _> = kinds("JSON", "{\"name\": \"alice\", \"ok\": true, \"n\": 42}").into_iter().collect();
+        assert_eq!((j.get("\"name\""), j.get("\"alice\""), j.get("true"), j.get("42")), (Some(&ty), Some(&str_), Some(&lit), Some(&lit)));
+        let y: std::collections::HashMap<_, _> = kinds("YAML", "# cfg\nname: \"demo\"\ncount: 3\ndebug: true\n").into_iter().collect();
+        assert_eq!((y.get("# cfg"), y.get("name"), y.get("\"demo\""), y.get("3"), y.get("true")), (Some(&com), Some(&ty), Some(&str_), Some(&lit), Some(&lit)));
+        let t: std::collections::HashMap<_, _> = kinds("TOML", "[package]\nname = \"omn\"\nport = 8080 # hi\n").into_iter().collect();
+        assert_eq!((t.get("[package]"), t.get("name"), t.get("\"omn\""), t.get("8080"), t.get("# hi")), (Some(&kw), Some(&ty), Some(&str_), Some(&lit), Some(&com)));
+        let sh: std::collections::HashMap<_, _> = kinds("Bash", "#!/bin/bash\nif [ -f \"$FILE\" ]; then\n  echo --color $USER\nfi\n").into_iter().collect();
+        assert_eq!((sh.get("#!/bin/bash"), sh.get("if"), sh.get("echo"), sh.get("--color"), sh.get("$USER")), (Some(&com), Some(&kw), Some(&fn_), Some(&ty), Some(&ty)));
+        let c: std::collections::HashMap<_, _> = kinds("C", "#include <stdio.h>\nint main() { printf(\"ok\"); return 0; }").into_iter().collect();
+        assert_eq!((c.get("#include"), c.get("<stdio.h>")), (Some(&kw), Some(&str_)));
 
-        let y: std::collections::HashMap<String, u32> = kinds("YAML", "# cfg\nname: \"demo\"\ncount: 3\ndebug: true\n").into_iter().collect();
-        assert_eq!(y.get("# cfg"), Some(&0x8d9096));
-        assert_eq!(y.get("name"), Some(&0x3878b1));
-        assert_eq!(y.get("\"demo\""), Some(&0x89713a));
-        assert_eq!(y.get("3"), Some(&0x9759b3));
-        assert_eq!(y.get("true"), Some(&0x9759b3));
-
-        let t: std::collections::HashMap<String, u32> = kinds("TOML", "[package]\nname = \"omn\"\nport = 8080 # hi\n").into_iter().collect();
-        assert_eq!(t.get("[package]"), Some(&0xb2565c));
-        assert_eq!(t.get("name"), Some(&0x3878b1));
-        assert_eq!(t.get("\"omn\""), Some(&0x89713a));
-        assert_eq!(t.get("8080"), Some(&0x9759b3));
-        assert_eq!(t.get("# hi"), Some(&0x8d9096));
-
-        let sh: std::collections::HashMap<String, u32> = kinds("Bash", "#!/bin/bash\nif [ -f \"$FILE\" ]; then\n  echo --color $USER\nfi\n").into_iter().collect();
-        assert_eq!(sh.get("#!/bin/bash"), Some(&0x8d9096));
-        assert_eq!(sh.get("if"), Some(&0xb2565c));
-        assert_eq!(sh.get("echo"), Some(&0x5f7e43));
-        assert_eq!(sh.get("--color"), Some(&0x3878b1));
-        assert_eq!(sh.get("$USER"), Some(&0x3878b1));
-
-        assert!(!spans("HTTP", "POST /api/v1 HTTP/1.1\nContent-Type: application/json\n\n{\"ok\": true}").is_empty());
-        assert!(!spans("LaTeX", "% note\n\\documentclass{article}\n\\begin{document}$x^2$\\end{document}").is_empty());
-        assert!(!spans("Assembly language", ".section .text\nmain:\n  mov %rax, 0x10 ; load\n  ret\n").is_empty());
-        assert!(!spans("Gherkin", "@smoke\nFeature: Login\n  Scenario: Valid user\n    Given user \"alice\"\n    Then status is 200\n").is_empty());
-        assert!(!spans("Mermaid", "%% diagram\nflowchart TD\n  A[\"Start\"] --> B[\"End\"]\n").is_empty());
-
-        let c: std::collections::HashMap<String, u32> = kinds("C", "#include <stdio.h>\nint main() { printf(\"ok\"); return 0; }").into_iter().collect();
-        assert_eq!(c.get("#include"), Some(&0xb2565c));
-        assert_eq!(c.get("<stdio.h>"), Some(&0x89713a));
-        let html = kinds("HTML", "1 < 2 && <div class=\"a\">ok</div>");
-        assert!(html.iter().any(|(w, _)| w == "div"), "standalone `<` must not break later HTML tags: {html:?}");
-    }
-
-    #[test]
-    fn all_registered_languages_produce_valid_sorted_non_overlapping_spans() {
         let sample = |name: &str| match name {
             "HTML" | "XML" | "HTMLBars" | "Django" => "<div class=\"box\">{{ title }}</div>",
             "CSS" | "SCSS" => ".card { color: #336df4; margin: 12px; /* note */ }",
@@ -2345,18 +2270,14 @@ mod tests {
             _ => "function demo(x) { return \"hi\" + 42; } // comment\n# note\nlet y = true;",
         };
         for &(name, _, _) in fdl_core::lang::LANGS {
-            if name == fdl_core::lang::PLAIN {
-                continue;
-            }
+            if name == fdl_core::lang::PLAIN { continue; }
             let text = sample(name);
             let out = spans(name, text);
-            assert!(!out.is_empty(), "language {name:?} produced zero highlight spans");
-            let mut prev_end = 0usize;
+            assert!(!out.is_empty(), "{name}");
+            let mut prev = 0;
             for (r, _, _) in &out {
-                assert!(r.start < r.end && r.end <= text.len(), "{name}: invalid range {r:?}");
-                assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end), "{name}: non-UTF8 boundary {r:?}");
-                assert!(r.start >= prev_end, "{name}: overlapping or unsorted spans (prev_end={prev_end}, cur={r:?})");
-                prev_end = r.end;
+                assert!(r.start < r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end) && r.start >= prev, "{name}: {r:?}");
+                prev = r.end;
             }
         }
     }

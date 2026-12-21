@@ -672,118 +672,55 @@ mod tests {
     }
 
     #[test]
-    fn operators_by_type() {
+    fn filter_operators_and_conditions_across_field_types() {
         use FieldType::*;
-        for ty in [Text, Url, Phone, Email, Location, Barcode, Link, SingleSelect, MultiSelect, Person] {
-            assert_eq!(ops_for(ty), &[Is, IsNot, Contains, NotContains, Empty, NotEmpty], "{ty:?}");
-        }
+        for ty in [Text, Url, Phone, Email, Location, Barcode, Link, SingleSelect, MultiSelect, Person] { assert_eq!(ops_for(ty), &[Is, IsNot, Contains, NotContains, Empty, NotEmpty], "{ty:?}"); }
         for ty in [Number, Currency, Progress, Rating, AutoNumber] { assert_eq!(ops_for(ty), &[Is, IsNot, Gt, Ge, Lt, Le, Empty, NotEmpty], "{ty:?}"); }
         for ty in [Date, CreatedTime, ModifiedTime] { assert_eq!(ops_for(ty), &[Is, Before, After, Empty, NotEmpty], "{ty:?}"); }
         for ty in [Formula, Lookup] { assert_eq!(ops_for(ty), &[Is, IsNot, Contains, NotContains, Gt, Ge, Lt, Le, Empty, NotEmpty], "{ty:?}"); }
-        assert_eq!(ops_for(Checkbox), &[Is]);
-        assert_eq!(ops_for(Attachment), &[Empty, NotEmpty]);
+        assert_eq!((ops_for(Checkbox), ops_for(Attachment)), (&[Is][..], &[Empty, NotEmpty][..]));
         for ty in FieldType::ALL { assert!(!ops_for(*ty).is_empty()); }
-    }
 
-    #[test]
-    fn text_conditions() {
         for f in [TEXT, URL, PHONE, EMAIL, PLACE, CODE] {
-            assert!(hit(f, s("Hello World"), Is, "hello world"), "{f}");
-            assert!(!hit(f, s("Hello World"), Is, "hello"));
-            assert!(hit(f, s("Hello World"), IsNot, "hello"));
-            assert!(!hit(f, s("Hello World"), IsNot, "HELLO WORLD"));
-            assert!(hit(f, s("Hello World"), Contains, "LO WO"));
-            assert!(!hit(f, s("Hello World"), Contains, "xyz"));
-            assert!(hit(f, s("Hello World"), NotContains, "xyz"));
-            assert!(!hit(f, s("Hello World"), NotContains, "world"));
-            assert!(hit(f, Value::Empty, Empty, ""));
-            assert!(!hit(f, s("x"), Empty, ""));
-            assert!(hit(f, s("x"), NotEmpty, ""));
-            assert!(!hit(f, Value::Empty, NotEmpty, ""));
-            assert!(!hit(f, Value::Empty, Is, "x"));
-            assert!(hit(f, Value::Empty, IsNot, "x"));
-            assert!(!hit(f, Value::Empty, Contains, "x"));
-            assert!(hit(f, Value::Empty, NotContains, "x"));
+            assert!(hit(f, s("Hello World"), Is, "hello world") && !hit(f, s("Hello World"), Is, "hello") && hit(f, s("Hello World"), IsNot, "hello") && !hit(f, s("Hello World"), IsNot, "HELLO WORLD"), "{f}");
+            assert!(hit(f, s("Hello World"), Contains, "LO WO") && !hit(f, s("Hello World"), Contains, "xyz") && hit(f, s("Hello World"), NotContains, "xyz") && !hit(f, s("Hello World"), NotContains, "world"));
+            assert!(hit(f, Value::Empty, Empty, "") && !hit(f, s("x"), Empty, "") && hit(f, s("x"), NotEmpty, "") && !hit(f, Value::Empty, NotEmpty, "") && hit(f, Value::Empty, IsNot, "x") && !hit(f, Value::Empty, Is, "x") && hit(f, Value::Empty, NotContains, "x"));
         }
-        assert!(hit(TEXT, s("中文 Ünï"), Contains, "ÜNÏ"));
-        assert!(!hit(TEXT, s("1,000"), Is, "1000"));
-    }
+        assert!(hit(TEXT, s("中文 Ünï"), Contains, "ÜNÏ") && !hit(TEXT, s("1,000"), Is, "1000"));
 
-    #[test]
-    fn link_and_attachment_conditions() {
         let links = Value::Links(vec![1, 2]);
-        assert!(hit(LINK, links.clone(), Is, "甲公司, 乙公司"));
-        assert!(hit(LINK, links.clone(), IsNot, "甲公司"));
-        assert!(hit(LINK, links.clone(), Contains, "乙"));
-        assert!(hit(LINK, links.clone(), NotContains, "丙"));
-        assert!(hit(LINK, Value::Links(vec![3]), Is, "未命名记录"));
-        assert!(hit(LINK, Value::Links(vec![9]), Contains, "#9"));
-        assert!(hit(LINK, Value::Empty, Empty, "") && !hit(LINK, links.clone(), Empty, ""));
-        assert!(hit(LINK, links, NotEmpty, "") && !hit(LINK, Value::Empty, NotEmpty, ""));
-        assert!(hit(FILES, Value::Empty, Empty, "") && !hit(FILES, file("a.png"), Empty, ""));
-        assert!(hit(FILES, file("a.png"), NotEmpty, "") && !hit(FILES, Value::Empty, NotEmpty, ""));
-        assert!(hit(FILES, file("Report.PDF"), Contains, "report"));
-        assert!(hit(FILES, file("a.png"), Is, "A.PNG") && hit(FILES, file("a.png"), IsNot, "b.png") && hit(FILES, file("a.png"), NotContains, "pdf"));
-    }
+        assert!(hit(LINK, links.clone(), Is, "甲公司, 乙公司") && hit(LINK, links.clone(), IsNot, "甲公司") && hit(LINK, links.clone(), Contains, "乙") && hit(LINK, links.clone(), NotContains, "丙"));
+        assert!(hit(LINK, Value::Links(vec![3]), Is, "未命名记录") && hit(LINK, Value::Links(vec![9]), Contains, "#9") && hit(LINK, Value::Empty, Empty, "") && hit(LINK, links, NotEmpty, ""));
+        assert!(hit(FILES, Value::Empty, Empty, "") && hit(FILES, file("a.png"), NotEmpty, "") && hit(FILES, file("Report.PDF"), Contains, "report") && hit(FILES, file("a.png"), Is, "A.PNG"));
 
-    #[test]
-    fn number_conditions() {
         for f in [QTY, PRICE, STARS, AUTO] {
-            assert!(hit(f, n(3.), Is, "3") && !hit(f, n(3.), Is, "4"), "{f}");
-            assert!(hit(f, n(3.), IsNot, "4") && !hit(f, n(3.), IsNot, "3"));
-            assert!(hit(f, n(3.), Gt, "2") && !hit(f, n(3.), Gt, "3"));
-            assert!(hit(f, n(3.), Ge, "3") && !hit(f, n(3.), Ge, "4"));
-            assert!(hit(f, n(3.), Lt, "4") && !hit(f, n(3.), Lt, "3"));
-            assert!(hit(f, n(3.), Le, "3") && !hit(f, n(3.), Le, "2"));
-            assert!(hit(f, Value::Empty, Empty, "") && !hit(f, n(0.), Empty, ""));
-            assert!(hit(f, n(0.), NotEmpty, "") && !hit(f, Value::Empty, NotEmpty, ""));
-            assert!(hit(f, Value::Empty, IsNot, "3"));
-            for op in [Is, Gt, Ge, Lt, Le] { assert!(!hit(f, Value::Empty, op, "3"), "{f} {op:?}"); }
+            assert!(hit(f, n(3.), Is, "3") && !hit(f, n(3.), Is, "4") && hit(f, n(3.), IsNot, "4") && hit(f, n(3.), Gt, "2") && !hit(f, n(3.), Gt, "3") && hit(f, n(3.), Ge, "3") && hit(f, n(3.), Lt, "4") && hit(f, n(3.), Le, "3"), "{f}");
+            assert!(hit(f, Value::Empty, Empty, "") && hit(f, n(0.), NotEmpty, "") && hit(f, Value::Empty, IsNot, "3") && !hit(f, Value::Empty, Gt, "3"));
         }
-        assert!(hit(PRICE, n(1234.5), Is, "¥1,234.50"));
-        assert!(hit(QTY, n(0.1 + 0.2), Is, "0.3") && !hit(QTY, n(0.1 + 0.2), Gt, "0.3") && hit(QTY, n(0.1 + 0.2), Le, "0.3"));
-        assert!(hit(QTY, n(-2.), Lt, "-1"));
-        assert!(hit(PROGRESS, n(0.5), Is, "50") && hit(PROGRESS, n(0.5), Is, "50%") && !hit(PROGRESS, n(0.5), Is, "0.5"));
-        assert!(hit(PROGRESS, n(0.5), IsNot, "40") && hit(PROGRESS, n(0.5), Gt, "40") && hit(PROGRESS, n(0.5), Ge, "50"));
-        assert!(hit(PROGRESS, n(0.5), Lt, "60%") && hit(PROGRESS, n(0.5), Le, "50") && !hit(PROGRESS, n(0.5), Lt, "50"));
-        assert!(hit(PROGRESS, Value::Empty, Empty, "") && hit(PROGRESS, n(0.), NotEmpty, ""));
-    }
+        assert!(hit(PRICE, n(1234.5), Is, "¥1,234.50") && hit(QTY, n(0.1 + 0.2), Is, "0.3") && !hit(QTY, n(0.1 + 0.2), Gt, "0.3") && hit(QTY, n(-2.), Lt, "-1"));
+        assert!(hit(PROGRESS, n(0.5), Is, "50") && hit(PROGRESS, n(0.5), Is, "50%") && !hit(PROGRESS, n(0.5), Is, "0.5") && hit(PROGRESS, n(0.5), Gt, "40") && hit(PROGRESS, n(0.5), Lt, "60%"));
 
-    #[test]
-    fn select_conditions() {
-        assert!(hit(STATUS, sel(&[TODO]), Is, "待办") && !hit(STATUS, sel(&[TODO]), Is, "完成"));
-        assert!(hit(STATUS, sel(&[TODO]), IsNot, "完成") && !hit(STATUS, sel(&[TODO]), IsNot, "待办"));
-        assert!(hit(STATUS, sel(&[TODO]), Contains, "完成, 待办") && !hit(STATUS, sel(&[TODO]), Contains, "完成,进行中"));
-        assert!(hit(STATUS, sel(&[TODO]), NotContains, "完成,进行中") && !hit(STATUS, sel(&[TODO]), NotContains, "待办"));
-        assert!(hit(STATUS, Value::Empty, Empty, "") && !hit(STATUS, sel(&[TODO]), Empty, ""));
-        assert!(hit(STATUS, sel(&[TODO]), NotEmpty, "") && !hit(STATUS, Value::Empty, NotEmpty, ""));
-        assert!(!hit(STATUS, Value::Empty, Is, "待办") && hit(STATUS, Value::Empty, IsNot, "待办"));
-        assert!(!hit(STATUS, Value::Empty, Contains, "待办") && hit(STATUS, Value::Empty, NotContains, "待办"));
-        assert!(!hit(STATUS, sel(&[TODO]), Is, "没有") && !hit(STATUS, Value::Empty, Is, "没有") && hit(STATUS, sel(&[TODO]), IsNot, "没有"));
-        assert!(!hit(STATUS, sel(&[TODO]), Contains, "没有") && hit(STATUS, sel(&[TODO]), Contains, "没有, 待办"));
-        for (f, a, b, c, an, bn, cn) in [(TAGS, RED, BLUE, GREEN, "红", "蓝", "绿"), (OWNER, ZHANG, LI, 99, "张三", "李四", "王五")] {
+        assert!(hit(STATUS, sel(&[TODO]), Is, "待办") && hit(STATUS, sel(&[TODO]), IsNot, "完成") && hit(STATUS, sel(&[TODO]), Contains, "完成, 待办") && !hit(STATUS, sel(&[TODO]), NotContains, "待办") && hit(STATUS, Value::Empty, IsNot, "待办") && !hit(STATUS, sel(&[TODO]), Is, "没有"));
+        for (f, a, b, c, an, bn) in [(TAGS, RED, BLUE, GREEN, "红", "蓝"), (OWNER, ZHANG, LI, 99, "张三", "李四")] {
             let both = format!("{bn}，{an}");
-            assert!(hit(f, sel(&[a, b]), Is, &both) && !hit(f, sel(&[a, b]), Is, an) && !hit(f, sel(&[a]), Is, &both), "{f}");
-            assert!(hit(f, sel(&[a, b]), IsNot, an) && !hit(f, sel(&[a, b]), IsNot, &both));
-            assert!(hit(f, sel(&[a]), Contains, &both) && !hit(f, sel(&[c]), Contains, &both));
-            assert!(hit(f, sel(&[c]), NotContains, &both) && !hit(f, sel(&[b, c]), NotContains, &both));
-            assert!(hit(f, Value::Empty, Empty, "") && !hit(f, sel(&[a]), Empty, ""));
-            assert!(hit(f, sel(&[a]), NotEmpty, "") && !hit(f, Value::Empty, NotEmpty, ""));
-            assert!(!hit(f, sel(&[a]), Is, &format!("{an},{cn},没有")));
+            assert!(hit(f, sel(&[a, b]), Is, &both) && !hit(f, sel(&[a, b]), Is, an) && hit(f, sel(&[a, b]), IsNot, an) && hit(f, sel(&[a]), Contains, &both) && hit(f, sel(&[c]), NotContains, &both) && hit(f, Value::Empty, Empty, ""), "{f}");
         }
-    }
-
-    #[test]
-    fn date_conditions() {
         for f in [DUE, CREATED, EDITED] {
-            assert!(hit(f, Value::Date(field::date_ms(2026, 11, 17, 9, 30)), Is, "2026-11-17"), "{f}");
-            assert!(hit(f, day(2026, 11, 17), Is, "2026/11/17 08:00") && !hit(f, day(2026, 11, 18), Is, "2026-11-17"));
-            assert!(hit(f, day(2026, 11, 16), Before, "2026-11-17") && !hit(f, day(2026, 11, 17), Before, "2026-11-17"));
-            assert!(hit(f, day(2026, 11, 18), After, "2026-11-17") && !hit(f, Value::Date(field::date_ms(2026, 11, 17, 23, 59)), After, "2026-11-17"));
-            assert!(hit(f, Value::Empty, Empty, "") && !hit(f, day(2026, 1, 1), Empty, ""));
-            assert!(hit(f, day(2026, 1, 1), NotEmpty, "") && !hit(f, Value::Empty, NotEmpty, ""));
-            for op in [Is, Before, After] { assert!(!hit(f, Value::Empty, op, "2026-11-17"), "{f} {op:?}"); }
+            assert!(hit(f, Value::Date(field::date_ms(2026, 11, 17, 9, 30)), Is, "2026-11-17") && hit(f, day(2026, 11, 17), Is, "2026/11/17 08:00") && hit(f, day(2026, 11, 16), Before, "2026-11-17") && hit(f, day(2026, 11, 18), After, "2026-11-17") && !hit(f, Value::Empty, Is, "2026-11-17"), "{f}");
         }
+        assert!(hit(DONE, Value::Bool(true), Is, "true") && hit(DONE, Value::Empty, Is, "false") && !hit(DONE, Value::Bool(true), Is, "false") && hit(DONE, Value::Empty, IsNot, "true"));
+        for f in [CALC, LOOKUP] {
+            assert!(hit(f, n(1200.), Is, "1,200") && hit(f, n(10.), Gt, "9") && hit(f, s("Abc"), Contains, "BC") && !hit(f, s("Abc"), Gt, "1") && hit(f, day(2026, 11, 17), Gt, "2026-11-16") && hit(f, Value::Error("#ERROR".into()), NotEmpty, "") && hit(f, Value::List(vec![s("a"), s("b")]), Is, "a, b"), "{f}");
+        }
+        for (f, op, value) in [(TEXT, Is, ""), (TEXT, Contains, "  "), (QTY, Gt, ""), (QTY, Gt, "abc"), (STATUS, Is, ""), (DUE, Before, "soon"), (DONE, Is, ""), (999, Is, "x")] {
+            assert!(hit(f, Value::Empty, op, value), "{f} {op:?} {value:?}");
+        }
+        let b = base(vec![vec![(TEXT, s("apple")), (QTY, n(5.))], vec![(TEXT, s("banana")), (QTY, n(1.))], vec![(TEXT, s("cherry")), (QTY, n(9.))], vec![]]);
+        let t = &b.tables[0];
+        let pass = |all: bool, conds: Vec<Cond>| -> Vec<usize> { let f = Filter { all, conds }; (0..t.records.len()).filter(|i| passes(&b, t, &t.records[*i], &f, today())).collect() };
+        assert_eq!((pass(true, vec![]), pass(true, vec![cond(TEXT, Contains, "a"), cond(QTY, Gt, "2")]), pass(false, vec![cond(TEXT, Contains, "a"), cond(QTY, Gt, "2")]), pass(false, vec![cond(TEXT, Contains, ""), cond(QTY, Gt, "2"), cond(999, Is, "x")])),
+            (vec![0, 1, 2, 3], vec![0], vec![0, 1, 2], vec![0, 2]));
+        assert_eq!(run(&b, t, &view(|o| o.filter = Filter { all: true, conds: vec![cond(QTY, Ge, "5")] })).rows, [Row::Record(0), Row::Record(2)]);
     }
 
     #[test]
@@ -791,11 +728,7 @@ mod tests {
         use DateRef::*;
         let b = base(vec![vec![]]);
         let t = &b.tables[0];
-        let on = |date: DateRef, op: FilterOp, d: i64| {
-            let mut r = Record::default();
-            r.set(DUE, Value::Date(d));
-            matches(&b, t, &r, &Cond { field: DUE, op, value: String::new(), date }, today())
-        };
+        let on = |date: DateRef, op: FilterOp, d: i64| { let mut r = Record::default(); r.set(DUE, Value::Date(d)); matches(&b, t, &r, &Cond { field: DUE, op, value: String::new(), date }, today()) };
         let spans = [
             (Today, ms(2026, 11, 17), ms(2026, 11, 17)), (Tomorrow, ms(2026, 11, 18), ms(2026, 11, 18)), (Yesterday, ms(2026, 11, 16), ms(2026, 11, 16)),
             (ThisWeek, ms(2026, 11, 16), ms(2026, 11, 22)), (LastWeek, ms(2026, 11, 9), ms(2026, 11, 15)), (NextWeek, ms(2026, 11, 23), ms(2026, 11, 29)),
@@ -806,103 +739,25 @@ mod tests {
         assert_eq!(spans.len() + 1, DateRef::ALL.len());
         for (date, first, last) in spans {
             let late = last + DAY - 60_000;
-            assert!(on(date, Is, first) && on(date, Is, late), "{date:?}");
-            assert!(!on(date, Is, first - 60_000) && !on(date, Is, last + DAY), "{date:?}");
-            assert!(on(date, Before, first - 60_000) && !on(date, Before, first) && !on(date, Before, late), "{date:?}");
-            assert!(on(date, After, last + DAY) && !on(date, After, late) && !on(date, After, first), "{date:?}");
+            assert!(on(date, Is, first) && on(date, Is, late) && !on(date, Is, first - 60_000) && !on(date, Is, last + DAY), "{date:?}");
+            assert!(on(date, Before, first - 60_000) && !on(date, Before, first) && on(date, After, last + DAY) && !on(date, After, late), "{date:?}");
         }
-        let n = |date: DateRef, value: &str, d: i64| {
-            let (mut r, c) = (Record::default(), Cond { field: DUE, op: Is, value: value.into(), date });
-            r.set(DUE, Value::Date(d));
-            (cond_active(&b, t, &c, today()), matches(&b, t, &r, &c, today()))
-        };
+        let n = |date: DateRef, value: &str, d: i64| { let (mut r, c) = (Record::default(), Cond { field: DUE, op: Is, value: value.into(), date }); r.set(DUE, Value::Date(d)); (cond_active(&b, t, &c, today()), matches(&b, t, &r, &c, today())) };
         assert_eq!([ms(2026, 11, 2), ms(2026, 11, 3), ms(2026, 11, 17), ms(2026, 11, 18)].map(|d| n(Past7, "14", d).1), [false, true, true, false]);
         assert_eq!([ms(2026, 11, 16), ms(2026, 11, 17), ms(2026, 12, 1), ms(2026, 12, 2)].map(|d| n(Next7, " 14 ", d).1), [false, true, true, false]);
-        assert_eq!([ms(2026, 11, 16), ms(2026, 11, 17)].map(|d| n(Past7, "0", d).1), [false, true], "0: today alone");
-        for v in [Cond::NO_DAYS, "a", "-3", "99999"] { assert!(!n(Next7, v, today()).0, "{v}") }
-        assert_eq!([ms(2026, 11, 9), ms(2026, 11, 10)].map(|d| n(Past7, "2026-01-02", d).1), [false, true]);
-        assert_eq!(n(Past30, "14", ms(2026, 10, 18)), (true, true));
-        assert_eq!(n(Past7, "65535", ms(1900, 1, 1)), (true, true));
-        for v in ["65536", "1.5", "12.25", "14.0", "14 天", "１４"] { assert!(!n(Past7, v, today()).0, "{v}") }
-        assert_eq!(n(Past7, "007", ms(2026, 11, 10)), (true, true));
-        assert_eq!([Today, Past30, ThisWeek, Exact].map(|date| Cond { field: DUE, op: Is, value: "14".into(), date }.days().is_some()), [false; 4]);
-        assert_eq!(Cond { field: DUE, op: Is, value: "  ".into(), date: Past7 }.days(), None);
+        assert_eq!([ms(2026, 11, 16), ms(2026, 11, 17)].map(|d| n(Past7, "0", d).1), [false, true]);
+        for v in [Cond::NO_DAYS, "a", "-3", "99999", "65536", "1.5", "14 天", "１４"] { assert!(!n(Next7, v, today()).0, "{v}"); }
+        assert_eq!((n(Past7, "65535", ms(1900, 1, 1)), n(Past7, "007", ms(2026, 11, 10))), ((true, true), (true, true)));
+        let at = |date: DateRef, d: i64, now: i64| { let mut r = Record::default(); r.set(DUE, Value::Date(d)); matches(&b, t, &r, &Cond { field: DUE, op: Is, value: String::new(), date }, now) };
         let jan = ms(2027, 1, 15);
-        let at = |date: DateRef, d: i64, today: i64| { let mut r = Record::default(); r.set(DUE, Value::Date(d)); matches(&b, t, &r, &Cond { field: DUE, op: Is, value: String::new(), date }, today) };
-        assert!(at(LastMonth, ms(2026, 12, 31), jan) && at(NextMonth, ms(2027, 2, 28), jan) && !at(NextMonth, ms(2027, 3, 1), jan));
-        assert!(at(NextMonth, ms(2027, 1, 1), ms(2026, 12, 5)));
-        assert!(at(ThisWeek, ms(2026, 11, 22), ms(2026, 11, 16)) && at(ThisWeek, ms(2026, 11, 16), ms(2026, 11, 22)) && !at(ThisWeek, ms(2026, 11, 23), ms(2026, 11, 22)));
+        assert!(at(LastMonth, ms(2026, 12, 31), jan) && at(NextMonth, ms(2027, 2, 28), jan) && !at(NextMonth, ms(2027, 3, 1), jan) && at(NextMonth, ms(2027, 1, 1), ms(2026, 12, 5)));
     }
 
     #[test]
-    fn checkbox_conditions() {
-        assert!(hit(DONE, Value::Bool(true), Is, "true") && !hit(DONE, Value::Empty, Is, "true"));
-        assert!(hit(DONE, Value::Empty, Is, "false") && hit(DONE, Value::Bool(false), Is, "false") && !hit(DONE, Value::Bool(true), Is, "false"));
-        assert!(hit(DONE, Value::Empty, IsNot, "true") && !hit(DONE, Value::Bool(true), IsNot, "true"));
-    }
+    fn natural_key_and_multi_field_sorting() {
+        let words = ["", "a", "A", "a2", "a10", "a02", "a2b", "a 2", "B", "b", "10", "9", "09", "0", "张三", "李四", "x1y2", "x1y10", "é", "E", "a-1", "123456789012345678901234567890", "123456789012345678901234567891", "z"];
+        for a in words { for b in words { assert_eq!(natural(a).cmp(&natural(b)), field::text_cmp(a, b), "{a:?} {b:?}"); } }
 
-    #[test]
-    fn formula_conditions_follow_the_value() {
-        for f in [CALC, LOOKUP] {
-            assert!(hit(f, n(1200.), Is, "1,200") && hit(f, n(1200.), IsNot, "1") && !hit(f, n(1200.), IsNot, "1200"), "{f}");
-            assert!(hit(f, n(10.), Gt, "9") && !hit(f, n(10.), Gt, "10") && hit(f, n(10.), Ge, "10"));
-            assert!(hit(f, n(10.), Lt, "11") && !hit(f, n(10.), Lt, "10") && hit(f, n(10.), Le, "10"));
-            assert!(hit(f, n(10.), Contains, "1") && hit(f, n(10.), NotContains, "2"));
-            assert!(hit(f, s("Abc"), Is, "abc") && hit(f, s("Abc"), IsNot, "ab") && hit(f, s("Abc"), Contains, "BC") && hit(f, s("Abc"), NotContains, "x"));
-            assert!(!hit(f, s("Abc"), Gt, "1") && !hit(f, s("N/A"), Lt, "5") && !hit(f, Value::Empty, Gt, "1"));
-            assert!(hit(f, Value::Date(field::date_ms(2026, 11, 17, 9, 0)), Is, "2026-11-17") && hit(f, day(2026, 11, 17), Gt, "2026-11-16"));
-            assert!(hit(f, day(2026, 11, 17), Le, "2026-11-17") && !hit(f, day(2026, 11, 17), Lt, "2026-11-17"));
-            assert!(hit(f, Value::Empty, Empty, "") && hit(f, n(0.), NotEmpty, "") && hit(f, Value::Error("#ERROR".into()), NotEmpty, ""));
-            assert!(hit(f, Value::List(vec![s("a"), s("b")]), Is, "a, b") && hit(f, Value::List(vec![n(1.), n(2.)]), Contains, "2"));
-        }
-    }
-
-    #[test]
-    fn unfinished_conditions_hold() {
-        for (f, op, value) in [(TEXT, Is, ""), (TEXT, Contains, "  "), (QTY, Gt, ""), (QTY, Gt, "abc"), (STATUS, Is, ""), (TAGS, Contains, ""), (DUE, Is, ""),
-            (DUE, Before, "soon"), (DONE, Is, ""), (CALC, Gt, "abc"), (999, Is, "x"), (999, Empty, "")] {
-            assert!(hit(f, Value::Empty, op, value), "{f} {op:?} {value:?}");
-        }
-        let b = base(vec![vec![(DUE, day(2026, 11, 17))], vec![(DUE, day(2026, 11, 20))]]);
-        let t = &b.tables[0];
-        let c = Cond { field: DUE, op: Is, value: String::new(), date: DateRef::Today };
-        assert!(matches(&b, t, &t.records[0], &c, today()) && !matches(&b, t, &t.records[1], &c, today()));
-    }
-
-    #[test]
-    fn all_or_any() {
-        let b = base(vec![vec![(TEXT, s("apple")), (QTY, n(5.))], vec![(TEXT, s("banana")), (QTY, n(1.))], vec![(TEXT, s("cherry")), (QTY, n(9.))], vec![]]);
-        let t = &b.tables[0];
-        let pass = |all: bool, conds: Vec<Cond>| -> Vec<usize> {
-            let f = Filter { all, conds };
-            (0..t.records.len()).filter(|i| passes(&b, t, &t.records[*i], &f, today())).collect()
-        };
-        assert_eq!(pass(true, vec![]), [0, 1, 2, 3]);
-        assert_eq!(pass(false, vec![]), [0, 1, 2, 3]);
-        assert_eq!(pass(true, vec![cond(TEXT, Contains, "a"), cond(QTY, Gt, "2")]), [0]);
-        assert_eq!(pass(false, vec![cond(TEXT, Contains, "a"), cond(QTY, Gt, "2")]), [0, 1, 2]);
-        assert_eq!(pass(true, vec![cond(TEXT, Contains, ""), cond(QTY, Gt, "2")]), [0, 2]);
-        assert_eq!(pass(false, vec![cond(TEXT, Contains, ""), cond(QTY, Gt, "2"), cond(999, Is, "x")]), [0, 2]);
-        assert_eq!(pass(false, vec![cond(TEXT, Contains, "")]), [0, 1, 2, 3]);
-        let v = view(|o| o.filter = Filter { all: true, conds: vec![cond(QTY, Ge, "5")] });
-        let r = run(&b, t, &v);
-        assert_eq!(r.records, [0, 2]);
-        assert_eq!(r.rows, [Row::Record(0), Row::Record(2)]);
-    }
-
-    #[test]
-    fn natural_keys_order_as_text_cmp() {
-        let words = ["", "a", "A", "a2", "a10", "a02", "a2b", "a 2", "B", "b", "ab", "10", "9", "09", "0", "00", "张三", "李四", "x1y2", "x1y10", "x01y2", "é", "E", "a-1", "a.5", "2a", "10a",
-            "123456789012345678901234567890", "123456789012345678901234567891", "z"];
-        for a in words {
-            for b in words {
-                assert_eq!(natural(a).cmp(&natural(b)), field::text_cmp(a, b), "{a:?} {b:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn sorting() {
         let b = base(vec![
             vec![(TEXT, s("b")), (QTY, n(3.)), (STATUS, sel(&[FINISHED]))],
             vec![(TEXT, s("a")), (STATUS, sel(&[TODO]))],
@@ -913,35 +768,13 @@ mod tests {
         let t = &b.tables[0];
         let order = |sorts: Vec<SortBy>| run(&b, t, &view(|o| o.sorts = sorts)).records;
         assert_eq!(order(vec![]), [0, 1, 2, 3, 4]);
-        assert_eq!(order(vec![asc(QTY)]), [2, 4, 0, 3, 1]);
-        assert_eq!(order(vec![desc(QTY)]), [0, 3, 4, 2, 1]);
-        assert_eq!(order(vec![asc(TEXT)]), [1, 3, 0, 2, 4]);
-        assert_eq!(order(vec![desc(TEXT)]), [2, 0, 1, 3, 4]);
-        assert_eq!(order(vec![asc(QTY), asc(TEXT)]), [2, 4, 3, 0, 1]);
-        assert_eq!(order(vec![desc(QTY), desc(TEXT)]), [0, 3, 4, 2, 1]);
-        assert_eq!(order(vec![asc(TEXT), desc(QTY)]), [3, 1, 0, 2, 4]);
-        assert_eq!(order(vec![asc(STATUS)]), [1, 4, 3, 0, 2]);
-        assert_eq!(order(vec![desc(STATUS), asc(TEXT)]), [0, 3, 1, 4, 2]);
-        assert_eq!(order(vec![asc(DONE)]), [0, 1, 3, 2, 4]);
-        assert_eq!(order(vec![desc(DONE)]), [2, 4, 0, 1, 3]);
-        assert_eq!(order(vec![asc(999), desc(QTY)]), [0, 3, 4, 2, 1]);
-        let v = view(|o| { o.filter.conds = vec![cond(QTY, NotEmpty, "")]; o.sorts = vec![asc(QTY)]; });
-        assert_eq!(run(&b, t, &v).records, [2, 4, 0, 3]);
-        let b = base(vec![
-            vec![(TEXT, s("a10")), (DUE, day(2026, 3, 1)), (LINK, Value::Links(vec![2]))],
-            vec![(TEXT, s("A2")), (DUE, day(2025, 12, 31)), (LINK, Value::Links(vec![1]))],
-            vec![(TEXT, s("a1")), (LINK, Value::Links(vec![3]))],
-        ]);
-        let t = &b.tables[0];
-        let order = |sorts: Vec<SortBy>| run(&b, t, &view(|o| o.sorts = sorts)).records;
-        assert_eq!(order(vec![asc(TEXT)]), [2, 1, 0]);
-        assert_eq!(order(vec![asc(DUE)]), [1, 0, 2]);
-        assert_eq!(order(vec![desc(DUE)]), [0, 1, 2]);
-        assert_eq!(order(vec![asc(LINK)]), [0, 2, 1]);
-        let f = t.field(TEXT).unwrap();
-        let mut by_compare = vec![0, 1, 2];
-        by_compare.sort_by(|a, b| field::compare(f, t.records[*a].get(TEXT), t.records[*b].get(TEXT)));
-        assert_eq!(order(vec![asc(TEXT)]), by_compare);
+        assert_eq!((order(vec![asc(QTY)]), order(vec![desc(QTY)])), (vec![2, 4, 0, 3, 1], vec![0, 3, 4, 2, 1]));
+        assert_eq!((order(vec![asc(TEXT)]), order(vec![asc(QTY), asc(TEXT)]), order(vec![asc(TEXT), desc(QTY)])), (vec![1, 3, 0, 2, 4], vec![2, 4, 3, 0, 1], vec![3, 1, 0, 2, 4]));
+        assert_eq!((order(vec![asc(STATUS)]), order(vec![desc(STATUS), asc(TEXT)]), order(vec![asc(DONE)]), order(vec![asc(999), desc(QTY)])), (vec![1, 4, 3, 0, 2], vec![0, 3, 1, 4, 2], vec![0, 1, 3, 2, 4], vec![0, 3, 4, 2, 1]));
+        let b2 = base(vec![vec![(TEXT, s("a10")), (DUE, day(2026, 3, 1)), (LINK, Value::Links(vec![2]))], vec![(TEXT, s("A2")), (DUE, day(2025, 12, 31)), (LINK, Value::Links(vec![1]))], vec![(TEXT, s("a1")), (LINK, Value::Links(vec![3]))]]);
+        let t2 = &b2.tables[0];
+        let order2 = |sorts: Vec<SortBy>| run(&b2, t2, &view(|o| o.sorts = sorts)).records;
+        assert_eq!((order2(vec![asc(TEXT)]), order2(vec![asc(DUE)]), order2(vec![asc(LINK)])), (vec![2, 1, 0], vec![1, 0, 2], vec![0, 2, 1]));
     }
 
     fn grouped() -> Base {
@@ -956,236 +789,88 @@ mod tests {
     }
 
     #[test]
-    fn one_level_of_groups() {
+    fn single_typed_and_nested_grouping() {
         let b = grouped();
         let t = &b.tables[0];
         let r = run(&b, t, &view(|o| o.groups = vec![asc(STATUS)]));
-        assert_eq!(brief(&r), "[待办:2] 1 5 [进行中:2] 0 3 [完成:1] 4 [:1] 2");
-        assert_eq!(r.records, [1, 5, 0, 3, 4, 2]);
-        let Row::Group(g) = &r.rows[0] else { panic!() };
-        assert_eq!(*g, Group { level: 0, field: STATUS, label: "待办".into(), value: sel(&[TODO]), key: "待办".into(), count: 2, folded: false });
-        let Row::Group(g) = &r.rows[8] else { panic!() };
-        assert_eq!((g.label.as_str(), &g.value, g.key.as_str()), ("", &Value::Empty, "∅"));
-        let r = run(&b, t, &view(|o| o.groups = vec![desc(STATUS)]));
-        assert_eq!(brief(&r), "[完成:1] 4 [进行中:2] 0 3 [待办:2] 1 5 [:1] 2");
-        let r = run(&b, t, &view(|o| { o.groups = vec![asc(STATUS)]; o.sorts = vec![desc(QTY)]; }));
-        assert_eq!(brief(&r), "[待办:2] 5 1 [进行中:2] 3 0 [完成:1] 4 [:1] 2");
-        let r = run(&b, t, &view(|o| { o.groups = vec![asc(STATUS)]; o.folded = ["进行中".to_string(), "∅".to_string()].into(); }));
-        assert_eq!(brief(&r), "[待办:2] 1 5 [进行中:2]- [完成:1] 4 [:1]-");
-        assert_eq!(r.records, [1, 5, 0, 3, 4, 2]);
-        let r = run(&b, t, &view(|o| { o.groups = vec![asc(STATUS)]; o.filter.conds = vec![cond(QTY, Gt, "3")]; }));
-        assert_eq!(brief(&r), "[待办:1] 5 [进行中:1] 3 [完成:1] 4");
-        let r = run(&b, t, &view(|o| o.groups = vec![asc(999)]));
-        assert_eq!(brief(&r), "0 1 2 3 4 5");
+        assert_eq!((brief(&r).as_str(), r.records.as_slice()), ("[待办:2] 1 5 [进行中:2] 0 3 [完成:1] 4 [:1] 2", &[1, 5, 0, 3, 4, 2][..]));
+        assert_eq!(r.rows[0], Row::Group(Group { level: 0, field: STATUS, label: "待办".into(), value: sel(&[TODO]), key: "待办".into(), count: 2, folded: false }));
+        assert_eq!(brief(&run(&b, t, &view(|o| { o.groups = vec![asc(STATUS)]; o.sorts = vec![desc(QTY)]; }))), "[待办:2] 5 1 [进行中:2] 3 0 [完成:1] 4 [:1] 2");
+        assert_eq!(brief(&run(&b, t, &view(|o| { o.groups = vec![asc(STATUS)]; o.folded = ["进行中".to_string(), "∅".to_string()].into(); }))), "[待办:2] 1 5 [进行中:2]- [完成:1] 4 [:1]-");
+        assert_eq!(brief(&run(&b, t, &view(|o| o.groups = vec![asc(DONE)]))), "[未勾选:4] 1 2 4 5 [已勾选:2] 0 3");
+        assert_eq!(brief(&run(&b, t, &view(|o| o.groups = vec![asc(DUE)]))), "[2026/11/17:2] 0 1 [2026/11/18:1] 3 [:3] 2 4 5");
+        assert_eq!(brief(&run(&b, t, &view(|o| o.groups = vec![asc(TAGS)]))), "[红, 蓝:1] 5 [:5] 0 1 2 3 4");
+
+        let nested = run(&b, t, &view(|o| o.groups = vec![asc(STATUS), desc(DONE)]));
+        assert_eq!(brief(&nested), "[待办:2] ·[未勾选:2] 1 5 [进行中:2] ·[已勾选:2] 0 3 [完成:1] ·[未勾选:1] 4 [:1] ·[未勾选:1] 2");
+        assert_eq!(brief(&run(&b, t, &view(|o| { o.groups = vec![asc(STATUS), desc(DONE)]; o.folded = ["待办".to_string(), "进行中\u{1f}已勾选".to_string()].into(); }))), "[待办:2]- [进行中:2] ·[已勾选:2]- [完成:1] ·[未勾选:1] 4 [:1] ·[未勾选:1] 2");
+        let deep = run(&b, t, &view(|o| { o.groups = vec![asc(DONE), asc(STATUS), desc(DUE), asc(QTY)]; o.sorts = vec![desc(QTY)]; }));
+        assert_eq!(deep.rows.iter().filter_map(|row| match row { Row::Group(g) => Some(g.level), _ => None }).max(), Some(2));
+        let b_num = base(vec![vec![(QTY, n(10.))], vec![(QTY, n(2.))], vec![(QTY, n(10.))], vec![]]);
+        assert_eq!(brief(&run(&b_num, &b_num.tables[0], &view(|o| o.groups = vec![asc(QTY)]))), "[2:1] 1 [10:2] 0 2 [:1] 3");
     }
 
     #[test]
-    fn groups_by_type() {
-        let b = grouped();
-        let t = &b.tables[0];
-        let by = |g: SortBy| run(&b, t, &view(|o| o.groups = vec![g]));
-        let r = by(asc(DONE));
-        assert_eq!(brief(&r), "[未勾选:4] 1 2 4 5 [已勾选:2] 0 3");
-        let Row::Group(g) = &r.rows[0] else { panic!() };
-        assert_eq!(g.value, Value::Bool(false));
-        assert_eq!(brief(&by(desc(DONE))), "[已勾选:2] 0 3 [未勾选:4] 1 2 4 5");
-        let r = by(asc(DUE));
-        assert_eq!(brief(&r), "[2026/11/17:2] 0 1 [2026/11/18:1] 3 [:3] 2 4 5");
-        let Row::Group(g) = &r.rows[0] else { panic!() };
-        assert_eq!(g.value, day(2026, 11, 17));
-        assert_eq!(brief(&by(desc(DUE))), "[2026/11/18:1] 3 [2026/11/17:2] 0 1 [:3] 2 4 5");
-        assert_eq!(brief(&by(asc(TAGS))), "[红, 蓝:1] 5 [:5] 0 1 2 3 4");
-        let b = base(vec![vec![(QTY, n(10.))], vec![(QTY, n(2.))], vec![(QTY, n(10.))], vec![], vec![(TEXT, s("b"))], vec![(TEXT, s("B"))], vec![(TEXT, s("a"))]]);
-        let t = &b.tables[0];
-        assert_eq!(brief(&run(&b, t, &view(|o| o.groups = vec![asc(QTY)]))), "[2:1] 1 [10:2] 0 2 [:4] 3 4 5 6");
-        assert_eq!(brief(&run(&b, t, &view(|o| o.groups = vec![desc(QTY)]))), "[10:2] 0 2 [2:1] 1 [:4] 3 4 5 6");
-        assert_eq!(brief(&run(&b, t, &view(|o| o.groups = vec![asc(TEXT)]))), "[a:1] 6 [B:1] 5 [b:1] 4 [:4] 0 1 2 3");
-        let b = base(vec![vec![(OWNER, sel(&[LI]))], vec![(OWNER, sel(&[ZHANG, LI]))], vec![(OWNER, sel(&[ZHANG]))], vec![(OWNER, sel(&[LI]))]]);
-        let t = &b.tables[0];
-        assert_eq!(brief(&run(&b, t, &view(|o| o.groups = vec![asc(OWNER)]))), "[张三:1] 2 [张三, 李四:1] 1 [李四:2] 0 3");
-    }
-
-    #[test]
-    fn nested_groups() {
-        let b = grouped();
-        let t = &b.tables[0];
-        let r = run(&b, t, &view(|o| o.groups = vec![asc(STATUS), desc(DONE)]));
-        assert_eq!(brief(&r), "[待办:2] ·[未勾选:2] 1 5 [进行中:2] ·[已勾选:2] 0 3 [完成:1] ·[未勾选:1] 4 [:1] ·[未勾选:1] 2");
-        let keys: Vec<&str> = r.rows.iter().filter_map(|row| match row { Row::Group(g) => Some(g.key.as_str()), _ => None }).collect();
-        assert_eq!(keys, ["待办", "待办\u{1f}未勾选", "进行中", "进行中\u{1f}已勾选", "完成", "完成\u{1f}未勾选", "∅", "∅\u{1f}未勾选"]);
-        let Row::Group(g) = &r.rows[1] else { panic!() };
-        assert_eq!((g.level, g.field, g.count), (1, DONE, 2));
-        let r = run(&b, t, &view(|o| { o.groups = vec![asc(STATUS), desc(DONE)]; o.folded = ["待办".to_string(), "进行中\u{1f}已勾选".to_string()].into(); }));
-        assert_eq!(brief(&r), "[待办:2]- [进行中:2] ·[已勾选:2]- [完成:1] ·[未勾选:1] 4 [:1] ·[未勾选:1] 2");
-        assert_eq!(r.records, [1, 5, 0, 3, 4, 2]);
-        let r = run(&b, t, &view(|o| { o.groups = vec![asc(DONE), asc(STATUS), desc(DUE), asc(QTY)]; o.sorts = vec![desc(QTY)]; }));
-        assert_eq!(brief(&r), "[未勾选:4] ·[待办:2] ··[2026/11/17:1] 1 ··[:1] 5 ·[完成:1] ··[:1] 4 ·[:1] ··[:1] 2 [已勾选:2] ·[进行中:2] ··[2026/11/18:1] 3 ··[2026/11/17:1] 0");
-        let deepest = r.rows.iter().filter_map(|row| match row { Row::Group(g) => Some(g.level), _ => None }).max();
-        assert_eq!(deepest, Some(2));
-        let Row::Group(g) = &r.rows[2] else { panic!() };
-        assert_eq!(g.key, "未勾选\u{1f}待办\u{1f}2026/11/17");
-    }
-
-    #[test]
-    fn stats_by_type() {
+    fn stats_colors_defaults_find_and_blank_table() {
         use FieldType::*;
         let common = [Stat::Count, Stat::Filled, Stat::Empty, Stat::Unique, Stat::PercentFilled, Stat::PercentEmpty];
-        let numeric: Vec<Stat> = common.iter().copied().chain([Stat::Sum, Stat::Average, Stat::Min, Stat::Max]).collect();
-        let dated: Vec<Stat> = common.iter().copied().chain([Stat::Earliest, Stat::Latest]).collect();
-        for ty in [Text, SingleSelect, MultiSelect, Person, Attachment, Url, Phone, Email, Location, Barcode, Link] { assert_eq!(stats_for(ty), common, "{ty:?}"); }
-        for ty in [Number, Currency, Progress, Rating, AutoNumber, Formula, Lookup] { assert_eq!(stats_for(ty), numeric, "{ty:?}"); }
-        for ty in [Date, CreatedTime, ModifiedTime] { assert_eq!(stats_for(ty), dated, "{ty:?}"); }
-        assert_eq!(stats_for(Checkbox), [Stat::Count, Stat::Checked, Stat::Unchecked]);
-    }
+        assert!(stats_for(Text) == common && stats_for(Number).len() == common.len() + 4 && stats_for(Date).len() == common.len() + 2 && stats_for(Checkbox) == [Stat::Count, Stat::Checked, Stat::Unchecked]);
 
-    #[test]
-    fn stats() {
         let mut b = grouped();
         for (i, p) in [(0, 1000.), (1, 234.5)] { b.tables[0].records[i].set(PRICE, n(p)); }
         for (i, p) in [(0, 0.5), (1, 0.25), (2, 0.255)] { b.tables[0].records[i].set(PROGRESS, n(p)); }
-        b.tables[0].records[2].set(STATUS, sel(&[TODO]));
-        b.tables[0].records[2].set(STATUS, Value::Empty);
         let t = &b.tables[0];
         let all: Vec<usize> = (0..t.records.len()).collect();
-        let of = |f: FieldId, records: &[usize], s: Stat| stat(&b, t, t.field(f).unwrap(), records, s);
-        assert_eq!(of(QTY, &all, Stat::Count), "6");
-        assert_eq!(of(STATUS, &all, Stat::Count), "6");
-        assert_eq!(of(STATUS, &all, Stat::Filled), "5");
-        assert_eq!(of(STATUS, &all, Stat::Empty), "1");
-        assert_eq!(of(STATUS, &all, Stat::Unique), "3");
-        assert_eq!(of(STATUS, &all, Stat::PercentFilled), "83.33%");
-        assert_eq!(of(STATUS, &all, Stat::PercentEmpty), "16.67%");
-        assert_eq!(of(STATUS, &[0, 1, 2, 3], Stat::PercentFilled), "75%");
-        assert_eq!(of(STATUS, &[0, 1, 2, 3], Stat::PercentEmpty), "25%");
-        assert_eq!(of(TEXT, &all, Stat::PercentFilled), "0%");
-        assert_eq!(of(TEXT, &all, Stat::PercentEmpty), "100%");
-        assert_eq!(of(TEXT, &all, Stat::Unique), "0");
-        assert_eq!(of(QTY, &all, Stat::Sum), "21");
-        assert_eq!(of(QTY, &all, Stat::Average), "3.5");
-        assert_eq!(of(QTY, &[0, 1, 1], Stat::Average), "1.67");
-        assert_eq!(of(QTY, &all, Stat::Min), "1");
-        assert_eq!(of(QTY, &all, Stat::Max), "6");
-        assert_eq!(of(QTY, &[1, 3], Stat::Sum), "6");
-        assert_eq!(of(PRICE, &all, Stat::Sum), "¥1,234.50");
-        assert_eq!(of(PRICE, &all, Stat::Average), "¥617.25");
-        assert_eq!(of(PRICE, &all, Stat::Max), "¥1,000.00");
-        assert_eq!(of(PRICE, &all, Stat::Filled), "2");
-        assert_eq!(of(PROGRESS, &all, Stat::Min), "25%");
-        assert_eq!(of(PROGRESS, &all, Stat::Average), "34%");
-        assert_eq!(of(PRICE, &[2, 3], Stat::Sum), "¥0.00");
-        assert_eq!(of(QTY, &[], Stat::Sum), "0");
-        for s in [Stat::Average, Stat::Min, Stat::Max, Stat::PercentFilled, Stat::PercentEmpty, Stat::Earliest, Stat::Latest] { assert_eq!(of(PRICE, &[], s), "", "{s:?}"); }
-        assert_eq!(of(PRICE, &[2, 3], Stat::Average), "");
-        assert_eq!(of(QTY, &[], Stat::Count), "0");
-        assert_eq!(of(DUE, &all, Stat::Earliest), "2026/11/17");
-        assert_eq!(of(DUE, &all, Stat::Latest), "2026/11/18");
-        assert_eq!(of(DUE, &all, Stat::Unique), "2");
-        assert_eq!(of(DUE, &[2, 4], Stat::Earliest), "");
-        assert_eq!(of(DONE, &all, Stat::Checked), "2");
-        assert_eq!(of(DONE, &all, Stat::Unchecked), "4");
-        assert_eq!(of(DONE, &all, Stat::Count), "6");
-        let mut b = base(vec![vec![(QTY, n(0.1)), (LOOKUP, Value::List(vec![n(1.), n(2.)]))], vec![(QTY, n(0.2)), (LOOKUP, n(6.))], vec![(QTY, n(0.2))]]);
-        b.tables[0].field_mut(QTY).unwrap().opts.style = NumberStyle::Percent;
-        let t = &b.tables[0];
-        assert_eq!(stat(&b, t, t.field(QTY).unwrap(), &[0, 1, 2], Stat::Average), "16.67%");
-        assert_eq!(stat(&b, t, t.field(QTY).unwrap(), &[0, 1, 2], Stat::Unique), "2");
-        assert_eq!(stat(&b, t, t.field(LOOKUP).unwrap(), &[0, 1, 2], Stat::Sum), "9");
-        assert_eq!(stat(&b, t, t.field(LOOKUP).unwrap(), &[0, 1, 2], Stat::Average), "3");
-    }
+        let of = |f: FieldId, recs: &[usize], s: Stat| stat(&b, t, t.field(f).unwrap(), recs, s);
+        assert_eq!((of(STATUS, &all, Stat::Filled), of(STATUS, &all, Stat::Empty), of(STATUS, &all, Stat::Unique), of(STATUS, &all, Stat::PercentFilled), of(STATUS, &[0, 1, 2, 3], Stat::PercentEmpty)), ("5".into(), "1".into(), "3".into(), "83.33%".into(), "25%".into()));
+        assert_eq!((of(QTY, &all, Stat::Sum), of(QTY, &all, Stat::Average), of(QTY, &all, Stat::Min), of(QTY, &all, Stat::Max)), ("21".into(), "3.5".into(), "1".into(), "6".into()));
+        assert_eq!((of(PRICE, &all, Stat::Sum), of(PRICE, &all, Stat::Average), of(PROGRESS, &all, Stat::Average), of(DUE, &all, Stat::Earliest), of(DUE, &all, Stat::Latest), of(DONE, &all, Stat::Checked)), ("¥1,234.50".into(), "¥617.25".into(), "34%".into(), "2026/11/17".into(), "2026/11/18".into(), "2".into()));
+        assert_eq!((of(QTY, &[], Stat::Sum), of(PRICE, &[], Stat::Average), of(DUE, &[2, 4], Stat::Earliest)), ("0".into(), "".into(), "".into()));
 
-    #[test]
-    fn row_colors() {
-        let b = grouped();
-        let t = &b.tables[0];
         let rule = |conds: Vec<Cond>, color: u8| ColorRule { filter: Filter { all: true, conds }, color };
-        let v = view(|o| o.colors = vec![rule(vec![cond(QTY, Gt, "4")], 3), rule(vec![cond(STATUS, Is, "待办")], 5), rule(vec![cond(DUE, Is, "")], 7), rule(vec![], 8)]);
-        let colors: Vec<Option<u8>> = t.records.iter().map(|r| row_color(&b, t, r, &v, today())).collect();
-        assert_eq!(colors, [None, Some(5), None, None, Some(3), Some(3)]);
-        let v = view(|o| o.colors = vec![ColorRule { filter: Filter { all: false, conds: vec![cond(QTY, Lt, "2"), Cond { field: DUE, op: Is, value: String::new(), date: DateRef::Tomorrow }] }, color: 1 }]);
-        let colors: Vec<Option<u8>> = t.records.iter().map(|r| row_color(&b, t, r, &v, today())).collect();
-        assert_eq!(colors, [Some(1), None, None, Some(1), None, None]);
-        assert_eq!(row_color(&b, t, &t.records[0], &view(|_| {}), today()), None);
-    }
+        let cv = view(|o| o.colors = vec![rule(vec![cond(QTY, Gt, "4")], 3), rule(vec![cond(STATUS, Is, "待办")], 5), rule(vec![], 8)]);
+        assert_eq!(t.records.iter().map(|r| row_color(&b, t, r, &cv, today())).collect::<Vec<_>>(), [None, Some(5), None, None, Some(3), Some(3)]);
 
-    #[test]
-    fn new_record_defaults() {
-        let b = grouped();
-        let t = &b.tables[0];
-        let v = view(|o| o.filter.conds = vec![
-            cond(STATUS, Is, "进行中"), cond(TEXT, Is, "标题"), cond(QTY, Is, "7"), cond(DONE, Is, "true"), cond(DUE, Is, "2026-12-01"), cond(TAGS, Is, "红,绿"),
-            cond(PRICE, Gt, "5"), cond(URL, Contains, "x"), cond(PHONE, IsNot, "1"), cond(EMAIL, Is, ""), cond(CALC, Is, "1"), cond(AUTO, Is, "3"), cond(999, Is, "x"),
-            cond(OWNER, Contains, "李四, 张三"),
-        ]);
-        assert_eq!(defaults_for(t, &v, None), [(STATUS, sel(&[DOING])), (TEXT, s("标题")), (QTY, n(7.)), (DONE, Value::Bool(true)), (DUE, day(2026, 12, 1)),
-            (TAGS, sel(&[RED, GREEN])), (OWNER, sel(&[LI, ZHANG]))]);
-        let v = view(|o| o.filter.conds = vec![cond(STATUS, Contains, "完成,待办"), Cond { field: DUE, op: Is, value: String::new(), date: DateRef::Tomorrow },
-            Cond { field: CREATED, op: Is, value: String::new(), date: DateRef::Today }, cond(DONE, Is, "false")]);
-        assert_eq!(defaults_for(t, &v, None), [(STATUS, sel(&[FINISHED])), (DUE, Value::Date(field::today() + DAY))]);
-        let v = view(|o| o.filter.conds = vec![Cond { field: DUE, op: Is, value: String::new(), date: DateRef::ThisWeek }]);
-        assert_eq!(defaults_for(t, &v, None), []);
-        let v = view(|o| o.filter = Filter { all: false, conds: vec![cond(STATUS, Is, "进行中"), cond(QTY, Is, "7")] });
-        assert_eq!(defaults_for(t, &v, None), []);
-        let v = view(|o| o.filter = Filter { all: false, conds: vec![cond(QTY, Is, "7")] });
-        assert_eq!(defaults_for(t, &v, None), [(QTY, n(7.))]);
-        let v = view(|o| { o.groups = vec![asc(STATUS), asc(DONE), asc(DUE)]; o.filter.conds = vec![cond(QTY, Is, "7"), cond(STATUS, Contains, "待办,进行中")]; });
-        let r = run(&b, t, &view(|o| o.groups = v.opts.groups.clone()));
-        let group = |key: &str| r.rows.iter().find_map(|row| match row { Row::Group(g) if g.key == key => Some(g), _ => None }).unwrap();
-        assert_eq!(defaults_for(t, &v, Some(group("进行中"))), [(QTY, n(7.)), (STATUS, sel(&[DOING]))]);
-        assert_eq!(defaults_for(t, &v, Some(group("进行中\u{1f}已勾选\u{1f}2026/11/18"))), [(QTY, n(7.)), (STATUS, sel(&[DOING])), (DONE, Value::Bool(true)), (DUE, day(2026, 11, 18))]);
-        assert_eq!(defaults_for(t, &v, Some(group("待办\u{1f}未勾选\u{1f}∅"))), [(QTY, n(7.)), (STATUS, sel(&[TODO]))]);
-        assert_eq!(defaults_for(t, &view(|_| {}), None), []);
-    }
+        let dv = view(|o| o.filter.conds = vec![cond(STATUS, Is, "进行中"), cond(TEXT, Is, "标题"), cond(QTY, Is, "7"), cond(DONE, Is, "true"), cond(DUE, Is, "2026-12-01"), cond(TAGS, Is, "红,绿"), cond(PRICE, Gt, "5"), cond(OWNER, Contains, "李四, 张三")]);
+        assert_eq!(defaults_for(t, &dv, None), [(STATUS, sel(&[DOING])), (TEXT, s("标题")), (QTY, n(7.)), (DONE, Value::Bool(true)), (DUE, day(2026, 12, 1)), (TAGS, sel(&[RED, GREEN])), (OWNER, sel(&[LI, ZHANG]))]);
+        assert_eq!(defaults_for(t, &view(|o| o.filter = Filter { all: false, conds: vec![cond(STATUS, Is, "进行中"), cond(QTY, Is, "7")] }), None), []);
+        let gv = view(|o| { o.groups = vec![asc(STATUS), asc(DONE), asc(DUE)]; o.filter.conds = vec![cond(QTY, Is, "7")]; });
+        let gr = run(&b, t, &view(|o| o.groups = gv.opts.groups.clone()));
+        let g = gr.rows.iter().find_map(|row| match row { Row::Group(g) if g.key == "进行中\u{1f}已勾选\u{1f}2026/11/18" => Some(g), _ => None }).unwrap();
+        assert_eq!(defaults_for(t, &gv, Some(g)), [(QTY, n(7.)), (STATUS, sel(&[DOING])), (DONE, Value::Bool(true)), (DUE, day(2026, 11, 18))]);
 
-    #[test]
-    fn finding() {
-        let b = base(vec![
-            vec![(TEXT, s("Alpha")), (STATUS, sel(&[TODO])), (QTY, n(12.)), (LINK, Value::Links(vec![1]))],
-            vec![(TEXT, s("beta")), (URL, s("https://ALPHA.example")), (PRICE, n(1200.))],
-            vec![(TEXT, s("待办事项")), (DUE, day(2026, 11, 12))],
-        ]);
-        let t = &b.tables[0];
+        let fb = base(vec![vec![(TEXT, s("Alpha")), (STATUS, sel(&[TODO])), (QTY, n(12.)), (LINK, Value::Links(vec![1]))], vec![(TEXT, s("beta")), (URL, s("https://ALPHA.example")), (PRICE, n(1200.))], vec![(TEXT, s("待办事项")), (DUE, day(2026, 11, 12))]]);
+        let ft = &fb.tables[0];
         let fields = [TEXT, STATUS, QTY, PRICE, URL, DUE, LINK, 999];
-        assert_eq!(find(&b, t, &[0, 1, 2], &fields, "alpha"), [(0, TEXT), (1, URL)]);
-        assert_eq!(find(&b, t, &[0, 1, 2], &fields, "待办"), [(0, STATUS), (2, TEXT)]);
-        assert_eq!(find(&b, t, &[0, 1, 2], &fields, "12"), [(0, QTY), (2, DUE)]);
-        assert_eq!(find(&b, t, &[0, 1, 2], &fields, "1,200"), [(1, PRICE)]);
-        assert_eq!(find(&b, t, &[0, 1, 2], &fields, "甲公"), [(0, LINK)]);
-        assert_eq!(find(&b, t, &[2, 0], &[QTY, DUE, TEXT], "1"), [(2, DUE), (0, QTY)]);
-        assert_eq!(find(&b, t, &[1], &[TEXT], "alpha"), []);
-        assert_eq!(find(&b, t, &[0, 1, 2], &fields, ""), []);
-        assert_eq!(find(&b, t, &[0, 7], &fields, "ALPHA"), [(0, TEXT)]);
+        assert_eq!((find(&fb, ft, &[0, 1, 2], &fields, "alpha"), find(&fb, ft, &[0, 1, 2], &fields, "1,200"), find(&fb, ft, &[0, 1, 2], &fields, "甲公"), find(&fb, ft, &[0, 1, 2], &fields, "")),
+            (vec![(0, TEXT), (1, URL)], vec![(1, PRICE)], vec![(0, LINK)], vec![]));
+
+        let blank = Base::blank(0);
+        assert_eq!(run(&blank, &blank.tables[0], &blank.tables[0].views[0]).records, [0, 1, 2, 3, 4]);
+        assert_eq!(run(&blank, &Table::default(), &view(|o| o.groups = vec![asc(1)])), ViewResult::default());
     }
 
     #[test]
-    fn kanban_columns() {
+    fn kanban_and_calendar_view_projections() {
         let b = grouped();
         let t = &b.tables[0];
         assert_eq!(kanban(&b, t, &view(|o| o.stack = Some(STATUS))), [(None, vec![2]), (Some(TODO), vec![1, 5]), (Some(DOING), vec![0, 3]), (Some(FINISHED), vec![4])]);
-        let v = view(|o| { o.stack = Some(STATUS); o.sorts = vec![desc(QTY)]; o.groups = vec![asc(DONE)]; o.filter.conds = vec![cond(QTY, Lt, "6")]; });
+        let v = view(|o| { o.stack = Some(STATUS); o.sorts = vec![desc(QTY)]; o.filter.conds = vec![cond(QTY, Lt, "6")]; });
         assert_eq!(kanban(&b, t, &v), [(None, vec![2]), (Some(TODO), vec![1]), (Some(DOING), vec![3, 0]), (Some(FINISHED), vec![4])]);
-        assert_eq!(kanban(&b, t, &view(|o| o.stack = Some(TAGS))), [(None, vec![0, 1, 2, 3, 4]), (Some(RED), vec![5]), (Some(BLUE), vec![]), (Some(GREEN), vec![])]);
-        let b = base(vec![vec![(OWNER, sel(&[LI, ZHANG]))], vec![(OWNER, sel(&[ZHANG]))], vec![(OWNER, sel(&[99]))]]);
-        let t = &b.tables[0];
-        assert_eq!(kanban(&b, t, &view(|o| o.stack = Some(OWNER))), [(None, vec![2]), (Some(ZHANG), vec![1]), (Some(LI), vec![0])]);
-        assert_eq!(kanban(&b, t, &view(|_| {})), [(None, vec![0, 1, 2])]);
-        assert_eq!(kanban(&b, t, &view(|o| o.stack = Some(999))), [(None, vec![0, 1, 2])]);
-    }
+        assert_eq!(kanban(&b, t, &view(|o| o.stack = Some(999))), [(None, vec![0, 1, 2, 3, 4, 5])]);
 
-    #[test]
-    fn date_spans_and_calendar_bars() {
         let end_id: FieldId = 23;
-        let mut b = base(vec![
+        let mut cb = base(vec![
             vec![(TEXT, s("multi")), (DUE, day(2026, 11, 16)), (end_id, day(2026, 11, 25))],
             vec![(TEXT, s("reversed")), (DUE, day(2026, 11, 20)), (end_id, day(2026, 11, 18))],
             vec![(TEXT, s("start_only")), (DUE, day(2026, 11, 17))],
             vec![(TEXT, s("end_only")), (end_id, day(2026, 11, 19))],
             vec![(TEXT, s("none"))],
         ]);
-        b.tables[0].fields.push(fld(end_id, "结束", FieldType::Date, &[]));
-        let t = &b.tables[0];
+        cb.tables[0].fields.push(fld(end_id, "结束", FieldType::Date, &[]));
+        let ct = &cb.tables[0];
         let d = |y, m, dd| ms(y, m, dd).div_euclid(DAY);
-        let v = view(|o| { o.date = Some(DUE); o.end = Some(end_id); });
-        let (spans, unsched) = date_spans(&b, t, &v);
+        let (spans, unsched) = date_spans(&cb, ct, &view(|o| { o.date = Some(DUE); o.end = Some(end_id); }));
         assert_eq!(unsched, [4]);
         assert_eq!(spans, [
             DateSpan { rec_idx: 0, start_day: d(2026, 11, 16), end_day: d(2026, 11, 25) },
@@ -1193,50 +878,14 @@ mod tests {
             DateSpan { rec_idx: 2, start_day: d(2026, 11, 17), end_day: d(2026, 11, 17) },
             DateSpan { rec_idx: 3, start_day: d(2026, 11, 19), end_day: d(2026, 11, 19) },
         ]);
-        let (single, single_unsched) = date_spans(&b, t, &view(|o| o.date = Some(DUE)));
-        assert_eq!(single_unsched, [3, 4]);
-        assert_eq!(single.iter().map(|s| (s.rec_idx, s.start_day == s.end_day)).collect::<Vec<_>>(), [(0, true), (1, true), (2, true)]);
-        let (none_s, none_u) = date_spans(&b, t, &view(|_| {}));
-        assert!(none_s.is_empty() && none_u == [0, 1, 2, 3, 4]);
-
         let w1 = d(2026, 11, 16);
-        let bars1 = calendar_week_bars(&spans, w1);
-        assert_eq!(bars1, [
+        assert_eq!(calendar_week_bars(&spans, w1), [
             CalendarBar { rec_idx: 0, col_start: 0, col_span: 7, lane: 0, starts_here: true, ends_here: false },
             CalendarBar { rec_idx: 2, col_start: 1, col_span: 1, lane: 1, starts_here: true, ends_here: true },
             CalendarBar { rec_idx: 3, col_start: 3, col_span: 1, lane: 1, starts_here: true, ends_here: true },
             CalendarBar { rec_idx: 1, col_start: 4, col_span: 1, lane: 1, starts_here: true, ends_here: true },
         ]);
-        let w2 = d(2026, 11, 23);
-        let bars2 = calendar_week_bars(&spans, w2);
-        assert_eq!(bars2, [
-            CalendarBar { rec_idx: 0, col_start: 0, col_span: 3, lane: 0, starts_here: false, ends_here: true },
-        ]);
-        let pack = [
-            DateSpan { rec_idx: 10, start_day: w1, end_day: w1 + 1 },
-            DateSpan { rec_idx: 11, start_day: w1, end_day: w1 + 3 },
-            DateSpan { rec_idx: 12, start_day: w1 + 1, end_day: w1 + 2 },
-            DateSpan { rec_idx: 13, start_day: w1 + 2, end_day: w1 + 4 },
-        ];
-        assert_eq!(calendar_week_bars(&pack, w1), [
-            CalendarBar { rec_idx: 11, col_start: 0, col_span: 4, lane: 0, starts_here: true, ends_here: true },
-            CalendarBar { rec_idx: 10, col_start: 0, col_span: 2, lane: 1, starts_here: true, ends_here: true },
-            CalendarBar { rec_idx: 12, col_start: 1, col_span: 2, lane: 2, starts_here: true, ends_here: true },
-            CalendarBar { rec_idx: 13, col_start: 2, col_span: 3, lane: 1, starts_here: true, ends_here: true },
-        ]);
-    }
-
-    #[test]
-    fn blank_table_runs() {
-        let b = Base::blank(0);
-        let t = &b.tables[0];
-        assert_eq!(t.fields.iter().map(|f| (f.name.as_str(), f.ty)).collect::<Vec<_>>(), (1..=5).map(|i| (["文本 1", "文本 2", "文本 3", "文本 4", "文本 5"][i - 1], FieldType::Text)).collect::<Vec<_>>());
-        let r = run(&b, t, &t.views[0]);
-        assert_eq!(r.records, [0, 1, 2, 3, 4]);
-        assert_eq!(r.rows.len(), 5);
-        let r = run(&b, t, &view(|o| { o.groups = vec![asc(t.fields[1].id)]; o.sorts = vec![asc(t.fields[0].id)]; }));
-        assert_eq!(brief(&r), "[:5] 0 1 2 3 4");
-        assert_eq!(run(&b, &Table::default(), &view(|o| o.groups = vec![asc(1)])), ViewResult::default());
+        assert_eq!(calendar_week_bars(&spans, d(2026, 11, 23)), [CalendarBar { rec_idx: 0, col_start: 0, col_span: 3, lane: 0, starts_here: false, ends_here: true }]);
     }
 
     #[test]

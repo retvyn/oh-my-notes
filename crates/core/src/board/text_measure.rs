@@ -150,7 +150,6 @@ impl CharWidth {
         *self.cache.entry(Self::key(font)).or_default().entry(unit).or_insert_with(|| m.line_width(ch, font))
     }
     pub fn get_cache(&self, font: Font) -> Option<&FxHashMap<u16, f64>> { self.cache.get(&Self::key(font)) }
-    pub fn clear_cache(&mut self, font: Font) { self.cache.remove(&Self::key(font)); }
     pub fn min(&self, font: Font) -> f64 { self.get_cache(font).map_or(0., |c| c.values().copied().fold(f64::INFINITY, f64::min)) }
     pub fn max(&self, font: Font) -> f64 { self.get_cache(font).map_or(0., |c| c.values().copied().fold(f64::NEG_INFINITY, f64::max)) }
 }

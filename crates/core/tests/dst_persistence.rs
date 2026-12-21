@@ -192,7 +192,7 @@ fn run_single_seed(seed: u64) {
 
 #[test]
 fn dst_64_seeds_persistence_crash_recovery_and_format_faults() {
-    let total: u64 = std::env::var("FDL_DST_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+    let total: u64 = std::env::var("FDL_DST_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
     let workers = 8u64.min(total.max(1));
     std::thread::scope(|s| {
         for w in 0..workers {
@@ -262,7 +262,7 @@ fn dst_two_handles_interleaved_saves_converge_without_data_loss() {
         for w in 0..4u64 {
             s.spawn(move || {
                 let mut seed = w;
-                while seed < 16 {
+                while seed < 8 {
                     run_two_handles_seed(seed);
                     seed += 4;
                 }

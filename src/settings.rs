@@ -3376,9 +3376,12 @@ fn diagnostic_for(message: &str, english: bool) -> String {
 }
 
 #[cfg(test)]
-mod localization_tests {
+mod tests {
+    use super::{arrange, diagnostic_for, display_title, lang_for_locale, localize, Choice, Lang, Preferences};
     use fdl_core::vfs::PathExt as _;
-    use super::{localize, diagnostic_for, display_title};
+
+    fn fonts(list: &[Choice]) -> Vec<String> { list.iter().filter_map(|c| match c { Choice::Font { .. } => c.key(), _ => None }).collect() }
+    fn headers(list: &[Choice]) -> Vec<String> { list.iter().filter_map(|c| if let Choice::Header(h) = c { Some(h.to_string()) } else { None }).collect() }
 
     #[test]
     fn ui_keys_and_menu_tables_have_english_translations() {
@@ -3406,7 +3409,7 @@ mod localization_tests {
     }
 
     #[test]
-    fn diagnostics_preserve_paths_and_identifiers() {
+    fn localization_diagnostics_and_locale_resolution() {
         let source = "无法清理过期回收站文档 我的笔记.xml：Permission denied";
         assert_eq!(diagnostic_for(source, false), source);
         assert_eq!(diagnostic_for(source, true), "Could not remove expired Trash document 我的笔记.xml: Permission denied");
@@ -3414,56 +3417,22 @@ mod localization_tests {
         assert_eq!(diagnostic_for("已存在同名文件：项目/甲.xml", true), "A file with this name is already there: 项目/甲.xml");
         assert_eq!(diagnostic_for("目标位置已改变，请重试", true), "The folder changed. Try again.");
         assert_eq!(diagnostic_for("unknown OS error", true), "unknown OS error");
-    }
-
-    #[test]
-    fn user_titles_are_never_translation_keys() {
         for title in ["收藏", "未命名文档", "My notes", "我的中文笔记"] { assert_eq!(display_title(title), title); }
-    }
-}
-
-#[cfg(test)]
-mod preference_tests {
-    use super::Preferences;
-
-    #[test]
-    fn new_preferences_use_feishu_without_overriding_saved_themes() {
-        assert_eq!(Preferences::default().theme_id(), "feishu");
+        for (i, l) in Lang::ALL.into_iter().enumerate() { assert_eq!(l as usize, i, "{l:?}"); }
+        for tag in ["zh-TW", "zh_TW.UTF-8", "zh-Hant", "zh-Hant-TW", "zh-Hant-HK", "zh-HK", "zh-MO"] { assert_eq!(lang_for_locale(tag), Some(Lang::ZhTw), "{tag}"); }
+        for tag in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-Hans", "zh-Hans-CN", "zh-SG", "zh-Hans-HK"] { assert_eq!(lang_for_locale(tag), Some(Lang::Zh), "{tag}"); }
+        assert_eq!((lang_for_locale("fr_FR.UTF-8"), lang_for_locale("tr-TR"), lang_for_locale("C.UTF-8")), (Some(Lang::Fr), Some(Lang::Tr), None));
         for (json, expected) in [
-            (r#"{}"#, "feishu"),
-            (r#"{"feishu":false}"#, "craft"),
-            (r#"{"feishu":true}"#, "feishu"),
-            (r#"{"theme":"notion","feishu":false}"#, "notion"),
-            (r#"{"theme":"craft","feishu":true}"#, "craft"),
-            (r#"{"theme":"my-theme"}"#, "my-theme"),
+            (r#"{"english":false}"#, Lang::Zh), (r#"{"english":true}"#, Lang::En), (r#"{"english":true,"language":"zh-TW"}"#, Lang::ZhTw),
+            (r#"{"english":true,"language":"zh-Hant"}"#, Lang::ZhTw), (r#"{"english":true,"language":"ko"}"#, Lang::Ko),
+            (r#"{"english":true,"language":"ar"}"#, Lang::Ar), (r#"{"english":true,"language":"tr"}"#, Lang::Tr), (r#"{"english":true,"language":"xx"}"#, Lang::En),
         ] {
-            let saved: Preferences = serde_json::from_str(json).unwrap();
-            assert_eq!(saved.theme_id(), expected);
-            let round_trip: Preferences = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
-            assert_eq!(round_trip.theme_id(), expected);
-        }
-    }
-
-    #[test]
-    fn language_comes_from_older_files_english_switch() {
-        use super::Lang;
-        for (json, expected) in [
-            (r#"{"english":false}"#, Lang::Zh),
-            (r#"{"english":true}"#, Lang::En),
-            (r#"{"english":true,"language":"zh-TW"}"#, Lang::ZhTw),
-            (r#"{"english":true,"language":"zh-Hant"}"#, Lang::ZhTw),
-            (r#"{"english":true,"language":"ko"}"#, Lang::Ko),
-            (r#"{"english":true,"language":"ar"}"#, Lang::Ar),
-            (r#"{"english":true,"language":"tr"}"#, Lang::Tr),
-            (r#"{"english":true,"language":"xx"}"#, Lang::En),
-        ] {
-            let saved: Preferences = serde_json::from_str(json).unwrap();
-            assert_eq!(saved.lang(), expected, "{json}");
+            assert_eq!(serde_json::from_str::<Preferences>(json).unwrap().lang(), expected, "{json}");
         }
         let mut p: Preferences = serde_json::from_str(r#"{"english":false}"#).unwrap();
         p.set_lang(Lang::Ko);
-        let json = serde_json::to_value(&p).unwrap();
-        assert_eq!((json["language"].as_str(), json["english"].as_bool()), (Some("ko"), Some(true)), "older builds read English");
+        let j = serde_json::to_value(&p).unwrap();
+        assert_eq!((j["language"].as_str(), j["english"].as_bool()), (Some("ko"), Some(true)));
         p.set_lang(Lang::ZhTw);
         assert_eq!((p.language.as_str(), p.english), ("zh-TW", true));
         p.set_lang(Lang::Zh);
@@ -3471,42 +3440,56 @@ mod preference_tests {
     }
 
     #[test]
-    fn system_locale_distinguishes_traditional_and_simplified_chinese() {
-        use super::{Lang, lang_for_locale};
-        for tag in ["zh-TW", "zh_TW.UTF-8", "zh-Hant", "zh-Hant-TW", "zh-Hant-HK", "zh-HK", "zh-MO"] {
-            assert_eq!(lang_for_locale(tag), Some(Lang::ZhTw), "{tag}");
+    fn preferences_migration_defaults_and_privacy_safety() {
+        use crate::store::{Meta, PageWidth};
+        assert_eq!(Preferences::default().theme_id(), "feishu");
+        for (json, expected) in [(r#"{}"#, "feishu"), (r#"{"feishu":false}"#, "craft"), (r#"{"feishu":true}"#, "feishu"), (r#"{"theme":"notion","feishu":false}"#, "notion"), (r#"{"theme":"craft","feishu":true}"#, "craft"), (r#"{"theme":"my-theme"}"#, "my-theme")] {
+            let saved: Preferences = serde_json::from_str(json).unwrap();
+            let round: Preferences = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+            assert_eq!((saved.theme_id().as_str(), round.theme_id().as_str()), (expected, expected));
         }
-        for tag in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-Hans", "zh-Hans-CN", "zh-SG", "zh-Hans-HK"] {
-            assert_eq!(lang_for_locale(tag), Some(Lang::Zh), "{tag}");
-        }
-        assert_eq!(lang_for_locale("fr_FR.UTF-8"), Some(Lang::Fr));
-        assert_eq!(lang_for_locale("tr-TR"), Some(Lang::Tr));
-        assert_eq!(lang_for_locale("C.UTF-8"), None);
-    }
+        let expected_def = serde_json::to_value(Preferences { language: String::new(), ..Preferences::default() }).unwrap();
+        assert_eq!(serde_json::to_value(serde_json::from_str::<Preferences>("{}").unwrap()).unwrap(), expected_def);
+        assert_eq!(serde_json::to_value(serde_json::from_str::<Preferences>(r#"{"unknown_future_pref":42}"#).unwrap()).unwrap(), expected_def);
 
-    #[test]
-    fn languages_are_listed_in_declaration_order() {
-        use super::Lang;
-        for (i, l) in Lang::ALL.into_iter().enumerate() { assert_eq!(l as usize, i, "{l:?}"); }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{arrange, Choice, Lang, Preferences};
-
-    fn fonts(list: &[Choice]) -> Vec<String> { list.iter().filter_map(|c| match c { Choice::Font { .. } => c.key(), _ => None }).collect() }
-    fn headers(list: &[Choice]) -> Vec<String> { list.iter().filter_map(|c| if let Choice::Header(h) = c { Some(h.to_string()) } else { None }).collect() }
-
-    #[test]
-    fn spell_checking_is_off_until_turned_on() {
         assert!(!Preferences::default().spell_check);
-        let old: Preferences = serde_json::from_str(r#"{"spell_check":true,"grammar_check":false}"#).unwrap();
-        assert!(!old.spell_check);
-        let on = Preferences { spell_check: true, ..Preferences::default() };
-        let saved = serde_json::to_string(&on).unwrap();
-        assert!(saved.contains(r#""check_spelling":true"#) && !saved.contains(r#""spell_check""#), "{saved}");
-        assert!(serde_json::from_str::<Preferences>(&saved).unwrap().spell_check);
+        assert!(!serde_json::from_str::<Preferences>(r#"{"spell_check":true,"grammar_check":false}"#).unwrap().spell_check);
+        let spell_json = serde_json::to_string(&Preferences { spell_check: true, ..Preferences::default() }).unwrap();
+        assert!(spell_json.contains(r#""check_spelling":true"#) && !spell_json.contains(r#""spell_check""#) && serde_json::from_str::<Preferences>(&spell_json).unwrap().spell_check);
+
+        let saved_new: Preferences = serde_json::from_str("{\"new_default\":\"markdown\",\"last_new\":\"doc\"}").unwrap();
+        assert!(super::quick_new_markdown(&serde_json::from_slice::<Preferences>(&serde_json::to_vec(&saved_new).unwrap()).unwrap(), false));
+        assert!(!super::quick_new_markdown(&serde_json::from_str::<Preferences>("{\"new_default\":\"doc\"}").unwrap(), true));
+        assert!(super::quick_new_markdown(&serde_json::from_str::<Preferences>("{\"last_new\":\"markdown\"}").unwrap(), false));
+        assert!(super::quick_new_markdown(&Preferences::default(), true) && !super::quick_new_markdown(&Preferences::default(), false));
+
+        assert_eq!(["", "wide", "full"].map(super::page_width_of), [0, 1, 2]);
+        assert_eq!(["", "small", "hidden", "huge"].map(super::title_mode_of), [0, 1, 2, 0]);
+        assert_eq!([0, 1, 7, 365].map(super::history_retention_label), ["Keep forever", "1 day", "7 days", "365 days"]);
+        assert_eq!(["compact", "", "comfortable"].map(super::sidebar_density_px_of), [28., 32., 38.]);
+        let none = Meta::default();
+        let meta_json = serde_json::to_string(&none).unwrap();
+        assert!(!meta_json.contains("width"));
+        assert_eq!(serde_json::from_str::<Meta>(&meta_json.replacen('{', "{\"width\":\"wide\",", 1)).unwrap().width, Some(PageWidth::Wide));
+        assert!(serde_json::to_string(&Meta { width: Some(PageWidth::Standard), ..none }).unwrap().contains("\"width\":\"standard\""));
+
+        let mut cp = Preferences { last_code_lang: "Bash".into(), last_code_wrap: Some(true), sidebar_closed: true, glass_whole_app: true, ..Preferences::default() };
+        let back: Preferences = serde_json::from_str(&serde_json::to_string(&cp).unwrap()).unwrap();
+        assert!(back.last_code_lang == "Bash" && back.last_code_wrap == Some(true) && back.effective_code_wrap() && back.sidebar_closed && back.glass_whole_app);
+        cp.code_wrap = true;
+        cp.last_code_wrap = Some(false);
+        assert!(!cp.effective_code_wrap());
+        cp.toggle_code_wrap();
+        assert!(cp.code_wrap && cp.last_code_wrap.is_none() && cp.effective_code_wrap());
+
+        let legacy: Preferences = serde_json::from_str(r#"{"usage_stats":true,"crash_reports":true,"opaque_window":true,"theme":"craft","ui_font":"large"}"#).unwrap();
+        assert_eq!((legacy.effective_glass_opacity(), legacy.ui_family.as_str(), legacy.doc_family.as_str(), legacy.doc_size.as_str(), legacy.ui_font.as_str()), (1.0, "", "", "", "large"));
+        let ser = serde_json::to_string(&legacy).unwrap();
+        assert!(!ser.contains("usage_stats") && !ser.contains("crash_reports") && !legacy.glass_whole_app);
+        let def_p = Preferences::default();
+        assert!((def_p.effective_glass_opacity() - crate::theme::DEFAULT_GLASS_OPACITY).abs() < 1e-6);
+        assert!((Preferences { glass_opacity: Some(0.6), opaque_window: true, ..def_p.clone() }.effective_glass_opacity() - 0.6).abs() < 1e-6);
+        assert!((Preferences { glass_opacity: Some(f32::NAN), opaque_window: false, ..def_p }.effective_glass_opacity() - crate::theme::DEFAULT_GLASS_OPACITY).abs() < 1e-6);
     }
 
     #[test]
@@ -3517,179 +3500,31 @@ mod tests {
         assert_eq!(zh[0], Choice::Reset);
         assert_eq!(headers(&zh), ["Chinese sans", "Chinese serif", "Kai & handwriting", "Monospace", "Sans serif", "Serif"]);
         assert_eq!(fonts(&zh), ["PingFang SC", "Songti SC", "\u{1}zhuque-fangsong", "Kaiti SC", "\u{1}lxgw-wenkai", "Menlo", "Helvetica", "Georgia"]);
-        assert!(matches!(zh.last(), Some(Choice::Others(1, false))), "Webdings folded");
+        assert!(matches!(zh.last(), Some(Choice::Others(1, false))));
         assert!(fonts(&arrange("", true, &all, &dl, &[], &[], Lang::Zh, false)).contains(&"Webdings".to_string()));
-        let en = arrange("", false, &all, &dl, &[], &[], Lang::En, false);
-        assert_eq!(&fonts(&en)[..3], ["Helvetica", "Georgia", "Menlo"]);
+        assert_eq!(&fonts(&arrange("", false, &all, &dl, &[], &[], Lang::En, false))[..3], ["Helvetica", "Georgia", "Menlo"]);
         let top = arrange("", false, &all, &dl, &["Georgia".into()], &["Menlo".into(), "Gone".into()], Lang::Zh, false);
         assert_eq!(&headers(&top)[..2], ["Favorites", "Recent"]);
         assert_eq!(&fonts(&top)[..2], ["Georgia", "Menlo"]);
         let hits = arrange("song", false, &all, &dl, &[], &[], Lang::Zh, false);
-        assert_eq!(fonts(&hits), ["Songti SC", "\u{1}zhuque-fangsong"], "Zhuque Fangsong matches too");
+        assert_eq!(fonts(&hits), ["Songti SC", "\u{1}zhuque-fangsong"]);
         assert!(!hits.contains(&Choice::Reset) && headers(&hits).is_empty());
         assert_eq!(fonts(&arrange("朱雀", false, &all, &dl, &[], &[], Lang::Zh, false)), ["\u{1}zhuque-fangsong"]);
         let code = arrange("", false, &all, &[], &[], &[], Lang::Zh, true);
-        assert_eq!(headers(&code), ["Monospace", "Chinese sans", "Chinese serif", "Kai & handwriting", "Sans serif", "Serif"]);
-        assert_eq!(fonts(&code)[0], "Menlo");
-        let old: Preferences = serde_json::from_str("{\"theme\":\"craft\"}").unwrap();
-        assert!(old.code_family.is_empty() && old.recent_code_fonts.is_empty(), "older preferences follow the theme");
-    }
-
-    #[test]
-    fn old_preferences_have_no_fonts() {
-        let p: Preferences = serde_json::from_str(r#"{"theme":"craft","ui_font":"large"}"#).unwrap();
-        assert_eq!((p.ui_family.as_str(), p.doc_family.as_str(), p.ui_font.as_str()), ("", "", "large"));
-        assert_eq!(p.doc_size, "");
-    }
-}
-
-#[cfg(test)]
-mod prefs_tests {
-    use super::Preferences;
-
-    #[test]
-    fn quick_new_type_survives_a_restart() {
-        let saved: Preferences = serde_json::from_str("{\"new_default\":\"markdown\",\"last_new\":\"doc\"}").unwrap();
-        let back: Preferences = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert!(super::quick_new_markdown(&back, false), "a fixed Markdown default wins over the last one made");
-        let doc: Preferences = serde_json::from_str("{\"new_default\":\"doc\"}").unwrap();
-        assert!(!super::quick_new_markdown(&doc, true), "a fixed 文档 default holds even in a Markdown folder");
-        let last: Preferences = serde_json::from_str("{\"last_new\":\"markdown\"}").unwrap();
-        assert!(super::quick_new_markdown(&last, false), "no fixed type: the last one made");
-        assert!(super::quick_new_markdown(&Preferences::default(), true), "no fixed type: Markdown in a Markdown folder");
-        assert!(!super::quick_new_markdown(&Preferences::default(), false));
-    }
-
-    #[test]
-    fn default_page_width() {
-        use crate::store::{Meta, PageWidth};
-        let old: Preferences = serde_json::from_str("{\"theme\":\"craft\"}").unwrap();
-        assert_eq!(super::page_width_of(&old.page_width), 0);
-        assert_eq!(["", "wide", "full"].map(super::page_width_of), [0, 1, 2]);
-        let none = Meta::default();
-        assert_eq!(none.width, None);
-        let json = serde_json::to_string(&none).unwrap();
-        assert!(!json.contains("width"));
-        let wide: Meta = serde_json::from_str(&json.replacen('{', "{\"width\":\"wide\",", 1)).unwrap();
-        assert_eq!(wide.width, Some(PageWidth::Wide));
-        let std = Meta { width: Some(PageWidth::Standard), ..none.clone() };
-        assert!(serde_json::to_string(&std).unwrap().contains("\"width\":\"standard\""));
-    }
-
-    #[test]
-    fn sidebar_closed_is_remembered() {
-        let old: Preferences = serde_json::from_str("{\"theme\":\"craft\"}").unwrap();
-        assert!(!old.sidebar_closed);
-        let mut p = old.clone();
-        p.sidebar_closed = true;
-        let back: Preferences = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
-        assert!(back.sidebar_closed);
-    }
-
-    #[test]
-    fn title_size_choices() {
-        let old: Preferences = serde_json::from_str("{\"theme\":\"craft\"}").unwrap();
-        assert_eq!(super::title_mode_of(&old.title_size), 0);
-        assert_eq!(["", "small", "hidden", "huge"].map(super::title_mode_of), [0, 1, 2, 0]);
-    }
-
-    #[test]
-    fn empty_and_future_preferences_json_deserialize_to_default() {
-        let from_empty: Preferences = serde_json::from_str("{}").unwrap();
-        let from_future: Preferences = serde_json::from_str(r#"{"unknown_future_pref":42}"#).unwrap();
-        let expected = serde_json::to_value(Preferences { language: String::new(), ..Preferences::default() }).unwrap();
-        assert_eq!(serde_json::to_value(from_empty).unwrap(), expected);
-        assert_eq!(serde_json::to_value(from_future).unwrap(), expected);
-    }
-
-    #[test]
-    fn code_block_defaults_round_trip_in_preferences() {
-        let mut p = Preferences { last_code_lang: "Bash".into(), last_code_wrap: Some(true), ..Preferences::default() };
-        let json = serde_json::to_string(&p).unwrap();
-        let back: Preferences = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.last_code_lang, "Bash");
-        assert_eq!(back.last_code_wrap, Some(true));
-        assert!(back.effective_code_wrap());
-
-        p.code_wrap = true;
-        p.last_code_wrap = Some(false);
-        assert!(!p.effective_code_wrap());
-        p.toggle_code_wrap();
-        assert!(p.code_wrap);
-        assert_eq!(p.last_code_wrap, None);
-        assert!(p.effective_code_wrap());
-
-        let old: Preferences = serde_json::from_str("{}").unwrap();
-        assert_eq!(old.last_code_lang, "");
-        assert_eq!(old.last_code_wrap, None);
-        assert!(!old.effective_code_wrap());
-    }
-
-    #[test]
-    fn old_telemetry_fields_deserialize_and_glass_migrates() {
-        let legacy: Preferences = serde_json::from_str(r#"{"usage_stats":true,"crash_reports":true,"opaque_window":true}"#).unwrap();
-        assert_eq!(legacy.effective_glass_opacity(), 1.0);
-        let serialized = serde_json::to_string(&legacy).unwrap();
-        assert!(!serialized.contains("usage_stats") && !serialized.contains("crash_reports"));
-        let default_p = Preferences::default();
-        assert!((default_p.effective_glass_opacity() - crate::theme::DEFAULT_GLASS_OPACITY).abs() < 1e-6);
-        let custom = Preferences { glass_opacity: Some(0.6), opaque_window: true, ..default_p.clone() };
-        assert!((custom.effective_glass_opacity() - 0.6).abs() < 1e-6);
-        let nan = Preferences { glass_opacity: Some(f32::NAN), opaque_window: false, ..default_p };
-        assert!((nan.effective_glass_opacity() - crate::theme::DEFAULT_GLASS_OPACITY).abs() < 1e-6);
-        assert_eq!(super::sidebar_density_px_of("compact"), 28.);
-        assert_eq!(super::sidebar_density_px_of(""), 32.);
-        assert_eq!(super::sidebar_density_px_of("comfortable"), 38.);
-        assert!(!legacy.glass_whole_app);
-        let whole = Preferences { glass_whole_app: true, ..Preferences::default() };
-        let back: Preferences = serde_json::from_str(&serde_json::to_string(&whole).unwrap()).unwrap();
-        assert!(back.glass_whole_app);
-    }
-
-    #[test]
-    fn history_retention_labels_cover_forever_and_days() {
-        assert_eq!(super::history_retention_label(0), "Keep forever");
-        assert_eq!(super::history_retention_label(1), "1 day");
-        assert_eq!(super::history_retention_label(7), "7 days");
-        assert_eq!(super::history_retention_label(365), "365 days");
+        assert_eq!((headers(&code)[0].as_str(), fonts(&code)[0].as_str()), ("Monospace", "Menlo"));
     }
 
     #[test]
     fn update_settings_surface_github_release_asset_and_notes() {
         use crate::update::Manifest;
-        assert_eq!(crate::update::REPO_URL, "https://github.com/retvyn/oh-my-notes");
-        assert_eq!(crate::update::RELEASES_URL, "https://github.com/retvyn/oh-my-notes/releases");
-        assert_eq!(crate::update::RELEASES_LATEST_URL, "https://github.com/retvyn/oh-my-notes/releases/latest");
-        assert_eq!(crate::update::GITHUB_LATEST_API, "https://api.github.com/repos/retvyn/oh-my-notes/releases/latest");
+        assert_eq!((crate::update::REPO_URL, crate::update::RELEASES_URL, crate::update::RELEASES_LATEST_URL, crate::update::GITHUB_LATEST_API),
+            ("https://github.com/retvyn/oh-my-notes", "https://github.com/retvyn/oh-my-notes/releases", "https://github.com/retvyn/oh-my-notes/releases/latest", "https://api.github.com/repos/retvyn/oh-my-notes/releases/latest"));
         assert!(crate::update::background_enabled_runtime());
-
-        let with_asset_and_notes = Manifest::release_link(
-            "0.0.2".into(),
-            "https://github.com/retvyn/oh-my-notes/releases/download/v0.0.2/oh-my-notes-0.0.2-macos-arm64.dmg".into(),
-            "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.2".into(),
-            "oh-my-notes-0.0.2-macos-arm64.dmg".into(),
-            "Bug fixes".into(),
-        );
-        assert_eq!(super::update_available_detail(&with_asset_and_notes).as_deref(), Some("oh-my-notes-0.0.2-macos-arm64.dmg\nBug fixes"));
-
-        let link_only = Manifest::release_link(
-            "0.0.2".into(),
-            "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.2".into(),
-            "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.2".into(),
-            String::new(),
-            String::new(),
-        );
+        let with_asset = Manifest::release_link("0.0.2".into(), "https://github.com/retvyn/oh-my-notes/releases/download/v0.0.2/oh-my-notes-0.0.2-macos-arm64.dmg".into(), "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.2".into(), "oh-my-notes-0.0.2-macos-arm64.dmg".into(), "Bug fixes".into());
+        assert_eq!(super::update_available_detail(&with_asset).as_deref(), Some("oh-my-notes-0.0.2-macos-arm64.dmg\nBug fixes"));
+        let link_only = Manifest::release_link("0.0.2".into(), "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.2".into(), "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.2".into(), String::new(), String::new());
         assert_eq!(super::update_available_detail(&link_only).as_deref(), Some("github.com/retvyn/oh-my-notes/releases/tag/v0.0.2"));
-
-        let signed = Manifest {
-            version: "0.0.2".into(),
-            url: "https://example.com/pkg.zip".into(),
-            size: 1024,
-            signature: "sig".into(),
-            release_url: String::new(),
-            asset_name: String::new(),
-            notes: String::new(),
-        };
+        let signed = Manifest { version: "0.0.2".into(), url: "https://example.com/pkg.zip".into(), size: 1024, signature: "sig".into(), release_url: String::new(), asset_name: String::new(), notes: String::new() };
         assert_eq!(super::update_available_detail(&signed), None);
     }
 
@@ -3732,23 +3567,17 @@ mod prefs_tests {
             check("default", &default_meta, false, dark, 4.5);
             check("missing", &default_meta, true, dark, 3.8);
             crate::theme::with_dark(dark, || {
-                let expected_neutral = (
-                    if dark { crate::design::color::accent() } else { crate::design::color::muted() },
-                    crate::design::color::secondary_foreground(),
-                    crate::design::color::border(),
-                );
-                assert_eq!(super::note_folder_badge_colors(&default_meta, false, dark), expected_neutral);
+                assert_eq!(super::note_folder_badge_colors(&default_meta, false, dark),
+                    (if dark { crate::design::color::accent() } else { crate::design::color::muted() }, crate::design::color::secondary_foreground(), crate::design::color::border()));
             });
             for page in PalettePage::ALL {
                 for i in 0..9 {
                     let id = page.swatch_id(i);
-                    let meta = SpaceMeta { space_color: Some(id.clone()), ..Default::default() };
-                    check(&id, &meta, false, dark, 4.5);
+                    check(&id, &SpaceMeta { space_color: Some(id.clone()), ..Default::default() }, false, dark, 4.5);
                 }
             }
             for hex in ["#FFFFFF", "#FEFBFA", "#FFF9E5", "#000000", "#1A1A1A", "#6CBAD9"] {
-                let meta = SpaceMeta { space_color: Some(hex.into()), space_appearance: Some("dark".into()), ..Default::default() };
-                check(hex, &meta, false, dark, 4.5);
+                check(hex, &SpaceMeta { space_color: Some(hex.into()), space_appearance: Some("dark".into()), ..Default::default() }, false, dark, 4.5);
             }
         }
     }

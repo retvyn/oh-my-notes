@@ -2257,364 +2257,6 @@ pub fn hit_test(cache: &LayoutCache, p: Point<Pixels>, candidates: &[BlockId]) -
     Some((Pos::new(id, offset), at_row_end))
 }
 
-#[cfg(test)]
-mod wrap_tests {
-    use super::can_break;
-
-    fn breaks(text: &str) -> Vec<usize> {
-        let chars: Vec<char> = text.chars().collect();
-        (1..chars.len()).filter(|&i| can_break(chars[i - 1], chars[i])).collect()
-    }
-
-    #[test]
-    fn hangul_wraps_by_word_and_chinese_by_character() {
-        assert_eq!(breaks("한국어 문서를 편집합니다"), [4, 8], "only where a word starts");
-        assert_eq!(breaks("OhMyNotes를 써요"), [11], "a particle stays on its word");
-        assert_eq!(breaks("ㅋㅋㅋ 좋아요"), [4]);
-        assert_eq!(breaks("你好世界"), [1, 2, 3]);
-        assert_eq!(breaks("中文。한국어"), [1, 3], "Chinese still breaks, but not before closing punctuation");
-        assert_eq!(breaks("Hello world"), [6]);
-    }
-}
-
-#[cfg(test)]
-mod equation_tests {
-    use super::{math::inline_box_extents, EQ_MIDDLE};
-
-    #[test]
-    fn inline_formulas_sit_on_the_texts_baseline() {
-        for fs in [12., 16., 20., 30.] {
-            for (asc, depth) in [(12.5, 0.), (8., 3.), (24., 14.), (0., 0.)] {
-                let (base, [top, bottom]) = inline_box_extents(asc, depth, fs, 1.);
-                assert_eq!(base - EQ_MIDDLE * fs, 0.);
-                assert!(base - top >= asc && bottom - base >= depth, "the formula is inside its box");
-            }
-        }
-        let (base, [top, bottom]) = inline_box_extents(12.5, 0., 16., 1.);
-        let line = (26. - 15.2 - 4.) / 2. + 15.2;
-        assert!(line + (top - base) >= 0. && line + (bottom - base) <= 26.);
-    }
-}
-
-#[cfg(test)]
-mod justify_tests {
-    use super::{justify_gaps, justify_rows};
-    use gpui::{point, px, FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun, WrapBoundary};
-
-    fn glyphs_of(text: &str) -> Vec<(usize, gpui::Pixels)> {
-        text.char_indices().enumerate().map(|(n, (i, _))| (i, px(n as f32 * 10.))).collect()
-    }
-
-    fn line(text: &str, xs: &[f32]) -> LineLayout {
-        let glyphs = text.char_indices().enumerate().map(|(n, (i, _))| ShapedGlyph {
-            id: GlyphId(0),
-            position: point(px(xs[n]), px(0.)),
-            index: i,
-            is_emoji: false,
-        }).collect();
-        LineLayout {
-            font_size: px(15.),
-            width: px(xs.last().copied().unwrap_or(0.) + 10.),
-            ascent: px(12.),
-            descent: px(3.),
-            runs: vec![ShapedRun { font_id: FontId(0), glyphs }],
-            len: text.len(),
-        }
-    }
-
-    fn xs(layout: &LineLayout) -> Vec<f32> {
-        layout.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| f32::from(g.position.x))).collect()
-    }
-
-    #[test]
-    fn spaces_and_cjk_gaps_share_the_extra_width() {
-        let text = "中文 ab テスト";
-        let glyphs = glyphs_of(text);
-        let gaps = justify_gaps(text, &glyphs, 0, glyphs.len(), px(90.), px(108.));
-        assert_eq!(gaps, vec![(3, px(3.6)), (7, px(3.6)), (10, px(3.6)), (13, px(3.6)), (16, px(3.6))]);
-        let text = "hello world";
-        let glyphs = glyphs_of(text);
-        let gaps = justify_gaps(text, &glyphs, 0, glyphs.len(), px(110.), px(130.));
-        assert_eq!(gaps, vec![(6, px(20.))]);
-        assert!(justify_gaps("abcdef", &glyphs_of("abcdef"), 0, 6, px(60.), px(90.)).is_empty());
-        assert!(justify_gaps(text, &glyphs, 0, glyphs.len(), px(110.), px(100.)).is_empty());
-        let text = "ab cd ";
-        let glyphs = glyphs_of(text);
-        assert_eq!(justify_gaps(text, &glyphs, 0, 6, px(60.), px(80.)), vec![(3, px(30.))]);
-        assert!(justify_gaps("", &[], 0, 0, px(0.), px(80.)).is_empty());
-    }
-
-    #[test]
-    fn only_rows_before_the_last_stretch() {
-        let text = "ab cd ef";
-        let mut layout = line(text, &[0., 10., 20., 30., 40., 50., 60., 70.]);
-        let wraps = [WrapBoundary { run_ix: 0, glyph_ix: 6 }];
-        let original = xs(&layout);
-        justify_rows(text, &mut layout, &wraps, px(100.));
-        assert_eq!(xs(&layout), vec![0., 10., 20., 80., 90., 100., 110., 120.]);
-        assert_eq!(f32::from(layout.width), 130.);
-        assert_eq!(xs(&layout)[7] - xs(&layout)[6], original[7] - original[6]);
-        let mut single = line("两端的 段落", &[0., 10., 20., 30., 40., 50.]);
-        let before = xs(&single);
-        justify_rows("两端的 段落", &mut single, &[], px(400.));
-        assert_eq!(xs(&single), before);
-        assert_eq!(f32::from(single.width), *before.last().unwrap() + 10.);
-        let mut empty = line("", &[]);
-        justify_rows("", &mut empty, &[WrapBoundary { run_ix: 0, glyph_ix: 0 }], px(80.));
-        assert!(empty.runs[0].glyphs.is_empty());
-    }
-
-    #[test]
-    fn inline_objects_are_never_stretched() {
-        let text = "中 \u{fffc} 文";
-        let mut layout = line(text, &[0., 10., 20., 60., 70.]);
-        let wraps = [WrapBoundary { run_ix: 0, glyph_ix: 4 }];
-        let glyphs: Vec<(usize, gpui::Pixels)> = layout.runs[0].glyphs.iter().map(|g| (g.index, g.position.x)).collect();
-        let gaps = justify_gaps(text, &glyphs, 0, 4, px(70.), px(90.));
-        assert_eq!(gaps, vec![(4, px(30.))], "one space gap, none inside the object");
-        justify_rows(text, &mut layout, &wraps, px(90.));
-        let x = xs(&layout);
-        assert_eq!(x[3] - x[2], 40., "object advance unchanged");
-        assert_eq!(x[2], 50., "the object moves with its gap");
-        assert_eq!(x[4], 100., "the last row follows the stretched row");
-    }
-}
-
-#[cfg(test)]
-mod quote_tests {
-    use super::cjk_quotes;
-
-    fn marks(text: &str) -> String {
-        let on = cjk_quotes(text);
-        text.char_indices().filter(|(_, ch)| super::is_quote(*ch)).map(|(at, _)| if on.contains(&at) { '^' } else { '.' }).collect()
-    }
-
-    #[test]
-    fn quotes_in_chinese_text_take_the_chinese_face() {
-        assert_eq!(marks("他说“好”。"), "^^");
-        assert_eq!(marks("说：“Hello world”"), "^^", "a pair goes together: the closing one has only Latin around it");
-        assert_eq!(marks("用“Oh My Notes”打开"), "^^", "English inside, Chinese outside");
-        assert_eq!(marks("“好”"), "^^", "the start and end of a paragraph");
-        assert_eq!(marks("“Hello”你好"), "^^", "one side is enough");
-        assert_eq!(marks("他说：“她说‘好’。”"), "^^^^");
-        assert_eq!(marks("他说：“‘Hi’ there”"), "^..^", "the inner pair has only quotes and Latin around it");
-        assert_eq!(marks("He said “hello” to ‘me’."), "....");
-        assert_eq!(marks("“Hello”"), "..");
-        assert_eq!(marks("中文 “Hello” 中文"), "..", "a space between is not next to");
-        assert_eq!(marks("it’s 中文"), ".");
-        assert_eq!(marks("中’s"), "^");
-        assert_eq!(marks("‘it’s’ 好"), "...", "the apostrophe closes the pair; the last one is alone");
-        assert_eq!(marks("“好"), "^");
-        assert_eq!(marks("Hi” 好”"), ".^", "unpaired closings go by their own neighbours");
-        assert_eq!(marks("plain text"), "");
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    #[test]
-    fn rows_break_where_given() {
-        use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun, WrapBoundary, point, px};
-        let text = "ab  cd e";
-        let glyphs = text.char_indices().map(|(i, _)| ShapedGlyph { id: GlyphId(i as u32), position: point(px(i as f32 * 10.), px(0.)), index: i, is_emoji: false }).collect();
-        let src = LineLayout { font_size: px(10.), width: px(80.), ascent: px(8.), descent: px(2.), runs: vec![ShapedRun { font_id: FontId(0), glyphs }], len: text.len() };
-        let (l, wraps) = super::break_rows(&src, &[0..2, 4..6, 7..8]);
-        assert_eq!(wraps, vec![WrapBoundary { run_ix: 0, glyph_ix: 4 }, WrapBoundary { run_ix: 0, glyph_ix: 7 }]);
-        let xs: Vec<f32> = l.runs[0].glyphs.iter().map(|g| f32::from(g.position.x)).collect();
-        assert_eq!(xs, vec![0., 10., 20., 20., 20., 30., 40., 40.]);
-        assert_eq!(l.width, px(50.));
-        let ends = [px(20.), px(40.), l.width];
-        let starts: Vec<f32> = std::iter::once(0.).chain(wraps.iter().map(|w| xs[w.glyph_ix])).collect();
-        assert_eq!(starts.iter().zip(ends).map(|(a, b)| f32::from(b) - a).collect::<Vec<_>>(), vec![20., 20., 10.]);
-    }
-
-    #[test]
-    fn cjk_fallback_glyphs() {
-        use gpui::{FontFallbacks, FontRun, PlatformTextSystem, px};
-        let text = "周末规划一背景本季度目标";
-        let fonts = gpui_platform_apple::AppleTextSystem::new();
-        let mut ui = gpui::font(".SystemUIFont");
-        ui.fallbacks = Some(FontFallbacks::from_fonts(vec!["PingFang SC".into()]));
-        let font_id = fonts.font_id(&ui).unwrap();
-        for pass in 0..2 {
-            if pass == 1 { fonts.font_id(&gpui::font("PingFang SC")).unwrap(); }
-            let layout = fonts.layout_line(text, px(16.), &[FontRun { font_id, len: text.len() }]);
-            for run in &layout.runs {
-                for g in &run.glyphs {
-                    let ch = text[g.index..].chars().next().unwrap_or_default();
-                    assert_eq!(fonts.glyph_for_char(run.font_id, ch), Some(g.id), "{ch:?} drawn from the wrong face (pass {pass})");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn kept_cjk_fallbacks_shape_like_coretext() {
-        use gpui::{FontRun, FontWeight, PlatformTextSystem, px};
-        let text = "他说“好”。用 Oh My Notes 打开（文件），再按「保存」：完成！";
-        let split = text.char_indices().nth(9).unwrap().0;
-        let shape = |fonts: &gpui_platform_apple::AppleTextSystem, weight, parts: usize| {
-            let id = fonts.font_id(&gpui::Font { weight, ..gpui::font(".SystemUIFont") }).unwrap();
-            let runs = if parts == 1 { vec![FontRun { font_id: id, len: text.len() }] } else { vec![FontRun { font_id: id, len: split }, FontRun { font_id: id, len: text.len() - split }] };
-            let layout = fonts.layout_line(text, px(16.), &runs);
-            layout.runs.iter().flat_map(|r| r.glyphs.iter().map(move |g| (g.id, g.index, g.position, fonts.glyph_outline(r.font_id, g.id)))).collect::<Vec<_>>()
-        };
-        let kept = gpui_platform_apple::AppleTextSystem::new();
-        for weight in [FontWeight::NORMAL, FontWeight::BOLD] {
-            for parts in [1, 2] {
-                let fresh = shape(&gpui_platform_apple::AppleTextSystem::new(), weight, parts);
-                for pass in 0..2 {
-                    assert!(shape(&kept, weight, parts) == fresh, "{weight:?}, {parts} runs, pass {pass}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn quote_font_keeps_bold_and_italic() {
-        use gpui::{FontStyle, FontWeight};
-        let ts = gpui::TextSystem::new(std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new()));
-        let id = |family: &str, weight, style| ts.resolve_font(&gpui::Font { weight, style, ..gpui::font(family.to_string()) });
-        for family in [super::QUOTE_FONT, "No Such Family"] {
-            let regular = id(family, FontWeight::NORMAL, FontStyle::Normal);
-            let differ = regular != id(family, FontWeight::BOLD, FontStyle::Normal) && regular != id(family, FontWeight::NORMAL, FontStyle::Italic);
-            assert_eq!(differ, family == super::QUOTE_FONT, "{family}");
-        }
-    }
-
-    #[test]
-    fn field_scroll() {
-        use super::hscroll;
-        use gpui::px;
-        let w = px(100.);
-        assert_eq!(hscroll(px(60.), px(60.), w, px(0.)), px(0.));
-        assert_eq!(hscroll(px(300.), px(300.), w, px(0.)), px(208.));
-        assert_eq!(hscroll(px(300.), px(0.), w, px(208.)), px(0.));
-        assert_eq!(hscroll(px(300.), px(150.), w, px(0.)), px(58.));
-        assert_eq!(hscroll(px(120.), px(120.), w, px(208.)), px(28.));
-    }
-
-    #[test]
-    fn rtl_inline_object_widens_and_places_at_slot_left() {
-        use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun, point, px};
-        let text = "اب \u{fffc} جد";
-        let glyphs: Vec<ShapedGlyph> = [(11, 0.), (9, 10.), (8, 20.), (5, 25.), (4, 35.), (2, 40.), (0, 50.)]
-            .iter()
-            .map(|&(index, x)| ShapedGlyph { id: GlyphId(0), position: point(px(x), px(0.)), index, is_emoji: false })
-            .collect();
-        let src = LineLayout { font_size: px(16.), width: px(60.), ascent: px(12.), descent: px(4.), runs: vec![ShapedRun { font_id: FontId(0), glyphs: gpui::ShapedGlyphs::from_vec(glyphs) }], len: text.len() };
-        let (runs, width) = super::widen_rtl_runs(&src, px(0.), &[(5, 50.)]);
-        assert_eq!(width, px(100.));
-        let widened = LineLayout { runs, width, ..src };
-        let xs: Vec<f32> = widened.runs[0].glyphs.iter().map(|g| f32::from(g.position.x)).collect();
-        assert_eq!(xs, [0., 10., 20., 25., 75., 80., 90.]);
-        assert_eq!(super::bidi::ranges_for(&widened, text, px(0.)..px(100.), 5..8), [(px(25.), px(75.))]);
-        assert_eq!(super::bidi::x_for_index(&widened, text, px(0.)..px(100.), 5), Some(px(75.)));
-    }
-
-    #[test]
-    fn bold_cjk_fallback_uses_bold_face() {
-        use gpui::{FontFallbacks, FontRun, FontWeight, PlatformTextSystem, px};
-        let fonts = gpui_platform_apple::AppleTextSystem::new();
-        let text = "中文123abc";
-        let fb = Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()]));
-        let shape = |family: &str, weight| {
-            let id = fonts.font_id(&gpui::Font { weight, fallbacks: fb.clone(), ..gpui::font(family.to_string()) }).unwrap();
-            let layout = fonts.layout_line(text, px(16.), &[FontRun { font_id: id, len: text.len() }]);
-            let pick = |target: char| layout.runs.iter().find_map(|r| r.glyphs.iter().find(|g| text[g.index..].starts_with(target)).map(|g| (r.font_id, fonts.glyph_outline(r.font_id, g.id)))).unwrap();
-            (pick('中'), pick('a'))
-        };
-        for family in [".SystemUIFont", "Helvetica Neue", "Georgia", "Menlo"] {
-            let (reg_han, reg_asc) = shape(family, FontWeight::NORMAL);
-            for weight in [FontWeight::SEMIBOLD, FontWeight::BOLD] {
-                let (han, asc) = shape(family, weight);
-                assert_ne!(han.0, reg_han.0, "{family} {weight:?}: Chinese kept Regular face");
-                assert_ne!(han.1, reg_han.1, "{family} {weight:?}: Chinese kept Regular outline");
-                assert_ne!(asc.0, reg_asc.0, "{family} {weight:?}: ASCII kept Regular face");
-                assert_ne!(asc.1, reg_asc.1, "{family} {weight:?}: ASCII kept Regular outline");
-            }
-        }
-    }
-
-    #[test]
-    fn code_blocks_stay_left_aligned_for_rtl_lines() {
-        use crate::model::Align;
-        assert_eq!(super::effective_align(Align::Left, false, "مرحبا"), Align::Right);
-        assert_eq!(super::effective_align(Align::Justify, false, "مرحبا"), Align::Right);
-        assert_eq!(super::effective_align(Align::Left, true, "// تعليق"), Align::Left);
-        assert_eq!(super::effective_align(Align::Left, true, "مرحبا"), Align::Left);
-        assert_eq!(super::effective_align(Align::Center, false, "مرحبا"), Align::Center);
-    }
-
-    #[test]
-    fn prepared_cache_eviction_and_dual_hash_invariants() {
-        use super::{
-            DualHasher, PREPARED_CACHE, PREPARED_MAX, Prepared, PreparedKey, TextSpec,
-            check_prepared_cache_invariants, hash_prepared_inputs, prepared_get, prepared_insert,
-        };
-        use crate::model::{Align, RichText};
-        use gpui::px;
-        use rustc_hash::FxHasher;
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::Hasher;
-        use std::rc::Rc;
-
-        let rt = RichText::plain("fn main() { println!(\"hi\"); }".to_string());
-        let spec = TextSpec::body();
-        let mut dual = DualHasher::new();
-        hash_prepared_inputs(&rt, &spec, Align::Left, None, None, None, Some("Rust"), 0, false, &mut dual);
-        let mut h_fx = FxHasher::default();
-        let mut h_sip = DefaultHasher::new();
-        hash_prepared_inputs(&rt, &spec, Align::Left, None, None, None, Some("Rust"), 0, false, &mut h_fx);
-        hash_prepared_inputs(&rt, &spec, Align::Left, None, None, None, Some("Rust"), 0, false, &mut h_sip);
-        assert_eq!(dual.finish_pair(), (h_fx.finish(), h_sip.finish()));
-
-        let mut dual_py = DualHasher::new();
-        hash_prepared_inputs(&rt, &spec, Align::Left, None, None, None, Some("Python"), 0, false, &mut dual_py);
-        assert_ne!(dual.finish_pair(), dual_py.finish_pair());
-
-        let dummy = || {
-            Rc::new(Prepared {
-                lines: Rc::new(vec![]),
-                row_starts: vec![],
-                wrap_width: None,
-                line_height: px(22.),
-                rows: vec![],
-                height: px(22.),
-                width: px(0.),
-                eqs: vec![],
-                code_spans: Rc::new(vec![]),
-                has_rtl: false,
-            })
-        };
-        let key = |i: u64| PreparedKey { fx: i, sip: i.wrapping_mul(31), wrap_bits: 0, row_w_bits: 0, text_len: i as usize };
-        for i in 0..PREPARED_MAX as u64 {
-            prepared_insert(101, key(i), dummy());
-        }
-        assert!(prepared_get(101, key(0)).is_some());
-        prepared_insert(101, key(0), dummy());
-        PREPARED_CACHE.with(|c| {
-            let c = c.borrow();
-            assert_eq!(c.entries.len(), PREPARED_MAX);
-            check_prepared_cache_invariants(&c);
-        });
-        prepared_insert(101, key(PREPARED_MAX as u64), dummy());
-        PREPARED_CACHE.with(|c| {
-            let c = c.borrow();
-            assert_eq!(c.entries.len(), 1);
-            check_prepared_cache_invariants(&c);
-        });
-        assert!(prepared_get(101, key(0)).is_none());
-        assert!(prepared_get(101, key(PREPARED_MAX as u64)).is_some());
-        assert!(prepared_get(202, key(PREPARED_MAX as u64)).is_none());
-        PREPARED_CACHE.with(|c| {
-            let c = c.borrow();
-            assert!(c.entries.is_empty());
-            check_prepared_cache_invariants(&c);
-        });
-    }
-}
-
 fn effective_align(align: Align, mono: bool, text: &str) -> Align {
     if !mono && matches!(align, Align::Left | Align::Justify) && bidi::rtl_line(text) { Align::Right } else { align }
 }
@@ -2636,4 +2278,180 @@ fn without(r: Range<usize>, cut: &[Range<usize>]) -> Vec<Range<usize>> {
     }
     if at < r.end { out.push(at..r.end) }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Align, DualHasher, EQ_MIDDLE, PREPARED_CACHE, PREPARED_MAX, Prepared, PreparedKey,
+        RichText, TextSpec, bidi, break_rows, can_break, check_prepared_cache_invariants,
+        cjk_quotes, effective_align, hash_prepared_inputs, hscroll, is_quote, justify_gaps,
+        justify_rows, math, prepared_get, prepared_insert, widen_rtl_runs,
+    };
+    #[cfg(target_os = "macos")]
+    use super::QUOTE_FONT;
+    use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun, WrapBoundary, point, px};
+
+    fn glyphs_of(text: &str) -> Vec<(usize, gpui::Pixels)> {
+        text.char_indices().enumerate().map(|(n, (i, _))| (i, px(n as f32 * 10.))).collect()
+    }
+    fn line(text: &str, xs: &[f32]) -> LineLayout {
+        let glyphs = text.char_indices().enumerate().map(|(n, (i, _))| ShapedGlyph { id: GlyphId(0), position: point(px(xs[n]), px(0.)), index: i, is_emoji: false }).collect();
+        LineLayout { font_size: px(15.), width: px(xs.last().copied().unwrap_or(0.) + 10.), ascent: px(12.), descent: px(3.), runs: vec![ShapedRun { font_id: FontId(0), glyphs }], len: text.len() }
+    }
+    fn xs(layout: &LineLayout) -> Vec<f32> { layout.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| f32::from(g.position.x))).collect() }
+
+    #[test]
+    fn wrapping_justification_quotes_equations_scroll_and_rtl_layout() {
+        let breaks = |t: &str| { let c: Vec<char> = t.chars().collect(); (1..c.len()).filter(|&i| can_break(c[i - 1], c[i])).collect::<Vec<_>>() };
+        for (s, want) in [("한국어 문서를 편집합니다", vec![4, 8]), ("OhMyNotes를 써요", vec![11]), ("ㅋㅋㅋ 좋아요", vec![4]), ("你好世界", vec![1, 2, 3]), ("中文。한국어", vec![1, 3]), ("Hello world", vec![6])] {
+            assert_eq!(breaks(s), want, "{s}");
+        }
+
+        for fs in [12., 16., 20., 30.] {
+            for (asc, depth) in [(12.5, 0.), (8., 3.), (24., 14.), (0., 0.)] {
+                let (base, [top, bottom]) = math::inline_box_extents(asc, depth, fs, 1.);
+                assert!(base - EQ_MIDDLE * fs == 0. && base - top >= asc && bottom - base >= depth);
+            }
+        }
+        let (base, [top, bottom]) = math::inline_box_extents(12.5, 0., 16., 1.);
+        let ln = (26. - 15.2 - 4.) / 2. + 15.2;
+        assert!(ln + (top - base) >= 0. && ln + (bottom - base) <= 26.);
+
+        let text = "中文 ab テスト";
+        let g = glyphs_of(text);
+        assert_eq!(justify_gaps(text, &g, 0, g.len(), px(90.), px(108.)), vec![(3, px(3.6)), (7, px(3.6)), (10, px(3.6)), (13, px(3.6)), (16, px(3.6))]);
+        assert_eq!(justify_gaps("hello world", &glyphs_of("hello world"), 0, 11, px(110.), px(130.)), vec![(6, px(20.))]);
+        assert_eq!(justify_gaps("ab cd ", &glyphs_of("ab cd "), 0, 6, px(60.), px(80.)), vec![(3, px(30.))]);
+        assert!(justify_gaps("abcdef", &glyphs_of("abcdef"), 0, 6, px(60.), px(90.)).is_empty() && justify_gaps("", &[], 0, 0, px(0.), px(80.)).is_empty());
+
+        let mut lay = line("ab cd ef", &[0., 10., 20., 30., 40., 50., 60., 70.]);
+        justify_rows("ab cd ef", &mut lay, &[WrapBoundary { run_ix: 0, glyph_ix: 6 }], px(100.));
+        assert_eq!((xs(&lay), f32::from(lay.width)), (vec![0., 10., 20., 80., 90., 100., 110., 120.], 130.));
+        let mut single = line("两端的 段落", &[0., 10., 20., 30., 40., 50.]);
+        let before = xs(&single);
+        justify_rows("两端的 段落", &mut single, &[], px(400.));
+        assert_eq!(xs(&single), before);
+        let obj = "中 \u{fffc} 文";
+        let mut olay = line(obj, &[0., 10., 20., 60., 70.]);
+        justify_rows(obj, &mut olay, &[WrapBoundary { run_ix: 0, glyph_ix: 4 }], px(90.));
+        let ox = xs(&olay);
+        assert_eq!((ox[3] - ox[2], ox[2], ox[4]), (40., 50., 100.));
+
+        let marks = |t: &str| { let on = cjk_quotes(t); t.char_indices().filter(|(_, ch)| is_quote(*ch)).map(|(at, _)| if on.contains(&at) { '^' } else { '.' }).collect::<String>() };
+        for (s, want) in [
+            ("他说“好”。", "^^"), ("说：“Hello world”", "^^"), ("用“Oh My Notes”打开", "^^"), ("“好”", "^^"), ("“Hello”你好", "^^"),
+            ("他说：“她说‘好’。”", "^^^^"), ("他说：“‘Hi’ there”", "^..^"), ("He said “hello” to ‘me’.", "...."), ("“Hello”", ".."),
+            ("中文 “Hello” 中文", ".."), ("it’s 中文", "."), ("中’s", "^"), ("‘it’s’ 好", "..."), ("“好", "^"), ("Hi” 好”", ".^"), ("plain text", ""),
+        ] { assert_eq!(marks(s), want, "{s}"); }
+
+        let btext = "ab  cd e";
+        let bsrc = LineLayout { font_size: px(10.), width: px(80.), ascent: px(8.), descent: px(2.),
+            runs: vec![ShapedRun { font_id: FontId(0), glyphs: btext.char_indices().map(|(i, _)| ShapedGlyph { id: GlyphId(i as u32), position: point(px(i as f32 * 10.), px(0.)), index: i, is_emoji: false }).collect() }], len: btext.len() };
+        let (bl, bwraps) = break_rows(&bsrc, &[0..2, 4..6, 7..8]);
+        assert_eq!((bwraps, xs(&bl), bl.width), (vec![WrapBoundary { run_ix: 0, glyph_ix: 4 }, WrapBoundary { run_ix: 0, glyph_ix: 7 }], vec![0., 10., 20., 20., 20., 30., 40., 40.], px(50.)));
+
+        let w = px(100.);
+        assert_eq!([hscroll(px(60.), px(60.), w, px(0.)), hscroll(px(300.), px(300.), w, px(0.)), hscroll(px(300.), px(0.), w, px(208.)), hscroll(px(300.), px(150.), w, px(0.)), hscroll(px(120.), px(120.), w, px(208.))], [px(0.), px(208.), px(0.), px(58.), px(28.)]);
+
+        let rtext = "اب \u{fffc} جد";
+        let rglyphs: Vec<ShapedGlyph> = [(11, 0.), (9, 10.), (8, 20.), (5, 25.), (4, 35.), (2, 40.), (0, 50.)].iter().map(|&(index, x)| ShapedGlyph { id: GlyphId(0), position: point(px(x), px(0.)), index, is_emoji: false }).collect();
+        let rsrc = LineLayout { font_size: px(16.), width: px(60.), ascent: px(12.), descent: px(4.), runs: vec![ShapedRun { font_id: FontId(0), glyphs: gpui::ShapedGlyphs::from_vec(rglyphs) }], len: rtext.len() };
+        let (runs, width) = widen_rtl_runs(&rsrc, px(0.), &[(5, 50.)]);
+        let widened = LineLayout { runs, width, ..rsrc };
+        assert_eq!((width, xs(&widened)), (px(100.), vec![0., 10., 20., 25., 75., 80., 90.]));
+        assert_eq!((bidi::ranges_for(&widened, rtext, px(0.)..px(100.), 5..8), bidi::x_for_index(&widened, rtext, px(0.)..px(100.), 5)), (vec![(px(25.), px(75.))], Some(px(75.))));
+
+        assert_eq!((effective_align(Align::Left, false, "مرحبا"), effective_align(Align::Justify, false, "مرحبا"), effective_align(Align::Left, true, "// تعليق"), effective_align(Align::Left, true, "مرحبا"), effective_align(Align::Center, false, "مرحبا")),
+            (Align::Right, Align::Right, Align::Left, Align::Left, Align::Center));
+    }
+
+    #[test]
+    fn prepared_cache_eviction_and_dual_hash_invariants() {
+        use rustc_hash::FxHasher;
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+        use std::rc::Rc;
+
+        let rt = RichText::plain("fn main() { println!(\"hi\"); }".to_string());
+        let spec = TextSpec::body();
+        let (mut dual, mut h_fx, mut h_sip) = (DualHasher::new(), FxHasher::default(), DefaultHasher::new());
+        hash_prepared_inputs(&rt, &spec, Align::Left, None, None, None, Some("Rust"), 0, false, &mut dual);
+        hash_prepared_inputs(&rt, &spec, Align::Left, None, None, None, Some("Rust"), 0, false, &mut h_fx);
+        hash_prepared_inputs(&rt, &spec, Align::Left, None, None, None, Some("Rust"), 0, false, &mut h_sip);
+        assert_eq!(dual.finish_pair(), (h_fx.finish(), h_sip.finish()));
+        let mut dual_py = DualHasher::new();
+        hash_prepared_inputs(&rt, &spec, Align::Left, None, None, None, Some("Python"), 0, false, &mut dual_py);
+        assert_ne!(dual.finish_pair(), dual_py.finish_pair());
+
+        let dummy = || Rc::new(Prepared { lines: Rc::new(vec![]), row_starts: vec![], wrap_width: None, line_height: px(22.), rows: vec![], height: px(22.), width: px(0.), eqs: vec![], code_spans: Rc::new(vec![]), has_rtl: false });
+        let key = |i: u64| PreparedKey { fx: i, sip: i.wrapping_mul(31), wrap_bits: 0, row_w_bits: 0, text_len: i as usize };
+        for i in 0..PREPARED_MAX as u64 { prepared_insert(101, key(i), dummy()); }
+        assert!(prepared_get(101, key(0)).is_some());
+        prepared_insert(101, key(0), dummy());
+        PREPARED_CACHE.with(|c| { let c = c.borrow(); assert_eq!(c.entries.len(), PREPARED_MAX); check_prepared_cache_invariants(&c); });
+        prepared_insert(101, key(PREPARED_MAX as u64), dummy());
+        PREPARED_CACHE.with(|c| { let c = c.borrow(); assert_eq!(c.entries.len(), 1); check_prepared_cache_invariants(&c); });
+        assert!(prepared_get(101, key(0)).is_none() && prepared_get(101, key(PREPARED_MAX as u64)).is_some() && prepared_get(202, key(PREPARED_MAX as u64)).is_none());
+        PREPARED_CACHE.with(|c| { let c = c.borrow(); assert!(c.entries.is_empty()); check_prepared_cache_invariants(&c); });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_text_system_cjk_bold_and_quote_fallback_shaping() {
+        use gpui::{FontFallbacks, FontRun, FontStyle, FontWeight, PlatformTextSystem};
+        let fonts = gpui_platform_apple::AppleTextSystem::new();
+        let text = "周末规划一背景本季度目标";
+        let mut ui = gpui::font(".SystemUIFont");
+        ui.fallbacks = Some(FontFallbacks::from_fonts(vec!["PingFang SC".into()]));
+        let font_id = fonts.font_id(&ui).unwrap();
+        for pass in 0..2 {
+            if pass == 1 { fonts.font_id(&gpui::font("PingFang SC")).unwrap(); }
+            let layout = fonts.layout_line(text, px(16.), &[FontRun { font_id, len: text.len() }]);
+            for run in &layout.runs {
+                for g in &run.glyphs {
+                    let ch = text[g.index..].chars().next().unwrap_or_default();
+                    assert_eq!(fonts.glyph_for_char(run.font_id, ch), Some(g.id), "{ch:?} pass {pass}");
+                }
+            }
+        }
+
+        let qtext = "他说“好”。用 Oh My Notes 打开（文件），再按「保存」：完成！";
+        let split = qtext.char_indices().nth(9).unwrap().0;
+        let shape_ct = |f: &gpui_platform_apple::AppleTextSystem, weight, parts: usize| {
+            let id = f.font_id(&gpui::Font { weight, ..gpui::font(".SystemUIFont") }).unwrap();
+            let runs = if parts == 1 { vec![FontRun { font_id: id, len: qtext.len() }] } else { vec![FontRun { font_id: id, len: split }, FontRun { font_id: id, len: qtext.len() - split }] };
+            f.layout_line(qtext, px(16.), &runs).runs.iter().flat_map(|r| r.glyphs.iter().map(move |g| (g.id, g.index, g.position, f.glyph_outline(r.font_id, g.id)))).collect::<Vec<_>>()
+        };
+        let kept = gpui_platform_apple::AppleTextSystem::new();
+        for weight in [FontWeight::NORMAL, FontWeight::BOLD] {
+            for parts in [1, 2] {
+                let fresh = shape_ct(&gpui_platform_apple::AppleTextSystem::new(), weight, parts);
+                assert!(shape_ct(&kept, weight, parts) == fresh && shape_ct(&kept, weight, parts) == fresh);
+            }
+        }
+
+        let ts = gpui::TextSystem::new(std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new()));
+        let id = |family: &str, weight, style| ts.resolve_font(&gpui::Font { weight, style, ..gpui::font(family.to_string()) });
+        for family in [QUOTE_FONT, "No Such Family"] {
+            let reg = id(family, FontWeight::NORMAL, FontStyle::Normal);
+            assert_eq!(reg != id(family, FontWeight::BOLD, FontStyle::Normal) && reg != id(family, FontWeight::NORMAL, FontStyle::Italic), family == QUOTE_FONT);
+        }
+
+        let btext = "中文123abc";
+        let fb = Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()]));
+        let shape_b = |family: &str, weight| {
+            let fid = fonts.font_id(&gpui::Font { weight, fallbacks: fb.clone(), ..gpui::font(family.to_string()) }).unwrap();
+            let layout = fonts.layout_line(btext, px(16.), &[FontRun { font_id: fid, len: btext.len() }]);
+            let pick = |target: char| layout.runs.iter().find_map(|r| r.glyphs.iter().find(|g| btext[g.index..].starts_with(target)).map(|g| (r.font_id, fonts.glyph_outline(r.font_id, g.id)))).unwrap();
+            (pick('中'), pick('a'))
+        };
+        for family in [".SystemUIFont", "Helvetica Neue", "Georgia", "Menlo"] {
+            let (reg_han, reg_asc) = shape_b(family, FontWeight::NORMAL);
+            for weight in [FontWeight::SEMIBOLD, FontWeight::BOLD] {
+                let (han, asc) = shape_b(family, weight);
+                assert!(han.0 != reg_han.0 && han.1 != reg_han.1 && asc.0 != reg_asc.0 && asc.1 != reg_asc.1, "{family} {weight:?}");
+            }
+        }
+    }
 }

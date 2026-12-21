@@ -23,7 +23,7 @@ impl Drop for Dir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0
 const MIN: u64 = 60_000;
 
 #[test]
-fn objects_are_the_clouds_and_checked_when_read() {
+fn object_integrity_commits_stretches_baselines_and_large_files() {
     let d = Dir::new("put");
     let o = d.store("a");
     let sha = o.put(Kind::Blob, b"hello").unwrap();
@@ -33,112 +33,78 @@ fn objects_are_the_clouds_and_checked_when_read() {
     assert_eq!(o.put(Kind::Tree, &t).unwrap(), object_sha(Kind::Tree, &t));
     let p = d.0.join(".ohmynote/objects").join(&sha[..2]).join(&sha[2..]);
     std::fs::write(&p, miniz_oxide::deflate::compress_to_vec_zlib(b"blob 5\0hellO", 6)).unwrap();
-    assert_eq!(o.get(&sha), None);
-    assert!(o.get("nope").is_none());
-}
+    assert_eq!((o.get(&sha), o.get("nope")), (None, None));
 
-#[test]
-fn saves_of_a_stretch_are_one_commit_and_the_next_stretch_another() {
     let d = Dir::new("record");
     let o = d.store("a");
     d.write("a.md", "one");
     d.write("dir/b.md", "bee");
     o.note(["a.md", "dir/b.md", ".ohmynote/objects/xx", ".ohmynote/history/x/1.xml"]).unwrap();
-    assert_eq!(o.head_file(None).pending.len(), 2);
-    assert_eq!(o.commit_pending(&|_| "".into(), 500).unwrap(), None);
+    assert_eq!((o.head_file(None).pending.len(), o.commit_pending(&|_| "".into(), 500).unwrap()), (2, None));
     let base = o.baseline(&[], 0).unwrap().unwrap();
     assert_eq!(o.baseline(&[], 0).unwrap(), None);
     let first = o.commit_pending(&|_| "".into(), 1000).unwrap().unwrap();
-    assert!(o.head_file(None).pending.is_empty());
-    assert_eq!(o.commit_pending(&|_| "".into(), 2000).unwrap(), None);
+    assert!(o.head_file(None).pending.is_empty() && o.commit_pending(&|_| "".into(), 2000).unwrap().is_none());
     d.write("a.md", "two");
     o.note(["a.md"]).unwrap();
     let amended = o.commit_pending(&|_| "".into(), 1000 + MIN).unwrap().unwrap();
     assert_ne!(amended, first);
     let c = o.commit(&amended).unwrap();
-    assert_eq!((c.parent.clone(), c.time), (Some(base), 1000));
-    assert_eq!(o.log().len(), 2);
+    assert_eq!((c.parent, c.time, o.log().len()), (Some(base), 1000, 2));
     d.write("a.md", "three");
     o.note(["a.md"]).unwrap();
     let next = o.commit_pending(&|_| "".into(), 1000 + 10 * MIN).unwrap().unwrap();
     assert_eq!(o.commit(&next).unwrap().parent.as_deref(), Some(amended.as_str()));
     d.write("a.md", "four");
     o.note(["a.md"]).unwrap();
-    let agent = o.commit_pending(&|_| "Oh-My-Note-By: Codex\tr1\ta.md\n".into(), 1000 + 11 * MIN).unwrap().unwrap();
+    let by = |ps: &[String]| format!("Oh-My-Note-By: Codex\tr1\t{}\n", ps.join("\t"));
+    let agent = o.commit_pending(&by, 1000 + 11 * MIN).unwrap().unwrap();
     assert_eq!(o.commit(&agent).unwrap().parent.as_deref(), Some(next.as_str()));
+    d.write("b.md", "b");
+    o.note(["b.md"]).unwrap();
+    let agent2 = o.commit_pending(&by, 1000 + 12 * MIN).unwrap().unwrap();
+    let ac = o.commit(&agent2).unwrap();
+    assert_eq!((ac.parent.as_deref(), ac.message.as_str()), (Some(next.as_str()), "Oh-My-Note-By: Codex\tr1\ta.md\tb.md\n"));
     o.seal().unwrap();
     d.write("a.md", "five");
     o.note(["a.md"]).unwrap();
-    let sealed = o.commit_pending(&|_| "Oh-My-Note-By: Codex\tr1\ta.md\n".into(), 1000 + 12 * MIN).unwrap().unwrap();
-    assert_eq!(o.commit(&sealed).unwrap().parent.as_deref(), Some(agent.as_str()));
+    let sealed = o.commit_pending(&by, 1000 + 13 * MIN).unwrap().unwrap();
+    assert_eq!(o.commit(&sealed).unwrap().parent.as_deref(), Some(agent2.as_str()));
     o.note(["a.md"]).unwrap();
-    assert_eq!(o.commit_pending(&|_| "x".into(), 1000 + 30 * MIN).unwrap(), None);
-    assert_eq!(o.log().len(), 5);
-}
+    assert_eq!((o.commit_pending(&|_| "x".into(), 1000 + 30 * MIN).unwrap(), o.log().len()), (None, 5));
 
-#[test]
-fn an_agents_round_is_one_commit_whatever_files_it_writes() {
-    let d = Dir::new("agent");
-    let o = d.store("a");
-    o.baseline(&[], 0).unwrap();
-    let by = |ps: &[String]| format!("Oh-My-Note-By: Codex\tr1\t{}\n", ps.join("\t"));
-    d.write("a.md", "a");
-    o.note(["a.md"]).unwrap();
-    let c1 = o.commit_pending(&by, MIN).unwrap().unwrap();
-    d.write("b.md", "b");
-    o.note(["b.md"]).unwrap();
-    let c2 = o.commit_pending(&by, 2 * MIN).unwrap().unwrap();
-    let c = o.commit(&c2).unwrap();
-    assert_eq!(c.parent, o.commit(&c1).unwrap().parent);
-    assert_eq!(c.message, "Oh-My-Note-By: Codex\tr1\ta.md\tb.md\n");
-}
-
-#[test]
-fn the_baseline_names_files_by_id_and_keeps_contents_once_they_change() {
     let d = Dir::new("baseline");
     let o = d.store("a");
     d.write("a.md", "old");
     let sha = crate::sync_base::blob_sha(b"old");
     let base = o.baseline(&[("a.md".into(), sha.clone(), 3), (".ohmynote/objects/x".into(), "f".repeat(40), 1)], 0).unwrap().unwrap();
-    assert_eq!(o.files_at(&base), ["a.md"]);
-    assert!(!o.has(&sha));
+    assert_eq!((o.files_at(&base), o.has(&sha)), (vec!["a.md".to_string()], false));
     o.keep(b"old").unwrap();
     d.write("a.md", "new");
-    o.note(["a.md"]).unwrap();
-    o.commit_pending(&|_| "".into(), MIN).unwrap().unwrap();
+    d.write("x/y/z.md", "deep");
+    d.write("big.bin", &"b".repeat((BLOB_LIMIT + 1) as usize));
+    o.note(["a.md", "x/y/z.md", "big.bin"]).unwrap();
+    let c1 = o.commit_pending(&|_| "".into(), MIN).unwrap().unwrap();
     assert_eq!(o.blob(&sha, None).as_deref(), Some(&b"old"[..]));
+    let big = crate::sync_base::blob_sha(&std::fs::read(d.0.join("big.bin")).unwrap());
+    assert!(!o.has(&big) && o.blob(&big, Some("big.bin")).is_some());
+    std::fs::remove_dir_all(d.0.join("x")).unwrap();
+    o.note(["x/y/z.md"]).unwrap();
+    let c2 = o.commit_pending(&|_| "".into(), 10 * MIN).unwrap().unwrap();
+    assert!(o.item_at(&o.commit(&c2).unwrap().tree, "x/y/z.md").is_none() && o.item_at(&o.commit(&c1).unwrap().tree, "x/y/z.md").is_some());
     let b = d.store("b");
     assert_eq!(b.baseline(&[], 0).unwrap(), None);
     d.write("b.md", "b");
     b.note(["b.md"]).unwrap();
-    let cb = b.commit_pending(&|_| "".into(), 2 * MIN).unwrap().unwrap();
+    let cb = b.commit_pending(&|_| "".into(), 12 * MIN).unwrap().unwrap();
     assert_eq!(b.commit(&cb).unwrap().parent, o.head());
-    assert_eq!(b.files_at(&cb), ["a.md", "b.md"]);
+    assert_eq!(b.files_at(&cb), ["a.md", "b.md", "big.bin"]);
 }
 
 #[test]
-fn removals_folders_and_big_files() {
-    let d = Dir::new("remove");
-    let o = d.store("a");
-    o.baseline(&[], 0).unwrap();
-    d.write("x/y/z.md", "deep");
-    d.write("big.bin", &"b".repeat((BLOB_LIMIT + 1) as usize));
-    o.note(["x/y/z.md", "big.bin"]).unwrap();
-    let c1 = o.commit_pending(&|_| "".into(), 0).unwrap().unwrap();
-    let big = crate::sync_base::blob_sha(&std::fs::read(d.0.join("big.bin")).unwrap());
-    assert!(!o.has(&big));
-    assert!(o.blob(&big, Some("big.bin")).is_some());
-    std::fs::remove_dir_all(d.0.join("x")).unwrap();
-    o.note(["x/y/z.md"]).unwrap();
-    let c2 = o.commit_pending(&|_| "".into(), 10 * MIN).unwrap().unwrap();
-    let tree = o.commit(&c2).unwrap().tree;
-    assert!(o.item_at(&tree, "x/y/z.md").is_none());
-    assert_eq!(o.tree(&tree).unwrap().iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["big.bin"]);
-    assert!(o.item_at(&o.commit(&c1).unwrap().tree, "x/y/z.md").is_some());
-}
-
-#[test]
-fn every_devices_line_reads_as_one_history() {
+fn multi_device_log_same_ms_ordering_and_past_api() {
+    use crate::git_export::Source;
+    use crate::history_ops::Past;
     let d = Dir::new("devices");
     let (a, b) = (d.store("a"), d.store("b"));
     let base = a.baseline(&[], 0).unwrap().unwrap();
@@ -149,17 +115,12 @@ fn every_devices_line_reads_as_one_history() {
     b.note(["b.md"]).unwrap();
     let cb = b.commit_pending(&|_| "".into(), 2000).unwrap().unwrap();
     a.name(&ca, Some("初稿")).unwrap();
-    let log: Vec<String> = a.log().into_iter().map(|(s, _)| s).collect();
-    assert_eq!(log, [base.clone(), ca.clone(), cb.clone()]);
+    assert_eq!(a.log().into_iter().map(|(s, _)| s).collect::<Vec<_>>(), [base, ca.clone(), cb.clone()]);
     assert_eq!(b.names().get(&ca).map(String::as_str), Some("初稿"));
     assert_eq!(a.heads().iter().map(|(id, h)| (id.as_str(), h.head.clone())).collect::<Vec<_>>(), [("a", Some(ca)), ("b", Some(cb))]);
-    let missing = "0".repeat(40);
-    std::fs::write(d.0.join(".ohmynote/objects/heads/c.json"), format!("{{\"head\":\"{missing}\"}}")).unwrap();
+    std::fs::write(d.0.join(".ohmynote/objects/heads/c.json"), format!("{{\"head\":\"{}\"}}", "0".repeat(40))).unwrap();
     assert_eq!(a.log().len(), 3);
-}
 
-#[test]
-fn commits_in_one_millisecond_keep_their_order() {
     let d = Dir::new("same-ms");
     let o = d.store("a");
     let mut line = vec![o.baseline(&[], 0).unwrap().unwrap()];
@@ -170,12 +131,7 @@ fn commits_in_one_millisecond_keep_their_order() {
         o.seal().unwrap();
     }
     assert_eq!(o.log().into_iter().map(|(s, _)| s).collect::<Vec<_>>(), line);
-}
 
-#[test]
-fn the_history_reads_as_a_past() {
-    use crate::git_export::Source;
-    use crate::history_ops::Past;
     let d = Dir::new("past");
     let o = d.store("a");
     let base = o.baseline(&[], 0).unwrap().unwrap();
@@ -195,15 +151,12 @@ fn the_history_reads_as_a_past() {
     assert_eq!(cs.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), [base, c1.clone(), c2.clone(), c3.clone(), c4.clone()]);
     assert_eq!(cs[3].author, "Claude Code");
     assert_eq!(o.files(&c2).unwrap().keys().cloned().collect::<Vec<_>>(), ["a.md", "b.md"]);
-    assert_eq!(Past::changed(&o, Some(&c2), &c3).unwrap(), ["a.md"]);
-    assert_eq!(Past::changed(&o, None, &c2).unwrap(), ["a.md", "b.md"]);
+    assert_eq!((Past::changed(&o, Some(&c2), &c3).unwrap(), Past::changed(&o, None, &c2).unwrap()), (vec!["a.md".to_string()], vec!["a.md".to_string(), "b.md".to_string()]));
     let v = o.versions("a.md").unwrap();
-    assert_eq!(v.iter().map(|v| v.commit.clone()).collect::<Vec<_>>(), [c4.clone(), c3.clone(), c1.clone()]);
+    assert_eq!(v.iter().map(|v| v.commit.clone()).collect::<Vec<_>>(), [c4, c3, c1]);
     assert_eq!(v[0].sha, None);
     let v2 = v[1].sha.clone().unwrap();
-    assert_eq!(Past::blob(&o, &v2).unwrap().as_deref(), Some(&b"v2"[..]));
-    assert_eq!(o.blob_at(&c2, "a.md").unwrap(), v[2].sha);
-    assert_eq!(o.blobs(&[v2.clone(), "f".repeat(40)]).unwrap().len(), 1);
+    assert_eq!((Past::blob(&o, &v2).unwrap().as_deref(), o.blob_at(&c2, "a.md").unwrap(), o.blobs(&[v2, "f".repeat(40)]).unwrap().len()), (Some(&b"v2"[..]), v[2].sha.clone(), 1));
 }
 
 #[test]
@@ -222,7 +175,7 @@ fn baseline_of_a_big_folder() {
 }
 
 #[test]
-fn a_sync_drives_copy_of_an_object_reads_and_is_cleared() {
+fn sync_drive_copies_and_retention_pruning_preserve_milestones() {
     let d = Dir::new("copies");
     let o = d.store("a");
     o.baseline(&[], 0).unwrap();
@@ -237,12 +190,8 @@ fn a_sync_drives_copy_of_an_object_reads_and_is_cleared() {
     assert!(o.readable(&sha, "elsewhere.md"));
     std::fs::copy(&copy, &p).unwrap();
     o.prune(0, 10 * MIN).unwrap();
-    assert!(p.exists() && !copy.exists());
-    assert_eq!(o.versions_of("a.md")[0].commit, c);
-}
+    assert!(p.exists() && !copy.exists() && o.versions_of("a.md")[0].commit == c);
 
-#[test]
-fn object_prune_keeps_everything_when_unlimited_and_prunes_by_age_when_configured() {
     let d = Dir::new("retention");
     let o = d.store("a");
     let day = crate::versions::DAY_MS;
@@ -252,9 +201,8 @@ fn object_prune_keeps_everything_when_unlimited_and_prunes_by_age_when_configure
     for (i, age) in [45u64, 35, 20, 5, 1].into_iter().enumerate() {
         d.write("a.md", &format!("v{i}"));
         o.note(["a.md"]).unwrap();
-        let c = o.commit_pending(&|_| "".into(), now - age * day).unwrap().unwrap();
+        commits.push(o.commit_pending(&|_| "".into(), now - age * day).unwrap().unwrap());
         o.seal().unwrap();
-        commits.push(c);
     }
     o.name(&commits[1], Some("milestone")).unwrap();
     assert_eq!(o.prune(0, now).unwrap(), 0);

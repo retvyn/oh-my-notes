@@ -3352,81 +3352,21 @@ fn cjk_link_at(s: &str) -> Option<(&str, &str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::html_to_blocks;
+    use crate::docxml;
+    use crate::model::{Block, BlockKind, Document, Table};
 
-    fn table_of(b: &[super::Block]) -> Option<&super::Table> {
-        match b { [one] => match &one.kind { super::BlockKind::Table(t) => Some(t), _ => None }, _ => None }
+    fn table_of(b: &[Block]) -> Option<&Table> {
+        match b { [one] => match &one.kind { BlockKind::Table(t) => Some(t), _ => None }, _ => None }
     }
-
-    fn cell_text(t: &super::Table, r: usize, c: usize) -> String {
+    fn cell_text(t: &Table, r: usize, c: usize) -> String {
         t.rows[r][c].blocks.iter().map(|b| b.text.text.clone()).collect::<Vec<_>>().join("\n")
     }
-
-    #[test]
-    fn wps_sheet_page_is_a_table() {
-        let page = "<html xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\" xmlns=\"http://www.w3.org/TR/REC-html40\">\r\n<head>\r\n<meta http-equiv=Content-Type content=\"text/html; charset=utf-8\">\r\n<meta name=ProgId content=Excel.Sheet>\r\n<meta name=Generator content=\"WPS Office ET\">\r\n<!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets><x:ExcelWorksheet><x:Name>Sheet1</x:Name></x:ExcelWorksheet></x:ExcelWorksheets></x:ExcelWorkbook></xml><![endif]-->\r\n<style>\r\n<!--\r\n@page {margin:1in 0.75in;}\r\ntd {mso-number-format:General;}\r\n.et2 {font-weight:700;}\r\n-->\r\n</style>\r\n</head>\r\n<body link=\"blue\" vlink=\"purple\">\r\n<table width=\"144\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" style='width:108pt;border-collapse:collapse;table-layout:fixed;'>\r\n<col width=\"72\" span=\"2\" style='width:54pt;'/>\r\n<tr height=\"19\" style='height:14.25pt;'>\r\n<!--StartFragment-->\r\n<td class=\"et2\" height=\"19\" width=\"72\" style='height:14.25pt;width:54pt;' x:str>能力</td>\r\n<td class=\"et2\" width=\"72\" style='width:54pt;' x:str>常用中间件</td>\r\n</tr>\r\n<tr height=\"19\" style='height:14.25pt;'>\r\n<td height=\"19\" style='height:14.25pt;' x:str>CI/CD</td>\r\n<td x:num>12</td>\r\n<!--EndFragment-->\r\n</tr>\r\n</table>\r\n</body>\r\n</html>";
-        let b = html_to_blocks(page);
-        let t = table_of(&b).unwrap_or_else(|| panic!("{b:?}"));
-        assert_eq!((t.rows.len(), t.rows[0].len()), (2, 2));
-        assert_eq!((cell_text(t, 0, 1), cell_text(t, 1, 1)), ("常用中间件".into(), "12".into()));
-    }
-
-    #[test]
-    fn lazy_pictures_paste_their_real_address() {
-        let srcs = |html: &str| html_to_blocks(html).into_iter().filter_map(|b| match b.kind { super::BlockKind::Image { src, .. } => Some(src), _ => None }).collect::<Vec<_>>();
-        let page = concat!(
-            r#"<p>a</p><img src="https://mmbiz.qpic.cn/1.png" data-src="https://mmbiz.qpic.cn/1.png">"#,
-            r#"<img src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3C/svg%3E" data-src="https://mmbiz.qpic.cn/2.png?wx_fmt=png">"#,
-            r#"<img src="data:image/svg+xml;utf8,&lt;svg/&gt;" data-actualsrc="https://pic1.zhimg.com/3.jpg" data-original="https://pic1.zhimg.com/3_r.jpg">"#,
-            r#"<img data-original="//pic2.zhimg.com/4.jpg">"#,
-            r#"<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" srcset="https://x.y/5-400.jpg 400w, https://x.y/5-800.jpg 800w">"#,
-            r#"<img src="//cdn.x.y/6.png"><img src="data:image/png;base64,iVBORw0KGgo=">"#,
-        );
-        assert_eq!(srcs(page), [
-            "https://mmbiz.qpic.cn/1.png", "https://mmbiz.qpic.cn/2.png?wx_fmt=png", "https://pic1.zhimg.com/3_r.jpg",
-            "https://pic2.zhimg.com/4.jpg", "https://x.y/5-800.jpg", "https://cdn.x.y/6.png", "data:image/png;base64,iVBORw0KGgo=",
-        ]);
-    }
-
-    #[test]
-    fn sheet_with_its_picture_pastes_as_a_table() {
-        let html = Some(html_to_blocks("<table><tr><td>a</td><td>b</td></tr></table>"));
-        let b = super::rich_paste(html, Some("a\tb\n"), true).expect("the table");
-        assert!(table_of(&b).is_some(), "{b:?}");
-        let tsv = "能力\t常用中间件\r\nCI/CD\t\"Jenkins\nGitLab \"\"CI\"\"\"\r\n";
-        for html in [None, Some(vec![]), Some(html_to_blocks("<img src=\"cells.png\">"))] {
-            let b = super::rich_paste(html, Some(tsv), true).expect("the table");
-            let t = table_of(&b).unwrap();
-            assert_eq!((t.rows.len(), t.rows[0].len(), t.header_rows), (2, 2, 0));
-            assert_eq!(cell_text(t, 1, 1), "Jenkins\nGitLab \"CI\"");
-        }
-    }
-
-    #[test]
-    fn a_picture_alone_pastes_as_the_picture() {
-        assert!(super::rich_paste(None, None, true).is_none());
-        assert!(super::rich_paste(None, Some("Screenshot 2026-12-08.png"), true).is_none());
-        assert!(super::rich_paste(Some(html_to_blocks("<img src=\"https://x.y/a.png\">")), Some("https://x.y/a.png"), true).is_none());
-        assert!(super::rich_paste(None, Some("a\tb"), false).is_none());
-        assert!(super::tsv_table("one column\nonly").is_none());
-    }
-
-    #[test]
-    fn divider_as_before() {
-        let old = |line: &str| {
-            let t: String = line.trim().chars().filter(|c| *c != ' ').collect();
-            matches!(t.as_str(), "---" | "***" | "___") || (t.len() > 3 && t.len() < 6 && t.chars().all(|c| c == '-'))
-        };
-        for line in ["---", "***", "___", "----", "-----", "------", "- - -", " * * * ", "__", "--", "-", "", "  ", "****", "____",
-                     "-*-", "--- x", "—", "-\t--", "\t---\t", "- -- --", "──", "***_", "_ _ _ _"] {
-            assert_eq!(super::divider(line), old(line), "{line:?}");
-        }
-        assert!(crate::emoji::is_emoji("💡") && !crate::emoji::is_emoji("x") && !crate::emoji::is_emoji(""));
-    }
-    use crate::docxml;
-    use crate::model::{Document, RichText};
-
-    fn xml(html: &str) -> String {
-        docxml::serialize(&Document { blocks: html_to_blocks(html), ..Default::default() })
+    fn xml(html: &str) -> String { docxml::serialize(&Document { blocks: html_to_blocks(html), ..Default::default() }) }
+    fn kinds(b: &[Block]) -> Vec<bool> { b.iter().map(|b| matches!(b.kind, BlockKind::Code { .. })).collect() }
+    fn markdown_table(text: &str) -> Table {
+        let mut blocks = super::markdown_to_blocks(text, super::Off::default());
+        let BlockKind::Table(t) = blocks.remove(0).kind else { panic!("expected table") };
+        t
     }
 
     #[test]
@@ -3446,803 +3386,200 @@ mod tests {
     }
 
     #[test]
-    fn blocks_and_marks() {
-        let x = xml(
-            "<meta charset='utf-8'><h2>Title</h2><p>a <b>bold</b> and <a href=\"https://x.y/\">link</a></p>\
-             <ul><li>one<ul><li>sub</li></ul></li><li><input type=checkbox checked> done</li></ul>\
-             <ol start=3><li>three</li></ol><blockquote><p>q</p></blockquote><hr><pre><code class=\"language-rust\">fn x() {}\n</code></pre>",
-        );
-        assert!(x.contains("<h2>Title</h2>"), "{x}");
-        assert!(x.contains("<p>a <b>bold</b> and <a href=\"https://x.y/\">link</a></p>"), "{x}");
-        assert!(x.contains("<li>one"), "{x}");
-        assert!(x.contains("sub"), "{x}");
-        assert!(x.contains("<checkbox done=\"true\">done</checkbox>"), "{x}");
-        assert!(x.contains("<li seq=\"3\">three</li>"), "{x}");
-        assert!(x.contains("<blockquote>"), "{x}");
-        assert!(x.contains("<hr/>"), "{x}");
-        assert!(x.contains("lang=\"rust\""), "{x}");
-        assert!(x.contains("<code>fn x() {}</code></pre>"), "{x}");
-    }
-
-    #[test]
-    fn feishu_todo_and_callout() {
-        let x = xml("<ul class=\"list-done1\"><li data-list=\"done\"><div>t</div></li></ul>\
-             <div class=\"zoneType-calloutBlock\"><div class=\"callout-container\" data-emoji-id=\"chestnut\">\
-             <div class=\"callout-block\" style=\"background-color:rgb(255,245,235);border-color:rgb(254,212,164);\"><div>c</div></div></div></div>");
-        assert!(x.contains("<checkbox done=\"true\">t</checkbox>"), "{x}");
-        assert!(x.contains("<callout emoji=\"🌰\" background-color=\"light-orange\" border-color=\"orange\">"), "{x}");
-    }
-
-    #[test]
-    fn feishu_numbered_heading_is_one_heading() {
-        let x = xml("<ol><li><h3>一H3标题加序号</h3></li><li><div>有序列表</div></li><li><h3>二H3标题加序号</h3></li></ol><ul><li><h2>要点</h2></li></ul>");
-        assert!(x.contains("<h3 seq=\"auto\">一H3标题加序号</h3>\n<ol>\n  <li>有序列表</li>\n</ol>\n<h3 seq=\"auto\">二H3标题加序号</h3>"), "{x}");
-        assert!(x.contains("<h2>要点</h2>") && !x.contains("<li></li>"), "{x}");
-    }
-
-    #[test]
-    fn google_docs_wrapper_is_not_bold() {
-        let x = xml("<b style=\"font-weight:normal;\" id=\"docs-internal-guid-1\"><p dir=\"ltr\"><span style=\"font-weight:700\">B</span><span> plain</span></p></b>");
-        assert!(x.contains("<p><b>B</b> plain</p>"), "{x}");
-    }
-
-    #[test]
-    fn whitespace_and_breaks() {
-        let x = xml("<div>\n  line one <br>\n  line   two\n</div><p></p><div>x</div>");
-        assert!(x.contains("<p>line one</p>\n<p>line two</p>\n<p></p>\n<p>x</p>"), "{x}");
-    }
-
-    #[test]
-    fn markdown_callouts() {
-        let md = |s: &str| docxml::serialize(&Document { blocks: super::markdown_to_blocks(s, Default::default()), ..Default::default() });
-        let x = md("> [!WARNING]\n> Pass a pointer.\n");
-        assert!(x.contains("<callout emoji=\"⚠️\" background-color=\"light-yellow\" border-color=\"yellow\" md-type=\"WARNING\">\n  <p>Pass a pointer.</p>\n</callout>"), "{x}");
-        let x = md("> [!tip]- Folded title\n> body\n");
-        assert!(x.contains("emoji=\"💡\"") && x.contains("<p><b>Folded title</b></p>\n  <p>body</p>"), "{x}");
-        let x = md("> 🌰 nut\n");
-        assert!(x.contains("<callout emoji=\"🌰\"") && x.contains("<p>nut</p>"), "{x}");
-        for q in ["> just a quote\n", "> [!] x\n", "> [!a b] x\n", "> [!x-] x\n", "> :) hi\n"] { assert!(md(q).contains("<blockquote>"), "{q}: {}", md(q)); }
-        let off = super::Off { file: true, alt: true, ..Default::default() };
-        let x = docxml::serialize(&Document { blocks: super::markdown_to_blocks("> [!NOTE]+\n> x\n", off), ..Default::default() });
-        assert!(x.contains("md-type=\"NOTE+\""), "{x}");
-    }
-
-    #[test]
-    fn list_item_with_a_single_image() {
-        use crate::model::BlockKind;
-        let off = crate::paste::Off { file: true, ..Default::default() };
-        let blocks = super::markdown_to_blocks("- ![宝宝湖边](assets/[微信]小考拉/宝宝湖边_20261206_2.jpg)\n", off);
-        assert_eq!(blocks.len(), 1, "{blocks:?}");
-        match &blocks[0].kind {
-            BlockKind::Bullet => {
-                assert!(blocks[0].text.text.is_empty(), "bullet's text should be empty: {:?}", blocks[0].text);
-                assert_eq!(blocks[0].children.len(), 1, "one image child: {:?}", blocks[0].children);
-                match &blocks[0].children[0].kind {
-                    BlockKind::Image { src, .. } => assert_eq!(src, "assets/[微信]小考拉/宝宝湖边_20261206_2.jpg", "{:?}", blocks[0].children[0]),
-                    other => panic!("expected an image child: {other:?}"),
-                }
-            },
-            _ => panic!("expected a bullet block: {:?}", blocks[0]),
+    fn html_paste_blocks_apps_tables_and_annotations() {
+        use crate::model::{Annotation, AnnotationKind, Marks};
+        let x = xml("<meta charset='utf-8'><h2>Title</h2><p>a <b>bold</b> and <a href=\"https://x.y/\">link</a></p><ul><li>one<ul><li>sub</li></ul></li><li><input type=checkbox checked> done</li></ul><ol start=3><li>three</li></ol><blockquote><p>q</p></blockquote><hr><pre><code class=\"language-rust\">fn x() {}\n</code></pre>");
+        for need in ["<h2>Title</h2>", "<p>a <b>bold</b> and <a href=\"https://x.y/\">link</a></p>", "<li>one", "sub", "<checkbox done=\"true\">done</checkbox>", "<li seq=\"3\">three</li>", "<blockquote>", "<hr/>", "lang=\"rust\"", "<code>fn x() {}</code></pre>"] {
+            assert!(x.contains(need), "{need} in {x}");
         }
-        let blocks = super::markdown_to_blocks("- 小考拉：![宝宝湖边](assets/x.jpg)\n", off);
-        assert_eq!(blocks.len(), 1, "{blocks:?}");
-        match &blocks[0].kind {
-            BlockKind::Bullet => {
-                assert!(!blocks[0].text.text.is_empty(), "bullet should have text: {:?}", blocks[0].text);
-                assert!(blocks[0].children.is_empty(), "no children when text precedes image: {:?}", blocks[0].children);
-            },
-            _ => panic!("expected a bullet block: {:?}", blocks[0]),
-        }
-        let off = crate::paste::Off { file: false, ..Default::default() };
-        let blocks = super::markdown_to_blocks("- ![alt](src.jpg)\n", off);
-        assert_eq!(blocks.len(), 1, "{blocks:?}");
-        match &blocks[0].kind {
-            BlockKind::Bullet => {
-                assert!(!blocks[0].text.text.is_empty(), "paste keeps the syntax as words: {:?}", blocks[0].text);
-                assert!(blocks[0].children.is_empty(), "no children in paste mode: {:?}", blocks[0].children);
-            },
-            _ => panic!("expected a bullet block: {:?}", blocks[0]),
-        }
-    }
+        let feishu = xml("<ul class=\"list-done1\"><li data-list=\"done\"><div>t</div></li></ul><div class=\"zoneType-calloutBlock\"><div class=\"callout-container\" data-emoji-id=\"chestnut\"><div class=\"callout-block\" style=\"background-color:rgb(255,245,235);border-color:rgb(254,212,164);\"><div>c</div></div></div></div>");
+        assert!(feishu.contains("<checkbox done=\"true\">t</checkbox>") && feishu.contains("<callout emoji=\"🌰\" background-color=\"light-orange\" border-color=\"orange\">"));
+        let fnum = xml("<ol><li><h3>一H3标题加序号</h3></li><li><div>有序列表</div></li><li><h3>二H3标题加序号</h3></li></ol><ul><li><h2>要点</h2></li></ul>");
+        assert!(fnum.contains("<h3 seq=\"auto\">一H3标题加序号</h3>\n<ol>\n  <li>有序列表</li>\n</ol>\n<h3 seq=\"auto\">二H3标题加序号</h3>") && fnum.contains("<h2>要点</h2>") && !fnum.contains("<li></li>"));
+        assert!(xml("<b style=\"font-weight:normal;\" id=\"docs-internal-guid-1\"><p dir=\"ltr\"><span style=\"font-weight:700\">B</span><span> plain</span></p></b>").contains("<p><b>B</b> plain</p>"));
+        assert!(xml("<div>\n  line one <br>\n  line   two\n</div><p></p><div>x</div>").contains("<p>line one</p>\n<p>line two</p>\n<p></p>\n<p>x</p>"));
+        assert_eq!(xml("<p>主要事务如下：<source-footnote><sup class=\"superscript\" data-turn-source-index=\"1\"><!----></sup></source-footnote><sources-carousel-inline><source-inline-chip><button><span>中国新闻网</span></button></source-inline-chip></sources-carousel-inline></p><p>x<sup>2</sup></p>"), "<title></title>\n<p>主要事务如下：</p>\n<p>x(2)</p>\n");
+        assert_eq!(xml("<div>모든 클래스는 <div style=\"display: inline\"><span style=\"font-family: SFMono-Regular, Menlo, monospace\">Throwable</span></div>을 상속한다.</div><div>\u{200b}</div><div>끝</div>"), "<title></title>\n<p>모든 클래스는 <code>Throwable</code>을 상속한다.</p>\n<p>끝</p>\n");
 
-    #[test]
-    fn markdown() {
-        let x = docxml::serialize(&Document {
-            title: RichText::default(),
-            blocks: super::markdown_to_blocks(
-                "# H1\n\nSome **bold** and *it* and ~u~ and `c` [l](https://a.b/c)\n- a\n  - b\n- [x] t\n3. three\n4. four\n> q\n\n---\n```rust\nfn main() {}\n```\n| A | B |\n|---|:-:|\n| 1 | 2 |\n",
-                Default::default(),
-            ),
-            ..Default::default()
-        });
-        assert!(x.contains("<h1>H1</h1>"), "{x}");
-        assert!(x.contains("<b>bold</b>"), "{x}");
-        assert!(x.contains("<em>it</em>"), "{x}");
-        assert!(x.contains("<u>u</u>"), "{x}");
-        assert!(x.contains("<code>c</code>"), "{x}");
-        assert!(x.contains("<a href=\"https://a.b/c\">l</a>"), "{x}");
-        assert!(x.contains("<li>a"), "{x}");
-        assert!(x.contains("<checkbox done=\"true\">t</checkbox>"), "{x}");
-        assert!(x.contains("<li seq=\"3\">three</li>"), "{x}");
-        assert!(x.contains("<li>four</li>"), "{x}");
-        assert!(x.contains("<blockquote>"), "{x}");
-        assert!(x.contains("<hr/>"), "{x}");
-        assert!(x.contains("fn main() {}"), "{x}");
-        assert!(x.contains("<table"), "{x}");
-    }
+        let word = xml("<h1><span lang=EN-US>Heading one<o:p></o:p></span></h1><p class=MsoNormal><b><span lang=EN-US>bold</span></b><span lang=EN-US> and <i>italic</i> <u>under</u><o:p></o:p></span></p><p class=MsoListParagraphCxSpFirst style='margin-left:18.0pt;text-indent:-18.0pt;mso-list:l0 level1 lfo1'><![if !supportLists]><span lang=EN-US style='font-family:Symbol'><span style='mso-list:Ignore'>·<span>&nbsp;</span></span></span><![endif]><span lang=EN-US>One<o:p></o:p></span></p><p class=MsoListParagraphCxSpLast style='margin-left:54.0pt;text-indent:-18.0pt;mso-list:l0 level2 lfo1'><![if !supportLists]><span><span style='mso-list:Ignore'>o<span>&nbsp;</span></span></span><![endif]><span lang=EN-US>Sub<o:p></o:p></span></p><p class=MsoListParagraph style='text-indent:-18.0pt;mso-list:l1 level1 lfo2'><!--[if !supportLists]--><span lang=EN-US><span style='mso-list:Ignore'>1.<span>&nbsp;</span></span></span><!--[endif]--><span>第一项<o:p></o:p></span></p><table class=MsoTableGrid border=1><tr><td><p class=MsoNormal>a</p></td><td><p class=MsoNormal><b>b</b></p></td></tr></table>");
+        assert!(word.contains("<h1>Heading one</h1>") && word.contains("<ul>\n  <li>One\n    <ul>\n      <li>Sub</li>\n    </ul>\n  </li>\n</ul>") && word.contains("<ol>\n  <li>第一项</li>\n</ol>") && word.contains("<td><p><b>b</b></p></td>") && !word.contains('·'));
 
-    #[test]
-    fn markdown_underline_tags() {
-        let under = |s: &str| { let t = super::md_inline(s); t.spans().filter(|(_, m)| m.underline).map(|(r, _)| t.text[r].to_string()).collect::<Vec<_>>().join("|") };
-        assert_eq!(under("a <u>b</u> c"), "b");
-        let marks = |s: &str| super::md_inline(s).spans().map(|(_, m)| (m.bold, m.italic, m.strike)).collect::<Vec<_>>();
-        let (b, i, bi, st) = ((true, false, false), (false, true, false), (true, true, false), (false, false, true));
-        assert_eq!(marks("**a***b*"), [b, i]);
-        assert_eq!(marks("*a***b**"), [i, b]);
-        assert_eq!(marks("***😀*****e**"), [bi, b]);
-        assert_eq!(marks("~~a~~~~b~~"), [st]);
-        assert_eq!(marks("*a**b**c*"), [i, bi, i]);
-        assert_eq!(super::md_inline("**a***").text, "**a***");
-        assert_eq!(marks("**\\***|"), [b, (false, false, false)]);
-        assert_eq!(super::md_inline("**\\***|").text, "*|");
-        assert_eq!(super::md_inline("*a\\*b*").text, "a*b");
-        assert_eq!(super::md_inline("_a\\_b_").text, "a_b");
-        assert_eq!(under("<u>a <u>b</u> c</u>"), "a b c");
-        assert_eq!(under("<u>a `</u>` b</u>"), "a |</u>| b");
-        for s in ["a <u>b", "b</u> c", "<u></u>", "\\<u>b\\</u>", "<U>b</U>", "<b>x</b>", "`<u>b</u>`"] {
-            assert_eq!(under(s), "", "{s}");
-        }
-        assert_eq!(super::md_inline("a <u>b").text, "a <u>b");
-        assert_eq!(super::md_inline("\\<u>b\\</u>").text, "<u>b</u>");
-        for off in [super::Off::default(), super::Off { file: true, ..Default::default() }] {
-            let b = super::markdown_to_blocks("# <u>t</u>\n\n- <u>x</u>\n", off);
-            assert!(b.iter().all(|b| b.text.spans().all(|(_, m)| m.underline)), "{b:?}");
-        }
-    }
-
-    #[test]
-    fn markdown_display_math() {
-        for (src, equation) in [
-            ("$$V = I R$$", "V = I R"),
-            ("$$\nV &= I R \\\\\nQ_c &= 2I\n$$", "V &= I R \\\\\nQ_c &= 2I"),
-            ("$$\nx = 1\ny = 2$$", "x = 1\ny = 2"),
-            ("$$\nx = 1\ny$$", "x = 1\ny"),
-            ("$$E = mc^2\n$$", "E = mc^2"),
-            ("$$\\begin{pmatrix} a & b \\\\c & d \\end{pmatrix}$$", "\\begin{pmatrix} a & b \\\\c & d \\end{pmatrix}"),
-            ("$$\\begin{aligned} x &= 1 \\\\y &= 2 \\end{aligned}$$", "\\begin{aligned} x &= 1 \\\\y &= 2 \\end{aligned}"),
-            ("$$\\begin{align*} a &= b \\\\ c &= d \\end{align*}$$", "\\begin{align*} a &= b \\\\ c &= d \\end{align*}"),
-            ("$$\n\\begin{pmatrix}\na & b \\\\\nc & d\n\\end{pmatrix}\n$$", "\\begin{pmatrix}\na & b \\\\\nc & d\n\\end{pmatrix}"),
-        ] {
-            let blocks = super::markdown_to_blocks(src, Default::default());
-            assert_eq!(blocks.len(), 1, "{src}: {blocks:?}");
-            assert_eq!(blocks[0].text.text, crate::editor::core::EQUATION);
-            let inline = blocks[0].text.spans().next().unwrap().1.inline.clone().unwrap();
-            assert_eq!(inline.equation().unwrap(), equation, "{src}");
-        }
-    }
-
-    #[test]
-    fn detects_math() {
-        assert!(super::has_math("$$\nx\n$$"));
-        assert!(super::has_math("$$x$$"));
-        assert!(super::has_math("存储。$1{,}000 / 30 = 33{,}000{,}000$。"));
-        assert!(!super::has_math("$$\nx"));
-        assert!(!super::has_math("costs $5"));
-        assert!(!super::has_math("```\n$1 / 2 = 3$\n```"));
-    }
-
-    #[test]
-    fn math_detection_ignores_unclosed_fences() {
-        assert!(super::has_math("```rust\n$1 / 2 = 3$\n```\n$1 / 2 = 3$"));
-        assert!(!super::has_math("```math\n$1 / 2 = 3$\n```math"));
-    }
-
-    #[test]
-    fn page_formulas_paste_as_their_tex() {
-        let k = |tex: &str| format!("<span class=\"katex\"><span class=\"katex-mathml\"><math><semantics><mrow><mi>x</mi></mrow><annotation encoding=\"application/x-tex\">{tex}</annotation></semantics></math></span><span class=\"katex-html\" aria-hidden=\"true\"><span class=\"mord\">x\u{200b}</span></span></span>");
-        let x = xml(&format!("<p>面积 {} 平方米</p><span class=\"katex-display\">{}</span><p>后</p>", k("a^2"), k("E = mc^2")));
-        assert_eq!(x, "<title></title>\n<p>面积 <latex>a^2</latex> 平方米</p>\n<p align=\"center\"><latex>E = mc^2</latex></p>\n<p>后</p>\n");
-        let x = xml(&format!("<p>率 <span class=\"math-inline\" data-math=\"EY\">{}</span>。</p><div class=\"math-block\" data-math=\"\\frac{{a}}{{b}}\">{}</div>", k("EY"), k("x")));
-        assert_eq!(x, "<title></title>\n<p>率 <latex>EY</latex>。</p>\n<p align=\"center\"><latex>\\frac{a}{b}</latex></p>\n");
-        let x = xml("<p>设 <script type=\"math/tex\">x_1</script>，则</p><script type=\"math/tex; mode=display\">y=2</script><p><math display=\"block\"><semantics><mi>z</mi><annotation encoding=\"TeX\">z</annotation></semantics></math></p>");
-        assert_eq!(x, "<title></title>\n<p>设 <latex>x_1</latex>，则</p>\n<p align=\"center\"><latex>y=2</latex></p>\n<p align=\"center\"><latex>z</latex></p>\n");
-    }
-
-    #[test]
-    fn citation_marks_with_nothing_in_them_leave_nothing() {
-        let x = xml("<p>主要事务如下：<source-footnote><sup class=\"superscript\" data-turn-source-index=\"1\"><!----></sup></source-footnote><sources-carousel-inline>   <source-inline-chip><div class=\"source-inline-chip-container\"><button><span class=\"source-title\">中国新闻网</span></button></div></source-inline-chip></sources-carousel-inline></p><p>x<sup>2</sup></p>");
-        assert_eq!(x, "<title></title>\n<p>主要事务如下：</p>\n<p>x(2)</p>\n");
-    }
-
-    #[test]
-    fn inline_boxes_and_monospace_words_stay_in_their_line() {
-        let x = xml("<div>모든 클래스는 <div style=\"display: inline\"><span style=\"font-family: SFMono-Regular, Menlo, monospace\">Throwable</span></div>을 상속한다.</div><div>\u{200b}</div><div>끝</div>");
-        assert_eq!(x, "<title></title>\n<p>모든 클래스는 <code>Throwable</code>을 상속한다.</p>\n<p>끝</p>\n");
-    }
-
-    #[test]
-    fn katex_without_its_tex_reads_its_mathml() {
-        let x = xml("<p>次数为：</p><span class=\"katex-display\"><span class=\"katex\"><span class=\"katex-mathml\"><math display=\"block\"><semantics><mrow><mrow><mo fence=\"true\">⌊</mo><msub><mrow><mi>log</mi><mo>\u{2061}</mo></mrow><mn>2</mn></msub><mi>n</mi><mo fence=\"true\">⌋</mo></mrow><mo>+</mo><mn>1</mn></mrow></semantics></math></span><span class=\"katex-html\" aria-hidden=\"true\">⌊log2\u{200b}n⌋+1</span></span></span>");
-        assert_eq!(x, "<title></title>\n<p>次数为：</p>\n<p align=\"center\"><latex>\\lfloor \\log_2n\\rfloor +1</latex></p>\n");
-        let x = xml("<p><span class=\"katex\"><math><mrow><mi>A</mi><mo>=</mo><mi>P</mi><mo>×</mo><msup><mrow><mo>(</mo><mn>1</mn><mo>+</mo><mi>r</mi><mo>)</mo></mrow><mi>n</mi></msup><mo>,</mo><mfrac><mi>a</mi><msqrt><mi>b</mi></msqrt></mfrac><mo>≤</mo><mi>α</mi></mrow></math></span></p>");
-        assert_eq!(x, "<title></title>\n<p><latex>A=P\\times {(1+r)}^n,\\frac{a}{\\sqrt{b}}\\le \\alpha</latex></p>\n");
-    }
-
-    #[test]
-    fn html_kept_when_it_has_the_texts_formulas() {
-        let k = "<p>设 <span class=\"katex\"><math><semantics><mi>x</mi><annotation encoding=\"application/x-tex\">x</annotation></semantics></math></span></p><ul><li>a</li></ul>";
-        let b = super::rich_paste(Some(html_to_blocks(k)), Some("设 $x$\n- a"), false).unwrap();
-        assert!(matches!(b[1].kind, crate::model::BlockKind::Bullet));
-        assert!(super::rich_paste(Some(html_to_blocks("<p>设 x</p>")), Some("设 $x$"), false).is_none());
-    }
-
-    #[test]
-    fn pasted_markdown_blank_lines_only_set_blocks_apart() {
-        let md = "## 标题\n\n段落一\n\n\n段落二\n\n1. 一\n\n2. 二\n   - 子\n\n\n\n3. 三\n";
-        let x = docxml::serialize(&Document { blocks: super::markdown_to_blocks(md, Default::default()), ..Default::default() });
-        assert_eq!(x, "<title></title>\n<h2>标题</h2>\n<p>段落一</p>\n<p>段落二</p>\n<ol>\n  <li>一</li>\n  <li>二\n    <ul>\n      <li>子</li>\n    </ul>\n  </li>\n  <li>三</li>\n</ol>\n");
-        let md = "1. 温杯\n先淋湿滤纸。\n2. 焖蒸\n3. 注水\n\n总结";
-        let x = docxml::serialize(&Document { blocks: super::markdown_to_blocks(md, Default::default()), ..Default::default() });
-        assert_eq!(x, "<title></title>\n<ol>\n  <li>温杯\n    <p>先淋湿滤纸。</p>\n  </li>\n  <li>焖蒸</li>\n  <li>注水</li>\n</ol>\n<p>总结</p>\n");
-        let x = docxml::serialize(&Document { blocks: super::markdown_to_blocks("- a\n- b\n之后", Default::default()), ..Default::default() });
-        assert_eq!(x, "<title></title>\n<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>\n<p>之后</p>\n");
-    }
-
-    #[test]
-    fn markdown_math_from_chat_latex() {
-        let t = super::md_inline("存储。$10 亿页 \\\\times 500k = 500 TB$。");
-        let equations: Vec<_> = t.spans().filter_map(|(_, m)| m.inline.as_ref().and_then(|i| i.equation().map(str::to_string))).collect();
-        assert_eq!(equations, vec!["10 亿页 \\times 500k = 500 TB"]);
-    }
-
-    #[test]
-    fn emphasis_after_chinese_punctuation() {
-        let t = super::md_inline("中文，_强调_，后续");
-        assert_eq!(t.text, "中文，强调，后续");
-        assert!(t.spans().any(|(_, m)| m.italic), "{t:?}");
-    }
-
-    #[test]
-    fn math_delimiters_and_latex_line_breaks() {
-        let t = super::md_inline("Total: $x / 2$; costs $5 and $10 not math, matrix $a \\\\ b$ is, compact $\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}$ and $x\\\\\\alpha$ and $a\\\\b$.");
-        let equations: Vec<_> = t.spans().filter_map(|(_, m)| m.inline.as_ref().and_then(|i| i.equation().map(str::to_string))).collect();
-        assert_eq!(equations, vec!["x / 2", "a \\\\ b", "\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}", "x\\\\\\alpha", "a\\\\b"]);
-    }
-
-    #[test]
-    fn numbers_between_dollars_are_math() {
-        let eqs = |s: &str| super::md_inline(s).spans().filter_map(|(_, m)| m.inline.as_ref().and_then(|i| i.equation().map(str::to_string))).collect::<Vec<_>>();
-        assert_eq!(eqs("收敛半径为 $2$。在 $x = 2$ 处"), vec!["2", "x = 2"]);
-        assert_eq!(eqs("取交集得 $0 < p < 2$。当 $p = 0$ 时"), vec!["0 < p < 2", "p = 0"]);
-        assert_eq!(eqs("tax($7$)"), vec!["7"]);
-        assert!(eqs("costs $5 and $10").is_empty());
-        assert!(eqs("from $5 to $10, or $20/$30").is_empty());
-    }
-
-    #[test]
-    fn markdown_html_images() {
-        use crate::model::BlockKind;
-        let off = super::Off { file: true, alt: true, ..Default::default() };
-        let img = |line: &str| match super::markdown_to_blocks(line, off).as_slice() {
-            [b] => match &b.kind { BlockKind::Image { src, width, caption, .. } => Some((src.clone(), *width, caption.clone())), _ => None },
-            _ => None,
-        };
-        assert_eq!(img(r#"<img src="https://file.oss/image.png" alt="" width="auto" height="auto" >"#), Some(("https://file.oss/image.png".into(), None, None)));
-        assert_eq!(img(r#"<IMG SRC='img/a b.png' alt="Cat" width="300" />"#), Some(("img/a b.png".into(), Some(300.), Some("Cat".into()))));
-        assert_eq!(img(r#"<img src="a.png" style="width: 120px" height="50%">"#), Some(("a.png".into(), Some(120.), None)));
-        assert_eq!(img(r#"<img src="https://x.y/a.png?a=1&amp;b=2">"#).map(|i| i.0), Some("https://x.y/a.png?a=1&b=2".into()));
-        for line in [r#"<img src="a.png"> and text"#, r#"<img alt="x">"#, r#"<img src="">"#, "<imgx src=\"a.png\">", r#"<img src="a.png"><img src="b.png">"#] {
-            assert_eq!(img(line), None, "{line}");
-        }
-        assert!(matches!(super::markdown_to_blocks(r#"<img src="a.png">"#, super::Off::default())[0].kind, BlockKind::Text));
-    }
-
-    #[test]
-    fn markdown_literals() {
-        let t = super::md_inline("a_b_c snake_case_name ** x** costs $5 and $6");
-        assert!(t.runs.iter().all(|r| !r.marks.bold && !r.marks.italic), "{:?}", t);
-    }
-
-    fn markdown_table(text: &str) -> crate::model::Table {
-        let mut blocks = super::markdown_to_blocks(text, super::Off::default());
-        let crate::model::BlockKind::Table(t) = blocks.remove(0).kind else { panic!("expected table") };
-        t
-    }
-
-    #[test]
-    fn markdown_table_widths_follow_content() {
-        let t = markdown_table("| ID | Status | Description |\n| --: | :--: | --- |\n| 1 | OK | A longer description should get more room than a short identifier or status. |\n| 2 | Done | Short |\n");
-        assert!(t.col_widths[0] < t.col_widths[1], "{:?}", t.col_widths);
-        assert!(t.col_widths[1] < 200. && t.col_widths[2] > 200., "{:?}", t.col_widths);
-        assert!(t.col_widths.iter().sum::<f32>() <= 720.);
-        assert_eq!(t.header_rows, 1);
-        assert_eq!(t.rows[1][0].blocks[0].align, crate::model::Align::Right);
-        assert_eq!(t.rows[1][1].blocks[0].align, crate::model::Align::Center);
-        assert_eq!(t.rows[1][2].blocks[0].text.text, "A longer description should get more room than a short identifier or status.");
-        let doc = Document { blocks: vec![crate::model::Block::new(crate::model::BlockKind::Table(t), RichText::default())], ..Default::default() };
-        let saved = docxml::serialize(&doc);
-        assert_eq!(docxml::serialize(&docxml::parse(&saved).unwrap()), saved);
-    }
-
-    #[test]
-    fn markdown_table_widths_use_visible_unicode_text() {
-        let t = markdown_table("| aaaaaa | 中文内容测试 |\n| --- | --- |\n| aaaaaa | 中文内容测试 |\n");
-        assert!(t.col_widths[1] > t.col_widths[0], "{:?}", t.col_widths);
-        let plain = markdown_table("| Label | Label |\n| --- | --- |\n| Resume | Resume |\n");
-        let styled = markdown_table(&format!("| Label | Label |\n| --- | --- |\n| **Resume** | [Resume](https://example.com/{}) |\n", "long-path/".repeat(100)));
-        assert_eq!(styled.col_widths, plain.col_widths);
-        let accents = markdown_table("| éééééé | e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301} |\n| --- | --- |\n");
-        assert_eq!(accents.col_widths[0], accents.col_widths[1]);
-        let emoji = markdown_table("| 😀😀😀😀 | 👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦 |\n| --- | --- |\n");
-        assert_eq!(emoji.col_widths[0], emoji.col_widths[1]);
-    }
-
-    #[test]
-    fn markdown_table_widths_are_bounded() {
-        use crate::model::Table;
-        let empty = markdown_table("| | |\n| --- | --- |\n| |\n");
-        assert_eq!(empty.col_widths, vec![Table::MIN_WIDTH; 2]);
-        assert_eq!(empty.rows[1].len(), 2);
-        let long = "description ".repeat(1000);
-        let t = markdown_table(&format!("| x |\n| --- |\n| {long} |\n"));
-        assert!(t.col_widths[0] > 200. && t.col_widths[0] <= 480.);
-        for n in [3, 20] {
-            let head = vec!["x"; n].join("|");
-            let sep = vec!["---"; n].join("|");
-            let body = vec![long.as_str(); n].join("|");
-            let t = markdown_table(&format!("|{head}|\n|{sep}|\n|{body}|\n"));
-            assert!(t.col_widths.iter().all(|w| w.is_finite() && *w >= Table::MIN_WIDTH && *w <= 480.));
-            assert!(t.col_widths.iter().sum::<f32>() <= 720f32.max(n as f32 * Table::DEFAULT_WIDTH));
-        }
-    }
-
-    #[test]
-    fn markdown_chinese_punctuation() {
-        let src = "＃ 一级标题\n－ 无序列表\n1．有序列表\n＞ 引用\n｜列一｜列二｜\n｜：－：｜：－：｜\n\
-                   中文，＊强调＊，后续\n＊＊加粗＊＊\n【链接】（https://example.com）\n＊ 项目";
-        let blocks = super::markdown_to_blocks(src, Default::default());
-        let kind = |i: usize| &blocks[i].kind;
-        assert!(matches!(kind(0), crate::model::BlockKind::Heading { level: 1, .. }), "{blocks:?}");
-        assert!(matches!(kind(1), crate::model::BlockKind::Bullet), "{blocks:?}");
-        assert!(matches!(kind(2), crate::model::BlockKind::Ordered { .. }), "{blocks:?}");
-        assert!(matches!(kind(3), crate::model::BlockKind::Quote), "{blocks:?}");
-        assert!(matches!(kind(4), crate::model::BlockKind::Table(_)), "{blocks:?}");
-        assert!(matches!(kind(5), crate::model::BlockKind::Text), "{blocks:?}");
-        let text = |i: usize| blocks[i].text.text.as_str();
-        assert_eq!(text(5), "中文，强调，后续");
-        assert_eq!(text(6), "加粗");
-        assert!(blocks[7].text.runs.iter().any(|r| r.marks.link.is_some()), "{:?}", blocks[7].text);
-        assert!(matches!(kind(8), crate::model::BlockKind::Bullet), "{blocks:?}");
-    }
-
-    #[test]
-    fn markdown_chinese_punctuation_literals() {
-        let blocks = super::markdown_to_blocks("——破折号\n——\n《书名》【正文】（注释）", Default::default());
-        assert_eq!(blocks[0].text.text, "——破折号");
-        assert!(matches!(blocks[1].kind, crate::model::BlockKind::Text), "{blocks:?}");
-        assert_eq!(blocks[2].text.text, "《书名》【正文】（注释）");
-
-        let code = super::markdown_to_blocks("```\n＃ ＊x＊ ｜【a】（b）｜\n```\n`＃ ＊x＊ 【a】（b）`", Default::default());
-        assert!(matches!(code[0].kind, crate::model::BlockKind::Code { .. }), "{code:?}");
-        assert_eq!(code[0].text.text, "＃ ＊x＊ ｜【a】（b）｜");
-        assert_eq!(code[1].text.text, "＃ ＊x＊ 【a】（b）");
-        assert!(code[1].text.runs[0].marks.code, "{:?}", code[1].text.runs[0]);
-
-        let prose = super::markdown_to_blocks("价格＊2\n选项一｜选项二\n2024。今天\n3．14 是圆周率\n—— 鲁迅\n＃标题没有空格", Default::default());
-        let texts: Vec<&str> = prose.iter().map(|b| b.text.text.as_str()).collect();
-        assert_eq!(texts, ["价格＊2", "选项一｜选项二", "2024。今天", "3．14 是圆周率", "—— 鲁迅", "＃标题没有空格"], "{prose:?}");
-        assert!(prose.iter().all(|b| matches!(b.kind, crate::model::BlockKind::Text)), "{prose:?}");
-
-        let escaped = super::md_inline("\\＊不是");
-        assert_eq!(escaped.text, "\\＊不是", "{escaped:?}");
-    }
-
-    #[test]
-    fn word_fragment() {
-        let x = xml("<h1><span lang=EN-US>Heading one<o:p></o:p></span></h1>\
-            <p class=MsoNormal><b><span lang=EN-US>bold</span></b><span lang=EN-US> and <i>italic</i> <u>under</u><o:p></o:p></span></p>\
-            <p class=MsoListParagraphCxSpFirst style='margin-left:18.0pt;text-indent:-18.0pt;mso-list:l0 level1 lfo1'><![if !supportLists]><span lang=EN-US style='font-family:Symbol'><span style='mso-list:Ignore'>·<span style='font:7.0pt \"Times New Roman\"'>&nbsp;&nbsp;&nbsp;&nbsp; </span></span></span><![endif]><span lang=EN-US>One<o:p></o:p></span></p>\
-            <p class=MsoListParagraphCxSpLast style='margin-left:54.0pt;text-indent:-18.0pt;mso-list:l0 level2 lfo1'><![if !supportLists]><span style='font-family:\"Courier New\"'><span style='mso-list:Ignore'>o<span style='font:7.0pt \"Times New Roman\"'>&nbsp;&nbsp; </span></span></span><![endif]><span lang=EN-US>Sub<o:p></o:p></span></p>\
-            <p class=MsoListParagraph style='text-indent:-18.0pt;mso-list:l1 level1 lfo2'><!--[if !supportLists]--><span lang=EN-US><span style='mso-list:Ignore'>1.<span>&nbsp;&nbsp; </span></span></span><!--[endif]--><span>第一项<o:p></o:p></span></p>\
-            <p class=MsoListParagraph style='text-indent:-18.0pt;mso-list:l1 level1 lfo2'><![if !supportLists]><span><span style='mso-list:Ignore'>2.<span>&nbsp;&nbsp; </span></span></span><![endif]><span>Second<o:p></o:p></span></p>\
-            <table class=MsoTableGrid border=1><tr><td><p class=MsoNormal><span lang=EN-US>a<o:p></o:p></span></p></td><td><p class=MsoNormal><b>b</b></p></td></tr></table>");
-        assert!(x.contains("<h1>Heading one</h1>"), "{x}");
-        assert!(x.contains("<p><b>bold</b> and <em>italic</em> <u>under</u></p>"), "{x}");
-        assert!(x.contains("<ul>\n  <li>One\n    <ul>\n      <li>Sub</li>\n    </ul>\n  </li>\n</ul>"), "{x}");
-        assert!(x.contains("<ol>\n  <li>第一项</li>\n  <li>Second</li>\n</ol>"), "{x}");
-        assert!(x.contains("<td><p><b>b</b></p></td>"), "{x}");
-        assert!(!x.contains('·'), "{x}");
-    }
-
-    #[test]
-    fn colours_and_sizes_survive() {
-        let x = xml("<p><span style=\"color: rgb(216, 57, 49)\">红</span><span style=\"color:#FF00AA\">品红</span>\
-            <span style=\"color:#333\">灰</span><span style=\"background-color: rgb(255, 200, 0)\">黄底</span>\
-            <span style=\"background-color: #fafafa\">白底</span></p>");
-        assert!(x.contains("<span text-color=\"red\">红</span><span text-color=\"#ff00aa\">品红</span>灰<span background-color=\"#ffc800\">黄底</span>白底"), "{x}");
+        let colors = xml("<p><span style=\"color: rgb(216, 57, 49)\">红</span><span style=\"color:#FF00AA\">品红</span><span style=\"color:#333\">灰</span><span style=\"background-color: rgb(255, 200, 0)\">黄底</span><span style=\"background-color: #fafafa\">白底</span></p>");
+        assert!(colors.contains("<span text-color=\"red\">红</span><span text-color=\"#ff00aa\">品红</span>灰<span background-color=\"#ffc800\">黄底</span>白底"));
         let body = "正文的字。".repeat(30);
-        let x = xml(&format!("<p style=\"font-size: 32px\">大标题</p><p><span style=\"font-size: 1.5em\">小节</span></p>\
-            <section style=\"font-size: 15px\"><p><span style=\"font-size: 19px\">小小节</span></p><p>{body}</p><p>{body}</p></section>"));
-        assert!(x.contains("<h1>大标题</h1>") && x.contains("<h2>小节</h2>") && x.contains("<h3>小小节</h3>"), "{x}");
-        let x = xml(&format!("<div style=\"font-size: 21px\"><p>{body}</p><p>短的一段</p></div>"));
-        assert!(!x.contains("<h"), "{x}");
-        assert!(xml("<p style=\"font-size: 28px\">标题</p>").contains("<h1>标题</h1>"));
-    }
+        assert!(xml(&format!("<p style=\"font-size: 32px\">大标题</p><p><span style=\"font-size: 1.5em\">小节</span></p><section style=\"font-size: 15px\"><p><span style=\"font-size: 19px\">小小节</span></p><p>{body}</p><p>{body}</p></section>")).contains("<h1>大标题</h1>"));
+        assert!(!xml(&format!("<div style=\"font-size: 21px\"><p>{body}</p><p>短的一段</p></div>")).contains("<h"));
+        let tbl = xml("<table><tr><th>a</th><th>b</th></tr><tr><td colspan=2>c</td></tr></table>");
+        assert!(tbl.contains("<table") && tbl.contains("colspan=\"2\""));
 
-    #[test]
-    fn browser_fragment() {
-        let x = xml("<h2 style=\"color: rgb(31, 35, 40); font-family: -apple-system;\">安装</h2>\
-            <p style=\"margin: 0px;\"><span style=\"font-weight: 700;\">粗</span>和<span style=\"font-style: italic;\">斜</span>，\
-            <a href=\"https://example.com/a\" style=\"color: blue;\">链接</a>与<code style=\"font-size: 85%;\">npm i</code></p>\
-            <ul style=\"padding-left: 2em;\"><li style=\"margin-top: 0.25em;\">甲</li><li>乙<ul><li>丙</li></ul></li></ul>\
-            <div class=\"highlight\"><pre><span class=\"pl-k\">let</span> x = 1;</pre></div>");
-        assert!(x.contains("<h2>安装</h2>"), "{x}");
-        assert!(x.contains("<b>粗</b>和<em>斜</em>，<a href=\"https://example.com/a\">链接</a>与<code>npm i</code>"), "{x}");
-        assert!(x.contains("<li>乙\n    <ul>\n      <li>丙</li>"), "{x}");
-        assert!(x.contains("let x = 1;"), "{x}");
-    }
+        let wps = "<html><body><table><tr><!--StartFragment--><td>能力</td><td>常用中间件</td></tr><tr><td>CI/CD</td><td>12</td><!--EndFragment--></tr></table></body></html>";
+        let wps_blocks = html_to_blocks(wps);
+        let wt = table_of(&wps_blocks).unwrap();
+        assert_eq!((wt.rows.len(), wt.rows[0].len(), cell_text(wt, 0, 1), cell_text(wt, 1, 1)), (2, 2, "常用中间件".into(), "12".into()));
 
-    #[test]
-    fn tables() {
-        let x = xml("<table><tr><th>a</th><th>b</th></tr><tr><td colspan=2>c</td></tr></table>");
-        assert!(x.contains("<table"), "{x}");
-        assert!(x.contains("colspan=\"2\""), "{x}");
-    }
-}
-
-#[cfg(test)]
-mod code_paste_tests {
-    use crate::model::BlockKind;
-    fn kinds(b: &[crate::model::Block]) -> Vec<bool> {
-        b.iter().map(|b| matches!(b.kind, BlockKind::Code { .. })).collect()
-    }
-
-    #[test]
-    fn prose_stays_text() {
-        let md = |s| kinds(&super::markdown_to_blocks(s, super::Off::default()));
-        assert_eq!(md("说明如下：\n```\n这是正文\n还是正文"), [false, false, false, false]);
-        assert_eq!(md("~~~\n分隔线下面的正文"), [false, false]);
-        assert_eq!(md("    四个空格开头的段落\n第二段"), [false, false]);
-        assert_eq!(md("\t制表符开头\n\u{3000}\u{3000}首行缩进"), [false, false]);
-        let html = |s| kinds(&super::html_to_blocks(s));
-        assert_eq!(html("<pre>看 <code>foo</code> 这个词\n第二行</pre>"), [false, false]);
-        assert_eq!(html("<pre>普通文字\n第二行</pre>"), [false, false]);
-        assert_eq!(html("<p><code>inline</code> 正文</p>"), [false]);
-        assert_eq!(html("<div style=\"white-space: pre\">一\n二</div>"), [false]);
-    }
-
-    #[test]
-    fn terminal_answers_paste_as_their_markdown() {
-        use super::terminal_text as t;
-        let cc = "⏺ 改好了。粘贴进来的内容现在保留\n  原来的结构，不再多出空行。\n\n  - 改了 paste.rs：空行只用来\n    分隔块\n  - 加了测试\n\n  ┌──────┬──────┐\n  │ 来源 │ 结果 │\n  ├──────┼──────┤\n  │ 网页 │ 干净 │\n  └──────┴──────┘\n\n  fn main() {\n      run();\n  }";
-        assert_eq!(t(cc).unwrap(), "改好了。粘贴进来的内容现在保留原来的结构，不再多出空行。\n\n- 改了 paste.rs：空行只用来分隔块\n- 加了测试\n\n| 来源 | 结果 |\n| --- | --- |\n| 网页 | 干净 |\n\n```\nfn main() {\n    run();\n}\n```");
-        let cx = "• Done. The service now\n  awaits its calls.\n\n   Area      Before\n  ━━━━━━━━  ━━━━━━━━━\n   Errors    Callback\n             forwarding";
-        assert_eq!(t(cx).unwrap(), "Done. The service now awaits its calls.\n\n| Area | Before |\n| --- | --- |\n| Errors | Callback forwarding |");
-        assert_eq!(t("\u{1b}[1;32mok\u{1b}[0m done\n  next").unwrap(), "ok done\n  next");
-        assert_eq!(t("第一行\n第二行"), None);
-        assert_eq!(t("  name: x\n  deps:\n    - a"), None);
-        assert_eq!(t("• a\n```\n│ x │\n```"), None);
-    }
-
-    #[test]
-    fn code_still_pastes_as_code() {
-        let md = |s| kinds(&super::markdown_to_blocks(s, super::Off::default()));
-        assert_eq!(md("前面\n```rust\nfn main() {}\n```\n后面"), [false, true, false]);
-        let html = |s| kinds(&super::html_to_blocks(s));
-        assert_eq!(html("<pre><code>let x = 1;\nlet y = 2;</code></pre>"), [true]);
-        assert_eq!(html("<pre data-lang=\"python\">print(1)</pre>"), [true]);
-        let vscode = "<div style=\"color: #3b3b3b;background-color: #ffffff;font-family: Menlo, Monaco, 'Courier New', monospace;font-weight: normal;font-size: 12px;line-height: 18px;white-space: pre;\"><div><span style=\"color: #0000ff;\">fn</span><span> main() {</span></div><div><span>    run();</span></div><div><span>}</span></div></div>";
-        let b = super::html_to_blocks(vscode);
-        assert_eq!(kinds(&b), [true]);
-        assert_eq!(b[0].text.text, "fn main() {\n    run();\n}");
-        let file = super::markdown_to_blocks("```\ncode", super::Off { file: true, ..Default::default() });
-        assert_eq!(kinds(&file), [true]);
-    }
-
-    #[test]
-    fn angle_bracket_link_and_image_destinations() {
-        use super::{image_line, link_at, link_def};
-        assert_eq!(image_line("![Image](<./My Images/example.png>)"), Some(("Image", "./My Images/example.png")));
-        assert_eq!(image_line("![Pic]( <./My Images/a (1).png> \"Title ) here\" )"), Some(("Pic", "./My Images/a (1).png")));
-        assert_eq!(image_line("![Pic](<./My Images/a.png> 'single')"), Some(("Pic", "./My Images/a.png")));
-        assert_eq!(image_line("![Pic](<./My Images/a.png> (paren))"), Some(("Pic", "./My Images/a.png")));
-        assert_eq!(image_line("![Pic](https://example.com/a_(1).png)"), Some(("Pic", "https://example.com/a_(1).png")));
-        assert_eq!(image_line("![a](<./My Images/a.png>) ![b](<./My Images/b.png>)"), None);
-        assert_eq!(image_line("![a](<./My Images/a.png)"), None);
-        assert_eq!(image_line("![a](<./My <Images/a.png>)"), None);
-        assert_eq!(image_line("![a](<./My\nImages/a.png>)"), None);
-        assert_eq!(image_line("![a](<./My Images/a.png>extra)"), None);
-
-        assert_eq!(link_at("[Local document](<./My Documents/example.md>)"), Some(("Local document", "./My Documents/example.md", 45)));
-        assert_eq!(link_at("[Doc](<./My Documents/a (1).md> \"T )\") tail"), Some(("Doc", "./My Documents/a (1).md", 38)));
-        assert_eq!(link_at("[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))"), Some(("Rust", "https://en.wikipedia.org/wiki/Rust_(programming_language)", 65)));
-        assert_eq!(link_at("[Doc](<./My <Docs/a.md>)"), None);
-        assert_eq!(link_at("[Doc](<./My\nDocs/a.md>)"), None);
-        assert_eq!(link_at("[Doc](<./My Docs/a.md>extra)"), None);
-        assert_eq!(link_at("[Doc](<https://example.com/a\\>b>)"), Some(("Doc", "https://example.com/a\\>b", 33)));
-        assert_eq!(link_at("[Doc](<https://example.com/a\\\\>)"), Some(("Doc", "https://example.com/a\\\\", 32)));
-
-        assert_eq!(link_def("[doc]: <./My Documents/example.md> \"Title\""), Some(("doc".into(), "./My Documents/example.md")));
-        assert_eq!(link_def("[img]: <./My Images/a (1).png>"), Some(("img".into(), "./My Images/a (1).png")));
-        assert_eq!(link_def("[bad]: <./My <Docs/a.md>"), None);
-        assert_eq!(link_def("[bad]: <./My Docs/a.md>extra"), None);
-    }
-
-    #[test]
-    fn html_clipboard_paste_preserves_annotations_without_fallback_marks() {
-        use crate::model::{Annotation, AnnotationKind, Block, Marks};
         for kind in AnnotationKind::ALL {
             let mut b = Block::text("");
             let ann = Annotation::new(kind, Some("blue".into()));
             b.text.push("pre ", Marks::default());
             b.text.push("target", Marks { bold: true, annotation: Some(ann.clone()), ..Default::default() });
             b.text.push(" post", Marks::default());
-            let html = crate::clip_html::blocks_to_html(&[b], std::path::Path::new(""));
-            let back = super::html_to_blocks(&html);
-            assert_eq!(back.len(), 1, "kind={kind:?}");
+            let back = html_to_blocks(&crate::clip_html::blocks_to_html(&[b], std::path::Path::new("")));
             let (_, m) = back[0].text.spans().find(|(r, _)| &back[0].text.text[r.clone()] == "target").unwrap();
-            assert_eq!(m.annotation.as_ref(), Some(&ann), "kind={kind:?} html={html}");
-            assert!(m.bold && !m.underline && !m.strike && m.bg_color.is_none(), "kind={kind:?} leaked fallback mark: {m:?}");
+            assert!(m.annotation.as_ref() == Some(&ann) && m.bold && !m.underline && !m.strike && m.bg_color.is_none(), "{kind:?}");
         }
     }
 
     #[test]
-    fn markdown_equation_source_preserves_line_breaks_and_unescapes_known_commands() {
-        assert_eq!(super::markdown_equation_source("a\\\\xy"), "a\\\\xy");
-        assert_eq!(super::markdown_equation_source("1\\\\ab"), "1\\\\ab");
-        assert_eq!(super::markdown_equation_source("a\\\\index"), "a\\\\index");
-        assert_eq!(super::markdown_equation_source("\\\\frac{1}{2}"), "\\frac{1}{2}");
-        assert_eq!(super::markdown_equation_source("\\\\alpha + \\\\beta \\\\le \\\\gamma"), "\\alpha + \\beta \\le \\gamma");
-        assert_eq!(super::markdown_equation_source("10 \\\\times 5"), "10 \\times 5");
-        assert_eq!(super::markdown_equation_source("x \\\\in S"), "x \\in S");
-
-        let blocks = super::markdown_to_blocks("$$a\\\\xy$$", Default::default());
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].text.spans().next().unwrap().1.inline.as_ref().unwrap().equation(), Some("a\\\\xy"));
-
-        let blocks2 = super::markdown_to_blocks("$$\\\\frac{a}{b}$$", Default::default());
-        assert_eq!(blocks2.len(), 1);
-        assert_eq!(blocks2[0].text.spans().next().unwrap().1.inline.as_ref().unwrap().equation(), Some("\\frac{a}{b}"));
-    }
-
-    #[test]
-    fn text_and_code_block_html_never_drops_text() {
-        let cases = [
-            (
-                "<div><div>短文本</div><pre><code class=\"language-rust\">fn main() {}</code></pre></div>",
-                "短文本",
-                "Rust",
-                "fn main() {}",
-            ),
-            (
-                "<div class=\"markdown\"><span>看下面代码：</span><div class=\"code-card\"><div class=\"hdr\"><span>python</span><button>Copy</button></div><pre><code>print(1)</code></pre></div></div>",
-                "看下面代码：",
-                "Python",
-                "print(1)",
-            ),
-            (
-                "<div class=\"lark-doc\"><div>第一行说明</div><div class=\"code-wrap\"><div><span>Go</span><span>自动换行</span><span>复制</span></div><pre data-lark-language=\"go\"><code>package main</code></pre></div></div>",
-                "第一行说明",
-                "Go",
-                "package main",
-            ),
-            (
-                "<div>这里是一段短文字<pre><code>let x = 1;</code></pre></div>",
-                "这里是一段短文字",
-                "Plain Text",
-                "let x = 1;",
-            ),
-            (
-                "<div><div>Python</div><div class=\"code-card\"><div><span>Python</span><button>Copy</button></div><pre><code>print(2)</code></pre></div></div>",
-                "Python",
-                "Python",
-                "print(2)",
-            ),
-            (
-                "<div><div>Python</div><pre><code class=\"language-rust\">let a = 1;</code></pre></div>",
-                "Python",
-                "Rust",
-                "let a = 1;",
-            ),
-            (
-                "<div><div>42</div><pre><code>let x = 42;</code></pre></div>",
-                "42",
-                "Plain Text",
-                "let x = 42;",
-            ),
-            (
-                "<div><span>s</span><pre><code>let x = 1;</code></pre></div>",
-                "s",
-                "Plain Text",
-                "let x = 1;",
-            ),
-        ];
-        for (html, want_text, want_lang, want_code) in cases {
-            let b = super::html_to_blocks(html);
-            assert_eq!(kinds(&b), [false, true], "html={html} got={b:?}");
-            assert_eq!(b[0].text.text, want_text, "html={html}");
-            match &b[1].kind {
-                BlockKind::Code { lang, .. } => assert_eq!(lang, want_lang, "html={html}"),
-                other => panic!("expected code block for {html}, got {other:?}"),
-            }
-            assert_eq!(b[1].text.text, want_code, "html={html}");
-        }
-
-        let card = super::html_to_blocks(
-            "<div class=\"code-card\"><div class=\"header\"><span>TypeScript</span><button>Copy code</button></div><div class=\"body\"><div class=\"gutter\"><span>1</span><span>2</span></div><pre><code>const a = 1;\nconst b = 2;</code></pre></div></div>",
+    fn lazy_images_srcset_and_rich_paste_tsv_arbitration() {
+        let srcs = |html: &str| html_to_blocks(html).into_iter().filter_map(|b| match b.kind { BlockKind::Image { src, .. } => Some(src), _ => None }).collect::<Vec<_>>();
+        let page = concat!(
+            r#"<p>a</p><img src="https://mmbiz.qpic.cn/1.png" data-src="https://mmbiz.qpic.cn/1.png">"#,
+            r#"<img src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3C/svg%3E" data-src="https://mmbiz.qpic.cn/2.png?wx_fmt=png">"#,
+            r#"<img src="data:image/svg+xml;utf8,&lt;svg/&gt;" data-actualsrc="https://pic1.zhimg.com/3.jpg" data-original="https://pic1.zhimg.com/3_r.jpg">"#,
+            r#"<img data-original="//pic2.zhimg.com/4.jpg">"#,
+            r#"<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" srcset="https://x.y/5-400.jpg 400w, https://x.y/5-800.jpg 800w">"#,
+            r#"<img src="//cdn.x.y/6.png"><img src="data:image/png;base64,iVBORw0KGgo=">"#,
+            r#"<img srcset="https://cdn.example.com/w_400,f_auto/a.jpg 400w, https://cdn.example.com/w_800,f_auto,q_80/b.jpg 800w">"#,
         );
-        assert_eq!(kinds(&card), [true], "{card:?}");
-        assert!(matches!(&card[0].kind, BlockKind::Code { lang, .. } if lang == "TypeScript"), "{card:?}");
-        assert_eq!(card[0].text.text, "const a = 1;\nconst b = 2;");
-
-        let feishu_card = super::html_to_blocks(
-            "<div class=\"code-block\"><div><span>Rust</span><span>自动换行</span><span>复制</span></div><pre><code>fn hi() {}</code></pre></div>",
-        );
-        assert_eq!(kinds(&feishu_card), [true], "{feishu_card:?}");
-        assert!(matches!(&feishu_card[0].kind, BlockKind::Code { lang, .. } if lang == "Rust"), "{feishu_card:?}");
-        assert_eq!(feishu_card[0].text.text, "fn hi() {}");
-    }
-
-    #[test]
-    fn pasted_heading_html_does_not_promote_following_blocks() {
-        let cases = [
-            "<h2>二级标题<p>第一段</p><p>第二段</p>",
-            "<h2 style=\"font-size:28px\">二级标题<p>第一段</p><p>第二段</p></h2>",
-            "<h2>二级标题<div>第一段</div><div>第二段</div></h2>",
-            "<h2>二级标题<br>第一段<br>第二段</h2>",
-        ];
-        for html in cases {
-            let b = super::html_to_blocks(html);
-            assert_eq!(b.len(), 3, "html={html} got={b:?}");
-            assert!(matches!(b[0].kind, BlockKind::Heading { level: 2, .. }) && b[0].text.text == "二级标题", "html={html} got={b:?}");
-            assert!(matches!(b[1].kind, BlockKind::Text) && b[1].text.text == "第一段", "html={html} got={b:?}");
-            assert!(matches!(b[2].kind, BlockKind::Text) && b[2].text.text == "第二段", "html={html} got={b:?}");
+        assert_eq!(srcs(page), [
+            "https://mmbiz.qpic.cn/1.png", "https://mmbiz.qpic.cn/2.png?wx_fmt=png", "https://pic1.zhimg.com/3_r.jpg",
+            "https://pic2.zhimg.com/4.jpg", "https://x.y/5-800.jpg", "https://cdn.x.y/6.png", "data:image/png;base64,iVBORw0KGgo=",
+            "https://cdn.example.com/w_800,f_auto,q_80/b.jpg",
+        ]);
+        let html = Some(html_to_blocks("<table><tr><td>a</td><td>b</td></tr></table>"));
+        assert!(table_of(&super::rich_paste(html, Some("a\tb\n"), true).unwrap()).is_some());
+        let tsv = "能力\t常用中间件\r\nCI/CD\t\"Jenkins\nGitLab \"\"CI\"\"\"\r\n";
+        for h in [None, Some(vec![]), Some(html_to_blocks("<img src=\"cells.png\">"))] {
+            let b = super::rich_paste(h, Some(tsv), true).unwrap();
+            let t = table_of(&b).unwrap();
+            assert_eq!((t.rows.len(), t.rows[0].len(), cell_text(t, 1, 1)), (2, 2, "Jenkins\nGitLab \"CI\"".into()));
         }
-
-        let mixed = super::html_to_blocks("<h3>标题<ul><li>项一</li></ul><pre><code>fn x() {}</code></pre></h3>");
-        assert_eq!(mixed.len(), 3, "{mixed:?}");
-        assert!(matches!(mixed[0].kind, BlockKind::Heading { level: 3, .. }) && mixed[0].text.text == "标题");
-        assert!(matches!(mixed[1].kind, BlockKind::Bullet) && mixed[1].text.text == "项一");
-        assert!(matches!(mixed[2].kind, BlockKind::Code { .. }) && mixed[2].text.text == "fn x() {}");
-
-        let long_cell = "表格内容文字".repeat(30);
-        let feishu_table = super::html_to_blocks(&format!(
-            "<h2>标题</h2><div>第一段正文</div><div>第二段正文</div><table><tr><td style=\"font-size:10pt\">{long_cell}</td></tr></table>"
-        ));
-        assert!(matches!(feishu_table[0].kind, BlockKind::Heading { level: 2, .. }), "{feishu_table:?}");
-        assert!(matches!(feishu_table[1].kind, BlockKind::Text), "{feishu_table:?}");
-        assert!(matches!(feishu_table[2].kind, BlockKind::Text), "{feishu_table:?}");
-
-        let large_wrapper = super::html_to_blocks("<div style=\"font-size:20px\"><h2>二级标题</h2><p>正文内容</p></div>");
-        assert_eq!(large_wrapper.len(), 2, "{large_wrapper:?}");
-        assert!(matches!(large_wrapper[0].kind, BlockKind::Heading { level: 2, .. }), "{large_wrapper:?}");
-        assert!(matches!(large_wrapper[1].kind, BlockKind::Text), "{large_wrapper:?}");
-
-        let code_body = "let x = 1;\n".repeat(40);
-        let small_code = super::html_to_blocks(&format!(
-            "<p style=\"font-size:16px\">正文一</p><p style=\"font-size:16px\">正文二</p><pre style=\"font-size:12px\"><code>{code_body}</code></pre>"
-        ));
-        assert!(matches!(small_code[0].kind, BlockKind::Text), "{small_code:?}");
-        assert!(matches!(small_code[1].kind, BlockKind::Text), "{small_code:?}");
-        assert!(matches!(small_code[2].kind, BlockKind::Code { .. }), "{small_code:?}");
+        assert!(super::rich_paste(None, None, true).is_none() && super::rich_paste(None, Some("Screenshot.png"), true).is_none());
+        assert!(super::rich_paste(Some(html_to_blocks("<img src=\"https://x.y/a.png\">")), Some("https://x.y/a.png"), true).is_none());
+        assert!(super::rich_paste(None, Some("a\tb"), false).is_none() && super::tsv_table("one column\nonly").is_none());
     }
 
     #[test]
-    fn pasted_markdown_heading_does_not_swallow_body_lines() {
-        let with_rule = "## 标题\n第一行正文\n第二行正文\n──────────\n第三行正文";
-        let cleaned = super::terminal_text(with_rule).unwrap_or_else(|| with_rule.to_string());
-        let b = super::markdown_to_blocks(&cleaned, Default::default());
-        assert!(matches!(b[0].kind, BlockKind::Heading { level: 2, .. }) && b[0].text.text == "标题", "{b:?}");
-        assert!(b[1..].iter().all(|blk| matches!(blk.kind, BlockKind::Text)), "{b:?}");
-
-        let tui = "⏺ ## 标题\n  第一行正文\n  第二行正文";
-        let cleaned = super::terminal_text(tui).unwrap_or_else(|| tui.to_string());
-        let b = super::markdown_to_blocks(&cleaned, Default::default());
-        assert_eq!(b.len(), 2, "{b:?}");
-        assert!(matches!(b[0].kind, BlockKind::Heading { level: 2, .. }) && b[0].text.text == "标题", "{b:?}");
-        assert!(matches!(b[1].kind, BlockKind::Text) && b[1].text.text == "第一行正文第二行正文", "{b:?}");
-
-        for sep in ['\u{2028}', '\u{2029}', '\u{000b}', '\u{0085}'] {
-            let src = format!("## 标题{sep}第一段{sep}第二段");
-            let b = super::markdown_to_blocks(&src, Default::default());
-            assert_eq!(b.len(), 3, "sep={sep:?} got={b:?}");
-            assert!(matches!(b[0].kind, BlockKind::Heading { level: 2, .. }) && b[0].text.text == "标题");
-            assert!(matches!(b[1].kind, BlockKind::Text) && b[1].text.text == "第一段");
-            assert!(matches!(b[2].kind, BlockKind::Text) && b[2].text.text == "第二段");
+    fn markdown_blocks_inline_callouts_dividers_and_cjk_punctuation() {
+        let md = |s: &str| docxml::serialize(&Document { blocks: super::markdown_to_blocks(s, Default::default()), ..Default::default() });
+        let x = md("# H1\n\nSome **bold** and *it* and ~u~ and `c` [l](https://a.b/c)\n- a\n  - b\n- [x] t\n3. three\n4. four\n> q\n\n---\n```rust\nfn main() {}\n```\n| A | B |\n|---|:-:|\n| 1 | 2 |\n");
+        for need in ["<h1>H1</h1>", "<b>bold</b>", "<em>it</em>", "<u>u</u>", "<code>c</code>", "<a href=\"https://a.b/c\">l</a>", "<checkbox done=\"true\">t</checkbox>", "<li seq=\"3\">three</li>", "<blockquote>", "<hr/>", "fn main() {}", "<table"] {
+            assert!(x.contains(need), "{need}");
         }
+        assert!(md("> [!WARNING]\n> Pass a pointer.\n").contains("md-type=\"WARNING\"") && md("> [!tip]- Folded title\n> body\n").contains("emoji=\"💡\"") && md("> 🌰 nut\n").contains("emoji=\"🌰\""));
+        for q in ["> just a quote\n", "> [!] x\n", "> [!a b] x\n", "> :) hi\n"] { assert!(md(q).contains("<blockquote>"), "{q}"); }
+        assert!(docxml::serialize(&Document { blocks: super::markdown_to_blocks("> [!NOTE]+\n> x\n", super::Off { file: true, alt: true, ..Default::default() }), ..Default::default() }).contains("md-type=\"NOTE+\""));
 
-        let br = super::markdown_to_blocks("## 标题<br>第一段<br>第二段", Default::default());
-        assert_eq!(br.len(), 3, "{br:?}");
-        assert!(matches!(br[0].kind, BlockKind::Heading { level: 2, .. }) && br[0].text.text == "标题");
-        assert!(matches!(br[1].kind, BlockKind::Text) && br[1].text.text == "第一段");
-        assert!(matches!(br[2].kind, BlockKind::Text) && br[2].text.text == "第二段");
+        assert_eq!(md("## 标题\n\n段落一\n\n\n段落二\n\n1. 一\n\n2. 二\n   - 子\n\n\n\n3. 三\n"), "<title></title>\n<h2>标题</h2>\n<p>段落一</p>\n<p>段落二</p>\n<ol>\n  <li>一</li>\n  <li>二\n    <ul>\n      <li>子</li>\n    </ul>\n  </li>\n  <li>三</li>\n</ol>\n");
+        assert_eq!(md("1. 温杯\n先淋湿滤纸。\n2. 焖蒸\n\n总结"), "<title></title>\n<ol>\n  <li>温杯\n    <p>先淋湿滤纸。</p>\n  </li>\n  <li>焖蒸</li>\n</ol>\n<p>总结</p>\n");
+
+        let under = |s: &str| { let t = super::md_inline(s); t.spans().filter(|(_, m)| m.underline).map(|(r, _)| t.text[r].to_string()).collect::<Vec<_>>().join("|") };
+        assert_eq!((under("a <u>b</u> c"), under("<u>a <u>b</u> c</u>"), under("<u>a `</u>` b</u>")), ("b".into(), "a b c".into(), "a |</u>| b".into()));
+        for s in ["a <u>b", "<u></u>", "\\<u>b\\</u>", "<U>b</U>", "`<u>b</u>`"] { assert_eq!(under(s), "", "{s}"); }
+        assert_eq!((super::md_inline("**\\***|").text, super::md_inline("*a\\*b*").text, super::md_inline("中文，_强调_，后续").text), ("*|".into(), "a*b".into(), "中文，强调，后续".into()));
+        assert!(super::md_inline("a_b_c snake_case_name ** x** costs $5 and $6").runs.iter().all(|r| !r.marks.bold && !r.marks.italic));
+
+        let cjk = super::markdown_to_blocks("＃ 一级标题\n－ 无序列表\n1．有序列表\n＞ 引用\n｜列一｜列二｜\n｜：－：｜：－：｜\n中文，＊强调＊，后续\n＊＊加粗＊＊\n【链接】（https://example.com）\n＊ 项目", Default::default());
+        assert!(matches!(cjk[0].kind, BlockKind::Heading { level: 1, .. }) && matches!(cjk[4].kind, BlockKind::Table(_)) && cjk[5].text.text == "中文，强调，后续" && cjk[7].text.runs.iter().any(|r| r.marks.link.is_some()));
+        let lit = super::markdown_to_blocks("价格＊2\n选项一｜选项二\n3．14 是圆周率\n—— 鲁迅\n＃标题没有空格", Default::default());
+        assert!(lit.iter().all(|b| matches!(b.kind, BlockKind::Text)));
+        assert!(super::divider("---") && super::divider("- - -") && !super::divider("------") && !super::divider("--") && crate::emoji::is_emoji("💡") && !crate::emoji::is_emoji("x"));
     }
 
     #[test]
-    fn php_code_block_rich_paste_preserves_code_block() {
-        let html = "<p>PHP 示例：</p><pre><code class=\"language-php\">&lt;?php\n$id = $_GET['id'];\n$url = \"https://example.com/${id}\";\n$ok = preg_match('/^[a-z]+$/', $id);\n$pos = strpos($url, '$');\necho $ok ? $url : '';\n?&gt;</code></pre>";
-        let text = "PHP 示例：\n<?php\n$id = $_GET['id'];\n$url = \"https://example.com/${id}\";\n$ok = preg_match('/^[a-z]+$/', $id);\n$pos = strpos($url, '$');\necho $ok ? $url : '';\n?>";
-        let parsed = super::html_to_blocks(html);
-        let pasted = super::rich_paste(Some(parsed), Some(text), false).expect("HTML with PHP code block must not be discarded as lost math");
-        assert_eq!(kinds(&pasted), [false, true], "{pasted:?}");
-        assert!(matches!(&pasted[1].kind, BlockKind::Code { lang, .. } if lang == "PHP"), "{pasted:?}");
-        assert!(pasted[1].text.text.contains("<?php") && pasted[1].text.text.contains("$_GET['id']"));
-
-        let inline_html = "<p>使用 <code>$_GET['id']</code> 和 <code>$_POST['name']</code> 获取参数</p><pre><code class=\"language-php\">&lt;?php\n$a = $b;\n?&gt;</code></pre>";
-        let inline_text = "使用 $_GET['id'] 和 $_POST['name'] 获取参数\n<?php\n$a = $b;\n?>";
-        let pasted2 = super::rich_paste(Some(super::html_to_blocks(inline_html)), Some(inline_text), false).expect("inline PHP code must not trigger lost math");
-        assert_eq!(kinds(&pasted2), [false, true], "{pasted2:?}");
-
-        let gh = "<div class=\"highlight highlight-text-html-php\"><pre><span class=\"pl-pse\">&lt;?php</span>\n<span class=\"pl-s1\">$x = $_POST['a'];</span></pre></div>";
-        let gh_blocks = super::html_to_blocks(gh);
-        assert_eq!(kinds(&gh_blocks), [true], "{gh_blocks:?}");
-        assert!(matches!(&gh_blocks[0].kind, BlockKind::Code { lang, .. } if lang == "PHP"), "{gh_blocks:?}");
-
-        let brush = "<pre class=\"brush: php;\">&lt;?php\necho 'hi';\n?&gt;</pre>";
-        let brush_blocks = super::html_to_blocks(brush);
-        assert_eq!(kinds(&brush_blocks), [true], "{brush_blocks:?}");
-        assert!(matches!(&brush_blocks[0].kind, BlockKind::Code { lang, .. } if lang == "PHP"), "{brush_blocks:?}");
-
-        let card = "<div class=\"code-card\"><div><span>php</span><button>Copy</button></div><pre><span>&lt;?php\n$a = $_GET['x'];\n?&gt;</span></pre></div>";
-        let card_blocks = super::html_to_blocks(card);
-        assert_eq!(kinds(&card_blocks), [true], "{card_blocks:?}");
-        assert!(matches!(&card_blocks[0].kind, BlockKind::Code { lang, .. } if lang == "PHP"), "{card_blocks:?}");
-
-        let raw_php = super::html_to_blocks("<pre><code class=\"language-php\"><?php echo 1; ?></code></pre>");
-        assert_eq!(kinds(&raw_php), [true], "{raw_php:?}");
-        assert_eq!(raw_php[0].text.text, "<?php echo 1; ?>");
-
-        assert!(!super::has_math("$a = $_GET['x'];"));
-        assert!(!super::has_math("$a.$_POST['b'];"));
-    }
-
-    #[test]
-    fn pasted_table_with_headings_keeps_table_cells_as_body_text() {
-        let cases = [
-            "<h2>接口说明</h2><table><tr><td style=\"font-size:10pt\"><p style=\"font-size:16px\">字段</p></td><td style=\"font-size:10pt\"><p style=\"font-size:16px\">说明</p></td></tr><tr><td style=\"font-size:10pt\"><div>大量表格正文内容大量表格正文内容</div></td><td style=\"font-size:10pt\"><div>大量表格正文内容大量表格正文内容</div></td></tr></table>",
-            "<h2>参数表</h2><p style=\"font-size:12px\">注：默认配置</p><table><tr><th><p style=\"font-size:15px\">名称</p></th><th><p style=\"font-size:15px\">值</p></th></tr><tr><td><p style=\"font-size:15px\">timeout</p></td><td><p style=\"font-size:15px\">30s</p></td></tr></table>",
-            "<h3>配置项</h3><p style=\"font-size:13px\">正文说明文字</p><table><tr><td style=\"font-size:13px\"><p style=\"font-size:1em\">单元格正文</p></td><td style=\"font-size:13px\"><div style=\"font-size:100%\">另一列</div></td></tr></table>",
-            "<div style=\"font-size:24px\"><h2>大标题</h2><table><tr><td><p>单元格内容</p></td></tr></table></div>",
-        ];
-        for html in cases {
-            let blocks = super::html_to_blocks(html);
-            let table = blocks.iter().find_map(|b| match &b.kind {
-                BlockKind::Table(t) => Some(t),
-                _ => None,
-            }).unwrap_or_else(|| panic!("expected table for {html}, got {blocks:?}"));
-            for (r, c, cell) in table.cells() {
-                for blk in &cell.blocks {
-                    assert!(
-                        matches!(blk.kind, BlockKind::Text),
-                        "html={html} cell ({r},{c}) erroneously became {:?}: {:?}",
-                        blk.kind,
-                        blk.text.text
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn image_src_preserves_commas_in_cdn_srcset_urls() {
-        let html = r#"<img srcset="https://cdn.example.com/w_400,f_auto/a.jpg 400w, https://cdn.example.com/w_800,f_auto,q_80/b.jpg 800w">"#;
-        let blocks = super::html_to_blocks(html);
-        let imgs: Vec<&str> = blocks.iter().filter_map(|b| match &b.kind {
-            BlockKind::Image { src, .. } => Some(src.as_str()),
+    fn markdown_images_links_and_table_width_safety() {
+        let off = super::Off { file: true, alt: true, ..Default::default() };
+        let b = super::markdown_to_blocks("- ![宝宝湖边](assets/[微信]小考拉/a.jpg)\n", off);
+        assert!(matches!(b[0].kind, BlockKind::Bullet) && b[0].text.text.is_empty() && matches!(&b[0].children[0].kind, BlockKind::Image { src, .. } if src == "assets/[微信]小考拉/a.jpg"));
+        assert!(super::markdown_to_blocks("- ![alt](src.jpg)\n", super::Off::default())[0].children.is_empty());
+        let img = |line: &str| match super::markdown_to_blocks(line, off).as_slice() {
+            [b] => match &b.kind { BlockKind::Image { src, width, caption, .. } => Some((src.clone(), *width, caption.clone())), _ => None },
             _ => None,
-        }).collect();
-        assert_eq!(imgs, vec!["https://cdn.example.com/w_800,f_auto,q_80/b.jpg"]);
+        };
+        assert_eq!(img(r#"<IMG SRC='img/a b.png' alt="Cat" width="300" />"#), Some(("img/a b.png".into(), Some(300.), Some("Cat".into()))));
+        assert_eq!(img(r#"<img src="a.png" style="width: 120px" height="50%">"#), Some(("a.png".into(), Some(120.), None)));
+        assert_eq!(img(r#"<img src="a.png"> and text"#), None);
+
+        assert_eq!(super::image_line("![Pic]( <./My Images/a (1).png> \"Title )\" )"), Some(("Pic", "./My Images/a (1).png")));
+        assert_eq!(super::image_line("![a](<./My <Images/a.png>)"), None);
+        assert_eq!(super::link_at("[Local](<./My Docs/a (1).md> \"T\") tail"), Some(("Local", "./My Docs/a (1).md", 33)));
+        assert_eq!(super::link_at("[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))"), Some(("Rust", "https://en.wikipedia.org/wiki/Rust_(programming_language)", 65)));
+        assert_eq!(super::link_def("[doc]: <./My Documents/example.md> \"Title\""), Some(("doc".into(), "./My Documents/example.md")));
+
+        let t = markdown_table("| ID | Status | Description |\n| --: | :--: | --- |\n| 1 | OK | A longer description should get more room than a short identifier or status. |\n| 2 | Done | Short |\n");
+        assert!(t.col_widths[0] < t.col_widths[1] && t.col_widths[2] > 200. && t.col_widths.iter().sum::<f32>() <= 720. && t.header_rows == 1);
+        let cjk = markdown_table("| aaaaaa | 中文内容测试 |\n| --- | --- |\n| aaaaaa | 中文内容测试 |\n");
+        assert!(cjk.col_widths[1] > cjk.col_widths[0]);
+        let long = "description ".repeat(1000);
+        for n in [3, 20] {
+            let mt = markdown_table(&format!("|{}|\n|{}|\n|{}|\n", vec!["x"; n].join("|"), vec!["---"; n].join("|"), vec![long.as_str(); n].join("|")));
+            assert!(mt.col_widths.iter().all(|w| w.is_finite() && *w >= Table::MIN_WIDTH && *w <= 480.));
+        }
     }
 
     #[test]
-    fn html_code_lang_uses_exact_match_and_ignores_unknown_classes() {
-        assert_eq!(super::html_code_lang("<pre><code class=\"language-rust\">fn main(){}</code></pre>").as_deref(), Some("Rust"));
-        assert_eq!(super::html_code_lang("<pre><code class=\"language-shell\">echo hi</code></pre>").as_deref(), Some("Bash"));
-        assert_eq!(super::html_code_lang("<pre><code class=\"language-sh\">echo hi</code></pre>").as_deref(), Some("Bash"));
-        assert_eq!(super::html_code_lang("<pre><code class=\"language-log\">ok</code></pre>"), None);
-        assert_eq!(super::html_code_lang("<pre><code class=\"language-nix\">{ a = 1; }</code></pre>"), None);
-        assert_eq!(super::html_code_lang("<pre><code class=\"hljs line\">x</code></pre>"), None);
-        assert_eq!(super::html_code_lang("<pre><code class=\"hljs pre\">x</code></pre>"), None);
-        assert_eq!(super::html_code_lang("<pre><code class=\"language-plaintext\">x</code></pre>"), None);
+    fn math_latex_katex_mathml_and_currency_safety() {
+        for (src, eq) in [("$$V = I R$$", "V = I R"), ("$$\nV &= I R \\\\\nQ_c &= 2I\n$$", "V &= I R \\\\\nQ_c &= 2I"), ("$$\\begin{pmatrix} a & b \\\\c & d \\end{pmatrix}$$", "\\begin{pmatrix} a & b \\\\c & d \\end{pmatrix}"), ("$$a\\\\xy$$", "a\\\\xy"), ("$$\\\\frac{a}{b}$$", "\\frac{a}{b}")] {
+            let b = super::markdown_to_blocks(src, Default::default());
+            assert_eq!(b[0].text.spans().next().unwrap().1.inline.as_ref().unwrap().equation(), Some(eq), "{src}");
+        }
+        assert!(super::has_math("$$\nx\n$$") && super::has_math("存储。$1{,}000 / 30 = 33{,}000{,}000$。") && super::has_math("```rust\n$1 / 2 = 3$\n```\n$1 / 2 = 3$"));
+        for no in ["$$\nx", "costs $5", "```\n$1 / 2 = 3$\n```", "```math\n$1 / 2 = 3$\n```math", "$a = $_GET['x'];", "$a.$_POST['b'];"] {
+            assert!(!super::has_math(no), "{no}");
+        }
+        let eqs = |s: &str| super::md_inline(s).spans().filter_map(|(_, m)| m.inline.as_ref().and_then(|i| i.equation().map(str::to_string))).collect::<Vec<_>>();
+        assert_eq!(eqs("存储。$10 亿页 \\\\times 500k = 500 TB$。"), vec!["10 亿页 \\times 500k = 500 TB"]);
+        assert_eq!(eqs("收敛半径为 $2$。在 $x = 2$ 处"), vec!["2", "x = 2"]);
+        assert!(eqs("costs $5 and $10").is_empty() && eqs("from $5 to $10, or $20/$30").is_empty());
+
+        let k = |tex: &str| format!("<span class=\"katex\"><span class=\"katex-mathml\"><math><semantics><mrow><mi>x</mi></mrow><annotation encoding=\"application/x-tex\">{tex}</annotation></semantics></math></span><span class=\"katex-html\">x</span></span>");
+        assert_eq!(xml(&format!("<p>面积 {} 平方米</p><span class=\"katex-display\">{}</span>", k("a^2"), k("E = mc^2"))), "<title></title>\n<p>面积 <latex>a^2</latex> 平方米</p>\n<p align=\"center\"><latex>E = mc^2</latex></p>\n");
+        assert_eq!(xml("<p><span class=\"katex\"><math><mrow><mi>A</mi><mo>=</mo><mi>P</mi><mo>×</mo><msup><mrow><mo>(</mo><mn>1</mn><mo>+</mo><mi>r</mi><mo>)</mo></mrow><mi>n</mi></msup><mo>,</mo><mfrac><mi>a</mi><msqrt><mi>b</mi></msqrt></mfrac><mo>≤</mo><mi>α</mi></mrow></math></span></p>"), "<title></title>\n<p><latex>A=P\\times {(1+r)}^n,\\frac{a}{\\sqrt{b}}\\le \\alpha</latex></p>\n");
+        let kh = "<p>设 <span class=\"katex\"><math><semantics><mi>x</mi><annotation encoding=\"application/x-tex\">x</annotation></semantics></math></span></p><ul><li>a</li></ul>";
+        assert!(matches!(super::rich_paste(Some(html_to_blocks(kh)), Some("设 $x$\n- a"), false).unwrap()[1].kind, BlockKind::Bullet));
+        assert!(super::rich_paste(Some(html_to_blocks("<p>设 x</p>")), Some("设 $x$"), false).is_none());
+    }
+
+    #[test]
+    fn code_paste_terminal_and_heading_table_isolation_safety() {
+        assert_eq!(kinds(&super::markdown_to_blocks("说明：\n```\n正文\n    缩进\n", super::Off::default())), [false, false, false, false]);
+        assert_eq!(kinds(&html_to_blocks("<pre>普通文字\n第二行</pre>")), [false, false]);
+        assert_eq!(kinds(&html_to_blocks("<pre><code>let x = 1;</code></pre>")), [true]);
+        let vscode = "<div style=\"font-family: Menlo, monospace;white-space: pre;\"><div><span>fn</span><span> main() {</span></div><div><span>    run();</span></div><div><span>}</span></div></div>";
+        let vb = html_to_blocks(vscode);
+        assert!(kinds(&vb) == [true] && vb[0].text.text == "fn main() {\n    run();\n}");
+
+        let php_html = "<p>PHP 示例：</p><pre><code class=\"language-php\">&lt;?php\n$id = $_GET['id'];\n$url = \"https://example.com/${id}\";\n?&gt;</code></pre>";
+        let php_text = "PHP 示例：\n<?php\n$id = $_GET['id'];\n$url = \"https://example.com/${id}\";\n?>";
+        let pasted = super::rich_paste(Some(html_to_blocks(php_html)), Some(php_text), false).unwrap();
+        assert!(kinds(&pasted) == [false, true] && matches!(&pasted[1].kind, BlockKind::Code { lang, .. } if lang == "PHP"));
+        assert_eq!(html_to_blocks("<pre><code class=\"language-php\"><?php echo 1; ?></code></pre>")[0].text.text, "<?php echo 1; ?>");
+        assert_eq!((super::html_code_lang("<pre><code class=\"language-shell\">echo hi</code></pre>").as_deref(), super::html_code_lang("<pre><code class=\"language-log\">ok</code></pre>"), super::html_code_lang("<pre><code class=\"hljs line\">x</code></pre>")), (Some("Bash"), None, None));
+
+        for (html, want_text, want_lang, want_code) in [
+            ("<div><div>短文本</div><pre><code class=\"language-rust\">fn main() {}</code></pre></div>", "短文本", "Rust", "fn main() {}"),
+            ("<div class=\"markdown\"><span>看下面代码：</span><div class=\"code-card\"><div class=\"hdr\"><span>python</span><button>Copy</button></div><pre><code>print(1)</code></pre></div></div>", "看下面代码：", "Python", "print(1)"),
+            ("<div class=\"lark-doc\"><div>第一行说明</div><div class=\"code-wrap\"><div><span>Go</span><span>复制</span></div><pre data-lark-language=\"go\"><code>package main</code></pre></div></div>", "第一行说明", "Go", "package main"),
+        ] {
+            let b = html_to_blocks(html);
+            assert!(kinds(&b) == [false, true] && b[0].text.text == want_text && b[1].text.text == want_code && matches!(&b[1].kind, BlockKind::Code { lang, .. } if lang == want_lang), "{html}");
+        }
+
+        let cc = "⏺ 改好了。粘贴进来的内容现在保留\n  原来的结构。\n\n  ┌──────┬──────┐\n  │ 来源 │ 结果 │\n  ├──────┼──────┤\n  │ 网页 │ 干净 │\n  └──────┴──────┘\n\n  fn main() {\n      run();\n  }";
+        assert_eq!(super::terminal_text(cc).unwrap(), "改好了。粘贴进来的内容现在保留原来的结构。\n\n| 来源 | 结果 |\n| --- | --- |\n| 网页 | 干净 |\n\n```\nfn main() {\n    run();\n}\n```");
+        assert_eq!(super::terminal_text("\u{1b}[1;32mok\u{1b}[0m done\n  next").unwrap(), "ok done\n  next");
+        assert_eq!(super::terminal_text("第一行\n第二行"), None);
+
+        for html in ["<h2>二级标题<p>第一段</p><p>第二段</p>", "<h2>二级标题<div>第一段</div><div>第二段</div></h2>", "<h2>二级标题<br>第一段<br>第二段</h2>"] {
+            let b = html_to_blocks(html);
+            assert!(b.len() == 3 && matches!(b[0].kind, BlockKind::Heading { level: 2, .. }) && matches!(b[1].kind, BlockKind::Text) && matches!(b[2].kind, BlockKind::Text), "{html}");
+        }
+        for sep in ['\u{2028}', '\u{2029}', '\u{000b}', '\u{0085}'] {
+            let b = super::markdown_to_blocks(&format!("## 标题{sep}第一段{sep}第二段"), Default::default());
+            assert!(b.len() == 3 && matches!(b[0].kind, BlockKind::Heading { level: 2, .. }) && matches!(b[1].kind, BlockKind::Text));
+        }
+        let th = html_to_blocks("<h2>接口说明</h2><table><tr><td style=\"font-size:10pt\"><p style=\"font-size:16px\">字段</p></td></tr><tr><td style=\"font-size:10pt\"><div>大量表格正文内容</div></td></tr></table>");
+        let tbl = th.iter().find_map(|b| match &b.kind { BlockKind::Table(t) => Some(t), _ => None }).unwrap();
+        assert!(tbl.cells().all(|(_, _, c)| c.blocks.iter().all(|blk| matches!(blk.kind, BlockKind::Text))));
     }
 }

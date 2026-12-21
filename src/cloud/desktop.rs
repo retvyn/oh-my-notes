@@ -805,7 +805,7 @@ pub fn version(key: &str, sha: &str, cx: &mut App) -> Task<anyhow::Result<Vec<u8
     })
 }
 
-pub fn version_at(key: &str, commit: &str, path: &str, cx: &mut App) -> Task<anyhow::Result<Vec<u8>>> {
+fn version_at(key: &str, commit: &str, path: &str, cx: &mut App) -> Task<anyhow::Result<Vec<u8>>> {
     let r = run_for(key, cx);
     let (commit, path) = (commit.to_string(), path.to_string());
     cx.background_spawn(async move {
@@ -856,8 +856,6 @@ fn ctx_remote(ctx: &runtime::Ctx, lib: &str) -> fdl_core::remote::cloud::OhMyNot
     let s = fdl_core::remote::cloud::Session { base: ctx.home.base.clone(), token: ctx.token.clone(), device_id: ctx.device.id.clone(), device_name: ctx.device.name.clone(), app: local::app_header(local::platform()) };
     fdl_core::remote::cloud::OhMyNotesCloud::new(ctx.http.clone(), s, lib).with_cache(ctx.home.objects(&ctx.user))
 }
-
-pub fn ready(cx: &App) -> bool { cx.try_global::<Rt>().is_none_or(|r| !r.0.home.self_hosted() || r.0.device.is_some()) }
 
 fn setup(s: Option<Setup>, cx: &mut App) {
     if s.is_some() { ensure_started(cx) }

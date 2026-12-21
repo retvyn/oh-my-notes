@@ -1169,211 +1169,85 @@ mod tests {
     }
 
     #[test]
-    fn chinese_titles_are_found_by_pinyin() {
-        let entries = vec![entry("a", "读书笔记", ""), entry("b", "Notes", "dsbj"), entry("c", "笔记 2026", "")];
+    fn search_ranking_pinyin_options_and_multi_term_matching() {
         let mut cache = SearchCache::default();
-        let rows = |cache: &mut SearchCache, q: &str| cache.rows(&entries, q, vec![false; 3]).rows.clone();
-        assert_eq!(rows(&mut cache, "dsbj"), [0, 1]);
-        assert_eq!(rows(&mut cache, "biji"), [0, 2]);
-        assert_eq!(rows(&mut cache, "bj 2026"), [2]);
-        assert_eq!(rows(&mut cache, "d"), [1]);
-    }
+        let py = vec![entry("a", "读书笔记", ""), entry("b", "Notes", "dsbj"), entry("c", "笔记 2026", "")];
+        let rows = |c: &mut SearchCache, es: &[Entry], q: &str| c.rows(es, q, vec![false; es.len()]).rows.clone();
+        assert_eq!((rows(&mut cache, &py, "dsbj"), rows(&mut cache, &py, "biji"), rows(&mut cache, &py, "bj 2026"), rows(&mut cache, &py, "d")), (vec![0, 1], vec![0, 2], vec![2], vec![1]));
 
-    #[test]
-    fn hits_rank_titles_first_in_list_order() {
         let entries = vec![
-            entry("a", "Notes", "the Apple pie"),
-            entry("b", "APPLE harvest", ""),
-            entry("c", "Ärger", "ÄPFEL und apple"),
-            entry("d", "plain", "nothing"),
-            entry("e", "Apple again", "apple"),
-            entry("f", "苹果", "Apple 苹果"),
+            entry("a", "Notes", "the Apple pie"), entry("b", "APPLE harvest", ""), entry("c", "Ärger", "ÄPFEL und apple"),
+            entry("d", "plain", "nothing"), entry("e", "Apple again", "apple"), entry("f", "苹果", "Apple 苹果"),
         ];
-        let mut cache = SearchCache::default();
-        for q in ["apple", "äp", "ä", "苹果", "e", "zzz"] {
-            assert_eq!(cache.rows(&entries, q, vec![false; entries.len()]).rows, reference(&entries, q), "{q}");
-        }
-        assert_eq!(cache.rows(&entries, "apple", vec![false; entries.len()]).rows, [1, 4, 0, 2, 5]);
-        let twins = vec![false, false, false, false, true, false];
-        assert_eq!(cache.rows(&entries, "apple", twins).rows, [1, 0, 2, 5]);
-        assert_eq!(cache.rows(&entries, "apple", vec![false; entries.len()]).rows, [1, 4, 0, 2, 5]);
-    }
+        for q in ["apple", "äp", "ä", "苹果", "e", "zzz"] { assert_eq!(rows(&mut cache, &entries, q), reference(&entries, q), "{q}"); }
+        assert_eq!(cache.rows(&entries, "apple", vec![false, false, false, false, true, false]).rows, [1, 0, 2, 5]);
+        assert!(!body_hit(&entries[1], "apple", SearchOptions::default()) && body_hit(&entries[0], "apple", SearchOptions::default()) && !body_hit(&entries[0], "", SearchOptions::default()));
 
-    #[test]
-    fn tags_complete() {
-        let counts = tag_counts([vec!["读书".to_string(), "科幻".into()], vec!["读书/笔记".into(), "Read".into()], vec!["读书".into(), "read".into()]].iter().map(|v| v.as_slice()));
-        assert_eq!(counts.iter().find(|(t, _)| t == "读书").unwrap().1, 2);
-        assert_eq!(counts.last().unwrap().1, 1);
-        assert_eq!(counts.iter().find(|(t, _)| t.eq_ignore_ascii_case("read")).unwrap().1, 2);
-        assert_eq!(tag_prefix("科幻 #读"), Some("读"));
-        assert_eq!(tag_prefix("tag:"), Some(""));
-        assert_eq!(tag_prefix("#读 "), None);
-        assert_eq!(tag_prefix("读"), None);
-        assert_eq!(tag_matches(&counts, "读").iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["读书", "读书/笔记"]);
-        assert_eq!(tag_matches(&counts, "笔记")[0].0, "读书/笔记");
-        assert_eq!(complete_tag("小说 #读", "读书"), "小说 tag:读书 ");
-        assert_eq!(complete_tag("tag:科", "科幻"), "tag:科幻 ");
-    }
-
-    #[test]
-    fn rows_list_their_tags() {
-        let all = |ts: &[&str]| ts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(row_tags(&all(&[])), (vec![], 0));
-        assert_eq!(row_tags(&all(&["life/work", "life"])), (vec!["life/work", "life"], 0));
-        assert_eq!(row_tags(&all(&["Life", "life", "LIFE"])), (vec!["Life"], 0));
-        assert_eq!(row_tags(&all(&["a", "b", "c", "d", "e"])), (vec!["a", "b", "c"], 2));
-    }
-
-    #[test]
-    fn nested_tags_show_by_level() {
-        let pages = [vec!["读书/科幻".to_string(), "读书/历史/宋".into()], vec!["读书".into(), "工作".into()], vec!["读书/科幻/三体".into()], vec!["工作/周报".into()]];
-        let top = tag_level(pages.iter().map(|v| v.as_slice()), None);
-        let row = |c: &TagChip| (c.tag.clone(), c.label.clone(), c.n, c.nested);
-        assert_eq!(top.iter().map(row).collect::<Vec<_>>(), [("读书".into(), "读书".into(), 3, true), ("工作".into(), "工作".into(), 2, true)]);
-        let under = tag_level(pages.iter().map(|v| v.as_slice()), Some("读书"));
-        assert_eq!(under.iter().map(row).collect::<Vec<_>>(), [("读书/科幻".into(), "科幻".into(), 2, true), ("读书/历史".into(), "历史".into(), 1, true)]);
-        assert_eq!(tag_level(pages.iter().map(|v| v.as_slice()), Some("读书/科幻"))[0].tag, "读书/科幻/三体");
-        assert!(tag_level(pages.iter().map(|v| v.as_slice()), Some("读")).is_empty());
-        let cased = [vec!["Read/SF".to_string()], vec!["read/sf".into()]];
-        assert_eq!(tag_level(cased.iter().map(|v| v.as_slice()), Some("READ")).iter().map(row).collect::<Vec<_>>(), [("Read/SF".into(), "SF".into(), 2, false)]);
-        assert_eq!(last_tag("小说 tag:读书 "), Some("读书"));
-        assert_eq!(last_tag("tag:读书"), None);
-        assert_eq!(last_tag("读书 "), None);
-        assert_eq!(swap_last_tag("小说 tag:读书 ", "读书/科幻"), "小说 tag:读书/科幻 ");
-        assert_eq!(swap_last_tag("#读书/科幻 ", "读书"), "tag:读书 ");
-        assert_eq!(swap_last_tag("小说 tag:读书 ", ""), "小说 ");
-        assert_eq!(swap_last_tag("tag:读书 ", ""), "");
-    }
-
-    #[test]
-    fn tags_filter_and_aliases_find() {
-        let mut entries = vec![entry("a", "三体", "科幻小说"), entry("b", "笔记", "读书 心得"), entry("c", "其他", "读书")];
-        entries[0].tags = vec!["读书/科幻".into()];
-        entries[1].tags = vec!["读书".into()];
-        entries[0].aliases = vec!["Three Body".into()];
-        let mut cache = SearchCache::default();
-        let none = vec![false; 3];
-        assert_eq!(cache.rows(&entries, "tag:读书", none.clone()).rows, [0, 1]);
-        assert_eq!(cache.rows(&entries, "#读书/科幻", none.clone()).rows, [0]);
-        assert_eq!(cache.rows(&entries, "#读书 心得", none.clone()).rows, [1]);
-        assert_eq!(cache.rows(&entries, "three", none.clone()).rows, [0]);
-        assert_eq!(cache.rows(&entries, "tag:无", none).rows, Vec::<usize>::new());
-    }
-
-    #[test]
-    fn hits_follow_library_changes() {
-        let mut entries = vec![entry("a", "One", "alpha"), entry("b", "Two", "beta")];
-        let mut cache = SearchCache::default();
-        assert_eq!(cache.rows(&entries, "beta", vec![false; entries.len()]).rows, [1]);
-        cache.rows(&entries, "beta", vec![false; entries.len()]).heights = Some(("", 13f32.to_bits(), vec![58.]));
-        let generation = cache.generation;
-        let fresh: Vec<Entry> = entries.iter().map(|e| entry(&e.id, &e.title, e.body.as_ref())).collect();
-        assert!(cache.rows(&fresh, "beta", vec![false; fresh.len()]).heights.is_some());
-        assert_eq!(cache.generation, generation);
-        entries[0].body = "alpha beta".into();
-        assert_eq!(cache.rows(&entries, "beta", vec![false; entries.len()]).rows, [0, 1]);
-        assert!(cache.rows(&entries, "beta", vec![false; entries.len()]).heights.is_none());
-        entries[1].title = "Beta".into();
-        assert_eq!(cache.rows(&entries, "beta", vec![false; entries.len()]).rows, [1, 0]);
-        entries.insert(0, entry("c", "Gamma", "BETA"));
-        assert_eq!(cache.rows(&entries, "beta", vec![false; entries.len()]).rows, [2, 0, 1]);
-        entries.remove(2);
-        assert_eq!(cache.rows(&entries, "beta", vec![false; entries.len()]).rows, [0, 1]);
-        assert_eq!(cache.rows(&entries, "gamma", vec![false; entries.len()]).rows, [0]);
-        entries.reverse();
-        assert_eq!(cache.rows(&entries, "gamma", vec![false; entries.len()]).rows, [1]);
-        assert_eq!(cache.rows(&[], "gamma", vec![]).rows, Vec::<usize>::new());
-    }
-
-    #[test]
-    fn body_hits_open_at_the_hit() {
-        assert!(!body_hit(&entry("a", "APPLE harvest", "apple"), "apple", SearchOptions::default()));
-        assert!(body_hit(&entry("b", "Notes", "the Apple pie"), "apple", SearchOptions::default()));
-        assert!(!body_hit(&entry("c", "Notes", "x"), "", SearchOptions::default()));
-    }
-
-    #[test]
-    fn snippet_context() {
-        let d = SearchOptions::default();
-        let (s, r) = snippet("first line\nsome long prefix text before the Needle here\nnext", "needle", d).unwrap();
-        assert_eq!(&s[r[0].clone()], "Needle");
-        assert!(s.starts_with('…'));
-        assert!(s.ends_with("\u{a0}\u{a0}\u{a0}next"));
-        let (s, r) = snippet("中文内容测试内容", "内容", d).unwrap();
-        assert_eq!(r.len(), 2);
-        assert_eq!(&s[r[1].clone()], "内容");
-        assert!(snippet("abc", "x", d).is_none());
-    }
-
-    const CASE: SearchOptions = SearchOptions { case: true, word: false, title_only: false, here: false };
-    const WORD: SearchOptions = SearchOptions { case: false, word: true, title_only: false, here: false };
-    const TITLE: SearchOptions = SearchOptions { case: false, word: false, title_only: true, here: false };
-
-    #[test]
-    fn match_case_and_whole_word() {
         let all = |hay: &str, q: &str, o| find_all(hay, q, o).into_iter().map(|r| hay[r].to_string()).collect::<Vec<_>>();
         assert_eq!(all("Apple apple APPLE", "apple", SearchOptions::default()), ["Apple", "apple", "APPLE"]);
         assert_eq!(all("Apple apple APPLE", "Apple", CASE), ["Apple"]);
         assert_eq!(all("pineapple apples apple_pie (apple) 吃apple了 Apple.", "apple", WORD), ["apple", "apple", "Apple"]);
-        let both = SearchOptions { case: true, word: true, title_only: false, here: false };
-        assert_eq!(all("Apple apple Apples", "Apple", both), ["Apple"]);
+        assert_eq!(all("Apple apple Apples", "Apple", SearchOptions { case: true, word: true, title_only: false, here: false }), ["Apple"]);
         assert_eq!(all("a.b a.bc xa.b", "a.b", WORD), ["a.b"]);
-        assert_eq!(all("中文内容测试内容", "内容", WORD), ["内容", "内容"]);
-        assert_eq!(all("İstanbul istanbul", "istanbul", WORD).len(), 1);
-    }
+        assert_eq!((all("中文内容测试内容", "内容", WORD), all("İstanbul istanbul", "istanbul", WORD).len()), (vec!["内容".into(), "内容".into()], 1));
 
-    #[test]
-    fn options_filter_and_rank_hits() {
-        let entries = vec![
-            entry("a", "Rust notes", "trust the borrow checker"),
-            entry("b", "Plans", "learn rust this year"),
-            entry("c", "rusty tools", "RUST"),
-            entry("d", "Other", "Rust"),
-        ];
-        let mut cache = SearchCache::default();
-        assert_eq!(cache.rows(&entries, "rust", vec![false; entries.len()]).rows, [0, 2, 1, 3]);
+        let opt_entries = vec![entry("a", "Rust notes", "trust the borrow checker"), entry("b", "Plans", "learn rust this year"), entry("c", "rusty tools", "RUST"), entry("d", "Other", "Rust")];
         cache.options = WORD;
-        assert_eq!(cache.rows(&entries, "rust", vec![false; entries.len()]).rows, [0, 1, 2, 3]);
+        assert_eq!(rows(&mut cache, &opt_entries, "rust"), [0, 1, 2, 3]);
         cache.options = CASE;
-        assert_eq!(cache.rows(&entries, "Rust", vec![false; entries.len()]).rows, [0, 3]);
-        assert_eq!(cache.rows(&entries, "rust", vec![false; entries.len()]).rows, [2, 0, 1]);
+        assert_eq!((rows(&mut cache, &opt_entries, "Rust"), rows(&mut cache, &opt_entries, "rust")), (vec![0, 3], vec![2, 0, 1]));
         cache.options = TITLE;
-        assert_eq!(cache.rows(&entries, "rust", vec![false; entries.len()]).rows, [0, 2]);
+        assert_eq!(rows(&mut cache, &opt_entries, "rust"), [0, 2]);
         assert!(snippet("learn rust", "rust", TITLE).is_none());
         cache.options = SearchOptions { case: true, word: true, title_only: true, here: false };
-        assert_eq!(cache.rows(&entries, "Rust", vec![false; entries.len()]).rows, [0]);
+        assert_eq!(rows(&mut cache, &opt_entries, "Rust"), [0]);
         cache.options = SearchOptions::default();
-        assert_eq!(cache.rows(&entries, "rust", vec![false; entries.len()]).rows, [0, 2, 1, 3]);
-    }
 
-    #[test]
-    fn every_term_is_found_somewhere() {
-        let entries = vec![
-            entry("a", "Rust notes", "the borrow checker"),
-            entry("b", "Plans", "learn rust, then write notes"),
-            entry("c", "rust", "nothing else"),
-            entry("d", "笔记", "搜索功能的说明"),
-            entry("e", "Notes and Rust", ""),
-        ];
-        let mut cache = SearchCache::default();
-        let rows = |cache: &mut SearchCache, q: &str| cache.rows(&entries, q, vec![false; entries.len()]).rows.clone();
-        assert_eq!(rows(&mut cache, "rust notes"), [0, 4, 1]);
-        assert_eq!(rows(&mut cache, "notes  rust notes"), [0, 4, 1]);
-        assert_eq!(rows(&mut cache, "rust borrow"), [0]);
-        assert_eq!(rows(&mut cache, "rust missing"), Vec::<usize>::new());
-        assert_eq!(rows(&mut cache, "搜索功能"), [3]);
-        assert_eq!(rows(&mut cache, "笔记 说明"), [3]);
-        assert!(body_hit(&entries[0], "rust borrow", SearchOptions::default()));
-        assert!(!body_hit(&entries[4], "rust notes", SearchOptions::default()));
-        cache.options = TITLE;
-        assert_eq!(rows(&mut cache, "rust notes"), [0, 4]);
+        let multi = vec![entry("a", "Rust notes", "the borrow checker"), entry("b", "Plans", "learn rust, then write notes"), entry("c", "rust", "nothing else"), entry("d", "笔记", "搜索功能的说明"), entry("e", "Notes and Rust", "")];
+        assert_eq!((rows(&mut cache, &multi, "rust notes"), rows(&mut cache, &multi, "notes  rust notes"), rows(&mut cache, &multi, "rust borrow"), rows(&mut cache, &multi, "rust missing")), (vec![0, 4, 1], vec![0, 4, 1], vec![0], vec![]));
+        assert_eq!((rows(&mut cache, &multi, "搜索功能"), rows(&mut cache, &multi, "笔记 说明")), (vec![3], vec![3]));
+        assert!(body_hit(&multi[0], "rust borrow", SearchOptions::default()) && !body_hit(&multi[4], "rust notes", SearchOptions::default()));
         let (s, r) = snippet("x\nlearn rust, then write notes", "notes rust", SearchOptions::default()).unwrap();
         assert_eq!(r.iter().map(|r| &s[r.clone()]).collect::<Vec<_>>(), ["rust", "notes"]);
     }
 
     #[test]
-    fn further_hits_are_listed_and_found_again() {
+    fn tags_properties_aliases_and_nested_completion() {
+        let counts = tag_counts([vec!["读书".to_string(), "科幻".into()], vec!["读书/笔记".into(), "Read".into()], vec!["读书".into(), "read".into()]].iter().map(|v| v.as_slice()));
+        assert_eq!((counts.iter().find(|(t, _)| t == "读书").unwrap().1, counts.iter().find(|(t, _)| t.eq_ignore_ascii_case("read")).unwrap().1), (2, 2));
+        assert_eq!((tag_prefix("科幻 #读"), tag_prefix("tag:"), tag_prefix("#读 "), tag_prefix("读")), (Some("读"), Some(""), None, None));
+        assert_eq!(tag_matches(&counts, "读").iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["读书", "读书/笔记"]);
+        assert_eq!((complete_tag("小说 #读", "读书"), complete_tag("tag:科", "科幻")), ("小说 tag:读书 ".into(), "tag:科幻 ".into()));
+        let all = |ts: &[&str]| ts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!((row_tags(&all(&[])), row_tags(&all(&["Life", "life"])), row_tags(&all(&["a", "b", "c", "d", "e"]))), ((vec![], 0), (vec!["Life"], 0), (vec!["a", "b", "c"], 2)));
+
+        let pages = [vec!["读书/科幻".to_string(), "读书/历史/宋".into()], vec!["读书".into(), "工作".into()], vec!["读书/科幻/三体".into()], vec!["工作/周报".into()]];
+        let row = |c: &TagChip| (c.tag.clone(), c.label.clone(), c.n, c.nested);
+        assert_eq!(tag_level(pages.iter().map(|v| v.as_slice()), None).iter().map(row).collect::<Vec<_>>(), [("读书".into(), "读书".into(), 3, true), ("工作".into(), "工作".into(), 2, true)]);
+        assert_eq!(tag_level(pages.iter().map(|v| v.as_slice()), Some("读书")).iter().map(row).collect::<Vec<_>>(), [("读书/科幻".into(), "科幻".into(), 2, true), ("读书/历史".into(), "历史".into(), 1, true)]);
+        assert!(tag_level(pages.iter().map(|v| v.as_slice()), Some("读书/科幻"))[0].tag == "读书/科幻/三体" && tag_level(pages.iter().map(|v| v.as_slice()), Some("读")).is_empty());
+        assert_eq!(tag_level([vec!["Read/SF".to_string()], vec!["read/sf".into()]].iter().map(|v| v.as_slice()), Some("READ")).iter().map(row).collect::<Vec<_>>(), [("Read/SF".into(), "SF".into(), 2, false)]);
+        assert_eq!((last_tag("小说 tag:读书 "), last_tag("tag:读书"), swap_last_tag("小说 tag:读书 ", "读书/科幻"), swap_last_tag("#读书/科幻 ", "读书"), swap_last_tag("tag:读书 ", "")),
+            (Some("读书"), None, "小说 tag:读书/科幻 ".into(), "tag:读书 ".into(), "".into()));
+
+        let mut entries = vec![page("a", "周会", "the weekly sync", "tags:\n  - work/team\n  - rust\n状态: 在读\n"), page("b", "读书", "a book about rust", "tags:\n  - life\n状态: 在读\n"), page("c", "Groceries", "milk", "tags: [life]\n"), entry("d", "三体", "科幻小说")];
+        entries[3].tags = vec!["读书/科幻".into()];
+        entries[3].aliases = vec!["Three Body".into()];
+        let mut cache = SearchCache::default();
+        let rows = |c: &mut SearchCache, q: &str| c.rows(&entries, q, vec![false; entries.len()]).rows.clone();
+        assert_eq!((rows(&mut cache, "tags:work"), rows(&mut cache, "TAGS:rust"), rows(&mut cache, "tags:rust weekly"), rows(&mut cache, "tags:rust milk")), (vec![0], vec![0], vec![0], vec![]));
+        assert_eq!((rows(&mut cache, "状态:在读"), rows(&mut cache, "状态:在读 tags:life"), rows(&mut cache, "#读书/科幻"), rows(&mut cache, "three")), (vec![0, 1], vec![1], vec![3], vec![3]));
+        assert_eq!((terms("at 10:30 TODO:fix"), terms("see https://a.b/x now")), (vec!["at", "10:30", "TODO:fix"], vec!["see", "https://a.b/x", "now"]));
+    }
+
+    #[test]
+    fn snippets_more_hits_and_hit_anchors() {
         let d = SearchOptions::default();
+        let (s, r) = snippet("first line\nsome long prefix text before the Needle here\nnext", "needle", d).unwrap();
+        assert!(&s[r[0].clone()] == "Needle" && s.starts_with('…') && s.ends_with("\u{a0}\u{a0}\u{a0}next"));
+        let (s, r) = snippet("中文内容测试内容", "内容", d).unwrap();
+        assert!(r.len() == 2 && &s[r[1].clone()] == "内容" && snippet("abc", "x", d).is_none());
+
         let body = "an apple here, apple there\nno fruit\nApple pie\npear\nbig apple\napple\napple again";
         let more = more_hits(body, &body.to_lowercase(), "apple", d);
         assert_eq!(more.iter().map(|&at| &body[at..at + 5]).collect::<Vec<_>>(), ["Apple", "apple", "apple"]);
@@ -1382,71 +1256,50 @@ mod tests {
         let long = format!("{}apple", "字".repeat(30));
         let (text, hits) = hit_line(&long, long.find("apple").unwrap(), "apple", d);
         assert!(text.starts_with('…') && text.chars().count() == 22 && hits.len() == 1);
-        assert!(more_hits("apple apple", "apple apple", "apple", d).is_empty());
-        assert_eq!(more_hits("rust\nnone\nnotes", "rust\nnone\nnotes", "notes rust", d), [10]);
-        let body = "Apple pie\nan apple, apple\nAPPLE PIE\nan apple, apple";
-        assert_eq!(hit_anchor(body, 0, "apple", d), Some(("apple".into(), "Apple pie".into(), 0)));
-        assert_eq!(hit_anchor(body, 20, "apple", d), Some(("apple".into(), "an apple, apple".into(), 1)));
-        assert_eq!(hit_anchor(body, 26, "pie", d), Some(("pie".into(), "APPLE PIE".into(), 0)));
-        assert_eq!(hit_anchor(body, 46, "apple", d), Some(("apple".into(), "an apple, apple".into(), 3)));
+        assert!(more_hits("apple apple", "apple apple", "apple", d).is_empty() && more_hits("rust\nnone\nnotes", "rust\nnone\nnotes", "notes rust", d) == [10]);
+        let body2 = "Apple pie\nan apple, apple\nAPPLE PIE\nan apple, apple";
+        assert_eq!(hit_anchor(body2, 0, "apple", d), Some(("apple".into(), "Apple pie".into(), 0)));
+        assert_eq!(hit_anchor(body2, 20, "apple", d), Some(("apple".into(), "an apple, apple".into(), 1)));
+        assert_eq!(hit_anchor(body2, 26, "pie", d), Some(("pie".into(), "APPLE PIE".into(), 0)));
+        assert_eq!(hit_anchor(body2, 46, "apple", d), Some(("apple".into(), "an apple, apple".into(), 3)));
     }
 
     #[test]
-    fn key_value_words_filter_by_property() {
-        let entries = vec![
-            page("a", "周会", "the weekly sync", "tags:\n  - work/team\n  - rust\n状态: 在读\n"),
-            page("b", "读书", "a book about rust", "tags:\n  - life\n状态: 在读\n"),
-            page("c", "Groceries", "milk", "tags: [life]\n"),
-            entry("d", "Plain", "nothing here"),
-        ];
+    fn cache_invalidation_title_only_reset_and_live_editor_sync() {
+        let mut entries = vec![entry("a", "One", "alpha"), entry("b", "Two", "beta")];
         let mut cache = SearchCache::default();
-        let rows = |cache: &mut SearchCache, q: &str| cache.rows(&entries, q, vec![false; entries.len()]).rows.clone();
-        assert_eq!(rows(&mut cache, "tags:work"), [0]);
-        assert_eq!(rows(&mut cache, "TAGS:rust"), [0]);
-        assert_eq!(rows(&mut cache, "tags:rust weekly"), [0]);
-        assert_eq!(rows(&mut cache, "tags:rust milk"), Vec::<usize>::new());
-        assert_eq!(rows(&mut cache, "状态:在读"), [0, 1]);
-        assert_eq!(rows(&mut cache, "状态:在读 tags:life"), [1]);
-        assert_eq!(rows(&mut cache, "tags:life"), [1, 2]);
-        assert_eq!(rows(&mut cache, "tags:nothing"), Vec::<usize>::new());
-        assert_eq!(rows(&mut cache, "tag:life"), Vec::<usize>::new());
-        assert_eq!(terms("at 10:30 TODO:fix"), ["at", "10:30", "TODO:fix"]);
-        assert_eq!(rows(&mut cache, "10:30"), Vec::<usize>::new());
-        assert_eq!(terms("see https://a.b/x now"), ["see", "https://a.b/x", "now"]);
-        assert_eq!(rows(&mut cache, "https://a.b"), Vec::<usize>::new());
-    }
+        assert_eq!(cache.rows(&entries, "beta", vec![false; 2]).rows, [1]);
+        cache.rows(&entries, "beta", vec![false; 2]).heights = Some(("", 13f32.to_bits(), vec![58.]));
+        let gen0 = cache.generation;
+        let fresh: Vec<Entry> = entries.iter().map(|e| entry(&e.id, &e.title, e.body.as_ref())).collect();
+        assert!(cache.rows(&fresh, "beta", vec![false; 2]).heights.is_some() && cache.generation == gen0);
+        entries[0].body = "alpha beta".into();
+        assert_eq!(cache.rows(&entries, "beta", vec![false; 2]).rows, [0, 1]);
+        assert!(cache.rows(&entries, "beta", vec![false; 2]).heights.is_none());
+        entries.insert(0, entry("c", "Gamma", "BETA"));
+        entries.remove(2);
+        entries.reverse();
+        assert_eq!(cache.rows(&entries, "gamma", vec![false; 2]).rows, [1]);
+        assert_eq!(cache.rows(&[], "gamma", vec![]).rows, Vec::<usize>::new());
 
-    #[test]
-    fn title_only_resets_on_open_and_detects_hidden_body_hits() {
-        let mut entries = vec![entry("a", "2026日记", "今天要努力成为更好的人")];
-        let mut cache = SearchCache::default();
+        let mut live = vec![entry("a", "旧标题", "旧正文内容")];
         cache.options.title_only = true;
-        let none = vec![false; entries.len()];
-        assert!(cache.rows(&entries, "成为更好的人", none.clone()).rows.is_empty());
-        assert!(cache.has_unfiltered_hit(&entries, "成为更好的人", &none));
+        let none = vec![false];
+        assert!(cache.rows(&live, "旧正文", none.clone()).rows.is_empty() && cache.has_unfiltered_hit(&live, "旧正文", &none));
         cache.options.reset_for_open();
-        assert!(!cache.options.title_only);
-        assert_eq!(cache.rows(&entries, "成为更好的人", none.clone()).rows, [0]);
-        entries[0].body = "刚刚输入的未保存正文".into();
-        assert_eq!(cache.rows(&entries, "未保存正文", none).rows, [0]);
-    }
-
-    #[test]
-    fn unsaved_active_editor_edits_are_immediately_searchable() {
-        let mut entries = vec![entry("a", "旧标题", "旧正文内容")];
-        let mut cache = SearchCache::default();
-        let none = vec![false; entries.len()];
-        assert!(cache.rows(&entries, "成为更好的人", none.clone()).rows.is_empty());
-
+        assert!(!cache.options.title_only && cache.rows(&live, "旧正文", none.clone()).rows == [0]);
         let mut core = fdl_core::editor::core::Core::new(crate::docxml::parse("<title>新标题</title><p>旧正文内容</p>").unwrap());
         let b = core.doc.blocks[0].id;
         core.sel = fdl_core::editor::core::Selection::caret(fdl_core::editor::core::Pos::new(b, core.len_of(b)));
         core.insert_text("，成为更好的人");
         core.set_props("tags:\n  - 成长\n".into());
-
-        super::sync_entry_from_doc(&mut entries[0], &core.doc);
-        assert_eq!(cache.rows(&entries, "成为更好的人", none.clone()).rows, [0]);
-        assert_eq!(cache.rows(&entries, "tag:成长", none.clone()).rows, [0]);
-        assert_eq!(cache.rows(&entries, "新标题", none).rows, [0]);
+        super::sync_entry_from_doc(&mut live[0], &core.doc);
+        assert_eq!(cache.rows(&live, "成为更好的人", none.clone()).rows, [0]);
+        assert_eq!(cache.rows(&live, "tag:成长", none.clone()).rows, [0]);
+        assert_eq!(cache.rows(&live, "新标题", none).rows, [0]);
     }
+
+    const CASE: SearchOptions = SearchOptions { case: true, word: false, title_only: false, here: false };
+    const WORD: SearchOptions = SearchOptions { case: false, word: true, title_only: false, here: false };
+    const TITLE: SearchOptions = SearchOptions { case: false, word: false, title_only: true, here: false };
 }

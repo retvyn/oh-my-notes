@@ -1,7 +1,6 @@
 use super::binding::{BindingHooks, BindingStore, UpdateBoundOpts, update_bound_elements};
-use super::bounds::{BoundingBox, get_common_bounding_box, get_common_bounds};
+use super::bounds::{BoundingBox, get_common_bounding_box};
 use super::groups::get_selected_elements_by_group;
-use super::mutate::new_element_with;
 use super::types::Element;
 use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
@@ -83,37 +82,4 @@ pub fn distribute_elements(selected: &[&Element], axis: Axis, store: &mut dyn Bi
         out.extend(translate_group(g, dx, dy, store, hooks));
     }
     out
-}
-
-pub fn position_elements_on_grid(units: &[Vec<Element>], center_x: f64, center_y: f64, padding: f64) -> Vec<Element> {
-    if units.is_empty() { return vec![]; }
-    let cols = ((units.len() as f64).sqrt().ceil() as usize).max(1);
-    struct Unit<'a> { elements: &'a [Element], min: (f64, f64), w: f64, h: f64 }
-    let rows: Vec<(Vec<Unit>, f64, f64)> = units.chunks(cols).map(|row| {
-        let us: Vec<Unit> = row.iter().map(|u| {
-            let [x1, y1, x2, y2] = get_common_bounds(u.iter(), u);
-            Unit { elements: u, min: (x1, y1), w: x2 - x1, h: y2 - y1 }
-        }).collect();
-        let width = us.iter().map(|u| u.w).sum::<f64>() + padding * (us.len() - 1) as f64;
-        let height = us.iter().map(|u| u.h).fold(0., f64::max);
-        (us, width, height)
-    }).collect();
-    let total = rows.iter().map(|r| r.2).sum::<f64>() + (rows.len() as f64 - 1.).max(0.) * padding;
-    let mut y = center_y - total / 2.;
-    let mut out = vec![];
-    for (us, width, height) in &rows {
-        let mut x = center_x - width / 2.;
-        for u in us {
-            let (ox, oy) = (x - u.min.0, y - u.min.1);
-            out.extend(u.elements.iter().map(|e| new_element_with(e, |n| { n.x = e.x + ox; n.y = e.y + oy; }, false)));
-            x += u.w + padding;
-        }
-        y += height + padding;
-    }
-    out
-}
-
-pub fn position_each_element_on_grid(elements: &[Element], center_x: f64, center_y: f64, padding: f64) -> Vec<Element> {
-    let units: Vec<Vec<Element>> = elements.iter().map(|e| vec![e.clone()]).collect();
-    position_elements_on_grid(&units, center_x, center_y, padding)
 }

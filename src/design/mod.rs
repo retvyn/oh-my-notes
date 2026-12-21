@@ -215,7 +215,6 @@ pub mod menu_w {
     pub const LG: f32 = 288.;
 }
 
-#[allow(dead_code)]
 pub mod space {
     pub const S1: f32 = 4.;
     pub const S2: f32 = 8.;
@@ -225,7 +224,6 @@ pub mod space {
     pub const S6: f32 = 24.;
     pub const S8: f32 = 32.;
     pub const S10: f32 = 40.;
-    pub const S12: f32 = 48.;
 }
 
 pub const fn concentric(outer: f32, pad: f32) -> f32 {
@@ -454,7 +452,7 @@ mod tests {
         assert_eq!(concentric(12., 4.), 8.);
         assert_eq!(concentric(8., 12.), 0.);
         assert_eq!(text::tabular_nums().tag_value_list(), &[("tnum".to_string(), 1)]);
-        for v in [space::S1, space::S2, space::S3, space::S4, space::S5, space::S6, space::S8, space::S10, space::S12] {
+        for v in [space::S1, space::S2, space::S3, space::S4, space::S5, space::S6, space::S8, space::S10] {
             assert_eq!(v % 4., 0.);
         }
     }

@@ -1,4 +1,4 @@
-use super::mutate::{mutate_element, new_element_with};
+use super::mutate::mutate_element;
 use super::types::Element;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -225,15 +225,6 @@ pub fn sync_invalid_indices(elements: &mut [Element]) {
     let groups = get_invalid_indices_groups(elements);
     let Ok(updates) = generate_indices(elements, groups) else { return };
     for (i, index) in updates { mutate_element(&mut elements[i], |e| e.index = Some(index)); }
-}
-
-pub fn sync_invalid_indices_immutable(elements: &[Element]) -> Vec<Element> {
-    let groups = get_invalid_indices_groups(elements);
-    let mut out = elements.to_vec();
-    if let Ok(updates) = generate_indices(elements, groups) {
-        for (i, index) in updates { out[i] = new_element_with(&elements[i], |e| e.index = Some(index), false); }
-    }
-    out
 }
 
 fn get_moved_indices_groups(elements: &[Element], moved: &FxHashSet<String>) -> Vec<Vec<isize>> {

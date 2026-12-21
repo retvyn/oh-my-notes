@@ -482,18 +482,6 @@ fn fix_self_bound_elbow_arrows(elements: &mut [Element]) {
     }
 }
 
-pub fn bump_element_versions(mut target: Vec<Element>, local: Option<&dyn ElementsMap>) -> Vec<Element> {
-    let Some(local) = local else { return target };
-    for e in &mut target {
-        if let Some(l) = local.get_element(&e.id)
-            && (l.version > e.version || (l.version == e.version && l.version_nonce != e.version_nonce))
-        {
-            bump_version(e, Some(l.version));
-        }
-    }
-    target
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportedAppState {
     pub view_background_color: String,

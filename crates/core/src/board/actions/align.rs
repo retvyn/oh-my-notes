@@ -15,7 +15,6 @@ fn group_count(elements: &[Element], a: &AppState) -> Option<usize> {
 }
 
 pub fn align_actions_predicate(elements: &[Element], a: &AppState) -> bool { group_count(elements, a).is_some_and(|n| n > 1) }
-pub fn distribute_actions_predicate(elements: &[Element], a: &AppState) -> bool { group_count(elements, a).is_some_and(|n| n > 2) }
 
 fn finish(mut next: Vec<Element>, a: &AppState) -> ActionResult {
     update_frame_membership_of_selected_elements(&mut next, &FrameState::new(a, false));

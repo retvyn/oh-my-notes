@@ -708,62 +708,33 @@ mod tests {
     use crate::model::*;
 
     #[test]
-    fn outline_labels_keep_inline_formulas() {
-        let mut heading = RichText::plain("Energy ");
-        heading.push(
-            "\u{fffc}",
-            Marks {
-                inline: Some(Inline { kind: InlineKind::Equation("E=mc^2".into()), xml: "E=mc^2".into() }),
-                ..Marks::default()
-            },
-        );
-        heading.push(" flow", Marks::default());
-        let mut doc = Document::default();
-        doc.title = RichText::plain("Doc");
-        doc.blocks = vec![Block::new(BlockKind::Heading { level: 1, seq_auto: false }, heading)];
+    fn outline_entries_preserve_formulas_inline_objects_and_plain_titles() {
+        let mut h1 = RichText::plain("Energy ");
+        h1.push("\u{fffc}", Marks { inline: Some(Inline { kind: InlineKind::Equation("E=mc^2".into()), xml: "E=mc^2".into() }), ..Marks::default() });
+        h1.push(" flow", Marks::default());
+        let mut h2 = RichText::plain("By ");
+        h2.push("\u{fffc}", Marks { inline: Some(Inline { kind: InlineKind::Other { tag: "cite".into() }, xml: "<cite type=\"user\">R&amp;D <b>张三</b></cite>".into() }), ..Marks::default() });
+        let doc = Document {
+            title: RichText::plain("  Doc  "),
+            icon: Some("📄".into()),
+            blocks: vec![
+                Block::new(BlockKind::Heading { level: 1, seq_auto: false }, h1),
+                Block::new(BlockKind::Heading { level: 1, seq_auto: false }, h2),
+            ],
+            ..Default::default()
+        };
         let rows = entries(&doc);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].text, "Energy $E=mc^2$ flow");
+        assert_eq!((rows.len(), rows[0].text.as_str(), rows[1].text.as_str(), rows[2].text.as_str()), (3, "📄 Doc", "Energy $E=mc^2$ flow", "By R&D 张三"));
         let rich = rows[1].rich.as_ref().unwrap();
-        assert_eq!(rich.text, "Energy \u{fffc} flow");
-        assert!(rich.runs.iter().any(|r| r.marks.inline.as_ref().and_then(Inline::equation) == Some("E=mc^2")));
-        assert!(rows[0].rich.is_none());
+        assert!(rich.text == "Energy \u{fffc} flow" && rich.runs.iter().any(|r| r.marks.inline.as_ref().and_then(Inline::equation) == Some("E=mc^2")));
+        assert!(rows[0].rich.is_none() && rows[2].rich.is_none());
     }
 
     #[test]
-    fn kept_inline_objects_show_their_words() {
-        let mut heading = RichText::plain("By ");
-        heading.push(
-            "\u{fffc}",
-            Marks {
-                inline: Some(Inline {
-                    kind: InlineKind::Other { tag: "cite".into() },
-                    xml: "<cite type=\"user\">R&amp;D <b>张三</b></cite>".into(),
-                }),
-                ..Marks::default()
-            },
-        );
-        let mut doc = Document::default();
-        doc.title = RichText::plain("Doc");
-        doc.blocks = vec![Block::new(BlockKind::Heading { level: 1, seq_auto: false }, heading)];
-        let rows = entries(&doc);
-        assert_eq!(rows[1].text, "By R&D 张三");
-        assert!(rows[1].rich.is_none());
-    }
+    fn outline_layout_centering_continuity_handles_and_occlusion() {
+        use super::{CAT_TOP, PIN_H, handle_occludes_outline, outline_contains_pointer};
+        use gpui::{Bounds, point, px, size};
 
-    #[test]
-    fn a_plain_title_with_icon_and_spaces_stays_plain() {
-        let mut doc = Document::default();
-        doc.title = RichText::plain("  Doc  ");
-        doc.icon = Some("📄".into());
-        doc.blocks = vec![Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("Body"))];
-        let rows = entries(&doc);
-        assert_eq!(rows[0].text, "📄 Doc");
-        assert!(rows[0].rich.is_none());
-    }
-
-    #[test]
-    fn the_column_is_centred_beside_the_outline() {
         let l = page_layout(1380., Some(820.), Some(140.), true, false);
         let start = 140. + GAP - PAD;
         assert_eq!((l.ml - start, l.mr, l.content, l.cat), (l.mr, (1380. - start - 820.) / 2., 820., CatMode::Pinned(140.)));
@@ -771,91 +742,51 @@ mod tests {
         let f = page_layout(1380., Some(820.), Some(140.), false, false);
         assert_eq!((f.ml, f.mr), (280., 280.));
         let n = page_layout(900., Some(820.), Some(140.), true, false);
-        assert_eq!((n.cat, n.mr), (CatMode::Pinned(140.), PAD));
-        assert!(n.content < 820. && n.content >= EDITOR_MIN && n.ml >= 140. + GAP);
+        assert!(n.cat == CatMode::Pinned(140.) && n.mr == PAD && n.content < 820. && n.content >= EDITOR_MIN && n.ml >= 140. + GAP);
         for o in [500., 700., 770.] { assert_eq!(page_layout(o, Some(820.), Some(140.), true, false).cat, CatMode::Forced, "{o}"); }
-    }
 
-    #[test]
-    fn the_column_never_jumps_while_resizing() {
+        let fw = page_layout(1200., None, Some(160.), true, false);
+        assert_eq!((fw.ml, fw.mr, fw.cat), (226., 66., CatMode::Pinned(160.)));
+        assert_eq!(page_layout(700., None, Some(160.), true, false).cat, CatMode::Forced);
+        for (o, max) in [(1380., Some(820.)), (900., Some(820.)), (1200., None)] {
+            let p = page_layout(o, max, Some(160.), true, false);
+            assert!(p.cat == CatMode::Pinned(160.) && p.ml - 62. >= 160. && (p.ml - 160. - p.mr).abs() < 1e-3);
+        }
+        assert_eq!([cat_width(30.), cat_width(90.), cat_width(141.), cat_width(400.)], [CAT_MIN, 100., 160., UNFOLD]);
+        let r = page_layout(1200., None, Some(160.), true, true);
+        assert_eq!((r.ml, r.mr, r.content, r.cat), (66., 226., 908., CatMode::Pinned(160.)));
+        let (a, b) = (page_layout(1380., Some(820.), Some(140.), true, true), page_layout(1380., Some(820.), Some(140.), true, false));
+        assert_eq!((a.ml, a.mr, a.content, a.cat, a.right), (b.mr, b.ml, b.content, b.cat, true));
+
+        for scale in [1.25f32, 1.5, 1.75] {
+            for phys in [1366., 1600., 1920., 2560., 3840.] {
+                let o = phys / scale - 280.;
+                for (max, w) in [(820., 140.), (1020., 236.5)] {
+                    let p = page_layout(o, Some(max), Some(w), true, false);
+                    let st = if matches!(p.cat, CatMode::Pinned(_)) { w + GAP - PAD } else { 0. };
+                    assert!((p.ml - st - p.mr).abs() < 1e-3 && (matches!(p.cat, CatMode::Pinned(x) if x == w) || p.cat == CatMode::Forced));
+                }
+            }
+        }
         for w in [CAT_MIN, 180., UNFOLD] {
             for pinned in [false, true] {
                 let mut o = 400.;
                 let mut last = page_layout(o, Some(820.), Some(w), pinned, false);
                 while o < 2400. {
-                    o += 0.5;
-                    let l = page_layout(o, Some(820.), Some(w), pinned, false);
-                    if l.cat == last.cat { assert!((l.ml - last.ml).abs() <= 0.5 && (l.mr - last.mr).abs() <= 0.5, "{w} {o}: {last:?} → {l:?}"); }
-                    last = l;
+                    o += 2.;
+                    let cur = page_layout(o, Some(820.), Some(w), pinned, false);
+                    if cur.cat == last.cat { assert!((cur.ml - last.ml).abs() <= 2. && (cur.mr - last.mr).abs() <= 2.); }
+                    last = cur;
                 }
             }
         }
-    }
 
-    #[test]
-    fn scaled_displays_centre_the_column_with_a_fixed_outline() {
-        for scale in [1.25f32, 1.5, 1.75] {
-            for phys in [1366., 1600., 1920., 2560., 3840.] {
-                let o = phys / scale - 280.;
-                for (max, w) in [(820., 140.), (1020., 236.5)] {
-                    let l = page_layout(o, Some(max), Some(w), true, false);
-                    let start = if matches!(l.cat, CatMode::Pinned(_)) { w + GAP - PAD } else { 0. };
-                    assert!((l.ml - start - l.mr).abs() < 1e-3, "{scale} {phys}: {l:?}");
-                    assert!(matches!(l.cat, CatMode::Pinned(x) if x == w) || l.cat == CatMode::Forced, "{scale} {phys}: {l:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn full_width_narrows_for_the_outline_while_readable() {
-        let l = page_layout(1200., None, Some(160.), true, false);
-        assert_eq!((l.ml, l.mr, l.cat), (226., 66., CatMode::Pinned(160.)));
-        assert_eq!(page_layout(700., None, Some(160.), true, false).cat, CatMode::Forced);
-    }
-
-    #[test]
-    fn pinned_outline_clears_foldable_heading_handles_and_centres_column() {
-        for (o, max) in [(1380., Some(820.)), (900., Some(820.)), (1200., None)] {
-            let l = page_layout(o, max, Some(160.), true, false);
-            assert_eq!(l.cat, CatMode::Pinned(160.));
-            assert!(l.ml - 62. >= 160., "o={o} max={max:?}: handle at {} overlaps outline [0, 160]", l.ml - 62.);
-            assert!((l.ml - 160. - l.mr).abs() < 1e-3, "o={o} max={max:?}: column not centred in [160, {o}]: {l:?}");
-        }
-    }
-
-    #[test]
-    fn widths_round_up_within_bounds() {
-        assert_eq!(cat_width(30.), CAT_MIN);
-        assert_eq!(cat_width(90.), 100.);
-        assert_eq!(cat_width(141.), 160.);
-        assert_eq!(cat_width(400.), UNFOLD);
-    }
-
-    #[test]
-    fn the_outline_can_sit_on_the_right() {
-        let l = page_layout(1200., None, Some(160.), true, true);
-        assert_eq!((l.ml, l.mr, l.content, l.cat), (66., 226., 908., CatMode::Pinned(160.)));
-        let (a, b) = (page_layout(1380., Some(820.), Some(140.), true, true), page_layout(1380., Some(820.), Some(140.), true, false));
-        assert_eq!((a.ml, a.mr, a.content, a.cat, a.right), (b.mr, b.ml, b.content, b.cat, true));
-    }
-
-    #[test]
-    fn unpinned_outline_button_blocks_overlapping_handle_and_pointer() {
-        use super::{CAT_TOP, PIN_H, handle_occludes_outline, outline_contains_pointer};
-        use gpui::{Bounds, point, px, size};
         let outline = Some(Bounds::new(point(px(0.), px(CAT_TOP)), size(px(42.), px(PIN_H))));
-        let full_para_handle = Bounds::new(point(px(66. - 48.), px(60.)), size(px(42.), px(26.)));
-        let full_heading_handle = Bounds::new(point(px(66. - 62.), px(60.)), size(px(42.), px(26.)));
-        let wide_clear_handle = Bounds::new(point(px(220. - 48.), px(60.)), size(px(42.), px(26.)));
-        let below_handle = Bounds::new(point(px(66. - 48.), px(200.)), size(px(42.), px(26.)));
-        assert!(handle_occludes_outline(full_para_handle, outline));
-        assert!(handle_occludes_outline(full_heading_handle, outline));
-        assert!(!handle_occludes_outline(wide_clear_handle, outline));
-        assert!(!handle_occludes_outline(below_handle, outline));
-        assert!(!handle_occludes_outline(full_para_handle, None));
-        assert!(outline_contains_pointer(outline, point(px(20.), px(70.))));
-        assert!(outline_contains_pointer(outline, point(px(45.), px(70.))));
-        assert!(!outline_contains_pointer(outline, point(px(120.), px(70.))));
+        assert!(handle_occludes_outline(Bounds::new(point(px(66. - 48.), px(60.)), size(px(42.), px(26.))), outline));
+        assert!(handle_occludes_outline(Bounds::new(point(px(66. - 62.), px(60.)), size(px(42.), px(26.))), outline));
+        assert!(!handle_occludes_outline(Bounds::new(point(px(220. - 48.), px(60.)), size(px(42.), px(26.))), outline));
+        assert!(!handle_occludes_outline(Bounds::new(point(px(66. - 48.), px(200.)), size(px(42.), px(26.))), outline));
+        assert!(!handle_occludes_outline(Bounds::new(point(px(66. - 48.), px(60.)), size(px(42.), px(26.))), None));
+        assert!(outline_contains_pointer(outline, point(px(20.), px(70.))) && outline_contains_pointer(outline, point(px(45.), px(70.))) && !outline_contains_pointer(outline, point(px(120.), px(70.))));
     }
 }

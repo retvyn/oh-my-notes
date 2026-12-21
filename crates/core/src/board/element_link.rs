@@ -53,8 +53,6 @@ pub fn parse_element_link(url: &str) -> Option<ElementLink> {
         .and_then(|(_, v)| crate::app_url::decode(v)).filter(|v| !v.is_empty()).map(ElementLink::Web)
 }
 
-pub fn is_element_link(url: &str) -> bool { parse_element_link(url).is_some() }
-
 pub fn get_elements_from_id<'a>(elements: &'a [Element], id: &str) -> Vec<&'a Element> {
     if let Some(e) = elements.iter().find(|e| e.id == id && !e.is_deleted) { return vec![e]; }
     elements.iter().filter(|e| !e.is_deleted && is_element_in_group(e, id)).collect()

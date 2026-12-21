@@ -2949,21 +2949,33 @@ mod tests {
     use crate::model::{Block, BlockKind, RichText};
     use gpui::ImageFormat;
 
+    fn img(src: &str) -> Block {
+        Block::new(BlockKind::Image { src_kind: "src".into(), src: src.into(), width: None, height: None, caption: None, crop: None, share: None }, RichText::default())
+    }
+
+    fn photo(dir: &std::path::Path, w: u32, h: u32) -> std::path::PathBuf {
+        let p = dir.join(format!("{w}x{h}.jpg"));
+        let im = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8]));
+        image::DynamicImage::ImageRgb8(im).save_with_format(&p, image::ImageFormat::Jpeg).unwrap();
+        p
+    }
+
     #[test]
-    fn a_photo_shows_its_own_small_copy_first() {
-        let jpeg = |w: u32, h: u32| { let mut out = vec![]; jpeg_encoder_like(w, h, &mut out); out };
-        fn jpeg_encoder_like(w: u32, h: u32, out: &mut Vec<u8>) {
-            out.extend([0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0]); out.extend([1u8; 64]);
+    fn exif_orientation_and_camera_thumbnail_handling() {
+        use base64::Engine;
+        let jpeg = |w: u32, h: u32| {
+            let mut out = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+            out.extend([1u8; 64]);
             out.extend([0xFF, 0xC0, 0, 11, 8, (h >> 8) as u8, h as u8, (w >> 8) as u8, w as u8, 1, 1, 0x11, 0]);
             for class in [0x00u8, 0x10] { out.extend([0xFF, 0xC4, 0, 20, class, 1]); out.extend([0u8; 15]); out.push(0); }
             out.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]);
             let blocks = (w.div_ceil(8) * h.div_ceil(8)) as usize;
-            let (full, rest) = (blocks / 4, blocks % 4);
-            out.extend(std::iter::repeat_n(0u8, full));
-            if rest > 0 { out.push(0xFFu8 >> (rest * 2)); }
+            out.extend(std::iter::repeat_n(0u8, blocks / 4));
+            if !blocks.is_multiple_of(4) { out.push(0xFFu8 >> ((blocks % 4) * 2)); }
             out.extend([0xFF, 0xD9]);
-        }
-        let photo = |(w, h): (u32, u32), thumb: &[u8], turn: u8| {
+            out
+        };
+        let with_thumb = |(w, h): (u32, u32), thumb: &[u8], turn: u8| {
             let mut t: Vec<u8> = b"MM\0*".to_vec();
             t.extend(8u32.to_be_bytes());
             t.extend([0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, turn, 0, 0]);
@@ -2971,7 +2983,6 @@ mod tests {
             t.extend([0, 2, 0x02, 0x01, 0, 4, 0, 0, 0, 1]); t.extend(56u32.to_be_bytes());
             t.extend([0x02, 0x02, 0, 4, 0, 0, 0, 1]); t.extend((thumb.len() as u32).to_be_bytes());
             t.extend(0u32.to_be_bytes());
-            assert_eq!(t.len(), 56);
             t.extend(thumb);
             let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
             out.extend(((t.len() + 8) as u16).to_be_bytes()); out.extend(b"Exif\0\0"); out.extend(&t);
@@ -2981,13 +2992,27 @@ mod tests {
         let dir = fdl_core::vfs::TestDir::new("camera-thumb");
         let p = dir.join("a.jpg");
         let size = |b: Vec<u8>| { std::fs::write(&p, b).unwrap(); super::camera_thumb(&p).map(|im| (im.width(), im.height())) };
-        assert_eq!(size(photo((800, 600), &jpeg(160, 120), 1)), Some((160, 120)));
-        assert_eq!(size(photo((800, 600), &jpeg(160, 120), 6)), Some((120, 160)), "turned with the photo");
-        assert_eq!(size(photo((900, 600), &jpeg(160, 120), 1)), None, "padded to another shape");
-        assert_eq!(size(jpeg(800, 600)), None, "none kept");
-        let mut cut = photo((800, 600), &jpeg(160, 120), 1);
+        assert_eq!(size(with_thumb((800, 600), &jpeg(160, 120), 1)), Some((160, 120)));
+        assert_eq!(size(with_thumb((800, 600), &jpeg(160, 120), 6)), Some((120, 160)));
+        assert_eq!(size(with_thumb((900, 600), &jpeg(160, 120), 1)), None);
+        assert_eq!(size(jpeg(800, 600)), None);
+        let mut cut = with_thumb((800, 600), &jpeg(160, 120), 1);
         cut.truncate(60);
         assert_eq!(size(cut), None);
+
+        let portrait = base64::engine::general_purpose::STANDARD.decode("/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAEAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD4D+Bf/MU/7Yf+1KKKKn6SX/J6c1/7gf8AqNRP7x8AP+TR5b/3G/8AUiqf/9k=").unwrap();
+        assert_eq!((super::orientation_of(&portrait), super::orientation_of(b"\x89PNG\r\n\x1a\n")), (image::metadata::Orientation::Rotate90, image::metadata::Orientation::NoTransforms));
+        let path = dir.join("portrait.jpg");
+        std::fs::write(&path, &portrait).unwrap();
+        assert_eq!(super::shown_dims(&path), Some((4, 8)));
+        for cap in [0, 6] {
+            let (im, w, h) = super::shrunk(&path, cap).unwrap();
+            assert!((w, h) == (4, 8) && im.height() > im.width(), "cap {cap}");
+        }
+        let shown = super::decode_shown(&path).unwrap().into_rgb8();
+        assert_eq!((shown.width(), shown.height()), (4, 8));
+        let (top, bottom) = (shown.get_pixel(1, 1), shown.get_pixel(1, 6));
+        assert!(top[2] > top[0] && bottom[0] > bottom[2]);
     }
 
     #[test]
@@ -3008,21 +3033,54 @@ mod tests {
             let dir = fdl_core::vfs::TestDir::new("omn-fetch");
             let cache = dir.join("cache");
             let start = std::time::Instant::now();
-            assert!(!super::fetch(&url, &cache.join("a.png"), &[Some("http://a.b/".into()), None], std::time::Duration::from_secs(2)));
-            assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+            assert!(!super::fetch(&url, &cache.join("a.png"), &[Some("http://a.b/".into()), None], std::time::Duration::from_millis(350)));
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
             assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0, "no part left");
         }
     }
 
     #[test]
-    fn in_process_fetch_keeps_only_pictures() {
+    fn remote_image_fetch_validation_referers_and_ua() {
         let mut png = vec![];
         image::DynamicImage::new_rgba8(3, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        assert!(super::downloaded_picture(&png));
-        assert!(super::downloaded_picture(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>"));
+        assert!(super::downloaded_picture(&png) && super::downloaded_picture(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>"));
         assert!(!super::downloaded_picture(b"<html><body>404 Not Found</body></html>"));
         let dir = fdl_core::vfs::TestDir::new("omn-fetch-ip");
         assert!(!super::download_in_process("http://127.0.0.1:9/a.png", &dir.join("c/a"), None));
+
+        let u = "https://www.gndown.com/wp-content/uploads/2025/06/df12507bdd3bb35.png".to_string();
+        assert_eq!(super::referers(&u), [Some("https://www.gndown.com/".to_string()), None]);
+        super::note_pasted_page(std::slice::from_ref(&u), Some("https://www.gndown.com/14712.html".into()));
+        assert_eq!(super::referers(&u), [Some("https://www.gndown.com/14712.html".to_string()), Some("https://www.gndown.com/".to_string()), None]);
+        assert_eq!(super::referers("http://a.b:8080?x=1"), [Some("http://a.b:8080/".to_string()), None]);
+
+        let mut quote = Block::text("q");
+        quote.children = vec![img("https://f.cn/a?code=1"), img("/tmp/x.png")];
+        let blocks = vec![img("http://e.com/b.png"), quote, img("data:image/png;base64,AAAA"), img("https://f.cn/a?code=1")];
+        assert_eq!(pasted_remote(&blocks), ["http://e.com/b.png", "https://f.cn/a?code=1"]);
+
+        #[cfg(unix)]
+        {
+            use fdl_core::vfs::PathExt as _;
+            use std::io::{Read, Write};
+            std::fs::create_dir_all(&dir).unwrap();
+            let body = std::fs::read(photo(&dir, 8, 8)).unwrap();
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut req = [0u8; 2048];
+                let n = s.read(&mut req).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
+                let _ = tx.send(req.lines().find(|l| l.starts_with("user-agent:")).unwrap_or_default().trim().to_string());
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(&body);
+            });
+            let dest = dir.join("out");
+            assert!(super::download(&format!("http://127.0.0.1:{port}/x"), &dest, None, std::time::Instant::now() + super::FETCH_FOR));
+            assert!(rx.recv().unwrap().starts_with("user-agent: mozilla/5.0") && dest.fs_is_file());
+        }
     }
 
     #[test]
@@ -3062,133 +3120,33 @@ mod tests {
         assert!(is_local_image_file(&file) && is_image_name(&file));
         let check = |b: &Block| {
             let BlockKind::Image { src, width, .. } = &b.kind else { panic!("not a picture") };
-            assert!(src.ends_with(".png"), "{src}");
-            assert_eq!(*width, Some(120.));
-            let (w, h) = image::image_dimensions(src).unwrap();
-            assert_eq!((w, h), (512, 256), "twice its size, at least 512 on the long side");
+            assert!(src.ends_with(".png") && *width == Some(120.), "{src}");
+            assert_eq!(image::image_dimensions(src).unwrap(), (512, 256));
             let px = image::open(src).unwrap().to_rgba8();
-            assert_eq!(px.get_pixel(2, 2).0, [0x3b, 0x82, 0xf6, 255]);
-            assert_eq!(px.get_pixel(128, 128).0, [255, 255, 255, 255]);
+            assert_eq!((px.get_pixel(2, 2).0, px.get_pixel(128, 128).0), ([0x3b, 0x82, 0xf6, 255], [255, 255, 255, 255]));
         };
         check(&image_block_from_file_in(&assets, &file).unwrap());
         let percent = svg.replace('<', "%3C").replace('>', "%3E").replace('#', "%23").replace('"', "'");
         let b64 = base64::engine::general_purpose::STANDARD.encode(svg);
         for src in [format!("data:image/svg+xml,{percent}"), format!("data:image/svg+xml;utf8,{svg}").replace('#', "%23"), format!("data:image/svg+xml;base64,{b64}")] {
-            let mut blocks = vec![Block::new(BlockKind::Image { src_kind: "src".into(), src, width: None, height: None, caption: None, crop: None, share: None }, RichText::default())];
+            let mut blocks = vec![img(&src)];
             localize_images_in(&assets, &mut blocks);
             assert_eq!(blocks.len(), 1);
             check(&blocks[0]);
         }
-        assert!(is_svg_text(&format!("<?xml version=\"1.0\"?>\n{svg}\n")));
-        assert!(!is_svg_text("<svg> is how a picture starts"));
+        assert!(is_svg_text(&format!("<?xml version=\"1.0\"?>\n{svg}\n")) && !is_svg_text("<svg> is how a picture starts"));
         check(&image_block_named(&assets, svg.as_bytes(), "svg", None).unwrap());
         assert!(looks_svg(format!("<?xml version=\"1.0\"?><!-- x -->{svg}").as_bytes()) && !looks_svg(b"\x89PNG"));
         assert!(image_block_named(&assets, br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#, "svg", None).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn pasted_pictures_fetch_with_their_page_then_their_site() {
-        let u = "https://www.gndown.com/wp-content/uploads/2025/06/df12507bdd3bb35.png".to_string();
-        assert_eq!(super::referers(&u), [Some("https://www.gndown.com/".to_string()), None]);
-        super::note_pasted_page(std::slice::from_ref(&u), Some("https://www.gndown.com/14712.html".into()));
-        assert_eq!(super::referers(&u), [Some("https://www.gndown.com/14712.html".to_string()), Some("https://www.gndown.com/".to_string()), None]);
-        assert_eq!(super::referers("http://a.b:8080?x=1"), [Some("http://a.b:8080/".to_string()), None]);
-    }
-
-    #[test]
-    fn image_path_cut_in_the_middle() {
-        assert_eq!(super::cut_middle("abcdef", 6), "abcdef");
-        assert_eq!(super::cut_middle("media/0123456789.png", 9), "media….png");
-        assert_eq!(super::cut_middle("日本語のファイル名", 4), "日本…ル名");
-        let dir = fdl_core::vfs::TestDir::new("img-nearest");
-        std::fs::create_dir_all(dir.join("media")).unwrap();
-        assert_eq!(super::nearest_dir(&dir.join("media").join("gone").join("x.png")), Some(dir.join("media")));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn exif_orientation_turns_a_photo() {
-        use base64::Engine;
-        let jpeg = base64::engine::general_purpose::STANDARD.decode("/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAEAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD4D+Bf/MU/7Yf+1KKKKn6SX/J6c1/7gf8AqNRP7x8AP+TR5b/3G/8AUiqf/9k=").unwrap();
-        assert_eq!(super::orientation_of(&jpeg), image::metadata::Orientation::Rotate90);
-        assert_eq!(super::orientation_of(b"\x89PNG\r\n\x1a\n"), image::metadata::Orientation::NoTransforms);
-        let dir = fdl_core::vfs::TestDir::new("exif-turn");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("portrait.jpg");
-        std::fs::write(&path, &jpeg).unwrap();
-        assert_eq!(super::shown_dims(&path), Some((4, 8)));
-        for cap in [0, 6] {
-            let (im, w, h) = super::shrunk(&path, cap).unwrap();
-            assert_eq!((w, h), (4, 8), "cap {cap}");
-            assert!(im.height() > im.width(), "cap {cap}: {}×{}", im.width(), im.height());
-        }
-        let shown = super::decode_shown(&path).unwrap().into_rgb8();
-        assert_eq!((shown.width(), shown.height()), (4, 8));
-        let (top, bottom) = (shown.get_pixel(1, 1), shown.get_pixel(1, 6));
-        assert!(top[2] > top[0] && bottom[0] > bottom[2], "turned the wrong way: top {top:?} bottom {bottom:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn img(src: &str) -> Block {
-        Block::new(BlockKind::Image { src_kind: "src".into(), src: src.into(), width: None, height: None, caption: None, crop: None, share: None }, RichText::default())
-    }
-
-    #[test]
-    fn finds_pasted_remote_images() {
-        let mut quote = Block::text("q");
-        quote.children = vec![img("https://f.cn/a?code=1"), img("/tmp/x.png")];
-        let blocks = vec![img("http://e.com/b.png"), quote, img("data:image/png;base64,AAAA"), img("https://f.cn/a?code=1")];
-        assert_eq!(pasted_remote(&blocks), ["http://e.com/b.png", "https://f.cn/a?code=1"]);
-    }
-
-    fn photo(dir: &std::path::Path, w: u32, h: u32) -> std::path::PathBuf {
-        let p = dir.join(format!("{w}x{h}.jpg"));
-        let im = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8]));
-        image::DynamicImage::ImageRgb8(im).save_with_format(&p, image::ImageFormat::Jpeg).unwrap();
-        p
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn downloads_go_out_with_a_browser_user_agent() {
-        use fdl_core::vfs::PathExt as _;
-        use std::io::{Read, Write};
-        let dir = fdl_core::vfs::TestDir::new("qmd-img-dl");
-        std::fs::create_dir_all(&dir).unwrap();
-        let body = std::fs::read(photo(&dir, 8, 8)).unwrap();
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let (mut s, _) = l.accept().unwrap();
-            let mut req = [0u8; 2048];
-            let n = s.read(&mut req).unwrap_or(0);
-            let req = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
-            let ua = req.lines().find(|l| l.starts_with("user-agent:")).unwrap_or_default().trim().to_string();
-            let _ = tx.send(ua);
-            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-            let _ = s.write_all(&body);
-        });
-        let dest = dir.join("out");
-        assert!(super::download(&format!("http://127.0.0.1:{port}/x"), &dest, None, std::time::Instant::now() + super::FETCH_FOR));
-        let ua = rx.recv().unwrap();
-        assert!(ua.starts_with("user-agent: mozilla/5.0"), "got: {ua:?}");
-        assert!(dest.fs_is_file());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn caps_round_up_in_steps() {
+    fn streaming_png_and_capped_decode_fidelity() {
         assert_eq!((cap(0.), cap(1.), cap(386.), cap(1380.), cap(2017.), cap(9000.)), (0, 128, 512, 1536, 2048, 0));
-    }
-
-    #[test]
-    fn pictures_decode_at_their_shown_size() {
         let dir = fdl_core::vfs::TestDir::new("qmd-pic");
         fdl_core::vfs::create_dir_all(&dir).unwrap();
-        let p = photo(&dir, 4032, 3024);
-        for (c, long) in [(2048, 2016), (512, 504), (384, 384)] {
+        let p = photo(&dir, 2016, 1512);
+        for (c, long) in [(1024, 1008), (512, 504), (384, 384)] {
             let im = decode_kept(&p, c).unwrap();
             let s = im.size(0);
             assert_eq!(s.width.0 as u32, long, "cap {c}");
@@ -3196,98 +3154,66 @@ mod tests {
             let h = im.hollow().unwrap();
             assert!(h.is_hollow() && h.id == im.id && h.size(0) == s && h.as_bytes(0).is_none());
         }
-        assert_eq!(decode_kept(&p, 0).unwrap().size(0).width.0, 4032);
-        let png = dir.join("wide.png");
-        image::RgbaImage::new(3000, 1000).save(&png).unwrap();
-        assert_eq!(decode_kept(&png, 1024).unwrap().size(0).width.0, 1024);
-        let _ = fdl_core::vfs::remove_dir_all(&dir);
-    }
+        assert_eq!(decode_kept(&p, 0).unwrap().size(0).width.0, 2016);
 
-    #[test]
-    fn pngs_shrink_while_streaming() {
-        let dir = fdl_core::vfs::TestDir::new("qmd-png");
-        fdl_core::vfs::create_dir_all(&dir).unwrap();
-        let px = |x: u32, y: u32| image::Rgba([(x * 255 / 2999) as u8, (y * 255 / 1199) as u8, ((x + y) % 256) as u8, (255 - y * 255 / 1199) as u8]);
-        let rgba = image::RgbaImage::from_fn(3000, 1200, px);
+        let px = |x: u32, y: u32| image::Rgba([(x * 255 / 1499) as u8, (y * 255 / 599) as u8, ((x + y) % 256) as u8, (255 - y * 255 / 599) as u8]);
+        let rgba = image::RgbaImage::from_fn(1500, 600, px);
         let opaque = image::DynamicImage::ImageRgba8(rgba.clone()).to_rgb8();
         let gray = image::DynamicImage::ImageRgba8(rgba.clone()).to_luma8();
         let cases: [(&str, image::DynamicImage); 3] = [("rgba", rgba.into()), ("rgb", opaque.into()), ("gray", gray.into())];
         for (name, im) in cases {
-            let p = dir.join(format!("{name}.png"));
-            im.save(&p).unwrap();
-            let (got, w, h) = decode_png(&p, 1024).unwrap();
-            assert_eq!((w, h, got.width(), got.height()), (3000, 1200, 1024, 410), "{name}");
-            let want = im.thumbnail_exact(1024, 410).into_rgba8();
+            let pp = dir.join(format!("{name}.png"));
+            im.save(&pp).unwrap();
+            let (got, w, h) = decode_png(&pp, 512).unwrap();
+            assert_eq!((w, h, got.width(), got.height()), (1500, 600, 512, 205), "{name}");
+            let want = im.thumbnail_exact(512, 205).into_rgba8();
             let got = got.into_rgba8();
-            for (x, y) in [(10, 10), (500, 200), (1000, 400), (300, 50)] {
+            for (x, y) in [(10, 10), (250, 100), (500, 200), (150, 40)] {
                 let (a, b) = (got.get_pixel(x, y).0, want.get_pixel(x, y).0);
-                let close = (0..4).all(|c| (a[c] as i32 - b[c] as i32).abs() <= 4 || (c < 3 && a[3] < 8));
-                assert!(close, "{name} at {x},{y}: {a:?} vs {b:?}");
+                assert!((0..4).all(|c| (a[c] as i32 - b[c] as i32).abs() <= 4 || (c < 3 && a[3] < 8)), "{name} at {x},{y}: {a:?} vs {b:?}");
             }
-            assert_eq!(decode_kept(&p, 1024).unwrap().size(0).width.0, 1024);
+            assert_eq!(decode_kept(&pp, 512).unwrap().size(0).width.0, 512);
         }
-        assert!(decode_png(&dir.join("rgb.png"), 4096).is_none());
-        assert!(decode_png(&dir.join("missing.png"), 512).is_none());
-        let _ = fdl_core::vfs::remove_dir_all(&dir);
+        assert!(decode_png(&dir.join("rgb.png"), 4096).is_none() && decode_png(&dir.join("missing.png"), 512).is_none());
     }
 
     #[test]
-    fn local_image_path_takes_only_existing_image_files() {
-        let dir = fdl_core::vfs::TestDir::new("fdl-imgpath");
-        std::fs::create_dir_all(&dir).unwrap();
-        let png = dir.join("shot.png");
-        std::fs::write(&png, b"not decoded, only named").unwrap();
-        let shown = png.display().to_string();
-        assert_eq!(local_image_path(&shown).as_deref(), Some(png.as_path()));
-        assert_eq!(local_image_path(&format!("  file://{shown}  ")).as_deref(), Some(png.as_path()));
-        assert_eq!(local_image_path(&dir.join("gone.png").display().to_string()), None);
-        assert_eq!(local_image_path(&dir.join("notes.txt").display().to_string()), None);
-        assert_eq!(local_image_path("shot.png"), None);
-        assert_eq!(local_image_path("https://example.com/a.png"), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn clipboard_tiff_preserves_pixels_as_png() {
+    fn clipboard_and_local_image_path_safety() {
         let pixels = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 80, 255, 128]).unwrap();
         let mut tiff = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(pixels.clone()).write_to(&mut tiff, image::ImageFormat::Tiff).unwrap();
-        let img = gpui::Image::from_bytes(ImageFormat::Tiff, tiff.into_inner());
-        let (png, ext) = clipboard_image_data(&img).unwrap();
+        let tiff_img = gpui::Image::from_bytes(ImageFormat::Tiff, tiff.into_inner());
+        let (png, ext) = clipboard_image_data(&tiff_img).unwrap();
         assert_eq!(ext, "png");
         assert_eq!(image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap().into_rgba8(), pixels);
-    }
+        assert_eq!(clipboard_image_data(&gpui::Image::from_bytes(ImageFormat::Tiff, b"broken tiff".to_vec())).unwrap_err(), BAD_DIMS);
+        let gif = gpui::Image::from_bytes(ImageFormat::Gif, b"GIF89a".to_vec());
+        let (gbytes, gext) = clipboard_image_data(&gif).unwrap();
+        assert!(gext == "gif" && matches!(gbytes, std::borrow::Cow::Borrowed(_)) && *gbytes == gif.bytes);
 
-    #[test]
-    fn clipboard_invalid_tiff_is_rejected() {
-        let img = gpui::Image::from_bytes(ImageFormat::Tiff, b"broken tiff".to_vec());
-        assert_eq!(clipboard_image_data(&img).unwrap_err(), BAD_DIMS);
-    }
+        assert_eq!((super::cut_middle("abcdef", 6), super::cut_middle("media/0123456789.png", 9), super::cut_middle("日本語のファイル名", 4)), ("abcdef".into(), "media….png".into(), "日本…ル名".into()));
+        let dir = fdl_core::vfs::TestDir::new("fdl-imgpath");
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        assert_eq!(super::nearest_dir(&dir.join("media").join("gone").join("x.png")), Some(dir.join("media")));
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, b"not decoded").unwrap();
+        let shown = shot.display().to_string();
+        assert_eq!(local_image_path(&shown).as_deref(), Some(shot.as_path()));
+        assert_eq!(local_image_path(&format!("  file://{shown}  ")).as_deref(), Some(shot.as_path()));
+        for bad in [dir.join("gone.png").display().to_string(), dir.join("notes.txt").display().to_string(), "shot.png".into(), "https://example.com/a.png".into()] {
+            assert_eq!(local_image_path(&bad), None, "{bad}");
+        }
 
-    #[test]
-    fn clipboard_gif_keeps_original_bytes() {
-        let img = gpui::Image::from_bytes(ImageFormat::Gif, b"GIF89a".to_vec());
-        let (bytes, ext) = clipboard_image_data(&img).unwrap();
-        assert_eq!(ext, "gif");
-        assert!(matches!(bytes, std::borrow::Cow::Borrowed(_)));
-        assert_eq!(&*bytes, img.bytes);
-    }
-
-    #[test]
-    fn local_file_takes_every_absolute_path() {
         let here = std::env::temp_dir().join("pic.png");
-        assert_eq!(local_file(&here.to_string_lossy()), Some(here.clone()));
+        assert_eq!(local_file(&here.to_string_lossy()), Some(here));
         for no in ["https://e.com/a.png", "data:image/png;base64,AAAA", "pics/a.png", "./a.png", "..\\a.png"] { assert_eq!(local_file(no), None, "{no}"); }
         #[cfg(unix)]
         assert_eq!(local_file("file:///tmp/a%20b.png"), Some(std::path::PathBuf::from("/tmp/a b.png")));
-        let dir = fdl_core::vfs::TestDir::new("ohmynotes-query");
-        std::fs::create_dir_all(&dir).unwrap();
         let pic = dir.join("fig 1.png");
         std::fs::write(&pic, b"png").unwrap();
         let url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, pic.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
         assert_eq!(local_file(&format!("{url}?lastModify=1795682442")).map(|p| p.to_string_lossy().replace('\\', "/")), Some(pic.to_string_lossy().replace('\\', "/")));
         assert_eq!(local_file(&format!("{url}#x")).map(|p| p.to_string_lossy().replace('\\', "/")), Some(pic.to_string_lossy().replace('\\', "/")));
-        std::fs::remove_dir_all(dir).unwrap();
         #[cfg(windows)]
         for (src, want) in [(r"C:\Users\a\pic.png", r"C:\Users\a\pic.png"), ("C:/Users/a/pic.png", "C:/Users/a/pic.png"), (r"\\server\share\pic.png", r"\\server\share\pic.png"), ("file:///C:/Users/a%20b/pic.png", "C:/Users/a b/pic.png")] {
             assert_eq!(local_file(src), Some(std::path::PathBuf::from(want)), "{src}");

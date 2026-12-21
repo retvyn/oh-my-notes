@@ -188,27 +188,6 @@ pub fn center_scroll_on(scene_point: [f64; 2], width: f64, height: f64, zoom: f6
     (x, y)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TooLarge { AlignStart, Leave }
-
-pub fn scroll_bounds_into_view(bounds: Bounds, v: Viewport, width: f64, height: f64, offsets: Option<Offsets>, too_large: TooLarge) -> Option<(f64, f64)> {
-    let [x1, y1, x2, y2] = bounds;
-    let o = offsets.unwrap_or_default();
-    let (left, right, top, bottom) = (o.left, width - o.right, o.top, height - o.bottom);
-    if right <= left || bottom <= top { return None; }
-    let shift = |s0: f64, s1: f64, scroll: f64, start: f64, end: f64| {
-        let (a, b) = ((s0 + scroll) * v.zoom, (s1 + scroll) * v.zoom);
-        if b - a > end - start { return if too_large == TooLarge::AlignStart { start - a } else { 0. }; }
-        if b > end { return end - b; }
-        if a < start { return start - a; }
-        0.
-    };
-    let dx = shift(x1, x2, v.scroll_x, left, right);
-    let dy = shift(y1, y2, v.scroll_y, top, bottom);
-    if dx == 0. && dy == 0. { return None; }
-    Some((v.scroll_x + dx / v.zoom, v.scroll_y + dy / v.zoom))
-}
-
 pub fn do_bounds_exceed_viewport(b: Bounds, v: Viewport, c: Canvas) -> bool {
     (b[2] - b[0]) * v.zoom > c.width || (b[3] - b[1]) * v.zoom > c.height
 }
@@ -219,12 +198,6 @@ pub fn get_scroll_to_content_state(common: Option<Bounds>, closest: impl FnOnce(
         b = closest(viewport_coords_to_scene_coords([c.offset_left + c.width / 2., c.offset_top + c.height / 2.], v, c));
     }
     center_scroll_on([(b[0] + b[2]) / 2., (b[1] + b[3]) / 2.], c.width, c.height, v.zoom, None)
-}
-
-pub fn is_bounds_in_viewport(b: Bounds, v: Viewport, c: Canvas) -> bool {
-    let tl = viewport_coords_to_scene_coords([c.offset_left, c.offset_top], v, c);
-    let br = viewport_coords_to_scene_coords([c.offset_left + c.width, c.offset_top + c.height], v, c);
-    tl[0] <= b[2] && tl[1] <= b[3] && br[0] >= b[0] && br[1] >= b[1]
 }
 
 pub fn visible_scene_bounds(v: Viewport, c: Canvas) -> Bounds {

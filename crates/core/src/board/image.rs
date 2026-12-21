@@ -2,16 +2,11 @@ use super::app_state::AppState;
 use super::bounds::get_common_bounds;
 use super::mutate::new_element_with;
 use super::new_element::{ElementOpts, new_image_element};
-use super::types::{Element, FileData, ImageStatus};
+use super::types::Element;
 use super::utils::get_grid_point;
-use base64::Engine;
-use regex::Regex;
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BTreeMap;
 
 pub mod mime {
     pub const TEXT: &str = "text/plain";
-    pub const HTML: &str = "text/html";
     pub const JSON: &str = "application/json";
     pub const EXCALIDRAW: &str = "application/vnd.excalidraw+json";
     pub const EXCALIDRAW_CLIPBOARD: &str = "application/vnd.excalidraw.clipboard+json";
@@ -29,7 +24,6 @@ pub mod mime {
 }
 
 pub const IMAGE_MIME_TYPES: [&str; 9] = [mime::SVG, mime::PNG, mime::JPG, mime::GIF, mime::WEBP, mime::BMP, mime::ICO, mime::AVIF, mime::JFIF];
-pub const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
 pub fn is_supported_image_file_type(t: &str) -> bool { IMAGE_MIME_TYPES.contains(&t) }
 
@@ -60,124 +54,6 @@ pub fn normalize_file_mime_type(name: &str, declared: &str, bytes: &[u8]) -> Str
 }
 
 pub fn generate_id_from_file(bytes: &[u8]) -> String { sha1_smol::Sha1::from(bytes).digest().to_string() }
-
-pub fn get_data_url(bytes: &[u8], mime_type: &str) -> String {
-    format!("data:{mime_type};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
-pub fn data_url_to_bytes(url: &str) -> Option<(String, Vec<u8>)> {
-    let (head, data) = url.split_once(',')?;
-    let mime = head.strip_prefix("data:")?.split(';').next()?.to_string();
-    if head.ends_with(";base64") {
-        Some((mime, base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()?))
-    } else {
-        Some((mime, percent_decode(data)))
-    }
-}
-
-fn percent_decode(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len()
-            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    out
-}
-
-
-pub fn normalize_svg(svg: &str) -> Result<String, String> {
-    let open = Regex::new(r"(?s)<svg\b([^>]*)>").unwrap();
-    let Some(m) = open.captures(svg) else { return Err("Invalid SVG".into()) };
-    let attrs_src = m.get(1).unwrap();
-    let (start, end) = (attrs_src.start(), attrs_src.end());
-    let mut attrs = attrs_src.as_str().to_string();
-    let self_closing = attrs.trim_end().ends_with('/');
-    if self_closing { attrs = attrs.trim_end().trim_end_matches('/').to_string(); }
-    let attr_re = |name: &str| Regex::new(&format!(r#"(?s)(^|\s){}\s*=\s*("([^"]*)"|'([^']*)')"#, regex::escape(name))).unwrap();
-    let get = |attrs: &str, name: &str| attr_re(name).captures(attrs).map(|c| c.get(3).or(c.get(4)).map_or(String::new(), |v| v.as_str().to_string()));
-    let set = |attrs: &mut String, name: &str, value: &str| {
-        let re = attr_re(name);
-        if re.is_match(attrs) { *attrs = re.replace(attrs, |c: &regex::Captures| format!("{}{}=\"{}\"", &c[1], name, value)).into_owned(); }
-        else { attrs.push_str(&format!(" {name}=\"{value}\"")); }
-    };
-    if get(&attrs, "xmlns").is_none() { set(&mut attrs, "xmlns", SVG_NS); }
-    let valid = |v: Option<String>| v.filter(|v| !v.is_empty() && !v.contains('%') && v != "auto");
-    let mut width = valid(get(&attrs, "width"));
-    let mut height = valid(get(&attrs, "height"));
-    let view_box = get(&attrs, "viewBox");
-    if width.is_none() || height.is_none() {
-        let (mut w, mut h) = (width.unwrap_or_else(|| "50".into()), height.unwrap_or_else(|| "50".into()));
-        if let Some(vb) = &view_box && let Some(c) = Regex::new(r"\d+ +\d+ +(\d+(?:\.\d+)?) +(\d+(?:\.\d+)?)").unwrap().captures(vb) {
-            (w, h) = (c[1].to_string(), c[2].to_string());
-        }
-        set(&mut attrs, "width", &w);
-        set(&mut attrs, "height", &h);
-        (width, height) = (Some(w), Some(h));
-    }
-    if view_box.is_none() { set(&mut attrs, "viewBox", &format!("0 0 {} {}", width.unwrap(), height.unwrap())); }
-    if self_closing { attrs.push_str(" /"); }
-    Ok(format!("{}{}{}", &svg[..start], attrs, &svg[end..]))
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CachedImage<T> { pub image: T, pub mime_type: String }
-
-#[derive(Clone, Debug)]
-pub struct ImageCache<T> { pub map: FxHashMap<String, CachedImage<T>> }
-impl<T> Default for ImageCache<T> { fn default() -> Self { ImageCache { map: FxHashMap::default() } } }
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ImageCacheUpdate {
-    pub updated_files: FxHashSet<String>,
-    pub errored_files: FxHashSet<String>,
-}
-
-impl<T> ImageCache<T> {
-    pub fn get(&self, id: &str) -> Option<&CachedImage<T>> { self.map.get(id) }
-    pub fn has(&self, id: &str) -> bool { self.map.contains_key(id) }
-
-    pub fn update(&mut self, file_ids: &[&str], files: &BTreeMap<String, FileData>, mut decode: impl FnMut(&FileData) -> Result<T, String>) -> ImageCacheUpdate {
-        let mut r = ImageCacheUpdate::default();
-        for &id in file_ids {
-            let Some(f) = files.get(id) else { continue };
-            if !r.updated_files.insert(id.into()) { continue; }
-            let image = if f.mime_type == mime::BINARY { Err("Only images can be added to ImageCache".into()) } else { decode(f) };
-            match image {
-                Ok(image) => { self.map.insert(id.into(), CachedImage { image, mime_type: f.mime_type.clone() }); }
-                Err(_) => { r.errored_files.insert(id.into()); }
-            }
-        }
-        r
-    }
-}
-
-pub fn mark_errored_images(elements: &mut [Element], errored: &FxHashSet<String>) -> bool {
-    let mut changed = false;
-    for e in elements.iter_mut() {
-        let hit = e.image().and_then(|i| i.file_id.as_deref()).is_some_and(|f| errored.contains(f));
-        if hit && e.is_initialized_image() {
-            *e = new_element_with(e, |e| if let Some(i) = e.image_mut() { i.status = ImageStatus::Error }, false);
-            changed = true;
-        }
-    }
-    changed
-}
-
-pub fn uncached_image_file_ids<'a, T>(elements: &'a [Element], cache: &ImageCache<T>) -> Vec<&'a str> {
-    let mut seen = FxHashSet::default();
-    elements.iter().filter(|e| !e.is_deleted && e.is_initialized_image())
-        .filter_map(|e| e.image().and_then(|i| i.file_id.as_deref()))
-        .filter(|f| !cache.has(f) && seen.insert(*f)).collect()
-}
 
 pub fn new_image_placeholder(app: &AppState, scene_x: f64, scene_y: f64, grid_size: Option<f64>, frame_id: Option<String>) -> Element {
     let [gx, gy] = get_grid_point(scene_x, scene_y, grid_size);
