@@ -52,6 +52,7 @@ fn populated_meta() -> Meta {
         name: Some("note.md".into()),
         rel: "Work/note.md".into(),
         kind: DocKind::Board,
+        locked: true,
     }
 }
 
@@ -70,7 +71,7 @@ fn meta_minimal_and_empty_json_backwards_compatibility() {
     assert!(min.catalogue_closed);
     assert_eq!(min.info, InfoRow { hidden: false, created: false, modified: true });
     assert_eq!(min.kind, DocKind::Doc);
-    assert!(!min.pinned && !min.folder_pinned && !min.reading && !min.refs_hidden && !min.kept && !min.markdown);
+    assert!(!min.pinned && !min.folder_pinned && !min.reading && !min.refs_hidden && !min.kept && !min.markdown && !min.locked);
 
     let partial: Meta = serde_json::from_str(r#"{"created": 10, "modified": 20, "root_order": 5, "starred": 77, "width": "full", "unknown_future_field": [1, 2, 3]}"#)
         .expect("partial Meta JSON with unknown fields must deserialize");

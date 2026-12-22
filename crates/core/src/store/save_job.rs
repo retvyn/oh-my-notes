@@ -171,6 +171,7 @@ impl Written {
 impl Store {
     pub fn save_job(&mut self, id: &str, make: impl FnOnce() -> Option<Document> + Send + 'static) -> Option<SaveJob> {
         if self.flat || self.batch.lock.is_some() || self.kind(id) != DocKind::Doc { return None }
+        if self.is_locked(id) || self.is_encrypted(id) || self.enclosing_vault(id).is_some() { return None }
         let markdown = self.is_markdown(id);
         let ours = self.written.borrow().get(id) == Some(&true);
         let reads_as = (markdown && !ours).then(|| self.loaded.borrow().get(id).and_then(|l| self.reads_as(id, l))).flatten();

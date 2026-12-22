@@ -67,7 +67,7 @@ fn part(title: &'static str, badge: Option<&'static str>, line: &'static str, bo
 
 fn small(s: &'static str) -> Div { div().text_size(px(geo().text_xs)).line_height(px(geo().text_xs * 1.5)).text_color(color::muted_foreground()).child(s) }
 
-pub(crate) fn page(cx: &mut Context<Workspace>) -> AnyElement {
+pub(crate) fn page(ai_settings: &Entity<crate::ai_rewrite::AiSettingsState>, cx: &mut Context<Workspace>) -> AnyElement {
     let skill = part(tr("安装 Skill", "Install the skill"), Some(tr("推荐", "Recommended")), tr("把这行粘贴给你的 Agent，它会自己装好，之后就知道怎么用 Oh My Notes。", "Paste this line to your agent. It installs itself and learns how to use Oh My Notes."), vec![
         code("copy-skill", SKILL_ADD.into(), cx).into_any_element(),
     ]);
@@ -92,6 +92,7 @@ pub(crate) fn page(cx: &mut Context<Workspace>) -> AnyElement {
     let cli = part("CLI", None, tr("Skill 配套的命令行工具：在终端里用 omn 命令列出、读写、搜索文档和数据库。", "The command the skill uses: list, read, write and search documents and databases with omn."), cli_body);
     let card = |id: &'static str, part: AnyElement| crate::design::Card::new(id).w_full().overflow_hidden().child(part).into_any_element();
     div().w_full().flex().flex_col().gap(px(geo().section_gap))
+        .child(crate::ai_rewrite::render_ai_settings(ai_settings))
         .child(card("agents-skill", skill)).child(card("agents-ask", ask)).child(card("agents-cli", cli))
         .into_any_element()
 }

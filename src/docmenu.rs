@@ -119,6 +119,10 @@ impl Workspace {
     pub fn ask_convert(&mut self, id: &str, markdown: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.close_doc_menu(cx);
         self.row_menu = None;
+        if let Some(by) = self.store.lock_of(id) {
+            self.show_locked_refused(id, &by, cx);
+            return;
+        }
         if self.current.as_deref() == Some(id) {
             let retry = id.to_string();
             if !self.save_before(cx, move |w, window, cx| w.ask_convert(&retry, markdown, window, cx)) { return; }
@@ -130,7 +134,7 @@ impl Workspace {
         let losses = if !markdown { vec![] } else {
             match self.store.load(id) {
                 Ok(doc) => crate::markdown::losses(&doc),
-                Err(e) => return self.convert_failed(&e, cx),
+                Err(e) => return self.convert_failed(id, &e, cx),
             }
         };
         if losses.is_empty() { return self.convert_doc(id, markdown, window, cx); }
@@ -145,7 +149,7 @@ impl Workspace {
             let retry = id.to_string();
             if !self.save_before(cx, move |w, window, cx| w.convert_doc(&retry, markdown, window, cx)) { return; }
         }
-        if let Err(e) = self.store.convert(id, markdown) { return self.convert_failed(&e, cx); }
+        if let Err(e) = self.store.convert(id, markdown) { return self.convert_failed(id, &e, cx); }
         if open {
             self.save_task = None;
             self.unsaved = false;
@@ -169,7 +173,8 @@ impl Workspace {
         cx.notify();
     }
 
-    fn convert_failed(&mut self, e: &anyhow::Error, cx: &mut Context<Self>) {
+    fn convert_failed(&mut self, id: &str, e: &anyhow::Error, cx: &mut Context<Self>) {
+        if self.handle_lock_error(e, id, false, cx) { return; }
         let msg = crate::localized_format!("转换失败：{}", "Could not convert document: {}", crate::settings::diagnostic(&e.to_string()));
         self.show_toast_kind(crate::ui::ToastKind::Error, &msg, cx);
         self.status = crate::app::SaveStatus::Failed(msg);
@@ -340,7 +345,7 @@ impl Workspace {
                     .on_hover(hover_sub(stay))
                     .on_click(cx.listener(move |w, _, window, cx| {
                         w.close_doc_menu(cx);
-                        w.open_move(vec![mv_id.clone()], window, cx);
+                        w.open_move_checked(vec![mv_id.clone()], window, cx);
                     })).into_any_element(),
                 Item::Pin => menu_item("dm-pin", if pinned { "pin-off" } else { "pin" }, if pinned { crate::settings::text("从“置顶”移除") } else { crate::settings::text("添加到“置顶”") }, false, false)
                     .on_hover(hover_sub(stay))
@@ -350,7 +355,7 @@ impl Workspace {
                     })).into_any_element(),
                 Item::Child => menu_item("dm-child", "plus", crate::settings::tr("新建子文档", "New child page"), false, false)
                     .on_hover(hover_sub(stay))
-                    .on_click(cx.listener(move |w, _, window, cx| { w.close_doc_menu(cx); w.new_child(&child_id, window, cx); })).into_any_element(),
+                    .on_click(cx.listener(move |w, _, window, cx| { w.close_doc_menu(cx); w.new_child_checked(&child_id, window, cx); })).into_any_element(),
                 Item::Window => menu_item("dm-window", "copy", crate::settings::text("在新窗口中打开"), false, false)
                     .on_hover(hover_sub(stay))
                     .on_click(cx.listener(move |w, _, window, cx| {
@@ -435,7 +440,33 @@ impl Workspace {
                     })).into_any_element(),
             }
         };
-        for item in &list { menu = menu.child(make(*item, None)); }
+        let local = entry.is_some_and(|e| e.meta.local());
+        let is_mdz = self.mdz.get(&id).is_some();
+        let show_lock = !local && !is_mdz;
+        let show_crypto = page == Page::Doc && !read_only_file && !is_mdz;
+        let lock_by = show_lock.then(|| self.store.lock_of(&id)).flatten();
+        let doc_title = entry.map(|e| display_title(&e.title)).unwrap_or_default();
+        for item in &list {
+            if *item == Item::Delete && (show_lock || show_crypto) {
+                if show_lock {
+                    let ws = cx.entity().downgrade();
+                    let lock_id = id.clone();
+                    menu = menu.child(
+                        crate::lock_ui::build_lock_menu_item("dm-lock", lock_by.as_ref(), move |on, _, cx| {
+                            let _ = ws.update(cx, |w, cx| { w.close_doc_menu(cx); w.toggle_lock(&lock_id, on, cx); });
+                        }).on_hover(hover_sub(None)),
+                    );
+                }
+                if show_crypto {
+                    let target = crate::crypto_ui::CryptoTarget::Document { id: id.clone(), title: doc_title.clone() };
+                    for ci in self.crypto_menu_items(target, cx) {
+                        menu = menu.child(ci.on_hover(hover_sub(None)));
+                    }
+                }
+                menu = menu.child(divider());
+            }
+            menu = menu.child(make(*item, None));
+        }
         let Some(b) = self.more_btn_bounds.get() else { return vec![] };
         let (at, _) = crate::design::hang(b, crate::design::Align::End, None);
         let (right, menu_top) = (at.x, at.y);
@@ -463,10 +494,14 @@ impl Workspace {
             Some(DocSub::View) => vec![("dm-view", view())],
             Some(DocSub::Copy) => vec![("dm-copy-menu", sub_menu("dm-copy-sub", lists.copy.clone(), DocSub::Copy, None, crate::design::menu_w::LG))],
             Some(DocSub::Export) => {
-                let (pdf, md) = (id.clone(), id.clone());
-                let mut m = Popover::new("dm-export-menu").menu().submenu().keyboard(shut_to(None)).w(px(crate::design::menu_w::SM)).child(recorder())
+                let (pdf, md, docx, epub, mdz) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+                let mut m = Popover::new("dm-export-menu").menu().submenu().keyboard(shut_to(None)).w(px(crate::design::menu_w::MD)).child(recorder())
                     .when(crate::printing::SUPPORTED, |d| d.child(sub_item("dm-pdf", "PDF").on_click(cx.listener(move |w, _, window, cx| w.export_pdf(&pdf, window, cx)))))
                     .when(page != Page::BoardFile, |d| d.child(sub_item("dm-md", "Markdown").on_click(cx.listener(move |w, _, _, cx| w.open_export_md(&md, cx)))))
+                    .when(page == Page::Doc, |d| d
+                        .child(sub_item("dm-docx", "Word (.docx)").on_click(cx.listener(move |w, _, window, cx| w.export_docx(&docx, window, cx))))
+                        .child(sub_item("dm-epub", "EPUB (.epub)").on_click(cx.listener(move |w, _, window, cx| w.export_epub(&epub, window, cx))))
+                        .child(sub_item("dm-mdz", crate::settings::tr("MDZ 单文件 (.mdz)", "MDZ Bundle (.mdz)")).on_click(cx.listener(move |w, _, window, cx| w.export_mdz(&mdz, window, cx)))))
                     .when(matches!(page, Page::Board | Page::BoardFile), |d| d
                         .child(sub_item("dm-board-image", "PNG / SVG…").on_click(cx.listener(|w, _, window, cx| w.board_files(false, window, cx))))
                         .child(sub_item("dm-board-scene", "Excalidraw").on_click(cx.listener(|w, _, window, cx| w.board_files(true, window, cx)))));

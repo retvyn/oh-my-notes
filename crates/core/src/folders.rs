@@ -4,7 +4,7 @@ impl Store {
     pub fn tree_writer(&self) -> Self {
         Self { file_changes: vec![], top_dir: self.top_dir.clone(), index: self.index.clone(), foreign: self.foreign.clone(), trash: self.trash.clone(), flat: self.flat,
             loaded: Default::default(), written: Default::default(), copied: Default::default(), reads_as: Default::default(), comment_seen: Default::default(), parsed: self.parsed.hand_over(), checked: self.checked.clone(), inodes: self.inodes.clone(), inodes_due: Default::default(), writes: Default::default(), warnings: vec![], migrated: None, batch: Default::default(), view: Default::default(),
-            v5: self.v5, me: self.me.clone(), clock: self.clock.clone(), seen: self.seen.clone(), merged: self.merged.clone(), key: self.key.clone(), place_by_hand: self.place_by_hand, v6: self.v6, seen_trash: self.seen_trash.clone(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), saving: Default::default(), outside: Default::default() , here: self.here.clone() , clean_due: None, v4_stars: self.v4_stars.clone() }
+            v5: self.v5, me: self.me.clone(), clock: self.clock.clone(), seen: self.seen.clone(), merged: self.merged.clone(), key: self.key.clone(), place_by_hand: self.place_by_hand, v6: self.v6, seen_trash: self.seen_trash.clone(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), saving: Default::default(), outside: Default::default() , here: self.here.clone() , clean_due: None, v4_stars: self.v4_stars.clone(), keys: self.keys.clone() }
     }
 
     pub fn take_warnings(&mut self) -> Vec<String> { std::mem::take(&mut self.warnings) }
@@ -27,6 +27,7 @@ impl Store {
     pub fn create_folder(&mut self, title: &str, parent: Option<&str>) -> Result<String> {
         let _lock = self.begin_write()?;
         self.validate_folder(None, parent)?;
+        self.ensure_open_folder(parent)?;
         let id = uuid::Uuid::new_v4().to_string();
         let t = now();
         if self.flat {
@@ -207,6 +208,7 @@ impl Store {
         let _lock = self.begin_write()?;
         anyhow::ensure!(self.index_has(id), "文档或文件夹不存在");
         self.validate_folder(Some(id), parent)?;
+        self.ensure_can_move(id, parent)?;
         if let Some(anchor) = before {
             anyhow::ensure!(self.index.get(anchor).is_some_and(|m| m.parent.as_deref() == parent) && self.index_has(anchor), "目标位置已改变，请重试");
             if anchor == id { return Ok(()); }

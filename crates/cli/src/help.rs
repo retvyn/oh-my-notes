@@ -29,6 +29,7 @@ pub const HELP: &str = "omn — read, search, edit and script an Oh My Notes lib
   omn mv ITEM… FOLDER | omn mv ITEM --before|--after ITEM | --start | --end [--in FOLDER]
   omn duplicate ITEM [TITLE]           a copy beside it (\"TITLE 副本\")
   omn pin|unpin ITEM…                  the sidebar's 置顶 list
+  omn lock|unlock ITEM…                read-only lock on a document or folder
   omn info ITEM                        文档信息: where, times, 字数, size
   omn props DOC [--icon E] [--cover FILE] [--width W] [--reading on|off] [--refs on|off] …
   omn convert DOC --to md|doc [--force]   转换为 Markdown / Oh My Notes 文档
@@ -547,7 +548,7 @@ is written. Top-level await and return work; a returned value is printed.
 Any operation by its name with JSON arguments, as `lib.call` in a script.
 Operations: ls find load outline read blocks links check history trash_list
 info props settings assets (reading; props and settings also write);
-insert replace remove move set create mkdir rename mv trash pin unpin
+insert replace remove move set create mkdir rename mv trash pin unpin lock unlock
 duplicate restore untrash import convert replace_text tidy_spacing
 comments comment_add comment_reply comment_edit comment_react comment_solve
 comment_reopen comment_delete
@@ -673,6 +674,7 @@ HTML without fetching the page over HTTP.
 
   omn clip https://example.com/post --in Reading --tag web --open
   cat page.html | omn clip https://example.com/post --html - --mode full --kind md"),
+    (&["lock", "unlock"], "omn lock ITEM…\nomn unlock ITEM…\n\nTurns the read-only lock on or off for a document, subfolder, or top-level folder.\nLocked items refuse edits, renames, moves, conversions, and deletes until unlocked.\n"),
     (&["duplicate", "cp"], "omn duplicate ITEM [TITLE]
 
 创建副本: a copy of the document (a 画板, a 数据库, a folder's 正文 too) or

@@ -121,7 +121,7 @@ fn cells(a: &Args) -> R<Option<Value>> {
     Ok(Some(Value::Object(o)))
 }
 
-const WRITES: &[&str] = &["insert", "replace", "remove", "move", "set", "create", "mkdir", "rename", "mv", "trash", "pin", "unpin", "duplicate", "template_new", "template_save", "restore", "untrash", "import", "table_add", "table_update", "table_delete",
+const WRITES: &[&str] = &["insert", "replace", "remove", "move", "set", "create", "mkdir", "rename", "mv", "trash", "pin", "unpin", "lock", "unlock", "duplicate", "template_new", "template_save", "restore", "untrash", "import", "table_add", "table_update", "table_delete",
     "table_field_add", "table_field_change", "table_field_delete", "table_view_add", "table_view_set", "table_view_rename", "table_view_delete", "table_new", "table_rename", "table_remove", "table_import", "board_add", "board_remove", "guide_import",
     "trash_purge", "settings", "props", "convert", "replace_text", "tidy_spacing", "table_duplicate", "table_move", "table_field_duplicate", "board_act", "board_set", "version_save", "version_label", "version_copy", "assets_clean",
     "comment_add", "comment_reply", "comment_edit", "comment_react", "comment_solve", "comment_reopen", "comment_delete"];
@@ -462,7 +462,7 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
             }).collect();
             return Ok((calls, true));
         }
-        ("rm" | "pin" | "unpin", _) => {
+        ("rm" | "pin" | "unpin" | "lock" | "unlock", _) => {
             if a.pos.is_empty() { return Err(fail("usage", format!("{cmd} needs a document or folder"))); }
             let op = if cmd == "rm" { "trash" } else { cmd };
             let calls = a.pos.iter().map(|p| { let mut v = json!({ "doc": p, "split": true }); put(&mut v, "rev", a.get("expect-rev")); (op.to_string(), v) }).collect();

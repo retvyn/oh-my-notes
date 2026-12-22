@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 pub use std::fs::*;
 
 pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(p: P, contents: C) -> io::Result<()> {
-    std::fs::write(p.as_ref(), contents)?;
+    crate::lock::write_preserving_lock(p.as_ref(), contents.as_ref())?;
     crate::writers::saw(crate::writers::Op::Write(p.as_ref().to_path_buf()));
     Ok(())
 }
@@ -14,17 +14,17 @@ pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
     Ok(n)
 }
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
-    std::fs::rename(from.as_ref(), to.as_ref())?;
+    crate::lock::rename_preserving_lock(from.as_ref(), to.as_ref())?;
     crate::writers::saw(crate::writers::Op::Rename(from.as_ref().to_path_buf(), to.as_ref().to_path_buf()));
     Ok(())
 }
 pub fn remove_file<P: AsRef<Path>>(p: P) -> io::Result<()> {
-    std::fs::remove_file(p.as_ref())?;
+    crate::lock::remove_file_preserving_lock(p.as_ref())?;
     crate::writers::saw(crate::writers::Op::Remove(p.as_ref().to_path_buf()));
     Ok(())
 }
 pub fn remove_dir_all<P: AsRef<Path>>(p: P) -> io::Result<()> {
-    std::fs::remove_dir_all(p.as_ref())?;
+    crate::lock::remove_dir_all_unmarking(p.as_ref())?;
     crate::writers::saw(crate::writers::Op::Remove(p.as_ref().to_path_buf()));
     Ok(())
 }
@@ -128,6 +128,7 @@ impl Drop for TestDir {
         if !self.owned { return }
         if crate::app_dirs::env_os("OH_MY_NOTES_KEEP_TEST_DIRS", "OH_MY_NOTE_KEEP_TEST_DIRS").is_some_and(|v| v == "1") { eprintln!("kept test folder {}", self.root.display()); return }
         crate::objects::settle(&self.root);
+        crate::lock::unmark_under(&self.root);
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

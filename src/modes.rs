@@ -125,7 +125,10 @@ fn section(title: &'static str) -> Div {
 
 impl Workspace {
     pub fn reading(&self) -> bool {
-        self.current.as_ref().and_then(|id| self.entries.iter().find(|e| &e.id == id)).is_some_and(|e| e.meta.reading || e.meta.html())
+        self.current.as_ref().is_some_and(|id| {
+            self.store.is_locked(id)
+                || self.entries.iter().find(|e| &e.id == id).is_some_and(|e| e.meta.reading || e.meta.html())
+        })
     }
 
     pub fn set_mode(&mut self, reading: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -133,6 +136,10 @@ impl Workspace {
         cx.notify();
         let Some(id) = self.current.clone() else { return };
         if !reading && self.entries.iter().any(|e| e.id == id && e.meta.html()) { self.show_toast_kind(ToastKind::Info, crate::settings::tr("HTML 文件只能阅读", "HTML files are read-only"), cx); return }
+        if !reading && let Some(by) = self.store.lock_of(&id) {
+            self.show_locked_refused(&id, &by, cx);
+            return;
+        }
         if self.reading() == reading {
             return;
         }

@@ -64,6 +64,27 @@ impl Session {
         Ok(v)
     }
 
+    pub(crate) fn lock_op(&mut self, on: bool, a: &Value) -> R<Value> {
+        let spec = need(a, "doc")?.trim().to_string();
+        if self.alone && matches!(spec.as_str(), "." | "/") {
+            let top = self.tops.folders.first().map(|r| r.key.clone()).ok_or_else(|| fail("no_library", "no library open"))?;
+            self.pending.push(Pending::Lock { top: top.clone(), id: None, on });
+            return Ok(json!({ "path": self.top_name(&top), "kind": "folder", "top": true, "locked": on }));
+        }
+        match self.item_at(&spec, arg(a, "rev")) {
+            Ok(it) => {
+                self.pending.push(Pending::Lock { top: it.top.clone(), id: Some(it.id.clone()), on });
+                Ok(json!({ "path": it.path, "id": it.id, "kind": it.kind, "locked": on }))
+            }
+            Err(e) if e.code == "top_folder" => {
+                let Some((top, None)) = self.locate(Some(spec.trim_end_matches('/')))? else { return Err(e) };
+                self.pending.push(Pending::Lock { top: top.clone(), id: None, on });
+                Ok(json!({ "path": self.top_name(&top), "kind": "folder", "top": true, "locked": on }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) fn templates(&mut self, a: &Value) -> R<Value> {
         let tops: Vec<String> = match self.locate(arg(a, "folder"))? { Some((k, _)) => vec![k], None => self.tops.folders.iter().filter(|r| r.store.is_some()).map(|r| r.key.clone()).collect() };
         let mut out = vec![];
@@ -165,8 +186,18 @@ impl Session {
     pub(crate) fn doc_info(&mut self, a: &Value) -> R<Value> {
         let it = self.item(a)?;
         let e = self.entry_by_id(&it.id).cloned().ok_or_else(|| fail("not_found", it.path.clone()))?;
+        let lock_by = self.lib(&it.top).ok().and_then(|s| s.lock_of(&it.id));
+        let locked_folder = lock_by.as_ref().and_then(|by| self.lib(&it.top).ok().map(|s| s.locked_folder_name(by))).filter(|n| !n.is_empty());
         let mut v = json!({ "path": it.path, "id": it.id, "kind": it.kind, "title": it.title, "folder": self.top_name(&it.top),
-            "created": crate::session::date_ms(e.meta.created * 1000), "modified": crate::session::date_ms(e.meta.modified * 1000), "pinned": e.meta.pinned });
+            "created": crate::session::date_ms(e.meta.created * 1000), "modified": crate::session::date_ms(e.meta.modified * 1000), "pinned": e.meta.pinned, "locked": lock_by.is_some() });
+        if let Some(by) = &lock_by {
+            v["locked_by"] = json!(match by {
+                fdl_core::lock::LockedBy::Own => "own",
+                fdl_core::lock::LockedBy::Folder(_) => "folder",
+                fdl_core::lock::LockedBy::Top => "top",
+            });
+            if let Some(name) = locked_folder { v["locked_folder"] = json!(name); }
+        }
         if let Some(i) = &e.icon { v["icon"] = json!(i); }
         if e.meta.folder.is_some() {
             let base = format!("{}/", e.meta.rel.trim_end_matches('/'));

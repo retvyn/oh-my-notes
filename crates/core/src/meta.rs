@@ -9,7 +9,7 @@ pub(super) const SHARDS: u8 = 64;
 
 pub(super) const META: &str = "meta";
 pub(super) const FOLDER_ITEM: &str = "_root";
-pub(super) const KNOWN: &[&str] = &["path", "created", "modified", "pinned", "starred", "pin_order", "folder_pinned", "order", "root_order", "width", "catalogue_closed", "reading", "info", "refs_hidden", "kept", "table_widths", "table_nowrap", "table_merges", "table_merge_keys", "folds", "wraps", "unwraps", "code_captions"];
+pub(super) const KNOWN: &[&str] = &["path", "created", "modified", "pinned", "starred", "pin_order", "folder_pinned", "order", "root_order", "width", "catalogue_closed", "reading", "locked", "info", "refs_hidden", "kept", "table_widths", "table_nowrap", "table_merges", "table_merge_keys", "folds", "wraps", "unwraps", "code_captions"];
 
 type Fields = BTreeMap<String, (Value, u64)>;
 

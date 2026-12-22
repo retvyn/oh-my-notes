@@ -76,9 +76,11 @@ impl Store {
         let (_a, _b) = if self.top_dir < to.top_dir { let a = self.begin_write()?; (a, to.begin_write()?) } else { let b = to.begin_write()?; (self.begin_write()?, b) };
         anyhow::ensure!(!self.flat && !to.flat, "旧格式的文档库没有真实文件夹");
         anyhow::ensure!(self.index_has(id), "文档或文件夹不存在");
+        self.ensure_can_delete(id)?;
         let m = self.index[id].clone();
         anyhow::ensure!(!m.local(), "单独打开的文件只能复制进文件夹");
         to.validate_folder(None, parent)?;
+        to.ensure_open_folder(parent)?;
         if let Place::Before(Some(anchor)) = &place {
             anyhow::ensure!(to.index.get(anchor).is_some_and(|m| m.parent.as_deref() == parent) && to.index_has(anchor), "目标位置已改变，请重试");
         }

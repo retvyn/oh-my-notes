@@ -64,7 +64,9 @@ impl Workspace {
                 self.open(&id, window, cx);
                 if let Some(ed) = &self.editor { { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); } }
             }
-            Err(e) => self.status = crate::app::SaveStatus::Failed(crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string()))),
+            Err(e) => if !self.handle_lock_error(&e, parent.as_deref().unwrap_or(""), false, cx) && !self.handle_crypto_error(&e, cx) {
+                self.status = crate::app::SaveStatus::Failed(crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string())));
+            },
         }
         self.set_pref(|p| p.last_new = if markdown { "markdown" } else { "doc" }.into(), cx);
         self.remember_files(file_before, crate::settings::tr(if markdown { "新建 Markdown" } else { "新建文档" }, if markdown { "New Markdown" } else { "New document" }));
@@ -86,7 +88,9 @@ impl Workspace {
                 self.search.update(cx, |s, cx| s.set_text("", cx));
                 self.open(&id, window, cx);
             }
-            Err(e) => self.status = crate::app::SaveStatus::Failed(crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string()))),
+            Err(e) => if !self.handle_lock_error(&e, parent.as_deref().unwrap_or(""), false, cx) && !self.handle_crypto_error(&e, cx) {
+                self.status = crate::app::SaveStatus::Failed(crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string())));
+            },
         }
         self.remember_files(file_before, tr("新建画板", "New board"));
         cx.notify();
@@ -107,7 +111,9 @@ impl Workspace {
                 self.search.update(cx, |s, cx| s.set_text("", cx));
                 self.open(&id, window, cx);
             }
-            Err(e) => self.status = crate::app::SaveStatus::Failed(crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string()))),
+            Err(e) => if !self.handle_lock_error(&e, parent.as_deref().unwrap_or(""), false, cx) && !self.handle_crypto_error(&e, cx) {
+                self.status = crate::app::SaveStatus::Failed(crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string())));
+            },
         }
         self.remember_files(file_before, tr("新建数据库", "New database"));
         cx.notify();
@@ -165,7 +171,9 @@ impl Workspace {
                     self.start_rename(&id, window, cx);
                 }
             }
-            Err(e) => self.show_toast_kind(crate::ui::ToastKind::Error, &e.to_string(), cx),
+            Err(e) => if !self.handle_lock_error(&e, parent.as_deref().unwrap_or(""), false, cx) && !self.handle_crypto_error(&e, cx) {
+                self.show_toast_kind(crate::ui::ToastKind::Error, &e.to_string(), cx);
+            },
         }
         self.remember_files(file_before, crate::settings::tr("新建文件夹", "New folder"));
         cx.notify();
@@ -390,6 +398,11 @@ impl Workspace {
         let (doc, folder, rename, dup, mv, del, win, cm) = (m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone());
         let (tpl, pin) = (m.id.clone(), m.id.clone());
         let pinned = self.entries.iter().any(|e| e.id == m.id && e.meta.pinned);
+        let folder_name = self.entries.iter().find(|e| e.id == m.id).map(|e| display_title(&e.title)).unwrap_or_default();
+        let lock_by = self.store.lock_of(&m.id);
+        let lock_id = m.id.clone();
+        let lock_ws = cx.entity().downgrade();
+        let crypto_items = self.crypto_menu_items(crate::crypto_ui::CryptoTarget::Folder { id: m.id.clone(), name: folder_name }, cx);
         let row = |id: &'static str, glyph: &'static str, label: &'static str| crate::design::MenuItem::new(id).icon(glyph).label(label);
         let pos = m.pos;
         let create = m.from.is_none();
@@ -402,7 +415,7 @@ impl Workspace {
             .when(page, |d| d.child(row("fr-batch", "batch", crate::settings::text("批量管理"))
                 .on_click(cx.listener(|w, _, _, cx| { w.row_menu = None; w.batch = Some(vec![]); w.batch_top = None; w.folder_page.view_menu = false; cx.notify(); }))))
             .when(create, |d| d
-                .child(row("fr-new-doc", "doc", tr("新建文档", "New document")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_child(&doc, window, cx); })))
+                .child(row("fr-new-doc", "doc", tr("新建文档", "New document")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_child_checked(&doc, window, cx); })))
                 .child(row("fr-new-folder", "folder", tr("新建文件夹", "New folder")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_folder(Some(folder.clone()), window, cx); }))))
             .child(row("fr-tab", "plus", tr("在新标签页中打开", "Open in New Tab")).on_click(cx.listener({ let id = win.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_in_new_tab(&id, true, window, cx) } })))
             .child(row("fr-side", "page-width", tr("在右侧打开", "Open to the Side")).on_click(cx.listener({ let id = win.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_to_side(&id, window, cx) } })))
@@ -411,13 +424,19 @@ impl Workspace {
             .child(row("fr-rename", "pen-line", tr("重命名", "Rename")).on_click(cx.listener(move |w, _, window, cx| w.start_rename(&rename, window, cx))))
             .child(row("fr-copy", "copy", tr("创建副本", "Duplicate")).on_click(cx.listener(move |w, _, window, cx| w.duplicate_doc(&dup, window, cx))))
             .when(self.can_save_as_template(&tpl), |d| d.child(row("fr-template", "template", tr("存为模板", "Save as Template")).on_click(cx.listener(move |w, _, _, cx| w.save_as_template(&tpl, cx)))))
-            .child(row("fr-move", "folder-input", tr("移动到", "Move to")).on_click(cx.listener(move |w, _, window, cx| w.open_move(vec![mv.clone()], window, cx))))
+            .child(row("fr-move", "folder-input", tr("移动到", "Move to")).on_click(cx.listener(move |w, _, window, cx| w.open_move_checked(vec![mv.clone()], window, cx))))
             .when(!page, |d| d.child(self.folder_sort_row("fr-sort", crate::settings::text("排序"), m.sub, sub.clone(), cx)))
             .when_some(self.store.folder_dir(Some(&m.id)).filter(|_| crate::local_folders::can_reveal()), |d, dir| d.child(row("fr-reveal", "folder", crate::local_folders::show_in_files()).on_click(cx.listener(move |w, _, _, cx| { w.row_menu = None; cx.reveal_path(&dir); cx.notify(); }))))
             .when_some(self.store.folder_dir(Some(&m.id)).filter(|_| crate::folder_zip::offered()), |d, dir| d.child(row("fr-zip", "export", crate::folder_zip::label()).on_click(cx.listener(move |w, _, window, cx| w.export_folder_zip(dir.clone(), window, cx)))))
             .children(crate::copy_path::items(&m.id, true, cx))
             .child(row("fr-pin", if pinned { "pin-off" } else { "pin" }, if pinned { crate::settings::text("从“置顶”移除") } else { crate::settings::text("添加到“置顶”") })
                 .on_click(cx.listener(move |w, _, _, cx| w.toggle_pin(&pin, cx))))
+            .child(crate::design::MenuSeparator::new())
+            .child(crate::lock_ui::build_folder_lock_menu_item("fr-lock", lock_by.as_ref(), false, move |on, _, cx| {
+                let _ = lock_ws.update(cx, |w, cx| { w.row_menu = None; w.toggle_lock(&lock_id, on, cx); });
+            }))
+            .children(crypto_items)
+            .child(crate::design::MenuSeparator::new())
             .child(row("fr-delete", "bin", tr("删除", "Delete")).on_click(cx.listener(move |w, _, _, cx| w.ask_delete(&del, cx))));
         let mut out = vec![deferred(anchored().anchor(m.corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(menu)).with_priority(2).into_any_element()];
         out.extend(self.folder_sort_sub(&m.id, m.sub, sub, cx));

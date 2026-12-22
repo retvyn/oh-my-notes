@@ -27,10 +27,12 @@ pub fn text(op: &str, v: &Value) -> String {
     let mut o = String::new();
     match op {
         "ls" => for e in v.as_array().into_iter().flatten() {
-            let mark = if e.get("pinned").is_some() { " pinned" } else { "" };
+            let mut mark = String::new();
+            if e.get("pinned").is_some() { mark.push_str(" pinned"); }
+            if e.get("locked") == Some(&Value::Bool(true)) { mark.push_str(" locked"); }
             if e.get("top").is_some() {
                 let state = match e.get("documents") { Some(n) => format!("{n} documents{}", if e.get("default").is_some() { ", new documents go here" } else { "" }), None => format!("unavailable: {}", s(e, "error")) };
-                o += &format!("{}/  ({state})  {}\n", s(e, "path"), s(e, "dir"));
+                o += &format!("{}/  ({state})  {}{mark}\n", s(e, "path"), s(e, "dir"));
             } else if s(e, "kind") == "folder" { o += &format!("{}/{mark}\n", s(e, "path")); } else { o += &format!("{}  [{}] {}{mark}\n", s(e, "path"), s(e, "kind"), s(e, "modified")); }
         },
         "find" => {
@@ -203,7 +205,7 @@ pub fn text(op: &str, v: &Value) -> String {
             o += &format!("{}  [{}]  in {}\n", s(v, "path"), s(v, "kind"), s(v, "folder"));
             if v.get("words").is_some() { o += &format!("{} words, {} characters, {} bytes, {} versions kept, rev {}\n", s(v, "words"), s(v, "chars"), s(v, "size"), s(v, "versions"), s(v, "rev")); }
             if v.get("documents").is_some() { o += &format!("{} documents, {} folders inside\n", s(v, "documents"), s(v, "folders")); }
-            o += &format!("created {}, modified {}{}\n", s(v, "created"), s(v, "modified"), if v["pinned"] == true { ", pinned" } else { "" });
+            o += &format!("created {}, modified {}{}{}\n", s(v, "created"), s(v, "modified"), if v["pinned"] == true { ", pinned" } else { "" }, if v["locked"] == true { ", locked" } else { "" });
             if v["disk"].is_string() { o += &format!("on disk: {}\n", s(v, "disk")); }
         }
         "props" => {
@@ -230,7 +232,7 @@ pub fn text(op: &str, v: &Value) -> String {
         "table_delete" => o += &format!("deleted {} row(s){}\n", s(v, "deleted"), if list(v, "rows").count() > 0 { format!(": {}", list(v, "rows").filter_map(Value::as_str).collect::<Vec<_>>().join(", ")) } else { String::new() }),
         "board_add" => o += &format!("added {}\n", refs(&v["added"])),
         "board_remove" => o += &format!("removed {} element(s)\n", s(v, "removed")),
-        "create" | "mkdir" | "rename" | "mv" | "trash" | "restore" | "untrash" | "import" | "pin" | "unpin" | "duplicate" | "guide_import" => {}
+        "create" | "mkdir" | "rename" | "mv" | "trash" | "restore" | "untrash" | "import" | "pin" | "unpin" | "lock" | "unlock" | "duplicate" | "guide_import" => {}
         _ => o += &format!("{}\n", serde_json::to_string_pretty(v).unwrap_or_default()),
     }
     o

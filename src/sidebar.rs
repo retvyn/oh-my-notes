@@ -596,13 +596,25 @@ impl Workspace {
     pub(crate) fn batch_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.checked();
         if !ids.is_empty() {
-            self.open_move(ids, window, cx);
+            self.open_move_checked(ids, window, cx);
         }
     }
 
     pub(crate) fn ask_batch_delete(&mut self, cx: &mut Context<Self>) {
         let ids = self.checked();
         if !ids.is_empty() {
+            for id in &ids {
+                let row = self.row_of(id);
+                if let Some(by) = self.store.lock_of(&row) {
+                    self.show_locked_refused(&row, &by, cx);
+                    return;
+                }
+                if let Err(e) = self.store.ensure_none_locked_in(&row)
+                    && self.handle_lock_error(&e, &row, true, cx)
+                {
+                    return;
+                }
+            }
             self.confirm = Some(Confirm::Delete { ids, batch: true });
             self.row_menu = None;
             cx.notify();
@@ -754,6 +766,7 @@ impl Workspace {
         let doc_ic_fg = if space_tinted { space_look.toolbar } else { Theme::icon() };
         let renaming = self.rename.as_ref().filter(|r| r.id == e.id).map(|r| r.field.clone());
         let is_renaming = renaming.is_some();
+        let row_lock = self.store.lock_of(note.unwrap_or(&e.id));
         let title = match renaming {
             Some(field) => {
                 let a = self.folder_drag.rename_in(&e.id);
@@ -794,10 +807,11 @@ impl Workspace {
                 .mr(px(give))
                 .text_color(if heading { heading_fg } else if drop_target || selected { row_fg_on } else { row_fg })
                 .when(heading, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .when(key == "doc" && e.meta.folder_pinned, |d| d.flex().items_center().gap(px(4.))
+                .when((key == "doc" && e.meta.folder_pinned) || row_lock.is_some(), |d| d.flex().items_center().gap(px(4.))
                     .child(div().min_w_0().overflow_hidden().text_ellipsis().child(ui_text(display_title(&e.title))))
-                    .child(icon("pin", 12., if space_tinted { space_look.muted } else { Theme::icon_muted() }).flex_none()))
-                .when(!(key == "doc" && e.meta.folder_pinned), |d| d.child(ui_text(display_title(&e.title))))
+                    .when(key == "doc" && e.meta.folder_pinned, |d| d.child(icon("pin", 12., if space_tinted { space_look.muted } else { Theme::icon_muted() }).flex_none()))
+                    .children(row_lock.as_ref().map(crate::lock_ui::render_sidebar_lock_icon)))
+                .when(!((key == "doc" && e.meta.folder_pinned) || row_lock.is_some()), |d| d.child(ui_text(display_title(&e.title))))
                 .into_any_element(),
         };
         if heading && crate::cloud::Cloud::is_fake(cx) { crate::cloud::Cloud::lend_fake(&self.store.top_folders(), cx) }
@@ -848,6 +862,7 @@ impl Workspace {
                         w.folder_drag.icon_alt = ev.modifiers.alt;
                     }))
                     .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., chev_fg)))
+                .children(row_lock.as_ref().map(|by| div().ml(px(4.)).flex_none().child(crate::lock_ui::render_sidebar_lock_icon(by))))
                 .children(mark)
                 .into_any_element()
         } else { title };
@@ -938,10 +953,14 @@ impl Workspace {
         if !m.batch && self.entries.iter().any(|e| e.id == m.id && e.meta.folder.is_some() && e.note.is_none()) { return self.folder_row_menu(m, cx); }
         let doc = self.note_or(&m.id);
         let child = !m.batch && self.takes_children(&m.id);
-        let Some((pinned, kind, markdown, html)) = self.entries.iter().find(|e| e.id == doc).map(|e| (e.meta.pinned, e.meta.kind, e.meta.markdown, e.meta.html())) else { return vec![] };
+        let Some((pinned, kind, markdown, html, local, doc_title)) = self.entries.iter().find(|e| e.id == doc).map(|e| (e.meta.pinned, e.meta.kind, e.meta.markdown, e.meta.html(), e.meta.local(), display_title(&e.title))) else { return vec![] };
         let (in_folder, folder_pinned) = self.entries.iter().find(|e| e.id == m.id).map_or((false, false), |e| (e.meta.parent.is_some(), e.meta.folder_pinned));
         let folder_pin = m.id.clone();
         let convertible = !m.batch && kind.is_doc() && !html && doc == m.id;
+        let is_mdz = self.mdz.get(&doc).is_some();
+        let show_lock = !local && !is_mdz;
+        let show_crypto = kind.is_doc() && !html && !is_mdz;
+        let lock_by = show_lock.then(|| self.store.lock_of(&doc)).flatten();
         let item = |id: &'static str, ic: &'static str, label: &'static str| MenuItem::new(id).icon(ic).label(crate::settings::label(label));
         let divider = MenuSeparator::new;
         if m.batch {
@@ -978,9 +997,20 @@ impl Workspace {
         let is_fav = self.is_doc_favorite(&doc);
         let tpl = doc.clone();
         let pdf = doc.clone();
+        let (docx, epub, mdz) = (doc.clone(), doc.clone(), doc.clone());
         let new_window = doc.clone();
         let sub_doc = m.id.clone();
         let conv = doc.clone();
+        let lock_id = doc.clone();
+        let lock_ws = cx.entity().downgrade();
+        let crypto_items: Vec<MenuItem> = if show_crypto {
+            self.crypto_menu_items(crate::crypto_ui::CryptoTarget::Document { id: doc.clone(), title: doc_title }, cx)
+                .into_iter()
+                .map(|i| i.on_hover(set_sub(false)))
+                .collect()
+        } else {
+            vec![]
+        };
         let sub_bounds = self.row_sub_bounds.clone();
         let menu = Popover::new("row-menu")
             .menu()
@@ -995,7 +1025,7 @@ impl Workspace {
             .when(child, |d| d.child(
                 item("rm-child", "plus", crate::settings::tr("新建子文档", "New child page"))
                     .on_hover(set_sub(false))
-                    .on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_child(&sub_doc, window, cx); })),
+                    .on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_child_checked(&sub_doc, window, cx); })),
             ))
             .child(item("rm-tab", "plus", crate::settings::tr("在新标签页中打开", "Open in New Tab")).on_hover(set_sub(false))
                 .on_click(cx.listener({ let id = new_window.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_in(&id, crate::tabs::OpenIn::Tab, window, cx); } })))
@@ -1019,7 +1049,7 @@ impl Workspace {
             .child(
                 item("rm-move", "folder-input", crate::settings::text("移动到"))
                     .on_hover(set_sub(false))
-                    .on_click(cx.listener(move |w, _, window, cx| w.open_move(vec![mv.clone()], window, cx))),
+                    .on_click(cx.listener(move |w, _, window, cx| w.open_move_checked(vec![mv.clone()], window, cx))),
             )
             .when(crate::local_folders::can_reveal(), |d| d.child(
                 item("rm-reveal", "folder", crate::local_folders::show_in_files())
@@ -1065,6 +1095,13 @@ impl Workspace {
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, window, cx| w.start_rename(&ren, window, cx))),
             )
+            .when(show_lock || !crypto_items.is_empty(), |d| d.child(divider()))
+            .when(show_lock, |d| d.child(
+                crate::lock_ui::build_lock_menu_item("rm-lock", lock_by.as_ref(), move |on, _, cx| {
+                    let _ = lock_ws.update(cx, |w, cx| { w.row_menu = None; w.toggle_lock(&lock_id, on, cx); });
+                }).on_hover(set_sub(false)),
+            ))
+            .children(crypto_items)
             .child(divider())
             .child(
                 item("rm-del", "bin", crate::settings::text("删除")).destructive(true)
@@ -1090,10 +1127,14 @@ impl Workspace {
                                 .menu()
                                 .submenu()
                                 .keyboard(crate::docmenu::on_ws(cx, |w, cx| { if let Some(m) = w.row_menu.as_mut() { m.sub = false; } cx.notify(); }))
-                                .w(px(crate::design::menu_w::SM))
+                                .w(px(crate::design::menu_w::MD))
                                 .child(canvas(move |b, _, _| record.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
                                 .when(crate::printing::SUPPORTED, |d| d.child(crate::docmenu::sub_item("rm-pdf", "PDF").on_click(cx.listener(move |w, _, window, cx| w.export_pdf(&pdf, window, cx)))))
-                                .child(crate::docmenu::sub_item("rm-md", "Markdown").on_click(cx.listener(move |w, _, _, cx| w.open_export_md(&dl, cx)))),
+                                .child(crate::docmenu::sub_item("rm-md", "Markdown").on_click(cx.listener(move |w, _, _, cx| w.open_export_md(&dl, cx))))
+                                .when(kind.is_doc() && !html, |d| d
+                                    .child(crate::docmenu::sub_item("rm-docx", "Word (.docx)").on_click(cx.listener(move |w, _, window, cx| w.export_docx(&docx, window, cx))))
+                                    .child(crate::docmenu::sub_item("rm-epub", "EPUB (.epub)").on_click(cx.listener(move |w, _, window, cx| w.export_epub(&epub, window, cx))))
+                                    .child(crate::docmenu::sub_item("rm-mdz", crate::settings::tr("MDZ 单文件 (.mdz)", "MDZ Bundle (.mdz)")).on_click(cx.listener(move |w, _, window, cx| w.export_mdz(&mdz, window, cx))))),
                         ),
                     )
                     .with_priority(2)

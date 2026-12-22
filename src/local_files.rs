@@ -15,9 +15,13 @@ pub fn opens_here(p: &std::path::Path) -> bool {
     p.file_name().and_then(|n| n.to_str()).and_then(fdl_core::shown::kind_of_name).is_some_and(|(kind, markdown)| kind.is_doc() && markdown)
 }
 
+pub fn is_openable_local(p: &std::path::Path) -> bool {
+    is_markdown_path(p) || crate::export_formats::is_mdz_path(p)
+}
+
 fn pick(cx: &mut App) -> impl std::future::Future<Output = Option<Vec<PathBuf>>> + use<> {
     let picked = crate::devtools::take_pick();
-    let extensions = Some(MARKDOWN_EXTS.iter().map(|e| SharedString::from(*e)).collect());
+    let extensions = Some(MARKDOWN_EXTS.iter().copied().chain(std::iter::once("mdz")).map(SharedString::from).collect());
     let prompt = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(tr("打开", "Open").into()), extensions }));
     async move {
         match prompt {
@@ -40,10 +44,19 @@ impl Workspace {
 
     pub fn open_paths(&mut self, paths: &[PathBuf], to: Landing, window: &mut Window, cx: &mut Context<Self>) {
         let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| p.fs_is_dir());
+        let (mdz, files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| crate::export_formats::is_mdz_path(p));
         let (md, other): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| is_markdown_path(p));
         if !other.is_empty() { self.import_paths(&other, None, true, window, cx); }
         if !dirs.is_empty() { self.add_folders(&dirs, window, cx); }
         let mut opened = vec![];
+        for p in &mdz {
+            if let Some(existing) = self.mdz.doc_id_for_archive(p).map(str::to_string) {
+                if !opened.contains(&existing) { opened.push(existing); }
+            } else if let Some((id, session)) = self.open_mdz_path(p, window, cx) {
+                self.mdz.insert(id.clone(), session);
+                if !opened.contains(&id) { opened.push(id); }
+            }
+        }
         for p in &md {
             match self.store.open_local(p) {
                 Ok(id) => if !opened.contains(&id) { opened.push(id) },
@@ -183,7 +196,7 @@ impl Incoming {
     fn push_args(&self, args: Vec<String>) {
         let (links, paths): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| is_link(a) || a.starts_with("file://"));
         self.push_urls(links);
-        self.0.borrow_mut().0.extend(paths.into_iter().map(PathBuf::from).filter(|p| (is_markdown_path(p) && p.fs_is_file()) || p.fs_is_dir()));
+        self.0.borrow_mut().0.extend(paths.into_iter().map(PathBuf::from).filter(|p| (is_openable_local(p) && p.fs_is_file()) || p.fs_is_dir()));
     }
 
     #[cfg(windows)]
@@ -197,7 +210,7 @@ impl Incoming {
         let (links, files): (Vec<String>, Vec<String>) = urls.into_iter().partition(|u| is_link(u));
         let paths = files.iter().filter_map(|u| u.strip_prefix("file://")).map(|p| PathBuf::from(crate::markdown::percent_decode(p.trim_end_matches('/'))));
         let mut q = self.0.borrow_mut();
-        q.0.extend(paths.filter(|p| is_markdown_path(p) || p.fs_is_dir()));
+        q.0.extend(paths.filter(|p| is_openable_local(p) || p.fs_is_dir()));
         q.1.extend(links);
         drop(q);
         arrived();

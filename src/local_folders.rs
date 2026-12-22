@@ -667,6 +667,10 @@ impl Workspace {
             })));
         } else {
             let create = m.from.is_none();
+            let top_lock = self.store.top_locked(key).then_some(fdl_core::lock::LockedBy::Top);
+            let lock_key = key.to_string();
+            let lock_ws = cx.entity().downgrade();
+            let crypto_items = self.crypto_menu_items(crate::crypto_ui::CryptoTarget::Folder { id: m.id.clone(), name: name.clone() }, cx);
             menu = menu
                 .child(row("rr-customize", "palette", tr("自定义空间", "Customize Space")).on_click(cx.listener(move |w, _, window, cx| {
                     w.row_menu = None;
@@ -701,6 +705,11 @@ impl Workspace {
                 .when(can_reveal(), |m| m.child(row("rr-reveal", "folder", show_in_files()).on_click(cx.listener(move |w, _, _, cx| { w.row_menu = None; cx.reveal_path(&path); cx.notify(); }))))
                 .when(crate::folder_zip::offered(), |m| m.child(row("rr-zip", "export", crate::folder_zip::label()).on_click(cx.listener(move |w, _, window, cx| w.export_folder_zip(zip_dir.clone(), window, cx)))))
                 .children(crate::copy_path::items(&m.id, false, cx))
+                .child(crate::design::MenuSeparator::new())
+                .child(crate::lock_ui::build_folder_lock_menu_item("rr-lock", top_lock.as_ref(), true, move |on, _, cx| {
+                    let _ = lock_ws.update(cx, |w, cx| { w.row_menu = None; w.toggle_top_lock(&lock_key, on, cx); });
+                }))
+                .children(crypto_items)
                 .child(crate::design::MenuSeparator::new());
             if let Some(synced) = cx.try_global::<crate::cloud::Cloud>().map(|_| crate::cloud::Cloud::folder(key, cx).is_some()) {
                 use crate::cloud::ui::Act;

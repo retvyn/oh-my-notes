@@ -1951,7 +1951,7 @@ impl Workspace {
             Page::Privacy => self.privacy_page(cx),
             Page::Shortcuts => self.shortcut_settings(cx),
             Page::Sync => self.sync_page(cx),
-            Page::Agents => crate::agent_connect::page(cx),
+            Page::Agents => crate::agent_connect::page(&self.ai_settings, cx),
             Page::About => self.about_page(cx),
         };
         let title = sync_sub.map_or(page.title(), |s| s.title());

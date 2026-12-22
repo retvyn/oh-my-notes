@@ -94,7 +94,6 @@ fn container_rtl(children: &[Block]) -> bool {
 
 type Diagrams = rustc_hash::FxHashMap<BlockId, crate::mermaid::Diagram>;
 
-#[allow(dead_code)]
 pub async fn print_html(doc: &Document, opts: &Options<'_>, cx: &mut gpui::AsyncApp) -> String {
     #[cfg(not(target_family = "wasm"))]
     {

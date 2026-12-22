@@ -436,9 +436,7 @@ impl Workspace {
             }
             let _ = this.update(cx, |w, cx| w.show_toast_kind(ToastKind::Info, crate::settings::text("正在导出文档"), cx));
             let style = crate::themes::active();
-            let html = cx.background_executor().spawn(async move {
-                crate::html::to_html(&doc, &crate::html::Options { sub_pages: &subs, style })
-            }).await;
+            let html = crate::html::print_html(&doc, &crate::html::Options { sub_pages: &subs, style }, cx).await;
             let _ = fdl_core::vfs::remove_file(&path);
             let res = printing::run(html, name, Job::Pdf(path.clone()), view, cx).await;
             let ok = matches!(res, Ok(true)) && path.fs_is_file();
@@ -467,9 +465,7 @@ impl Workspace {
         let view = printing::parent_of(window);
         self.show_toast_kind(ToastKind::Info, crate::settings::text("文档打印中"), cx);
         cx.spawn_in(window, async move |this, cx| {
-            let html = cx.background_executor().spawn(async move {
-                crate::html::to_html(&doc, &crate::html::Options { sub_pages: &subs, style })
-            }).await;
+            let html = crate::html::print_html(&doc, &crate::html::Options { sub_pages: &subs, style }, cx).await;
             let res = printing::run(html, name, Job::Print, view, cx).await;
             let _ = this.update(cx, |w, cx| match res {
                 Ok(_) => w.dismiss_progress(crate::settings::text("文档打印中"), cx),
@@ -497,7 +493,8 @@ impl Workspace {
 
     pub(crate) fn import_paths_then(&mut self, paths: &[PathBuf], parent: Option<String>, open: bool, then: Option<AfterImports>, window: &mut Window, cx: &mut Context<Self>) {
         if let [p] = paths && fdl_core::siyuan::recognizes(p) { return self.import_siyuan(p, parent, window, cx); }
-        let paths: Vec<PathBuf> = paths.iter().filter(|p| !is_siyuan_zip(p)).cloned().collect();
+        let (mdz, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().filter(|p| !is_siyuan_zip(p)).cloned().partition(|p| crate::export_formats::is_mdz_path(p));
+        if !mdz.is_empty() { self.open_paths(&mdz, crate::local_files::Landing::Tab, window, cx); }
         let paths = paths.as_slice();
         if paths.is_empty() { return; }
         if let [dir] = paths && dir.fs_is_dir() {

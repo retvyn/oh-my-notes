@@ -10,6 +10,7 @@ use std::{cell::RefCell, path::{Path, PathBuf}, rc::Rc, sync::{atomic::{AtomicBo
 
 struct Shared {
     tops: TopFolders,
+    keys: Arc<fdl_core::doc_crypto::SharedKeyCache>,
     active: Option<String>,
     entries: Vec<(String, Vec<Entry>)>,
     entries_gen: u64,
@@ -21,6 +22,13 @@ struct Shared {
     relisting: bool,
     moved: Vec<String>,
     scanned: std::collections::HashSet<String>,
+}
+
+fn attach_keys_sh(sh: &mut Shared) {
+    let keys = sh.keys.clone();
+    for r in sh.tops.folders.iter_mut() {
+        if let Some(s) = r.store.as_mut() { s.set_key_cache(keys.clone()); }
+    }
 }
 
 type RowsKey = (u64, bool, bool, Vec<(String, String, bool)>);
@@ -67,7 +75,9 @@ impl SharedStore {
             .map(str::to_string)
             .or_else(|| tops.first().map(|r| r.key.clone()));
         let active_path = active_key.as_deref().and_then(|k| tops.folder(k)).map(|r| r.path.clone());
-        let s = Self(Rc::new(RefCell::new(Shared { tops, active: active_key, entries: vec![], entries_gen: 0, rows: None, trash: vec![], place_by_hand: true, loading: false, listed_meanwhile: false, relisting: false, moved: vec![], scanned: std::collections::HashSet::new() })), Arc::new(AtomicBool::new(false)));
+        let mut shared = Shared { tops, keys: Arc::new(fdl_core::doc_crypto::SharedKeyCache::default()), active: active_key, entries: vec![], entries_gen: 0, rows: None, trash: vec![], place_by_hand: true, loading: false, listed_meanwhile: false, relisting: false, moved: vec![], scanned: std::collections::HashSet::new() };
+        attach_keys_sh(&mut shared);
+        let s = Self(Rc::new(RefCell::new(shared)), Arc::new(AtomicBool::new(false)));
         if let Some(path) = active_path { Store::set_active_dir(&path); }
         s.folders_changed();
         s
@@ -93,6 +103,7 @@ impl SharedStore {
         let mut sh = self.0.borrow_mut();
         if let Some(ok) = old_key && let Some(r) = sh.tops.folder(ok) { crate::disk_watch::let_go(&r.path); }
         let (key, promoted) = sh.tops.switch_primary(old_key, dir)?;
+        attach_keys_sh(&mut sh);
         if !promoted && let Some(ok) = old_key && ok != key {
             sh.entries.retain(|(k, _)| k != ok);
             sh.trash.retain(|(k, _)| k != ok);
@@ -124,6 +135,7 @@ impl SharedStore {
         let mut sh = self.0.borrow_mut();
         if let Some(r) = sh.tops.folder(old_key) { crate::disk_watch::let_go(&r.path); }
         let (key, existing) = sh.tops.relocate_to(old_key, dir)?;
+        attach_keys_sh(&mut sh);
         if !existing && old_key != key {
             sh.entries.retain(|(k, _)| k != old_key);
             sh.trash.retain(|(k, _)| k != old_key);
@@ -145,6 +157,7 @@ impl SharedStore {
         for r in &sh.tops.folders { crate::disk_watch::let_go(&r.path); }
         let changed = sh.tops.reload_from_disk()?;
         if !changed { return Ok(false); }
+        attach_keys_sh(&mut sh);
         sh.entries.clear();
         sh.trash.clear();
         sh.scanned.clear();
@@ -172,6 +185,7 @@ impl SharedStore {
         if !reloaded {
             sh.tops.reopen_stores();
         }
+        attach_keys_sh(&mut sh);
         sh.entries.clear();
         sh.trash.clear();
         sh.scanned.clear();
@@ -212,6 +226,7 @@ impl SharedStore {
         let mut sh = self.0.borrow_mut();
         let nested_keys: Vec<String> = detached.nested.iter().map(|n| n.key.clone()).collect();
         let key = sh.tops.finish_relocate(detached, new_path)?;
+        attach_keys_sh(&mut sh);
         sh.scanned.remove(&key);
         for k in &nested_keys { sh.scanned.remove(k); }
         sh.entries_gen += 1;
@@ -228,6 +243,7 @@ impl SharedStore {
         let mut sh = self.0.borrow_mut();
         let key = detached.key.clone();
         sh.tops.restore_after_failed_move(detached);
+        attach_keys_sh(&mut sh);
         sh.entries_gen += 1;
         sh.rows = None;
         if let Some(path) = sh.tops.folder(&key).filter(|r| r.store.is_some()).map(|r| r.path.clone()) {
@@ -302,7 +318,16 @@ impl SharedStore {
     pub fn set_favorites_hint_dismissed(&self, dismissed: bool) -> Result<()> { self.0.borrow_mut().tops.set_favorites_hint_dismissed(dismissed) }
     pub fn twins(&self, entries: &[Entry], prefer: &str) -> Vec<bool> { self.0.borrow().tops.twins(entries, prefer) }
     pub fn check_folder(&self, dir: &Path) -> std::result::Result<PathBuf, AddError> { self.0.borrow().tops.check(dir) }
-    pub fn add_folder(&self, dir: &Path) -> std::result::Result<String, AddError> { let r = self.0.borrow_mut().tops.add(dir); self.folders_changed(); r }
+    pub fn add_folder(&self, dir: &Path) -> std::result::Result<String, AddError> {
+        let r = {
+            let mut sh = self.0.borrow_mut();
+            let r = sh.tops.add(dir);
+            attach_keys_sh(&mut sh);
+            r
+        };
+        self.folders_changed();
+        r
+    }
     pub fn remove_folder(&self, key: &str) -> Result<()> {
         let mut sh = self.0.borrow_mut();
         if let Some(s) = sh.tops.store(key) { let _ = s.flush_view_state(); }
@@ -316,11 +341,21 @@ impl SharedStore {
         self.folders_changed();
         Ok(())
     }
-    pub fn retry_folder(&self, key: &str) { self.0.borrow_mut().tops.retry(key); crate::disk_watch::look_again(); }
+    pub fn retry_folder(&self, key: &str) {
+        let mut sh = self.0.borrow_mut();
+        sh.tops.retry(key);
+        attach_keys_sh(&mut sh);
+        drop(sh);
+        crate::disk_watch::look_again();
+    }
     pub fn changed_elsewhere(&self, now: &[fdl_core::top_folders::TopFolderEntry]) -> (Vec<fdl_core::top_folders::TopFolderEntry>, Vec<String>) { self.0.borrow().tops.changed_elsewhere(now) }
     pub fn adopt_folders(&self, added: Vec<fdl_core::top_folders::TopFolderEntry>) -> Vec<String> {
         let keys = added.iter().map(|e| e.key.clone()).collect();
-        for e in added { self.0.borrow_mut().tops.adopt(e); }
+        {
+            let mut sh = self.0.borrow_mut();
+            for e in added { sh.tops.adopt(e); }
+            attach_keys_sh(&mut sh);
+        }
         self.folders_changed();
         keys
     }
@@ -337,6 +372,7 @@ impl SharedStore {
         let back: Vec<String> = sh.tops.folders.iter().filter(|r| r.store.is_none() && here(&r.path)).map(|r| r.key.clone()).collect();
         for k in &lost { sh.tops.lose(k, crate::settings::tr("文件夹不在原来的位置了", "The folder is no longer where it was").to_string()); sh.entries.retain(|(e, _)| e != k); sh.entries_gen += 1; }
         for k in &back { sh.tops.retry(k); }
+        attach_keys_sh(&mut sh);
         let back: Vec<String> = back.into_iter().filter(|k| sh.tops.store(k).is_some()).collect();
         if !lost.is_empty() || !back.is_empty() { crate::disk_watch::look_again(); }
         (lost, back)
@@ -451,7 +487,11 @@ impl SharedStore {
         taken
     }
     pub fn put_back(&self, entries: Vec<fdl_core::top_folders::TopFolderEntry>) {
-        self.0.borrow_mut().tops.put_back(entries);
+        {
+            let mut sh = self.0.borrow_mut();
+            sh.tops.put_back(entries);
+            attach_keys_sh(&mut sh);
+        }
         self.folders_changed();
     }
     pub fn tops_within(&self, dirs: &[PathBuf]) -> Vec<(String, String)> {
@@ -546,12 +586,16 @@ impl SharedStore {
             e.meta.parent = Some(top_row(&e.top));
             e.meta.order = e.meta.top_order.unwrap_or(0);
         }
+        let top_locks: std::collections::HashMap<String, bool> = self.0.borrow().tops.folders.iter()
+            .map(|r| (r.key.clone(), r.store.as_ref().is_some_and(|s| s.top_locked())))
+            .collect();
         for (i, (key, name, _, _)) in self.shown_tops().into_iter().enumerate() {
             let inside = entries.iter().filter(|e| e.top == key);
             let modified = inside.clone().map(|e| e.meta.modified).max().unwrap_or(0);
             let opened = inside.clone().map(|e| e.meta.opened).max().unwrap_or(0);
             let created = inside.map(|e| e.meta.created).filter(|c| *c > 0).min().unwrap_or(0);
-            let meta = Meta { folder: Some(name.clone()), top_order: Some(i as u64 + 1), modified, created, opened, ..Default::default() };
+            let locked = top_locks.get(&key).copied().unwrap_or(false);
+            let meta = Meta { folder: Some(name.clone()), top_order: Some(i as u64 + 1), modified, created, opened, locked, ..Default::default() };
             entries.push(Entry { id: top_row(&key), meta, title: name, icon: None, body: Default::default(), props: None, reminders: vec![], links: vec![], note: None, top: key, tags: vec![], aliases: vec![] });
         }
         entries
@@ -619,14 +663,9 @@ impl SharedStore {
     pub fn preview_load(&self, id: &str) -> Option<crate::store::PreviewLoad> { self.on(id, |s| s.preview_load(id)).flatten() }
     pub fn finish_preview(&self, id: &str, read: crate::store::ReadPreview) -> Result<Document> { self.on_res(id, |s| s.finish_preview(id, read)) }
     pub fn markdown_load(&self, id: &str) -> Option<crate::store::MarkdownLoad> { self.on(id, |s| s.markdown_load(id)).flatten() }
-    pub fn finish_markdown_load(&self, id: &str, read: crate::store::ReadMarkdown, shared: bool) -> Result<(Document, Vec<usize>)> {
-        self.on_res(id, |s| s.finish_markdown_load(id, read, shared))
-    }
-    #[allow(dead_code)]
     pub fn finish_markdown_load_progressive(&self, id: &str, read: crate::store::ReadMarkdown, shared: bool, wait: bool) -> Result<(Document, Vec<usize>, Option<crate::store::MarkdownRest>)> {
         self.on_res(id, |s| s.finish_markdown_load_progressive(id, read, shared, wait))
     }
-    #[allow(dead_code)]
     pub fn finish_markdown_rest(&self, id: &str, doc: Document) -> Result<Document> {
         self.on_res(id, |s| Ok(s.finish_markdown_rest(id, doc)))
     }
@@ -801,7 +840,15 @@ impl SharedStore {
     pub fn open_local(&mut self, path: &Path) -> Result<String> {
         let key = self.folder_of_path(path).or_else(|| self.0.borrow().tops.local_owner(path)).or_else(|| self.active_top());
         let mut sh = self.0.borrow_mut();
-        match key { Some(k) => sh.tops.store(&k).ok_or_else(no_folder)?.open_local(path), None => sh.tops.loose_store()?.open_local(path) }
+        let keys = sh.keys.clone();
+        match key {
+            Some(k) => sh.tops.store(&k).ok_or_else(no_folder)?.open_local(path),
+            None => {
+                let s = sh.tops.loose_store()?;
+                s.set_key_cache(keys);
+                s.open_local(path)
+            }
+        }
     }
     pub fn local_path(&self, id: &str) -> Option<PathBuf> { self.on(id, |s| s.local_path(id)).flatten() }
     pub fn folder_dir(&self, id: Option<&str>) -> Option<PathBuf> {
@@ -816,6 +863,93 @@ impl SharedStore {
             .flat_map(|(top, used)| used.into_iter().map(move |rel| top.join(rel))).collect()
     }
     pub fn top_dirs(&self) -> Vec<PathBuf> { self.0.borrow().tops.folders.iter().filter(|r| r.store.is_some()).map(|r| r.path.clone()).collect() }
+    pub fn key_cache(&self) -> Arc<fdl_core::doc_crypto::SharedKeyCache> { self.0.borrow().keys.clone() }
+    pub fn top_locked(&self, key: &str) -> bool { self.0.borrow_mut().tops.store(key).is_some_and(|s| s.top_locked()) }
+    pub fn set_top_locked(&self, key: &str, on: bool) -> Result<()> {
+        let r = self.0.borrow_mut().tops.store(key).ok_or_else(no_folder)?.set_top_locked(on).map(|_| ());
+        if r.is_ok() { self.0.borrow_mut().entries_gen += 1; }
+        r
+    }
+    pub fn lock_of(&self, id: &str) -> Option<fdl_core::lock::LockedBy> {
+        if let Some(key) = top_of_row(id) {
+            return self.top_locked(key).then_some(fdl_core::lock::LockedBy::Top);
+        }
+        self.on(id, |s| s.lock_of(id)).flatten()
+    }
+    pub fn is_locked(&self, id: &str) -> bool { self.lock_of(id).is_some() }
+    pub fn locked_folder_name(&self, id: &str, by: &fdl_core::lock::LockedBy) -> String {
+        if let Some(key) = top_of_row(id) {
+            return self.top_folders().into_iter().find(|r| r.0 == key).map(|r| r.1).unwrap_or_default();
+        }
+        self.on(id, |s| s.locked_folder_name(by)).unwrap_or_default()
+    }
+    pub fn set_locked(&self, id: &str, on: bool) -> Result<()> {
+        if let Some(key) = top_of_row(id) {
+            return self.set_top_locked(key, on);
+        }
+        let r = self.on_res(id, |s| s.set_locked(id, on).map(|_| ()));
+        if r.is_ok() { self.0.borrow_mut().entries_gen += 1; }
+        r
+    }
+    pub fn ensure_none_locked_in(&self, id: &str) -> Result<()> {
+        if let Some(key) = top_of_row(id) {
+            return self.0.borrow_mut().tops.store(key).ok_or_else(no_folder)?.ensure_open_folder(None);
+        }
+        self.on_res(id, |s| s.ensure_none_locked_in(id))
+    }
+    pub fn is_encrypted(&self, id: &str) -> bool {
+        if let Some(key) = top_of_row(id) {
+            return self.top_path(key).is_some_and(|d| fdl_core::doc_crypto::is_folder_encrypted(&d));
+        }
+        self.on(id, |s| s.is_encrypted(id)).unwrap_or(false)
+    }
+    pub fn is_unlocked(&self, id: &str) -> bool {
+        if let Some(key) = top_of_row(id) {
+            let Some(dir) = self.top_path(key) else { return true };
+            if !fdl_core::doc_crypto::is_folder_encrypted(&dir) { return true }
+            let Ok(manifest) = fdl_core::doc_crypto::read_folder_manifest(&dir) else { return false };
+            return self.0.borrow().keys.with(|c| c.is_unlocked(&fdl_core::doc_crypto::KeyScope::Folder(manifest.folder_id)));
+        }
+        self.on(id, |s| s.is_unlocked(id)).unwrap_or(true)
+    }
+    pub fn enclosing_vault(&self, id: &str) -> Option<(PathBuf, String)> {
+        if top_of_row(id).is_some() { return None }
+        self.on(id, |s| s.enclosing_vault(id)).flatten()
+    }
+    pub fn doc_context(&self, id: &str) -> Option<fdl_core::doc_crypto::DocContext> {
+        if top_of_row(id).is_some() { return None }
+        self.on(id, |s| s.doc_context(id))
+    }
+    pub fn invalidate_parsed(&self, id: Option<&str>) {
+        match id {
+            Some(id) => {
+                if let Some(key) = top_of_row(id) {
+                    if let Some(s) = self.0.borrow_mut().tops.store(key) { s.invalidate_parsed(None); }
+                } else {
+                    self.on(id, |s| s.invalidate_parsed(Some(id)));
+                }
+            }
+            None => self.each(|s| s.invalidate_parsed(None)),
+        }
+    }
+    pub fn lock_doc_crypto(&self, id: &str) -> bool {
+        if let Some(key) = top_of_row(id) {
+            return self.0.borrow_mut().tops.store(key).is_some_and(|s| s.lock_folder(None));
+        }
+        self.on(id, |s| s.lock_doc(id)).unwrap_or(false)
+    }
+    pub fn lock_folder_crypto(&self, id: &str) -> bool {
+        if let Some(key) = top_of_row(id) {
+            return self.0.borrow_mut().tops.store(key).is_some_and(|s| s.lock_folder(None));
+        }
+        self.on(id, |s| s.lock_folder(Some(id))).unwrap_or(false)
+    }
+    pub fn dir_of_folder_row(&self, id: &str) -> Option<PathBuf> {
+        if let Some(key) = top_of_row(id) {
+            return self.top_path(key);
+        }
+        self.folder_dir(Some(id))
+    }
 }
 
 #[cfg(test)]

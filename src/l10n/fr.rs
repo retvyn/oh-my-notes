@@ -2941,4 +2941,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("备份文件已损坏或格式不受支持", "Fichier de sauvegarde corrompu ou format non pris en charge"),
     ("文件异常", "Invalide"),
     ("备份目录不能与笔记空间根目录相同，请选择独立目录或子文件夹", "Le dossier de sauvegarde ne peut pas être la racine d’un espace ; choisissez un autre dossier ou un sous-dossier"),
+    ("MDZ 单文件 (.mdz)", "Archive MDZ (.mdz)"),
+    ("MDZ 文件已被外部修改", "Le fichier .mdz a été modifié en dehors de l’application"),
+    ("磁盘上的 .mdz 文件在打开后已被其他程序修改。是否覆盖保存你的修改？", "Le fichier .mdz sur le disque a été modifié par un autre programme depuis son ouverture. Écraser avec vos modifications ?"),
+    ("覆盖保存", "Écraser"),
+    ("已设置密码加密", "Chiffrement activé"),
+    ("加密密码已更新", "Mot de passe de chiffrement mis à jour"),
+    ("已取消密码加密", "Chiffrement supprimé"),
+    ("已解锁", "Déverrouillé"),
+    ("已锁定", "Verrouillé"),
 ];

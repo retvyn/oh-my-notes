@@ -844,3 +844,50 @@ fn props_read_and_write_front_matter() {
     assert_eq!(std::fs::read_to_string(lib.join("笔记.md")).unwrap(), "正文\n");
     assert!(!omn(&lib, &["props", "笔记", "--unset", "无"]).status.success());
 }
+
+#[test]
+fn lock_and_unlock_docs_folders_and_library_root() {
+    let lib = library(&[("Plan", PLAN)]);
+    ok(&lib, &["mkdir", "Work"]);
+    ok(&lib, &["new", "Spec", "--in", "Work"]);
+
+    let dry = json(&lib, &["lock", "Plan", "--dry-run"]);
+    assert_eq!(dry["committed"], false);
+    assert_ne!(json(&lib, &["info", "Plan"])["locked"], true);
+
+    ok(&lib, &["lock", "Plan"]);
+    assert_eq!(json(&lib, &["info", "Plan"])["locked"], true);
+    let ls_plan = json(&lib, &["ls"]).as_array().unwrap().iter().find(|e| e["title"] == "Plan").cloned().unwrap();
+    assert_eq!(ls_plan["locked"], true);
+
+    let fail_set = omn(&lib, &["--json", "replace", "Plan#2", "--md", "Blocked edit"]);
+    assert!(!fail_set.status.success());
+    let err_json: serde_json::Value = serde_json::from_slice(&fail_set.stderr).unwrap();
+    assert_eq!(err_json["error"]["code"], "locked");
+
+    let fail_rm = omn(&lib, &["rm", "Plan"]);
+    assert!(!fail_rm.status.success());
+    assert!(String::from_utf8_lossy(&fail_rm.stderr).starts_with("error[locked]"));
+
+    ok(&lib, &["unlock", "Plan"]);
+    assert_ne!(json(&lib, &["info", "Plan"])["locked"], true);
+    ok(&lib, &["replace", "Plan#2", "--md", "Updated edit"]);
+    assert!(ok(&lib, &["read", "Plan"]).contains("Updated edit"));
+
+    ok(&lib, &["lock", "Work"]);
+    let spec_info = json(&lib, &["info", "Work/Spec"]);
+    assert_eq!(spec_info["locked"], true);
+    assert_eq!(spec_info["locked_by"], "folder");
+    let fail_new = omn(&lib, &["new", "Blocked", "--in", "Work"]);
+    assert!(!fail_new.status.success());
+    assert!(String::from_utf8_lossy(&fail_new.stderr).starts_with("error[locked]"));
+    ok(&lib, &["unlock", "Work"]);
+    ok(&lib, &["new", "Inside", "--in", "Work"]);
+
+    ok(&lib, &["lock", "."]);
+    let fail_root = omn(&lib, &["new", "RootBlocked"]);
+    assert!(!fail_root.status.success());
+    assert!(String::from_utf8_lossy(&fail_root.stderr).starts_with("error[locked]"));
+    ok(&lib, &["unlock", "."]);
+    ok(&lib, &["new", "RootAllowed"]);
+}

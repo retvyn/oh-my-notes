@@ -2983,4 +2983,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("备份文件已损坏或格式不受支持", "Tệp sao lưu bị hỏng hoặc định dạng không được hỗ trợ"),
     ("文件异常", "Không hợp lệ"),
     ("备份目录不能与笔记空间根目录相同，请选择独立目录或子文件夹", "Thư mục sao lưu không thể trùng với thư mục gốc của không gian ghi chú; hãy chọn thư mục riêng hoặc thư mục con"),
+    ("MDZ 单文件 (.mdz)", "Gói MDZ (.mdz)"),
+    ("MDZ 文件已被外部修改", "Tệp .mdz đã bị thay đổi từ bên ngoài"),
+    ("磁盘上的 .mdz 文件在打开后已被其他程序修改。是否覆盖保存你的修改？", "Tệp .mdz trên đĩa đã bị chương trình khác thay đổi sau khi mở. Bạn có muốn ghi đè bằng các thay đổi của mình không?"),
+    ("覆盖保存", "Ghi đè"),
+    ("已设置密码加密", "Đã bật mã hóa"),
+    ("加密密码已更新", "Đã cập nhật mật khẩu mã hóa"),
+    ("已取消密码加密", "Đã gỡ bỏ mã hóa"),
+    ("已解锁", "Đã mở khóa"),
+    ("已锁定", "Đã khóa"),
 ];

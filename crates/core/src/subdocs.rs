@@ -62,9 +62,20 @@ impl Store {
 
     pub fn create_child(&mut self, id: &str, doc: &Document) -> Result<String> {
         anyhow::ensure!(self.can_have_children(id), "不能在这里新建子文档");
+        self.ensure_unlocked(id)?;
+        let parent = self.index.get(id).and_then(|m| m.parent.clone());
         let folder = match self.index.get(id) {
             Some(m) if m.folder.is_some() => id.to_string(),
-            _ => match self.folder_of_note(id) { Some(f) => f, None => self.wrap_in_folder(id)? },
+            _ => match self.folder_of_note(id) {
+                Some(f) => {
+                    self.ensure_open_folder(Some(&f))?;
+                    f
+                }
+                None => {
+                    self.ensure_open_folder(parent.as_deref())?;
+                    self.wrap_in_folder(id)?
+                }
+            },
         };
         self.create_from_in(doc, Some(&folder))
     }

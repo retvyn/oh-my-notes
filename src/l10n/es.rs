@@ -2940,4 +2940,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("备份文件已损坏或格式不受支持", "Archivo de copia dañado o formato no compatible"),
     ("文件异常", "No válido"),
     ("备份目录不能与笔记空间根目录相同，请选择独立目录或子文件夹", "La carpeta de copias no puede ser igual a la raíz de un espacio; elige otra carpeta o una subcarpeta"),
+    ("MDZ 单文件 (.mdz)", "Paquete MDZ (.mdz)"),
+    ("MDZ 文件已被外部修改", "El archivo .mdz se modificó externamente"),
+    ("磁盘上的 .mdz 文件在打开后已被其他程序修改。是否覆盖保存你的修改？", "Otro programa modificó el archivo .mdz en el disco desde que lo abriste. ¿Sobrescribirlo con tus cambios?"),
+    ("覆盖保存", "Sobrescribir"),
+    ("已设置密码加密", "Cifrado activado"),
+    ("加密密码已更新", "Contraseña de cifrado actualizada"),
+    ("已取消密码加密", "Cifrado eliminado"),
+    ("已解锁", "Desbloqueado"),
+    ("已锁定", "Bloqueado"),
 ];

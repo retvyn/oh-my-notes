@@ -32,8 +32,18 @@ impl Fail {
     }
 }
 
+pub fn from_store(e: anyhow::Error, prefix: Option<&str>) -> Fail {
+    if let Some(locked) = fdl_core::lock::LockedError::from_anyhow(&e) {
+        return fail("locked", locked.to_string()).hint("unlock it first with `omn unlock ITEM`");
+    }
+    if let Some(crypto) = e.chain().find_map(|c| c.downcast_ref::<fdl_core::doc_crypto::CryptoError>()) {
+        return fail("encrypted", crypto.to_string());
+    }
+    fail("io", match prefix { Some(p) => format!("{p}: {e:#}"), None => format!("{e:#}") })
+}
+
 impl From<anyhow::Error> for Fail {
-    fn from(e: anyhow::Error) -> Self { fail("io", format!("{e:#}")) }
+    fn from(e: anyhow::Error) -> Self { from_store(e, None) }
 }
 
 impl From<std::io::Error> for Fail {

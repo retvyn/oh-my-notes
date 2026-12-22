@@ -44,6 +44,7 @@ pub(crate) enum Pending {
     Move { id: String, top: String, folder: Option<String>, before: Option<String>, placed: bool },
     Trash { id: String },
     Pin { id: String, on: bool },
+    Lock { top: String, id: Option<String>, on: bool },
     Duplicate { id: String, title: String },
     Untrash { top: String, id: String, title: String },
     Import { top: String, path: PathBuf, folder: Option<String> },
@@ -316,7 +317,13 @@ impl Session {
         let store = self.lib(&top)?;
         let file = store.file_path(&id).ok_or_else(|| fail("not_found", spec.to_string()))?;
         let disk = std::fs::read(&file)?;
-        let doc = store.load_for_edit(&id, false).map_err(|e| fail("parse", format!("{path}: {e:#}")))?;
+        let doc = store.load_for_edit(&id, false).map_err(|e| {
+            if let Some(c) = e.chain().find_map(|c| c.downcast_ref::<fdl_core::doc_crypto::CryptoError>()) {
+                fail("encrypted", format!("{path}: {c}"))
+            } else {
+                fail("parse", format!("{path}: {e:#}"))
+            }
+        })?;
         let key = format!("d{}", self.docs.len() + 1);
         self.docs.push(Open { key, top, id: Some(id), path, title, kind, orig: doc.clone(), doc, rev: rev_of(&disk), disk, dirty: false, keep_version: false });
         Ok(self.docs.len() - 1)
@@ -429,6 +436,8 @@ impl Session {
             "create" => self.create(a),
             "mkdir" => self.mkdir(a),
             "rename" | "mv" | "trash" | "pin" | "unpin" | "duplicate" => self.entry_op(op, a),
+            "lock" => self.lock_op(true, a),
+            "unlock" => self.lock_op(false, a),
             "templates" => self.templates(a),
             "template_new" => self.template_new(a),
             "template_save" => self.template_save(a),
@@ -514,6 +523,7 @@ impl Session {
         if at.is_none() && !self.alone && kind.is_none_or(|k| k == "folder") {
             let first = self.tops.first().map(|r| r.key.clone());
             for r in self.tops.folders.iter_mut() {
+                let locked = r.store.as_ref().is_some_and(|s| s.top_locked());
                 let docs = r.store.as_mut().map(|s| s.list().iter().filter(|e| e.meta.folder.is_none() && !e.meta.local()).count());
                 let mut v = json!({ "path": r.name(), "kind": "folder", "top": true, "dir": r.path.display().to_string(), "key": r.key, "available": r.store.is_some() });
                 match (docs, &r.error) {
@@ -521,6 +531,7 @@ impl Session {
                     (None, e) => v["error"] = json!(e.clone().unwrap_or_default()),
                 }
                 if first.as_ref() == Some(&r.key) { v["default"] = json!(true); }
+                if locked { v["locked"] = json!(true); }
                 tops.push(v);
             }
             if !deep { return Ok(json!(tops)); }
@@ -545,9 +556,21 @@ impl Session {
             _ => out.sort_by(|a, b| (order(a), a.meta.folder.is_none()).cmp(&(order(b), b.meta.folder.is_none())).then_with(|| path_cmp(&a.meta.rel, &b.meta.rel))),
         }
         let mut list = tops;
+        let lock_map: std::collections::HashMap<(&str, &str), fdl_core::lock::LockedBy> = out.iter().filter_map(|e| {
+            let store = self.tops.folders.iter().find(|r| r.key == e.top)?.store.as_ref()?;
+            Some(((e.top.as_str(), e.id.as_str()), store.lock_of(&e.id)?))
+        }).collect();
         list.extend(out.iter().map(|e| {
             let mut v = json!({ "path": self.label(e), "id": e.id, "title": e.title, "kind": kind_of(e), "modified": date(e.meta.modified), "created": date(e.meta.created) });
             if e.meta.pinned { v["pinned"] = json!(true); }
+            if let Some(by) = lock_map.get(&(e.top.as_str(), e.id.as_str())) {
+                v["locked"] = json!(true);
+                v["locked_by"] = json!(match by {
+                    fdl_core::lock::LockedBy::Own => "own",
+                    fdl_core::lock::LockedBy::Folder(_) => "folder",
+                    fdl_core::lock::LockedBy::Top => "top",
+                });
+            }
             if let Some(i) = &e.icon { v["icon"] = json!(i); }
             v
         }));
@@ -990,7 +1013,7 @@ impl Session {
             let id = self.docs[i].id.clone().unwrap();
             let store = lib_in(&mut self.tops, &self.docs[i].top)?;
             if self.docs[i].keep_version { let _ = store.save_version_now(&id); }
-            store.save_editor(&id, &self.docs[i].doc).map_err(|e| fail("io", format!("{}: {e:#}", self.docs[i].path)))?;
+            store.save_editor(&id, &self.docs[i].doc).map_err(|e| crate::fail::from_store(e, Some(&self.docs[i].path)))?;
             let disk = store.file_path(&id).and_then(|f| std::fs::read(f).ok()).unwrap_or_default();
             let d = &mut self.docs[i];
             let before = std::mem::replace(&mut d.rev, rev_of(&disk));
@@ -1011,7 +1034,7 @@ impl Session {
                         ("md", _) => store.create_markdown_in(&d.doc, "", parent.as_deref()),
                         ("board", _) => store.create_board_in(&d.title, fdl_core::whiteboard::board_of(&d.doc).unwrap_or(&Default::default()), parent.as_deref()),
                         _ => store.create_from_in(&d.doc, parent.as_deref()),
-                    }.map_err(|e| fail("io", format!("{e:#}")))?;
+                    }.map_err(|e| crate::fail::from_store(e, None))?;
                     let disk = store.file_path(&id).and_then(|f| std::fs::read(f).ok()).unwrap_or_default();
                     self.refresh();
                     let e = self.entry_by_id(&id).cloned();
@@ -1026,7 +1049,7 @@ impl Session {
                     let mut base = fdl_core::table::Base::default();
                     let t = fdl_core::table::csv::import(&mut base, &title, &csv);
                     base.tables.push(t);
-                    let id = self.lib(&top)?.create_table_in(&title, &base, parent.as_deref()).map_err(|e| fail("io", format!("{e:#}")))?;
+                    let id = self.lib(&top)?.create_table_in(&title, &base, parent.as_deref()).map_err(|e| crate::fail::from_store(e, None))?;
                     self.refresh();
                     report.push(json!({ "path": self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default(), "action": "created" }));
                 }
@@ -1065,16 +1088,32 @@ impl Session {
                 Pending::Pin { id, on } => {
                     let path = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
                     let pin = on.then(|| Some(fdl_core::pins::top_key(&fdl_core::pins::sorted(&self.entries))));
-                    self.lib_of(&id)?.set_pin(&id, pin).map_err(|e| fail("io", format!("{e:#}")))?;
+                    self.lib_of(&id)?.set_pin(&id, pin).map_err(|e| crate::fail::from_store(e, None))?;
                     self.refresh();
                     report.push(json!({ "path": path, "action": if on { "pinned" } else { "unpinned" } }));
+                }
+                Pending::Lock { top, id, on } => {
+                    let path = match &id {
+                        Some(id) => {
+                            let path = self.entry_by_id(id).map(|e| self.label(e)).unwrap_or_default();
+                            self.lib(&top)?.set_locked(id, on).map_err(|e| crate::fail::from_store(e, None))?;
+                            path
+                        }
+                        None => {
+                            let path = self.top_name(&top);
+                            self.lib(&top)?.set_top_locked(on).map_err(|e| crate::fail::from_store(e, None))?;
+                            path
+                        }
+                    };
+                    self.refresh();
+                    report.push(json!({ "path": path, "action": if on { "locked" } else { "unlocked" } }));
                 }
                 Pending::FromTemplate { id, top, folder, title } => {
                     let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
                     let parent = self.folder_in(&top, folder.as_deref().unwrap_or(""))?;
                     let zh = std::env::var("LANG").is_ok_and(|l| l.starts_with("zh"));
                     let lib = self.lib(&top)?;
-                    let made = lib.from_template(&id, parent.as_deref(), fdl_core::time::now(), zh).map_err(|e| fail("io", format!("{e:#}")))?;
+                    let made = lib.from_template(&id, parent.as_deref(), fdl_core::time::now(), zh).map_err(|e| crate::fail::from_store(e, None))?;
                     if let Some(t) = &title { lib.rename(&made, t)?; }
                     self.refresh();
                     report.push(json!({ "path": self.entry_by_id(&made).map(|e| self.label(e)).unwrap_or_default(), "action": "made from template", "source": from }));
@@ -1082,13 +1121,13 @@ impl Session {
                 Pending::SaveTemplate { id } => {
                     let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
                     let name = if std::env::var("LANG").is_ok_and(|l| l.starts_with("zh")) { "模板" } else { "Templates" };
-                    let made = self.lib_of(&id)?.save_as_template(&id, name).map_err(|e| fail("io", format!("{e:#}")))?;
+                    let made = self.lib_of(&id)?.save_as_template(&id, name).map_err(|e| crate::fail::from_store(e, None))?;
                     self.refresh();
                     report.push(json!({ "path": self.entry_by_id(&made).map(|e| self.label(e)).unwrap_or_default(), "action": "saved as template", "source": from }));
                 }
                 Pending::Duplicate { id, title } => {
                     let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
-                    let made = self.lib_of(&id)?.duplicate(&id, &title).map_err(|e| fail("io", format!("{e:#}")))?;
+                    let made = self.lib_of(&id)?.duplicate(&id, &title).map_err(|e| crate::fail::from_store(e, None))?;
                     self.refresh();
                     report.push(json!({ "path": self.entry_by_id(&made).map(|e| self.label(e)).unwrap_or(title), "action": "duplicated", "source": from }));
                 }
@@ -1181,12 +1220,12 @@ impl Session {
                 }
                 Pending::Convert { id, markdown } => {
                     let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
-                    self.lib_of(&id)?.convert(&id, markdown).map_err(|e| fail("io", format!("{from}: {e:#}")))?;
+                    self.lib_of(&id)?.convert(&id, markdown).map_err(|e| crate::fail::from_store(e, Some(&from)))?;
                     self.refresh();
                     report.push(json!({ "path": self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default(), "action": if markdown { "converted to Markdown" } else { "converted to an Oh My Notes document" }, "from": from }));
                 }
                 Pending::RestoreTable { id, version } => {
-                    self.lib_of(&id)?.restore_version(&id, &version).map_err(|e| fail("io", format!("{e:#}")))?;
+                    self.lib_of(&id)?.restore_version(&id, &version).map_err(|e| crate::fail::from_store(e, None))?;
                     let path = self.entry_by_id(&id).map(|e| e.meta.rel.clone()).unwrap_or_default();
                     report.push(json!({ "path": path, "action": "restored version", "to": version }));
                 }
@@ -1217,6 +1256,7 @@ impl Session {
             Pending::Trash { id } => json!({ "path": rel(id), "action": "would move to trash" }),
             Pending::Untrash { title, .. } => json!({ "path": title, "action": "would restore from trash" }),
             Pending::Pin { id, on } => json!({ "path": rel(id), "action": if *on { "would pin" } else { "would unpin" } }),
+            Pending::Lock { top, id, on } => json!({ "path": id.as_deref().map(rel).unwrap_or_else(|| self.top_name(top)), "action": if *on { "would lock" } else { "would unlock" } }),
             Pending::Duplicate { id, title } => json!({ "path": rel(id), "action": "would duplicate", "to": title }),
             Pending::FromTemplate { id, top, folder, title } => json!({ "path": rel(id), "action": "would make from template", "to": self.full_path(top, folder.as_deref().unwrap_or("")), "title": title }),
             Pending::SaveTemplate { id } => json!({ "path": rel(id), "action": "would save as template" }),

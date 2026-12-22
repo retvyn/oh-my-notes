@@ -2940,4 +2940,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("备份文件已损坏或格式不受支持", "Bozuk veya desteklenmeyen yedek dosyası"),
     ("文件异常", "Geçersiz"),
     ("备份目录不能与笔记空间根目录相同，请选择独立目录或子文件夹", "Yedekleme klasörü bir not alanı köküyle aynı olamaz; ayrı bir klasör veya alt klasör seçin"),
+    ("MDZ 单文件 (.mdz)", "MDZ Paketi (.mdz)"),
+    ("MDZ 文件已被外部修改", ".mdz dosyası dışarıdan değiştirildi"),
+    ("磁盘上的 .mdz 文件在打开后已被其他程序修改。是否覆盖保存你的修改？", "Diskteki .mdz dosyası siz açtıktan sonra başka bir program tarafından değiştirildi. Değişikliklerinizle üzerine yazılsın mı?"),
+    ("覆盖保存", "Üzerine yaz"),
+    ("已设置密码加密", "Şifreleme etkinleştirildi"),
+    ("加密密码已更新", "Şifreleme parolası güncellendi"),
+    ("已取消密码加密", "Şifreleme kaldırıldı"),
+    ("已解锁", "Kilidi açıldı"),
+    ("已锁定", "Kilitlendi"),
 ];
