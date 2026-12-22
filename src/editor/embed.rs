@@ -1,0 +1,913 @@
+use super::view::{Editor, EditorEvent};
+use crate::board::{BoardEvent, BoardView};
+use crate::design::{Button, ButtonGroupSeparator, ButtonSize, Pointer, Toggle, Toolbar};
+use crate::editor_theme::Theme;
+use crate::editor_ui::icon;
+use crate::model::{
+    Block, BlockId, Document, EMBED_DEFAULT_HEIGHT, EMBED_MAX_HEIGHT, EMBED_MIN_HEIGHT, EmbedBlock,
+    EmbedView, InlineDocLink, InlineKind, Marks, RichText,
+};
+use crate::whiteboard::Board;
+use fdl_core::vfs::PathExt as _;
+use gpui::{prelude::FluentBuilder, *};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[allow(dead_code)]
+pub(crate) const MAX_EMBED_DEPTH: usize = 1;
+const SUMMARY_MAX_BYTES: u64 = 512 * 1024;
+const EXCERPT_CHARS: usize = 160;
+
+#[allow(dead_code)]
+fn pick(en: &'static str, zh: &'static str) -> &'static str {
+    match crate::settings::lang() {
+        crate::settings::Lang::Zh => zh,
+        crate::settings::Lang::En => en,
+        l => crate::l10n::get(l, zh).unwrap_or(en),
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EmbedTargetKind {
+    Markdown,
+    DocxXml,
+    Excalidraw,
+    Unknown,
+}
+
+#[allow(dead_code)]
+pub(crate) fn target_kind(path: &Path) -> EmbedTargetKind {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("md" | "markdown" | "mdown" | "mdx") => EmbedTargetKind::Markdown,
+        Some("xml") => EmbedTargetKind::DocxXml,
+        Some("excalidraw") => EmbedTargetKind::Excalidraw,
+        _ => EmbedTargetKind::Unknown,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_embed_path(target: &str, doc_dir: Option<&Path>, library_root: &Path) -> Option<PathBuf> {
+    let clean = target.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let direct = PathBuf::from(clean);
+    if direct.fs_is_absolute() && direct.fs_is_file() && fdl_core::markdown::is_embed_doc_path(&direct) {
+        return Some(direct);
+    }
+    if let Some(dir) = doc_dir {
+        let rel = dir.join(clean);
+        if rel.fs_is_file() && fdl_core::markdown::is_embed_doc_path(&rel) {
+            return Some(rel);
+        }
+        if let Some(found) = fdl_core::markdown::resolve_embed_target(clean, dir, Some(library_root)) {
+            return Some(found);
+        }
+    }
+    let from_lib = library_root.join(clean.trim_start_matches('/'));
+    if from_lib.fs_is_file() && fdl_core::markdown::is_embed_doc_path(&from_lib) {
+        return Some(from_lib);
+    }
+    fdl_core::markdown::resolve_embed_target(clean, library_root, Some(library_root))
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EmbedSummary {
+    pub title: String,
+    pub excerpt: String,
+    pub kind: EmbedTargetKind,
+    pub path: Option<PathBuf>,
+    pub missing: bool,
+}
+
+fn trim_excerpt(text: &str) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+            count += 1;
+        }
+        for ch in t.chars() {
+            if count >= EXCERPT_CHARS {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub(crate) fn load_embed_summary(embed: &EmbedBlock, doc_dir: Option<&Path>, library_root: &Path) -> EmbedSummary {
+    let fallback_title = embed.display_title();
+    let Some(path) = resolve_embed_path(&embed.target, doc_dir, library_root) else {
+        return EmbedSummary {
+            title: fallback_title,
+            excerpt: pick("Document not found", "未找到目标文档").to_string(),
+            kind: EmbedTargetKind::Unknown,
+            path: None,
+            missing: true,
+        };
+    };
+    let kind = target_kind(&path);
+    let Ok(bytes) = fdl_core::store::read_bounded(&path, SUMMARY_MAX_BYTES) else {
+        return EmbedSummary {
+            title: fallback_title,
+            excerpt: pick("Unable to read embedded document", "无法读取嵌入文档").to_string(),
+            kind,
+            path: Some(path),
+            missing: false,
+        };
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    match kind {
+        EmbedTargetKind::DocxXml => match fdl_core::docxml::parse(&text) {
+            Ok(doc) => {
+                let t = doc.title.text.trim();
+                let title = if t.is_empty() { fallback_title } else { t.to_string() };
+                EmbedSummary {
+                    title,
+                    excerpt: trim_excerpt(&doc.plain_text()),
+                    kind,
+                    path: Some(path),
+                    missing: false,
+                }
+            }
+            Err(_) => EmbedSummary {
+                title: fallback_title,
+                excerpt: String::new(),
+                kind,
+                path: Some(path),
+                missing: false,
+            },
+        },
+        EmbedTargetKind::Markdown => {
+            let doc = fdl_core::markdown::parse_file(&text, &fallback_title, path.parent());
+            let title = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(fallback_title);
+            EmbedSummary {
+                title,
+                excerpt: trim_excerpt(&doc.plain_text()),
+                kind,
+                path: Some(path),
+                missing: false,
+            }
+        }
+        EmbedTargetKind::Excalidraw => {
+            let excerpt = match Board::from_scene(&text, EMBED_DEFAULT_HEIGHT) {
+                Some(bd) => {
+                    let pt = trim_excerpt(&bd.plain_text());
+                    if pt.is_empty() {
+                        format!(
+                            "{} {}",
+                            bd.elements.len(),
+                            pick("whiteboard elements", "个画板元素")
+                        )
+                    } else {
+                        pt
+                    }
+                }
+                None => pick("Excalidraw whiteboard", "白板文件").to_string(),
+            };
+            EmbedSummary {
+                title: fallback_title,
+                excerpt,
+                kind,
+                path: Some(path),
+                missing: false,
+            }
+        }
+        EmbedTargetKind::Unknown => EmbedSummary {
+            title: fallback_title,
+            excerpt: String::new(),
+            kind,
+            path: Some(path),
+            missing: false,
+        },
+    }
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let parent = path.parent().ok_or_else(|| anyhow::anyhow!("Invalid target path"))?;
+    fdl_core::vfs::create_dir_all(parent)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
+    let tmp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    fdl_core::vfs::write(&tmp, bytes)?;
+    if let Err(err) = fdl_core::vfs::rename(&tmp, path) {
+        let _ = fdl_core::vfs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn save_embedded_doc(path: &Path, doc: &Document, is_markdown: bool, library_root: &Path) -> anyhow::Result<()> {
+    let bytes = if is_markdown {
+        let original = fdl_core::vfs::read_to_string(path).ok();
+        let front = original
+            .as_deref()
+            .map(|s| fdl_core::markdown::front_matter(s.trim_start_matches('\u{feff}')).0.to_string())
+            .unwrap_or_default();
+        let opts = fdl_core::markdown::Options {
+            in_place: true,
+            library_dir: Some(library_root),
+            dir: path.parent(),
+            original: original.as_deref(),
+            ..Default::default()
+        };
+        fdl_core::markdown::write_file_with(doc, &front, &opts).text.into_bytes()
+    } else {
+        fdl_core::docxml::serialize(doc).into_bytes()
+    };
+    atomic_write(path, &bytes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn save_embedded_board(path: &Path, board: &Board, library_root: &Path) -> anyhow::Result<()> {
+    let json = board.file_json_in(library_root);
+    atomic_write(path, json.as_bytes())
+}
+
+#[allow(dead_code)]
+pub(crate) fn clamp_embed_height(h: f32) -> f32 {
+    if !h.is_finite() {
+        return EMBED_DEFAULT_HEIGHT;
+    }
+    h.clamp(EMBED_MIN_HEIGHT, EMBED_MAX_HEIGHT)
+}
+
+#[allow(dead_code)]
+pub(crate) fn embed_to_link_block(embed: &EmbedBlock) -> Block {
+    let title = embed.display_title();
+    let mut rt = RichText::default();
+    let inline = fdl_core::docxml::to_inline(InlineKind::DocLink(InlineDocLink {
+        id: embed.target.clone(),
+        title,
+    }));
+    rt.push(
+        "\u{fffc}",
+        Marks {
+            inline: Some(inline),
+            ..Marks::default()
+        },
+    );
+    Block::new(crate::model::BlockKind::Text, rt)
+}
+
+#[allow(dead_code)]
+pub(crate) fn create_embed_block(target: &str, title: Option<&str>, view: EmbedView) -> Block {
+    let mut embed = EmbedBlock::new(target, view);
+    if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
+        embed = embed.with_title(t);
+    }
+    Block::embed(embed)
+}
+
+#[allow(dead_code)]
+pub(crate) fn slash_embed_item() -> (&'static str, &'static str, &'static [&'static str]) {
+    (
+        pick("Embed Document", "嵌入文档"),
+        "doc",
+        &["embed", "qianru", "qr", "page", "doc", "wiki", "![["],
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) enum EmbedSurface {
+    Doc(Entity<Editor>, PathBuf, bool),
+    Board(Entity<BoardView>, PathBuf),
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EmbedHeightDrag {
+    pub block: BlockId,
+    pub start_y: f32,
+    pub start_h: f32,
+    pub live_h: f32,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) enum EmbedAction {
+    SwitchView(BlockId, EmbedView),
+    ConvertToLink(BlockId),
+    OpenTarget(BlockId, String, Option<PathBuf>),
+    ResizeHeight(BlockId, f32),
+}
+
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct EmbedUi {
+    surfaces: HashMap<BlockId, (String, EmbedSurface, Subscription)>,
+    summaries: RefCell<HashMap<String, EmbedSummary>>,
+    pub height_drag: Option<EmbedHeightDrag>,
+    pub hover: Option<BlockId>,
+    pub depth: usize,
+    pub ancestors: HashSet<PathBuf>,
+}
+
+#[allow(dead_code)]
+impl EmbedUi {
+    pub fn with_guard(depth: usize, ancestors: HashSet<PathBuf>) -> Self {
+        Self {
+            depth,
+            ancestors,
+            ..Default::default()
+        }
+    }
+
+    pub fn allows_preview(&self, target_path: Option<&Path>) -> bool {
+        if self.depth >= MAX_EMBED_DEPTH {
+            return false;
+        }
+        if let Some(p) = target_path {
+            let norm = p.fs_canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            if self.ancestors.contains(&norm) || self.ancestors.contains(p) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn child_guard(&self, target_path: &Path) -> (usize, HashSet<PathBuf>) {
+        let mut next = self.ancestors.clone();
+        next.insert(target_path.fs_canonicalize().unwrap_or_else(|_| target_path.to_path_buf()));
+        (self.depth.saturating_add(1), next)
+    }
+
+    pub fn summary(&self, embed: &EmbedBlock, doc_dir: Option<&Path>, library_root: &Path) -> EmbedSummary {
+        let key = format!("{}|{}", embed.target, doc_dir.map(|d| d.to_string_lossy()).unwrap_or_default());
+        self.summaries
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| load_embed_summary(embed, doc_dir, library_root))
+            .clone()
+    }
+
+    pub fn invalidate_cache(&self) {
+        self.summaries.borrow_mut().clear();
+    }
+
+    pub fn start_height_drag(&mut self, block: BlockId, start_y: f32, start_h: f32) {
+        let h = clamp_embed_height(start_h);
+        self.height_drag = Some(EmbedHeightDrag {
+            block,
+            start_y,
+            start_h: h,
+            live_h: h,
+        });
+    }
+
+    pub fn update_height_drag(&mut self, cur_y: f32) -> Option<f32> {
+        let drag = self.height_drag.as_mut()?;
+        drag.live_h = clamp_embed_height(drag.start_h + (cur_y - drag.start_y));
+        Some(drag.live_h)
+    }
+
+    pub fn finish_height_drag(&mut self) -> Option<(BlockId, f32)> {
+        self.height_drag.take().map(|d| (d.block, clamp_embed_height(d.live_h)))
+    }
+
+    pub fn sync_preview(
+        &mut self,
+        id: BlockId,
+        embed: &EmbedBlock,
+        doc_dir: Option<&Path>,
+        library_root: &Path,
+        read_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) {
+        let resolved = resolve_embed_path(&embed.target, doc_dir, library_root);
+        if embed.view != EmbedView::Preview || !self.allows_preview(resolved.as_deref()) {
+            self.surfaces.remove(&id);
+            return;
+        }
+        let Some(path) = resolved else {
+            self.surfaces.remove(&id);
+            return;
+        };
+        let key = path.to_string_lossy().into_owned();
+        if self.surfaces.get(&id).is_some_and(|(k, ..)| k == &key) {
+            return;
+        }
+        let kind = target_kind(&path);
+        let Ok(bytes) = fdl_core::store::read_bounded(&path, 8 * 1024 * 1024) else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let root_buf = library_root.to_path_buf();
+        match kind {
+            EmbedTargetKind::DocxXml | EmbedTargetKind::Markdown => {
+                let is_md = kind == EmbedTargetKind::Markdown;
+                let doc = if is_md {
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+                    let mut d = fdl_core::markdown::parse_file(&text, stem, path.parent());
+                    if let Some(dir) = path.parent() {
+                        fdl_core::markdown::wiki_images(&mut d.blocks, dir, Some(library_root));
+                    }
+                    d
+                } else {
+                    match fdl_core::docxml::parse(&text) {
+                        Ok(d) => d,
+                        Err(_) => return,
+                    }
+                };
+                let modified = fdl_core::vfs::file_times(&path).map_or(0, |(_, m)| m);
+                let child_dir = path.parent().map(Path::to_path_buf);
+                let ed = cx.new(|cx| {
+                    let mut e = Editor::new(doc, modified, None, window, cx);
+                    e.markdown = is_md;
+                    e.doc_dir = child_dir;
+                    e.read_only = read_only;
+                    e
+                });
+                let save_path = path.clone();
+                let sub = cx.subscribe_in(&ed, window, move |_host, child, ev: &EditorEvent, _window, cx| {
+                    if matches!(ev, EditorEvent::Changed | EditorEvent::Save) {
+                        let committed = child.read(cx).core.committed_doc();
+                        let _ = save_embedded_doc(&save_path, committed.as_ref(), is_md, &root_buf);
+                    }
+                });
+                self.surfaces.insert(id, (key, EmbedSurface::Doc(ed, path, is_md), sub));
+            }
+            EmbedTargetKind::Excalidraw => {
+                let Some(board) = Board::from_scene(&text, embed.clamped_height()) else {
+                    return;
+                };
+                let view = cx.new(|cx| {
+                    let mut bv = BoardView::new(Arc::new(board), None, window, cx);
+                    if read_only {
+                        bv.set_read_only(true, cx);
+                    }
+                    bv
+                });
+                let save_path = path.clone();
+                let sub = cx.subscribe_in(&view, window, move |_host, bv, ev: &BoardEvent, _window, cx| {
+                    if matches!(ev, BoardEvent::Changed) {
+                        let bd = bv.read(cx).board();
+                        let _ = save_embedded_board(&save_path, &bd, &root_buf);
+                    }
+                });
+                self.surfaces.insert(id, (key, EmbedSurface::Board(view, path), sub));
+            }
+            EmbedTargetKind::Unknown => {}
+        }
+    }
+
+    pub fn surface(&self, id: BlockId) -> Option<&EmbedSurface> {
+        self.surfaces.get(&id).map(|(_, s, _)| s)
+    }
+
+    pub fn retain_blocks(&mut self, live: &HashSet<BlockId>) {
+        self.surfaces.retain(|id, _| live.contains(id));
+    }
+}
+
+#[allow(dead_code)]
+fn target_icon_name(kind: EmbedTargetKind) -> &'static str {
+    match kind {
+        EmbedTargetKind::Excalidraw => "board",
+        EmbedTargetKind::Markdown | EmbedTargetKind::DocxXml => "doc",
+        EmbedTargetKind::Unknown => "file-text",
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn render_embed_hover_bar(
+    id: BlockId,
+    embed: &EmbedBlock,
+    summary: &EmbedSummary,
+    preview_allowed: bool,
+    on_action: impl Fn(EmbedAction, &mut Editor, &mut Window, &mut Context<Editor>) + Clone + 'static,
+    cx: &mut Context<Editor>,
+) -> AnyElement {
+    let target = embed.target.clone();
+    let path = summary.path.clone();
+    let is_card = embed.view == EmbedView::Card || !preview_allowed;
+    let is_preview = embed.view == EmbedView::Preview && preview_allowed;
+
+    let act_link = on_action.clone();
+    let act_card = on_action.clone();
+    let act_preview = on_action.clone();
+    let act_open = on_action;
+
+    Toolbar::new(("embed-bar", id.0))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            cx.stop_propagation();
+            window.prevent_default();
+        })
+        .child(
+            Toggle::new(("embed-v-link", id.0))
+                .editor_icon("view-text")
+                .label(pick("Link", "链接视图"))
+                .pressed(false)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        act_link(EmbedAction::ConvertToLink(id), e, window, cx);
+                    }),
+                ),
+        )
+        .child(
+            Toggle::new(("embed-v-card", id.0))
+                .editor_icon("view-card")
+                .label(pick("Card", "卡片视图"))
+                .pressed(is_card)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        act_card(EmbedAction::SwitchView(id, EmbedView::Card), e, window, cx);
+                    }),
+                ),
+        )
+        .child(
+            Toggle::new(("embed-v-preview", id.0))
+                .editor_icon("view-preview")
+                .label(pick("Preview", "预览视图"))
+                .pressed(is_preview)
+                .disabled(!preview_allowed || summary.missing)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        if preview_allowed {
+                            act_preview(EmbedAction::SwitchView(id, EmbedView::Preview), e, window, cx);
+                        }
+                    }),
+                ),
+        )
+        .child(ButtonGroupSeparator::new())
+        .child(
+            Button::ghost(("embed-v-open", id.0))
+                .sized(ButtonSize::Sm)
+                .editor_icon("maximize")
+                .label(pick("Open", "打开"))
+                .disabled(summary.missing)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        act_open(EmbedAction::OpenTarget(id, target.clone(), path.clone()), e, window, cx);
+                    }),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(dead_code)]
+pub(crate) fn render_embed_card(
+    id: BlockId,
+    embed: &EmbedBlock,
+    summary: &EmbedSummary,
+    nested_guard: bool,
+    on_action: impl Fn(EmbedAction, &mut Editor, &mut Window, &mut Context<Editor>) + Clone + 'static,
+    cx: &mut Context<Editor>,
+) -> AnyElement {
+    let group = SharedString::from(format!("embed-card-{}", id.0));
+    let target = embed.target.clone();
+    let path = summary.path.clone();
+    let open_act = on_action.clone();
+    let hover_bar = render_embed_hover_bar(id, embed, summary, !nested_guard, on_action, cx);
+    let badge = if nested_guard {
+        Some(pick("Nested preview shown as card", "嵌套预览已折叠为卡片"))
+    } else if summary.missing {
+        Some(pick("Missing", "缺失"))
+    } else {
+        None
+    };
+
+    div()
+        .id(("embed-card", id.0))
+        .group(group.clone())
+        .relative()
+        .w_full()
+        .px(px(14.))
+        .py(px(12.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(Theme::line_border())
+        .bg(Theme::bg_overlay())
+        .hover(|s| s.border_color(Theme::primary()))
+        .cursor_control()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |e, _, window, cx| {
+                cx.stop_propagation();
+                open_act(EmbedAction::OpenTarget(id, target.clone(), path.clone()), e, window, cx);
+            }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_none()
+                        .mt(px(2.))
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .bg(Theme::bg_body())
+                        .border_1()
+                        .border_color(Theme::line_border())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(target_icon_name(summary.kind), 15., Theme::primary())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Theme::text())
+                                        .truncate()
+                                        .child(summary.title.clone()),
+                                )
+                                .when_some(badge, |d, b| {
+                                    d.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(Theme::bg_body())
+                                            .text_size(px(11.))
+                                            .text_color(Theme::text_caption())
+                                            .child(b),
+                                    )
+                                }),
+                        )
+                        .when(!summary.excerpt.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(18.))
+                                    .text_color(Theme::text_caption())
+                                    .line_clamp(2)
+                                    .child(summary.excerpt.clone()),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(-16.))
+                .right(px(8.))
+                .invisible()
+                .group_hover(group, |s| s.visible())
+                .child(hover_bar),
+        )
+        .into_any_element()
+}
+
+#[allow(dead_code)]
+pub(crate) fn render_embed_preview(
+    id: BlockId,
+    embed: &EmbedBlock,
+    ui: &EmbedUi,
+    summary: &EmbedSummary,
+    on_action: impl Fn(EmbedAction, &mut Editor, &mut Window, &mut Context<Editor>) + Clone + 'static,
+    on_resize_start: impl Fn(BlockId, f32, f32, &mut Editor, &mut Window, &mut Context<Editor>) + Clone + 'static,
+    cx: &mut Context<Editor>,
+) -> AnyElement {
+    let preview_allowed = ui.allows_preview(summary.path.as_deref());
+    if embed.view == EmbedView::Card || !preview_allowed || summary.missing {
+        return render_embed_card(id, embed, summary, !preview_allowed, on_action, cx);
+    }
+
+    let group = SharedString::from(format!("embed-preview-{}", id.0));
+    let height = ui
+        .height_drag
+        .filter(|d| d.block == id)
+        .map(|d| d.live_h)
+        .unwrap_or_else(|| embed.clamped_height());
+    let target = embed.target.clone();
+    let path = summary.path.clone();
+    let open_act = on_action.clone();
+    let hover_bar = render_embed_hover_bar(id, embed, summary, true, on_action, cx);
+
+    let body: AnyElement = match ui.surface(id) {
+        Some(EmbedSurface::Doc(ed, _, _)) => div()
+            .id(("embed-scroll", id.0))
+            .size_full()
+            .overflow_y_scroll()
+            .child(ed.clone())
+            .into_any_element(),
+        Some(EmbedSurface::Board(bv, _)) => div().size_full().child(bv.clone()).into_any_element(),
+        None => div()
+            .size_full()
+            .p(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(Theme::text_caption())
+                    .child(if summary.excerpt.is_empty() {
+                        pick("Loading embedded preview…", "正在加载嵌入预览…").to_string()
+                    } else {
+                        summary.excerpt.clone()
+                    }),
+            )
+            .into_any_element(),
+    };
+
+    let resize_handle = div()
+        .id(("embed-resize", id.0))
+        .h(px(10.))
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::ResizeUpDown)
+        .hover(|s| s.bg(Theme::fill_hover()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                on_resize_start(id, f32::from(ev.position.y), height, e, window, cx);
+            }),
+        )
+        .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(Theme::line_border()));
+
+    div()
+        .id(("embed-preview", id.0))
+        .group(group.clone())
+        .relative()
+        .w_full()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(Theme::line_border())
+        .bg(Theme::bg_body())
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(34.))
+                .px(px(12.))
+                .border_b_1()
+                .border_color(Theme::line_border())
+                .bg(Theme::bg_overlay())
+                .rounded_t(px(8.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .cursor_control()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |e, _, window, cx| {
+                                cx.stop_propagation();
+                                open_act(EmbedAction::OpenTarget(id, target.clone(), path.clone()), e, window, cx);
+                            }),
+                        )
+                        .child(icon(target_icon_name(summary.kind), 14., Theme::primary()))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Theme::text())
+                                .truncate()
+                                .child(summary.title.clone()),
+                        ),
+                ),
+        )
+        .child(div().w_full().h(px(height)).overflow_hidden().child(body))
+        .child(resize_handle)
+        .child(
+            div()
+                .absolute()
+                .top(px(-16.))
+                .right(px(8.))
+                .invisible()
+                .group_hover(group, |s| s.visible())
+                .child(hover_bar),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EmbedTargetKind, EmbedUi, clamp_embed_height, embed_to_link_block, load_embed_summary,
+        save_embedded_doc,
+    };
+    use crate::model::{Block, Document, EMBED_MAX_HEIGHT, EMBED_MIN_HEIGHT, EmbedBlock, EmbedView, RichText};
+    use fdl_core::vfs::PathExt as _;
+    use std::collections::HashSet;
+
+    #[test]
+    fn recursion_guard_blocks_nested_depth_and_cycles() {
+        let dir = fdl_core::vfs::TestDir::new("omn-embed-guard");
+        let page = dir.join("self.md");
+        std::fs::write(&page, "# Self\n").unwrap();
+
+        let root_ui = EmbedUi::default();
+        assert!(root_ui.allows_preview(Some(&page)));
+
+        let nested_ui = EmbedUi::with_guard(1, HashSet::new());
+        assert!(!nested_ui.allows_preview(Some(&page)));
+
+        let mut ancestors = HashSet::new();
+        ancestors.insert(page.fs_canonicalize().unwrap_or_else(|_| page.clone()));
+        let cyclic_ui = EmbedUi::with_guard(0, ancestors);
+        assert!(!cyclic_ui.allows_preview(Some(&page)));
+
+        let (child_depth, child_ancestors) = root_ui.child_guard(&page);
+        let child_ui = EmbedUi::with_guard(child_depth, child_ancestors);
+        assert!(!child_ui.allows_preview(Some(&page)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_and_round_trip_save_work_for_md_xml_and_excalidraw() {
+        let dir = fdl_core::vfs::TestDir::new("omn-embed-io");
+        let r = dir.path();
+        let md_path = r.join("Plan.md");
+        let xml_path = r.join("Spec.xml");
+        let board_path = r.join("Canvas.excalidraw");
+        std::fs::write(&md_path, "---\ntags: [q4]\n---\n# Plan\n\nInitial line\n").unwrap();
+        std::fs::write(&xml_path, "<title>Spec Title</title>\n<p>First XML paragraph</p>\n").unwrap();
+        std::fs::write(&board_path, r#"{"type":"excalidraw","elements":[]}"#).unwrap();
+
+        let md_sum = load_embed_summary(&EmbedBlock::new("Plan", EmbedView::Card), Some(r), r);
+        assert!(!md_sum.missing);
+        assert_eq!(md_sum.kind, EmbedTargetKind::Markdown);
+        assert!(md_sum.excerpt.contains("Initial line"), "{}", md_sum.excerpt);
+
+        let xml_sum = load_embed_summary(&EmbedBlock::new("Spec", EmbedView::Card), Some(r), r);
+        assert!(!xml_sum.missing);
+        assert_eq!(xml_sum.kind, EmbedTargetKind::DocxXml);
+        assert_eq!(xml_sum.title, "Spec Title");
+        assert!(xml_sum.excerpt.contains("First XML paragraph"), "{}", xml_sum.excerpt);
+
+        let bd_sum = load_embed_summary(&EmbedBlock::new("Canvas", EmbedView::Card), Some(r), r);
+        assert!(!bd_sum.missing);
+        assert_eq!(bd_sum.kind, EmbedTargetKind::Excalidraw);
+
+        let miss_sum = load_embed_summary(&EmbedBlock::new("Ghost", EmbedView::Card), Some(r), r);
+        assert!(miss_sum.missing);
+
+        let mut edited_md = fdl_core::markdown::parse_file("---\ntags: [q4]\n---\n# Plan\n\nEdited line\n", "Plan", Some(r));
+        edited_md.blocks.push(Block::text("Extra note"));
+        save_embedded_doc(&md_path, &edited_md, true, r).unwrap();
+        let disk_md = std::fs::read_to_string(&md_path).unwrap();
+        assert!(disk_md.contains("tags: [q4]") && disk_md.contains("Extra note"), "{disk_md}");
+
+        let edited_xml = Document { title: RichText::plain("Updated Spec"), blocks: vec![Block::text("Saved back")], ..Default::default() };
+        save_embedded_doc(&xml_path, &edited_xml, false, r).unwrap();
+        assert!(std::fs::read_to_string(&xml_path).unwrap().contains("Saved back"));
+
+        let link_blk = embed_to_link_block(&EmbedBlock::new("Plan.md", EmbedView::Preview).with_title("My Plan"));
+        assert!(link_blk.text.runs.iter().any(|run| run.marks.inline.as_ref().and_then(|i| i.doc_link()).is_some_and(|l| l.title == "My Plan")));
+
+        assert_eq!(clamp_embed_height(40.), EMBED_MIN_HEIGHT);
+        assert_eq!(clamp_embed_height(1200.), EMBED_MAX_HEIGHT);
+        assert_eq!(clamp_embed_height(420.), 420.);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

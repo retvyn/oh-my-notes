@@ -153,6 +153,10 @@ pub fn export_to(doc: &Document, path: &Path, sub_pages: &[String], all: bool, l
 pub fn keepable(blocks: Vec<Block>) -> Vec<Block> {
     let mut out = vec![];
     for mut b in blocks {
+        if b.as_image_row().is_some() || b.as_embed().is_some() {
+            out.push(b);
+            continue;
+        }
         match &mut b.kind {
             BlockKind::Callout { .. } | BlockKind::Grid | BlockKind::Column { .. } => {
                 if !b.text.text.is_empty() { out.push(Block { kind: BlockKind::Text, children: vec![], ..b.clone() }); }
@@ -253,11 +257,15 @@ impl Writer<'_> {
         let mut seq = 0u32;
         fn flat<'a>(bs: &'a [Block], out: &mut Vec<&'a Block>) {
             for b in bs {
-                if b.kind == BlockKind::Grid { b.children.iter().for_each(|c| flat(&c.children, out)) } else { out.push(b) }
+                if b.kind == BlockKind::Grid && b.as_image_row().is_none() {
+                    b.children.iter().for_each(|c| flat(&c.children, out));
+                } else {
+                    out.push(b);
+                }
             }
         }
         let mut flat_blocks = Vec::new();
-        let has_grid = bs.iter().any(|b| b.kind == BlockKind::Grid);
+        let has_grid = bs.iter().any(|b| b.kind == BlockKind::Grid && b.as_image_row().is_none());
         if has_grid {
             flat_blocks.reserve(bs.len());
             flat(bs, &mut flat_blocks);
@@ -284,7 +292,8 @@ impl Writer<'_> {
             (prev, seq) = (Some(&b.kind), n);
             let sep = if out.is_empty() { "" } else if list && prev_list && same { "\n" } else { "\n\n" };
             let nest = nest.filter(|(head, kids)| s.strip_prefix(head.as_str()).and_then(|r| r.strip_prefix('\n')) == Some(indent(&joined_raw(kids), "    ").as_str())).map(Box::new);
-            let html = matches!(b.kind, BlockKind::Code { raw: true, .. }) && crate::paste::reads_as_html_block(&b.text.text);
+            let html = (matches!(b.kind, BlockKind::Code { raw: true, .. }) && crate::paste::reads_as_html_block(&b.text.text))
+                || (b.kind == BlockKind::Grid && b.as_image_row().is_some());
             out.push(Piece { sep, text: s, para: b.kind == BlockKind::Text && b.children.is_empty(), list, nest, html, picture: matches!(b.kind, BlockKind::Image { .. }) });
             prev_list = list;
         };
@@ -452,7 +461,11 @@ impl Writer<'_> {
                 None => String::new(),
             },
             BlockKind::Table(t) => table(t, self.opts.file, &mut |k| self.object_link(k)),
-            BlockKind::Grid | BlockKind::Column { .. } => self.blocks(&b.children),
+            BlockKind::Grid => match b.as_image_row() {
+                Some(row) => self.image_row_html(&row),
+                None => self.blocks(&b.children),
+            },
+            BlockKind::Column { .. } => self.blocks(&b.children),
             BlockKind::Countdown(_) => String::new(),
             BlockKind::Board(bd) => match self.opts.assets.filter(|_| !self.opts.in_place) {
                 Some(dir) => {
@@ -475,15 +488,63 @@ impl Writer<'_> {
             BlockKind::SubPageList => {
                 self.opts.sub_pages.iter().map(|t| format!("- {}", escape(&crate::model::display_title(t)))).collect::<Vec<_>>().join("\n")
             }
-            BlockKind::Raw { xml, .. } => match crate::docxml::raw_summary(xml) {
-                (text, Some(link)) if crate::paste::link_ok(&link) => {
-                    let mut t = RichText::default();
-                    t.push(if text.is_empty() { &link } else { &text }, Marks { link: Some(link.clone()), ..Default::default() });
-                    inline(&t, &mut |_| None)
+            BlockKind::Raw { xml, .. } => {
+                if let Some(embed) = b.as_embed() {
+                    embed.to_markdown()
+                } else {
+                    match crate::docxml::raw_summary(xml) {
+                        (text, Some(link)) if crate::paste::link_ok(&link) => {
+                            let mut t = RichText::default();
+                            t.push(if text.is_empty() { &link } else { &text }, Marks { link: Some(link.clone()), ..Default::default() });
+                            inline(&t, &mut |_| None)
+                        }
+                        (text, _) => escape(&text).replace('\n', "<br>"),
+                    }
                 }
-                (text, _) => escape(&text).replace('\n', "<br>"),
-            },
+            }
         }
+    }
+
+    fn image_row_html(&mut self, row: &ImageRow) -> String {
+        let attr = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+        let mut out = String::from("<div class=\"image-row\" style=\"display:flex;gap:8px;align-items:flex-start\">");
+        for (item, ratio) in row.items.iter().zip(&row.ratios) {
+            let src = if self.opts.in_place {
+                self.keep(&item.src, true)
+            } else if let Some(dir) = self.opts.assets {
+                self.image(&item.src, dir)
+            } else {
+                item.src.clone()
+            };
+            let ratio_clean = (ratio * 10000.).round() / 10000.;
+            out.push_str("<img src=\"");
+            out.push_str(&attr(&src));
+            out.push('"');
+            if let Some(c) = item.caption.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                out.push_str(" alt=\"");
+                out.push_str(&attr(c));
+                out.push('"');
+            }
+            if let Some(w) = item.width.filter(|w| w.is_finite() && *w > 0.) {
+                out.push_str(&format!(" width=\"{}\"", w.round()));
+            }
+            if let Some(h) = item.height.filter(|h| h.is_finite() && *h > 0.) {
+                out.push_str(&format!(" height=\"{}\"", h.round()));
+            }
+            match item.align {
+                Align::Left => out.push_str(" align=\"left\""),
+                Align::Right => out.push_str(" align=\"right\""),
+                Align::Justify => out.push_str(" align=\"justify\""),
+                Align::Center => {}
+            }
+            if let Some(crop) = item.crop {
+                let c = crop.map(|v| (v * 10000.).round() / 10000.);
+                out.push_str(&format!(" data-crop=\"{},{},{},{}\"", c[0], c[1], c[2], c[3]));
+            }
+            out.push_str(&format!(" data-ratio=\"{ratio_clean}\" style=\"flex:{ratio_clean} 1 0;min-width:0;max-width:100%\"/>"));
+        }
+        out.push_str("</div>");
+        out
     }
 
     fn object_link(&mut self, k: &InlineKind) -> Option<String> {
@@ -981,6 +1042,111 @@ pub fn file_url(src: &str) -> Option<PathBuf> {
 }
 
 const PICTURES: [&str; 6] = ["jpeg", "jpg", "png", "gif", "webp", "bmp"];
+pub const EMBED_DOCS: [&str; 6] = ["md", "markdown", "mdown", "mdx", "xml", "excalidraw"];
+
+pub fn is_embed_doc_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| EMBED_DOCS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+pub fn resolve_embed_target(raw: &str, page_dir: &Path, root: Option<&Path>) -> Option<PathBuf> {
+    let inner = raw.trim().strip_prefix("![[").and_then(|r| r.strip_suffix("]]")).unwrap_or(raw.trim());
+    let (name, _) = wiki_parts(inner);
+    if name.is_empty() || name.contains("]]") || inner.contains('^') {
+        return None;
+    }
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if PICTURES.contains(&ext.as_str()) {
+        return None;
+    }
+    let vault = page_dir.ancestors().find(|d| d.join(".obsidian").fs_is_dir()).or(root);
+    let safe_in_vault = |p: &Path| -> bool {
+        if let Some(v) = vault {
+            let norm = |path: &Path| {
+                let mut stack = vec![];
+                for c in path.components() {
+                    match c {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => { stack.pop(); }
+                        other => stack.push(other.as_os_str().to_os_string()),
+                    }
+                }
+                stack
+            };
+            let vn = norm(v);
+            let pn = norm(p);
+            pn.len() >= vn.len() && pn[..vn.len()] == vn[..]
+        } else {
+            true
+        }
+    };
+    let explicit_doc = EMBED_DOCS.contains(&ext.as_str());
+    let candidates: Vec<String> = if explicit_doc {
+        vec![name.to_string()]
+    } else if ext.is_empty() || !name.ends_with(&format!(".{ext}")) {
+        vec![format!("{name}.md"), format!("{name}.xml"), format!("{name}.excalidraw"), format!("{name}.markdown")]
+    } else {
+        vec![format!("{name}.md"), format!("{name}.xml"), format!("{name}.excalidraw")]
+    };
+    for cand in &candidates {
+        let trimmed = cand.trim_start_matches('/');
+        for dir in [Some(page_dir), vault].into_iter().flatten() {
+            let p = dir.join(trimmed);
+            if p.fs_is_file() && is_embed_doc_path(&p) && safe_in_vault(&p) {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(v) = vault {
+        let dummy = page_dir.join("__embed__.md");
+        if let Some(found) = resolve_wiki(name, &dummy, v)
+            && is_embed_doc_path(&found)
+            && safe_in_vault(&found)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn wiki_embeds_resolve(blocks: &mut [Block], page_dir: &Path, root: Option<&Path>) {
+    for b in blocks.iter_mut() {
+        wiki_embeds_resolve(&mut b.children, page_dir, root);
+        if let BlockKind::Table(t) = &mut b.kind {
+            for cell in t.rows.iter_mut().flatten() {
+                wiki_embeds_resolve(&mut cell.blocks, page_dir, root);
+            }
+        }
+        if !matches!(b.kind, BlockKind::Text) {
+            continue;
+        }
+        let trimmed = b.text.text.trim();
+        let Some(inner) = trimmed.strip_prefix("![[").and_then(|r| r.strip_suffix("]]")) else {
+            continue;
+        };
+        if inner.contains("]]") {
+            continue;
+        }
+        let Some(path) = resolve_embed_target(trimmed, page_dir, root) else {
+            continue;
+        };
+        let alias = inner
+            .split_once('|')
+            .map(|(_, a)| a.trim())
+            .filter(|a| !a.is_empty());
+        let title = alias
+            .map(str::to_string)
+            .or_else(|| path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).map(str::to_string))
+            .unwrap_or_default();
+        let mut embed = EmbedBlock::new(path.to_string_lossy().into_owned(), EmbedView::Preview)
+            .with_raw_wiki(trimmed.to_string());
+        if !title.is_empty() {
+            embed = embed.with_title(title);
+        }
+        b.set_embed(embed);
+    }
+}
 
 pub fn wiki_images(blocks: &mut [Block], page_dir: &Path, root: Option<&Path>) {
     let vault = page_dir.ancestors().find(|d| d.join(".obsidian").fs_is_dir()).or(root);
@@ -1003,6 +1169,7 @@ pub fn wiki_images(blocks: &mut [Block], page_dir: &Path, root: Option<&Path>) {
             }
         })
     });
+    wiki_embeds_resolve(blocks, page_dir, root);
 }
 
 fn shortest(all: &[PathBuf]) -> Option<PathBuf> {
@@ -1077,6 +1244,16 @@ pub fn wiki_embeds(blocks: &[Block]) -> Vec<String> {
         for b in blocks {
             walk(&b.children, out);
             if let BlockKind::Table(t) = &b.kind { for cell in t.rows.iter().flatten() { walk(&cell.blocks, out); } }
+            if let Some(embed) = b.as_embed() {
+                if let Some(raw) = embed.raw_wiki.as_deref()
+                    && let Some(inner) = raw.trim().strip_prefix("![[").and_then(|r| r.strip_suffix("]]"))
+                {
+                    out.push(inner.to_string());
+                } else {
+                    out.push(embed.target);
+                }
+                continue;
+            }
             if matches!(b.kind, BlockKind::Code { .. }) || !b.text.text.contains("![[") { continue; }
             for (r, _) in b.text.spans().filter(|(_, m)| !m.code && m.link.is_none() && m.inline.is_none()) {
                 out.extend(EMBED_RE.captures_iter(&b.text.text[r]).map(|c| c[1].to_string()));
@@ -1089,7 +1266,47 @@ pub fn wiki_embeds(blocks: &[Block]) -> Vec<String> {
 }
 
 pub fn retarget_embeds(blocks: &mut [Block], to: &mut dyn FnMut(&str) -> Option<String>) -> bool {
-    walk_words(blocks, &mut |w| {
+    fn walk_embed_blocks(blocks: &mut [Block], to: &mut dyn FnMut(&str) -> Option<String>) -> bool {
+        let mut changed = false;
+        for b in blocks.iter_mut() {
+            changed |= walk_embed_blocks(&mut b.children, to);
+            if let BlockKind::Table(t) = &mut b.kind {
+                for cell in t.rows.iter_mut().flatten() {
+                    changed |= walk_embed_blocks(&mut cell.blocks, to);
+                }
+            }
+            let Some(mut embed) = b.as_embed() else { continue };
+            let raw_full = embed.raw_wiki.clone().unwrap_or_else(|| format!("![[{}]]", embed.target));
+            let Some(inner) = raw_full.trim().strip_prefix("![[").and_then(|r| r.strip_suffix("]]")) else { continue };
+            let cut = inner.find(['#', '|']).unwrap_or(inner.len());
+            if let Some(new_name) = to(&inner[..cut]) {
+                let updated_wiki = format!("![[{new_name}{}]]", &inner[cut..]);
+                let ext = Path::new(&embed.target).extension().and_then(|e| e.to_str()).map(str::to_string);
+                if let Some(parent) = Path::new(&embed.target).parent() {
+                    let file_name = if Path::new(&new_name).extension().is_some() {
+                        new_name.clone()
+                    } else if let Some(ext) = ext {
+                        format!("{new_name}.{ext}")
+                    } else {
+                        new_name.clone()
+                    };
+                    let next_path = if parent.as_os_str().is_empty() {
+                        PathBuf::from(&file_name)
+                    } else {
+                        parent.join(Path::new(&file_name).file_name().unwrap_or_else(|| std::ffi::OsStr::new(&file_name)))
+                    };
+                    embed.target = next_path.to_string_lossy().into_owned();
+                }
+                embed.title = Path::new(&new_name).file_stem().and_then(|s| s.to_str()).map(str::to_string).or(Some(new_name));
+                embed.raw_wiki = Some(updated_wiki);
+                b.set_embed(embed);
+                changed = true;
+            }
+        }
+        changed
+    }
+    let a = walk_embed_blocks(blocks, to);
+    let b = walk_words(blocks, &mut |w| {
         let mut hit = false;
         let out = EMBED_RE.replace_all(w, |c: &regex::Captures| {
             let raw = &c[1];
@@ -1097,7 +1314,8 @@ pub fn retarget_embeds(blocks: &mut [Block], to: &mut dyn FnMut(&str) -> Option<
             match to(&raw[..cut]) { Some(t) => { hit = true; format!("![[{t}{}]]", &raw[cut..]) } None => c[0].to_string() }
         }).into_owned();
         hit.then_some(out)
-    })
+    });
+    a || b
 }
 
 pub fn retarget_wiki(blocks: &mut [Block], to: &mut dyn FnMut(&str) -> Option<String>) -> bool {
@@ -1153,7 +1371,7 @@ pub fn resolve_wiki(name: &str, from: &Path, vault: &Path) -> Option<PathBuf> {
     let name = name.trim().trim_start_matches('/');
     if name.is_empty() { return Some(from.to_path_buf()); }
     let dir = from.parent()?;
-    let mut wanted = vec![format!("{name}.md")];
+    let mut wanted = vec![format!("{name}.md"), format!("{name}.xml"), format!("{name}.excalidraw")];
     if Path::new(name).extension().is_some() { wanted.push(name.to_string()); }
     let norm = |p: &Path| {
         let mut out: Vec<String> = vec![];
@@ -1171,8 +1389,11 @@ pub fn resolve_wiki(name: &str, from: &Path, vault: &Path) -> Option<PathBuf> {
         for w in &wanted {
             let mut keys = vec![w.clone()];
             let base = Path::new(w).file_name()?.to_string_lossy().into_owned();
-            let stem = base.strip_suffix(".md").unwrap_or(&base);
-            let safe = format!("{}{}", crate::store::file_name_for(stem), if base.ends_with(".md") { ".md" } else { "" });
+            let (stem, ext_dot) = [".md", ".xml", ".excalidraw"]
+                .iter()
+                .find_map(|ext| base.strip_suffix(ext).map(|s| (s, *ext)))
+                .unwrap_or((base.as_str(), ""));
+            let safe = format!("{}{}", crate::store::file_name_for(stem), ext_dot);
             if safe != base { keys.push(Path::new(w).with_file_name(safe).to_string_lossy().into_owned()); }
             for key in keys {
                 let relative = key.starts_with("./") || key.starts_with("../");
@@ -2108,6 +2329,10 @@ fn decode_rich_annotations(t: &mut RichText) {
 
 fn decode_annotation_spans(blocks: &mut [Block]) {
     for b in blocks {
+        if let Some(row) = parse_image_row_html_block(b) {
+            *b = Block::image_row(row);
+            continue;
+        }
         if !matches!(b.kind, BlockKind::Code { .. }) {
             decode_rich_annotations(&mut b.text);
         }
@@ -2120,6 +2345,126 @@ fn decode_annotation_spans(blocks: &mut [Block]) {
         }
         decode_annotation_spans(&mut b.children);
     }
+}
+
+fn html_unescape_attr(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn extract_html_attr(tag: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let lower = tag.to_ascii_lowercase();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let rel = lower[pos..].find(name)?;
+        let start = pos + rel;
+        let before_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
+        let after = start + name.len();
+        if !before_ok || after >= bytes.len() {
+            pos = after;
+            continue;
+        }
+        let mut i = after;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            pos = after;
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let s = i + 1;
+            let e = tag[s..].find(q as char)? + s;
+            &tag[s..e]
+        } else {
+            let s = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+                i += 1;
+            }
+            &tag[s..i]
+        };
+        return Some(html_unescape_attr(val));
+    }
+    None
+}
+
+fn parse_image_row_html_block(b: &Block) -> Option<ImageRow> {
+    if !matches!(b.kind, BlockKind::Code { raw: true, .. } | BlockKind::Text) {
+        return None;
+    }
+    let raw = b.text.text.trim();
+    let lower = raw.to_ascii_lowercase();
+    if !lower.starts_with("<div") || !lower.ends_with("</div>") {
+        return None;
+    }
+    let open_end = raw.find('>')?;
+    let open_tag = &raw[..=open_end];
+    let class_attr = extract_html_attr(open_tag, "class")?;
+    if !class_attr.split_whitespace().any(|c| c == "image-row") {
+        return None;
+    }
+    let body = &raw[open_end + 1..raw.len() - 6];
+    let mut items = vec![];
+    let mut ratios = vec![];
+    let mut scan = body;
+    while let Some(idx) = scan.to_ascii_lowercase().find("<img") {
+        let rest = &scan[idx..];
+        let end = rest.find('>')?;
+        let tag = &rest[..=end];
+        scan = &rest[end + 1..];
+        let Some(src) = extract_html_attr(tag, "src").filter(|s| !s.is_empty()) else { continue };
+        let caption = extract_html_attr(tag, "alt")
+            .or_else(|| extract_html_attr(tag, "caption"))
+            .filter(|s| !s.is_empty());
+        let width = extract_html_attr(tag, "width").and_then(|v| v.trim_end_matches("px").parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.);
+        let height = extract_html_attr(tag, "height").and_then(|v| v.trim_end_matches("px").parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.);
+        let align = match extract_html_attr(tag, "align").as_deref() {
+            Some(a) if a.eq_ignore_ascii_case("left") => Align::Left,
+            Some(a) if a.eq_ignore_ascii_case("right") => Align::Right,
+            Some(a) if a.eq_ignore_ascii_case("justify") => Align::Justify,
+            _ => Align::Center,
+        };
+        let crop = extract_html_attr(tag, "data-crop").and_then(|s| {
+            let parts: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            (parts.len() == 4 && parts.iter().all(|v| v.is_finite())).then(|| [parts[0], parts[1], parts[2], parts[3]])
+        });
+        let ratio = extract_html_attr(tag, "data-ratio")
+            .and_then(|v| v.parse::<f32>().ok())
+            .or_else(|| {
+                let st = extract_html_attr(tag, "style")?;
+                let flex = st.split(';').find_map(|d| {
+                    let (k, v) = d.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("flex").then(|| v.trim())
+                })?;
+                flex.split_whitespace().next()?.parse::<f32>().ok()
+            })
+            .filter(|r| r.is_finite() && *r > 0.)
+            .unwrap_or(1.);
+        items.push(ImageItem {
+            src_kind: "src".into(),
+            src,
+            width,
+            height,
+            caption,
+            crop,
+            share: None,
+            align,
+        });
+        ratios.push(ratio);
+    }
+    ImageRow::new(items, ratios)
 }
 
 #[derive(PartialEq, Clone, Default)]
@@ -2423,7 +2768,7 @@ pub fn losses(doc: &Document) -> Vec<Loss> {
 fn round_trips(b: &Block) -> bool {
     let mut d = Document { title: RichText::plain("t"), icon: None, cover: None, blocks: vec![b.clone()], props: None, comments: vec![] };
     crate::comments::strip(&mut d, |_| true);
-    let xml = |d: &Document| crate::docxml::serialize(d).replace(" href=", " src=");
+    let xml = |d: &Document| crate::docxml::serialize(d).replace(" href=", " src=").replace("<img path=", "<img src=");
     xml(&parse_file(&write_file(&d, "", None), "t", None)) == xml(&d)
 }
 
@@ -4392,5 +4737,70 @@ mod html_blocks {
         let doc3 = Document { title: RichText::plain("t"), blocks: vec![Block::new(BlockKind::Text, merged_rt)], ..Default::default() };
         let md3 = write_file(&doc3, "", None);
         assert_eq!(md3.matches("data-mark=\"circle\"").count(), 1, "{md3}");
+    }
+
+    #[test]
+    fn wiki_document_embeds_resolve_md_xml_and_excalidraw_and_round_trip() {
+        let root = crate::vfs::TestDir::new("fdl-doc-embeds");
+        let notes = root.join("notes");
+        for d in ["notes", ".obsidian", "boards", "docs"] {
+            crate::vfs::create_dir_all(root.join(d)).unwrap();
+        }
+        crate::vfs::write(root.join("notes/Plan.md"), "# Plan\n\nBody\n").unwrap();
+        crate::vfs::write(root.join("docs/Spec.xml"), "<title>Spec</title>\n<p>Hello</p>\n").unwrap();
+        crate::vfs::write(root.join("boards/Arch.excalidraw"), r#"{"type":"excalidraw","elements":[]}"#).unwrap();
+
+        let src = "Intro\n\n![[Plan]]\n\n![[Spec]]\n\n![[Arch]]\n\n![[Arch.excalidraw]]\n\n![[MissingDoc]]\n";
+        let mut doc = parse_file(src, "Host", Some(&notes));
+        wiki_images(&mut doc.blocks, &notes, Some(&root));
+        assert_eq!(doc.blocks.len(), 6);
+        let e1 = doc.blocks[1].as_embed().expect("md embed");
+        assert!(e1.target.ends_with("Plan.md"), "{}", e1.target);
+        assert_eq!(e1.raw_wiki.as_deref(), Some("![[Plan]]"));
+        let e2 = doc.blocks[2].as_embed().expect("xml embed");
+        assert!(e2.target.ends_with("Spec.xml"), "{}", e2.target);
+        assert_eq!(e2.raw_wiki.as_deref(), Some("![[Spec]]"));
+        let e3 = doc.blocks[3].as_embed().expect("excalidraw extensionless embed");
+        assert!(e3.target.ends_with("Arch.excalidraw"), "{}", e3.target);
+        let e4 = doc.blocks[4].as_embed().expect("excalidraw explicit ext embed");
+        assert!(e4.target.ends_with("Arch.excalidraw"), "{}", e4.target);
+        assert!(doc.blocks[5].as_embed().is_none());
+        assert_eq!(doc.blocks[5].text.text, "![[MissingDoc]]");
+
+        let opts = Options { wiki: Some((notes.as_path(), Some(root.path()))), original: Some(src), dir: Some(&notes), ..Default::default() };
+        let written = write_file_with(&doc, "", &opts).text;
+        assert_eq!(written, src);
+
+        let all = wiki_embeds(&doc.blocks);
+        assert!(all.contains(&"Plan".to_string()) && all.contains(&"Spec".to_string()) && all.contains(&"Arch".to_string()));
+        assert!(retarget_embeds(&mut doc.blocks, &mut |name| (name == "Plan").then(|| "Roadmap".to_string())));
+        assert_eq!(doc.blocks[1].as_embed().unwrap().to_markdown(), "![[Roadmap]]");
+        let _ = crate::vfs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn image_row_round_trips_through_markdown_flex_html() {
+        let items = vec![
+            ImageItem { src_kind: "src".into(), src: "imgs/one.png".into(), width: Some(320.), height: None, caption: Some("First".into()), crop: None, share: None, align: Align::Left },
+            ImageItem { src_kind: "src".into(), src: "imgs/two.png".into(), width: None, height: None, caption: Some("Second".into()), crop: None, share: None, align: Align::Center },
+            ImageItem { src_kind: "src".into(), src: "imgs/three.png".into(), width: None, height: None, caption: None, crop: None, share: None, align: Align::Right },
+        ];
+        let row = ImageRow::new(items, vec![0.25, 0.5, 0.25]).unwrap();
+        let doc = Document { title: RichText::plain("Gallery"), blocks: vec![Block::text("Before"), Block::image_row(row), Block::text("After")], ..Default::default() };
+        let md = write_file(&doc, "", None);
+        assert!(md.contains("<div class=\"image-row\""), "{md}");
+        assert!(md.contains("imgs/one.png") && md.contains("imgs/two.png") && md.contains("imgs/three.png"), "{md}");
+        let back = parse_file(&md, "Gallery", None);
+        assert_eq!(back.blocks.len(), 3);
+        let parsed = back.blocks[1].as_image_row().expect("parsed image row");
+        assert_eq!(parsed.items.len(), 3);
+        assert!((parsed.ratios[0] - 0.25).abs() < 1e-4);
+        assert!((parsed.ratios[1] - 0.5).abs() < 1e-4);
+        assert!((parsed.ratios[2] - 0.25).abs() < 1e-4);
+        assert_eq!(parsed.items[0].caption.as_deref(), Some("First"));
+        assert_eq!(parsed.items[0].width, Some(320.));
+        assert_eq!(parsed.items[0].align, Align::Left);
+        assert_eq!(parsed.items[2].align, Align::Right);
+        assert_eq!(write_file(&back, "", None), md);
     }
 }

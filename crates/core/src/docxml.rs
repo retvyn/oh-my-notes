@@ -414,7 +414,7 @@ pub(crate) fn is_block_tag(name: &str) -> bool {
     matches!(
         name,
         "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "h7" | "h8" | "h9" | "ul" | "ol" | "li"
-            | "checkbox" | "blockquote" | "hr" | "pre" | "img" | "table" | "grid" | "column"
+            | "checkbox" | "blockquote" | "hr" | "pre" | "img" | "image-row" | "table" | "grid" | "column"
             | "callout" | "whiteboard" | "source" | "figure" | "sheet" | "task" | "chat_card"
             | "bookmark" | "html5-block" | "okr" | "sub-page-list" | "countdown" | "datatable"
     )
@@ -573,23 +573,31 @@ fn parse_block(e: &Element<'_>, out: &mut Vec<Block>) {
                 RichText::plain(text),
             )
         }
-        "img" => {
-            let (kind, src) = ["path", "href", "src"]
-                .iter()
-                .find_map(|k| e.attr(k).map(|v| ((*k).to_string(), v.into_owned())))
-                .unwrap_or(("src".into(), String::new()));
-            Block::new(
-                BlockKind::Image {
-                    src_kind: kind,
-                    src,
-                    width: e.attr("width").and_then(|v| v.parse::<f32>().ok()),
-                    height: e.attr("height").and_then(|v| v.parse::<f32>().ok()),
-                    caption: e.attr("caption").filter(|c| !c.is_empty()).map(Cow::into_owned),
-                    crop: e.attr("crop").and_then(|v| parse_crop(&v)),
-                    share: e.attr("width-ratio").and_then(|v| v.parse::<f32>().ok()).filter(|r| *r > 0. && *r <= 1.),
-                },
-                RichText::default(),
-            )
+        "img" => parse_img_el(e),
+        "image-row" => {
+            let (items, ratios) = parse_image_row_children(e);
+            if items.is_empty() {
+                return;
+            }
+            if items.len() == 1 {
+                out.push(items.into_iter().next().unwrap().into_block());
+                return;
+            }
+            let mut idx = 0;
+            while idx < items.len() {
+                let end = (idx + MAX_IMAGE_ROW_COLS).min(items.len());
+                let slice_items = items[idx..end].to_vec();
+                let slice_ratios = ratios[idx..end].to_vec();
+                if slice_items.len() == 1 {
+                    out.push(slice_items.into_iter().next().unwrap().into_block());
+                } else if let Some(row) = ImageRow::new(slice_items, slice_ratios) {
+                    let mut b = Block::image_row(row);
+                    b.comments = ids_attr(e);
+                    out.push(b);
+                }
+                idx = end;
+            }
+            return;
         }
         "callout" => Block::new(
             BlockKind::Callout {
@@ -625,6 +633,10 @@ fn parse_block(e: &Element<'_>, out: &mut Vec<Block>) {
         "figure" if figure_source(e).is_some() => {
             let view = if e.attr("view-type").is_some_and(|v| v.eq_ignore_ascii_case("preview")) { FileView::Preview } else { FileView::Card };
             Block::new(BlockKind::File(file_of(figure_source(e).unwrap_or(e), view)), RichText::default())
+        }
+        "figure" if figure_doc_cite(e).is_some() => {
+            let embed = embed_of_figure(e).unwrap();
+            Block::embed(embed)
         }
         _ if is_inline_object(name) => {
             let mut rt = RichText::default();
@@ -835,6 +847,183 @@ fn figure_source<'a>(e: &'a Element<'a>) -> Option<&'a Element<'a>> {
     })
 }
 
+fn figure_doc_cite<'a>(e: &'a Element<'a>) -> Option<&'a Element<'a>> {
+    e.children.iter().find_map(|n| match n {
+        Node::El(c) if c.name() == "cite" && c.attr("type").as_deref() == Some("doc") => Some(c),
+        _ => None,
+    })
+}
+
+fn embed_of_figure(e: &Element<'_>) -> Option<EmbedBlock> {
+    let cite = figure_doc_cite(e)?;
+    let target = cite
+        .attr("href")
+        .or_else(|| cite.attr("target"))
+        .or_else(|| cite.attr("doc-id"))
+        .or_else(|| cite.attr("path"))?
+        .into_owned();
+    if target.trim().is_empty() {
+        return None;
+    }
+    let view = e.attr("view-type").as_deref().map(EmbedView::parse).unwrap_or(EmbedView::Card);
+    let height = e
+        .attr("height")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|h| h.is_finite() && *h > 0.)
+        .map(|h| h.clamp(EMBED_MIN_HEIGHT, EMBED_MAX_HEIGHT));
+    let raw_wiki = cite.attr("wiki").filter(|w| !w.trim().is_empty()).map(Cow::into_owned);
+    let title_text = code_text(&cite.children);
+    let title = (!title_text.trim().is_empty()).then_some(title_text);
+    Some(EmbedBlock { target, view, height, title, raw_wiki })
+}
+
+pub fn serialize_embed_xml(embed: &EmbedBlock) -> String {
+    let mut s = String::new();
+    s.push_str("<figure view-type=\"");
+    s.push_str(embed.view.as_str());
+    s.push('"');
+    if let Some(h) = embed.height.filter(|h| h.is_finite() && *h > 0.) {
+        s.push_str(" height=\"");
+        write_num(&mut s, h.clamp(EMBED_MIN_HEIGHT, EMBED_MAX_HEIGHT));
+        s.push('"');
+    }
+    s.push_str("><cite type=\"doc\" href=\"");
+    write_esc_attr(&mut s, &embed.target, false);
+    s.push('"');
+    if let Some(w) = embed.raw_wiki.as_deref().filter(|w| !w.trim().is_empty()) {
+        s.push_str(" wiki=\"");
+        write_esc_attr(&mut s, w, false);
+        s.push('"');
+    }
+    if let Some(t) = embed.title.as_deref().filter(|t| !t.trim().is_empty()) {
+        s.push('>');
+        write_esc(&mut s, t, false);
+        s.push_str("</cite></figure>");
+    } else {
+        s.push_str("/></figure>");
+    }
+    s
+}
+
+pub fn parse_embed_xml(xml: &str) -> Option<EmbedBlock> {
+    let nodes = parse_dom(xml).ok()?;
+    let fig = nodes.iter().find_map(|n| match n {
+        Node::El(e) if e.name() == "figure" => Some(e),
+        _ => None,
+    })?;
+    embed_of_figure(fig)
+}
+
+fn parse_img_el(e: &Element<'_>) -> Block {
+    let (kind, src) = ["path", "href", "src"]
+        .iter()
+        .find_map(|k| e.attr(k).map(|v| ((*k).to_string(), v.into_owned())))
+        .unwrap_or(("src".into(), String::new()));
+    let mut b = Block::new(
+        BlockKind::Image {
+            src_kind: kind,
+            src,
+            width: e.attr("width").and_then(|v| v.parse::<f32>().ok()),
+            height: e.attr("height").and_then(|v| v.parse::<f32>().ok()),
+            caption: e.attr("caption").filter(|c| !c.is_empty()).map(Cow::into_owned),
+            crop: e.attr("crop").and_then(|v| parse_crop(&v)),
+            share: e.attr("width-ratio").and_then(|v| v.parse::<f32>().ok()).filter(|r| *r > 0. && *r <= 1.),
+        },
+        RichText::default(),
+    );
+    b.align = if e.attr("align").is_none() { Align::Center } else { parse_align(e) };
+    b
+}
+
+fn parse_image_row_children(e: &Element<'_>) -> (Vec<ImageItem>, Vec<f32>) {
+    let mut items = vec![];
+    let mut ratios = vec![];
+    for child in &e.children {
+        let Node::El(c) = child else { continue };
+        match c.name() {
+            "img" => {
+                let ratio = c.attr("ratio").or_else(|| c.attr("width-ratio")).and_then(|v| v.parse::<f32>().ok()).filter(|r| r.is_finite() && *r > 0.).unwrap_or(1.);
+                let mut b = parse_img_el(c);
+                if let BlockKind::Image { share, .. } = &mut b.kind && c.attr("ratio").is_none() {
+                    *share = None;
+                }
+                if let Some(item) = ImageItem::from_block(&b) {
+                    items.push(item);
+                    ratios.push(ratio);
+                }
+            }
+            "column" => {
+                let ratio = c.attr("width-ratio").or_else(|| c.attr("ratio")).and_then(|v| v.parse::<f32>().ok()).filter(|r| r.is_finite() && *r > 0.).unwrap_or(1.);
+                if let Some(img_el) = c.children.iter().find_map(|n| match n {
+                    Node::El(el) if el.name() == "img" => Some(el),
+                    _ => None,
+                }) && let Some(item) = ImageItem::from_block(&parse_img_el(img_el)) {
+                    items.push(item);
+                    ratios.push(ratio);
+                }
+            }
+            _ => {}
+        }
+    }
+    (items, ratios)
+}
+
+pub fn serialize_image_row_xml(row: &ImageRow) -> String {
+    let mut normalized = row.clone();
+    normalized.normalize_ratios();
+    let mut s = String::from("<image-row>\n");
+    for (item, ratio) in normalized.items.iter().zip(&normalized.ratios) {
+        s.push_str("  <img ");
+        s.push_str(&item.src_kind);
+        s.push_str("=\"");
+        write_esc_attr(&mut s, &item.src, false);
+        s.push('"');
+        let _ = write!(s, " ratio=\"{}\"", (ratio * 10000.).round() / 10000.);
+        if let Some(w) = item.width {
+            s.push_str(" width=\"");
+            write_num(&mut s, w);
+            s.push('"');
+        }
+        if let Some(h) = item.height {
+            s.push_str(" height=\"");
+            write_num(&mut s, h);
+            s.push('"');
+        }
+        if let Some(c) = item.caption.as_ref().filter(|c| !c.is_empty()) {
+            s.push_str(" caption=\"");
+            write_esc_attr(&mut s, c, false);
+            s.push('"');
+        }
+        if let Some(c) = item.crop {
+            s.push_str(" crop=\"");
+            for (i, x) in c.iter().enumerate() {
+                if i > 0 { s.push(','); }
+                let _ = write!(s, "{}", (x * 10000.).round() / 10000.);
+            }
+            s.push('"');
+        }
+        s.push_str(match item.align {
+            Align::Left => " align=\"left\"",
+            Align::Center => " align=\"center\"",
+            Align::Right => " align=\"right\"",
+            Align::Justify => " align=\"justify\"",
+        });
+        s.push_str("/>\n");
+    }
+    s.push_str("</image-row>\n");
+    s
+}
+
+pub fn parse_image_row_xml(xml: &str) -> Option<ImageRow> {
+    let nodes = parse_dom(xml).ok()?;
+    let el = nodes.iter().find_map(|n| match n {
+        Node::El(e) if e.name() == "image-row" => Some(e),
+        _ => None,
+    })?;
+    let (items, ratios) = parse_image_row_children(el);
+    ImageRow::new(items, ratios)
+}
+
 fn file_of(e: &Element<'_>, view: FileView) -> FileBlock {
     let (src_kind, src) = ["path", "token"]
         .iter()
@@ -989,7 +1178,11 @@ fn reminder_of(e: &Element<'_>) -> Option<InlineReminder> {
 pub fn raw_summary(xml: &str) -> (String, Option<String>) {
     let Ok(nodes) = parse_dom(xml) else { return (String::new(), None) };
     let link = nodes.iter().find_map(|n| match n {
-        Node::El(e) => ["href", "url", "src", "link"].iter().find_map(|k| e.attr(k)).map(Cow::into_owned),
+        Node::El(e) => ["href", "url", "src", "link"]
+            .iter()
+            .find_map(|k| e.attr(k))
+            .map(Cow::into_owned)
+            .or_else(|| figure_doc_cite(e).and_then(|c| c.attr("href").map(Cow::into_owned))),
         Node::Text(_) => None,
     });
     (code_text(&nodes).trim().to_string(), link)
@@ -2220,6 +2413,70 @@ mod tests {
         assert_eq!(ann.kind, AnnotationKind::Circle);
         assert_eq!(ann.color, None);
         assert_eq!(ann.resolved_color(), "blue");
+    }
+
+    #[test]
+    fn embed_doc_figure_round_trips_in_docxml() {
+        let src = "<title>Host</title>\n<figure view-type=\"Preview\" height=\"420\"><cite type=\"doc\" href=\"notes/plan.md\" wiki=\"![[plan]]\">Q4 Plan &amp; Goals</cite></figure>\n<figure view-type=\"Card\"><cite type=\"doc\" href=\"boards/arch.excalidraw\"/></figure>\n";
+        let doc = parse(src).unwrap();
+        assert_eq!(doc.blocks.len(), 2);
+        let first = doc.blocks[0].as_embed().expect("preview embed");
+        assert_eq!(first.target, "notes/plan.md");
+        assert_eq!(first.view, EmbedView::Preview);
+        assert_eq!(first.height, Some(420.));
+        assert_eq!(first.title.as_deref(), Some("Q4 Plan & Goals"));
+        assert_eq!(first.raw_wiki.as_deref(), Some("![[plan]]"));
+        let second = doc.blocks[1].as_embed().expect("card embed");
+        assert_eq!(second.target, "boards/arch.excalidraw");
+        assert_eq!(second.view, EmbedView::Card);
+        assert_eq!(second.height, None);
+        assert_eq!(second.title, None);
+        let out = serialize(&doc);
+        assert_eq!(out, src);
+        let again = parse(&out).unwrap();
+        assert_eq!(again.blocks[0].as_embed(), Some(first));
+        assert_eq!(again.blocks[1].as_embed(), Some(second));
+        let (summary_text, summary_link) = raw_summary(&serialize_embed_xml(&doc.blocks[0].as_embed().unwrap()));
+        assert_eq!(summary_text, "Q4 Plan & Goals");
+        assert_eq!(summary_link.as_deref(), Some("notes/plan.md"));
+    }
+
+    #[test]
+    fn image_row_round_trips_in_docxml() {
+        let items = vec![
+            ImageItem { src_kind: "src".into(), src: ".assets/a.png".into(), width: Some(300.), height: None, caption: Some("One".into()), crop: None, share: None, align: Align::Left },
+            ImageItem { src_kind: "src".into(), src: ".assets/b.png".into(), width: None, height: None, caption: Some("Two & More".into()), crop: Some([0.1, 0.1, 0.9, 0.9]), share: None, align: Align::Center },
+            ImageItem { src_kind: "src".into(), src: ".assets/c.png".into(), width: None, height: Some(200.), caption: None, crop: None, share: None, align: Align::Right },
+        ];
+        let row = ImageRow::new(items, vec![0.2, 0.5, 0.3]).unwrap();
+        let xml = serialize_image_row_xml(&row);
+        assert!(xml.starts_with("<image-row>\n"), "{xml}");
+        let parsed_row = parse_image_row_xml(&xml).expect("parse image-row xml");
+        assert_eq!(parsed_row.items.len(), 3);
+        assert!((parsed_row.ratios[0] - 0.2).abs() < 1e-4);
+        assert!((parsed_row.ratios[1] - 0.5).abs() < 1e-4);
+        assert!((parsed_row.ratios[2] - 0.3).abs() < 1e-4);
+        assert_eq!(parsed_row.items[0].caption.as_deref(), Some("One"));
+        assert_eq!(parsed_row.items[1].caption.as_deref(), Some("Two & More"));
+        assert_eq!(parsed_row.items[1].crop, Some([0.1, 0.1, 0.9, 0.9]));
+        assert_eq!(parsed_row.items[2].align, Align::Right);
+
+        let full = format!("<title>Gallery</title>\n{xml}");
+        let doc = parse(&full).unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        let row2 = doc.blocks[0].as_image_row().expect("doc image row");
+        assert_eq!(row2.items.len(), 3);
+        let re = parse(&serialize(&doc)).unwrap();
+        assert_eq!(re.blocks[0].as_image_row().unwrap().items.len(), 3);
+
+        let solo = parse("<title>Solo</title>\n<image-row><img src=\"only.png\"/></image-row>\n").unwrap();
+        assert!(matches!(&solo.blocks[0].kind, BlockKind::Image { src, .. } if src == "only.png"));
+
+        let six = "<title>Six</title>\n<image-row><img src=\"1.png\"/><img src=\"2.png\"/><img src=\"3.png\"/><img src=\"4.png\"/><img src=\"5.png\"/><img src=\"6.png\"/></image-row>\n";
+        let doc6 = parse(six).unwrap();
+        assert_eq!(doc6.blocks.len(), 2);
+        assert_eq!(doc6.blocks[0].as_image_row().unwrap().items.len(), 5);
+        assert!(matches!(&doc6.blocks[1].kind, BlockKind::Image { src, .. } if src == "6.png"));
     }
 
     #[test]

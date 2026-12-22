@@ -187,6 +187,38 @@ struct Lightbox {
     thumbs: RefCell<HashMap<PathBuf, Option<Arc<RenderImage>>>>,
     fit: f32,
     diagram: Option<crate::mermaid::Diagram>,
+    diagram_hi: Option<Option<Arc<RenderImage>>>,
+    annotator: Option<super::image_annotate::AnnotatorState>,
+}
+
+fn pick(en: &'static str, zh: &'static str) -> &'static str {
+    match crate::settings::lang() {
+        crate::settings::Lang::Zh => zh,
+        crate::settings::Lang::En => en,
+        l => crate::l10n::get(l, zh).unwrap_or(en),
+    }
+}
+
+fn invalidate_cached_picture(path: &Path, window: &mut Window, cx: &mut App) {
+    if let Some(e) = PICTURES.with(|p| p.get().cloned()) {
+        let map = e.read(cx).0.clone();
+        let mut map = map.borrow_mut();
+        let keys: Vec<Resource> = map
+            .iter()
+            .filter(|(_, s)| s.path.as_deref() == Some(path))
+            .map(|(r, _)| r.clone())
+            .collect();
+        for r in keys {
+            if let Some(Slot { image: Some(Ok(im)), .. }) = map.remove(&r) {
+                let _ = window.drop_image(im);
+            }
+        }
+    }
+    if let Ok(mut guard) = TINY.lock()
+        && let Some(map) = guard.as_mut()
+    {
+        map.remove(path);
+    }
 }
 
 pub struct ImageUi {
@@ -1701,6 +1733,30 @@ impl Editor {
             }
         }
         if !cropping {
+            bar = bar
+                .child(sep())
+                .child(
+                    btn("itb-zoom", "maximize")
+                        .tip_above(pick("Zoom Image", "查看大图"), None)
+                        .on_mouse_down(MouseButton::Left, act(|e, id, window, cx| e.open_lightbox(id, window, cx))),
+                );
+            widths.extend([tw::SEPARATOR, tw::BUTTON]);
+            if ok && !self.read_only {
+                bar = bar.child(
+                    btn("itb-annotate", "pen-line")
+                        .tip_above(pick("Annotate Image", "批注图片"), None)
+                        .on_mouse_down(MouseButton::Left, act(|e, id, window, cx| e.open_lightbox_annotate(id, window, cx))),
+                );
+                widths.push(tw::BUTTON);
+            }
+            if row && !self.read_only {
+                bar = bar.child(
+                    btn("itb-detach", "unlink")
+                        .tip_above(pick("Detach to Standalone Image", "拆分为独立图片"), None)
+                        .on_mouse_down(MouseButton::Left, act(|e, id, window, cx| e.detach_image_from_row(id, window, cx))),
+                );
+                widths.push(tw::BUTTON);
+            }
             bar = bar.child(sep()).child(
                 btn("itb-copy", "copy")
                     .tip_above(crate::settings::text("复制"), None)
@@ -1760,6 +1816,14 @@ impl Editor {
                 widths.push(tw::BUTTON);
             }
         }
+        if !cropping && !self.read_only {
+            bar = bar.child(sep()).child(
+                btn("itb-delete", "trash-2")
+                    .tip_above(pick("Delete Image", "删除图片"), None)
+                    .on_mouse_down(MouseButton::Left, act(|e, id, window, cx| e.delete_image_block(id, window, cx))),
+            );
+            widths.extend([tw::SEPARATOR, tw::BUTTON]);
+        }
         let (_, w) = toolbar_layout(&widths);
         let x = clampf(f32::from(rect.center().x) - w / 2., f32::from(viewport.left()) + 8., f32::from(viewport.right()) - w - 8.);
         let above = f32::from(rect.top()) - 8. - TOOLBAR_H;
@@ -1797,6 +1861,36 @@ impl Editor {
         cx.notify();
     }
 
+    pub(super) fn image_row_column_count(&self, target: BlockId) -> usize {
+        let Some(col) = self.core.parent_of(target).filter(|c| matches!(c.kind, BlockKind::Column { .. })) else {
+            return 1;
+        };
+        self.core
+            .parent_of(col.id)
+            .filter(|g| fdl_core::picture::picture_row(g))
+            .map_or(1, |g| g.children.len())
+    }
+
+    pub(super) fn detach_image_from_row(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.core.in_picture_row(id) {
+            return;
+        }
+        let Some(col) = self.core.parent_of(id) else { return };
+        let Some(grid_id) = self.core.parent_of(col.id).map(|g| g.id) else { return };
+        if self.core.move_blocks(&[id], grid_id, DropPlace::After) {
+            self.changed_preserving_viewport(window, cx);
+        }
+    }
+
+    pub(super) fn delete_image_block(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.core.kind_of(id), Some(BlockKind::Image { .. })) {
+            return;
+        }
+        self.core.select_block(id);
+        self.core.delete_selected_blocks();
+        self.changed_preserving_viewport(window, cx);
+    }
+
     fn open_lightbox(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
         let mut ids = vec![];
         self.core.doc.for_each_block(&mut |b: &Block| {
@@ -1808,11 +1902,23 @@ impl Editor {
         self.open_viewer(ids, ix, None, window, cx);
     }
 
+    pub(super) fn open_lightbox_annotate(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_lightbox(id, window, cx);
+        self.toggle_annotate(window, cx);
+    }
+
     pub(super) fn open_diagram(&mut self, id: BlockId, d: crate::mermaid::Diagram, window: &mut Window, cx: &mut Context<Self>) {
         self.open_viewer(vec![id], 0, Some(d), window, cx);
     }
 
     fn open_viewer(&mut self, ids: Vec<BlockId>, ix: usize, diagram: Option<crate::mermaid::Diagram>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(old) = self.img.lightbox.take() {
+            if let Some((_, _, Some(im))) = old.rotated { let _ = window.drop_image(im); }
+            if let Some(Some(im)) = old.diagram_hi { let _ = window.drop_image(im); }
+            for im in old.thumbs.into_inner().into_values().flatten() { let _ = window.drop_image(im); }
+        }
+        let diagram_task = diagram.as_ref().and_then(|d| d.viewer(window, cx));
+        let diagram_id = diagram.as_ref().map(|d| d.image.id());
         let now = Instant::now();
         let vp = window.viewport_size();
         self.img.lightbox = Some(Lightbox {
@@ -1836,9 +1942,326 @@ impl Editor {
             thumbs: RefCell::default(),
             fit: 0.,
             diagram,
+            diagram_hi: diagram_task.as_ref().map(|_| None),
+            annotator: None,
         });
+        if let Some(task) = diagram_task {
+            cx.spawn_in(window, async move |this, cx| {
+                let Some(im) = task.await else { return };
+                let _ = this.update_in(cx, |e, window, cx| match &mut e.img.lightbox {
+                    Some(lb) if lb.diagram.as_ref().map(|d| d.image.id()) == diagram_id && lb.closing.is_none() => {
+                        if let Some(Some(old)) = lb.diagram_hi.replace(Some(im)) {
+                            let _ = window.drop_image(old);
+                        }
+                        cx.notify();
+                    }
+                    _ => {
+                        let _ = window.drop_image(im);
+                    }
+                });
+            })
+            .detach();
+        }
         window.focus(&self.img.lb_focus, cx);
         cx.notify();
+    }
+
+    pub(super) fn toggle_annotate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let cur = {
+            let Some(lb) = self.img.lightbox.as_mut() else { return };
+            if lb.diagram.is_some() {
+                return;
+            }
+            if lb.annotator.is_some() {
+                lb.annotator = None;
+                lb.rot = 0;
+                return cx.notify();
+            }
+            *lb.ids.get(lb.ix).unwrap_or(&BlockId(0))
+        };
+        let Some((path, ..)) = self.lb_source(cur) else { return };
+        let vault_root = crate::store::Store::active_dir();
+        if let Some(lb) = &mut self.img.lightbox {
+            lb.annotator = Some(super::image_annotate::AnnotatorState::new(cur, path, vault_root, None));
+            lb.rot = 0;
+            lb.chrome = true;
+            lb.chrome_t = Instant::now();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_pointer_down(&mut self, pos: Point<Pixels>, rect: (f32, f32, f32, f32), window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+        {
+            let pt = super::image_annotate::screen_to_norm(pos, rect, ann.session.doc.rotation);
+            ann.pointer_down(pt, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_pointer_move(&mut self, pos: Point<Pixels>, rect: (f32, f32, f32, f32), cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+        {
+            let pt = super::image_annotate::screen_to_norm(pos, rect, ann.session.doc.rotation);
+            if ann.pointer_move(pt) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn annotate_pointer_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+            && ann.pointer_up()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_set_tool(&mut self, tool: fdl_core::image_annotate::AnnotateTool, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+        {
+            ann.session.tool = tool;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_set_color(&mut self, color: fdl_core::image_annotate::RgbaColor, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+        {
+            ann.session.color = color;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+        {
+            ann.session.stroke_width = width;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_rotate(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+        {
+            ann.session.rotate_cw();
+            lb.rot = ann.session.doc.rotation.quarters();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+            && ann.session.undo()
+        {
+            lb.rot = ann.session.doc.rotation.quarters();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+            && ann.session.redo()
+        {
+            lb.rot = ann.session.doc.rotation.quarters();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_commit_text(&mut self, cx: &mut Context<Self>) {
+        let text = self
+            .img
+            .lightbox
+            .as_ref()
+            .and_then(|lb| lb.annotator.as_ref())
+            .and_then(|ann| ann.text_field.as_ref())
+            .map(|(f, _)| f.read(cx).text.clone())
+            .unwrap_or_default();
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+        {
+            ann.commit_text(&text);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_cancel_text(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+        {
+            ann.text_anchor = None;
+            ann.text_field = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_open_save_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+        {
+            ann.open_save_modal();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_close_save_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox
+            && let Some(ann) = &mut lb.annotator
+        {
+            ann.save_modal = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_exit(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = &mut self.img.lightbox {
+            lb.annotator = None;
+            lb.rot = 0;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn annotate_commit_save(
+        &mut self,
+        mode: super::image_annotate::SaveMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (vault_root, source_path, active_doc_path, block_id, expected_scan, doc) = {
+            let Some(lb) = &mut self.img.lightbox else { return };
+            let Some(ann) = &mut lb.annotator else { return };
+            let Some(modal) = &mut ann.save_modal else { return };
+            if modal.saving {
+                return;
+            }
+            modal.saving = true;
+            modal.error = None;
+            modal.concurrent_warning = None;
+            (
+                ann.vault_root.clone(),
+                ann.source_path.clone(),
+                ann.active_doc_path.clone(),
+                ann.block_id,
+                modal.scan.clone(),
+                ann.session.doc.clone(),
+            )
+        };
+        cx.notify();
+        let bg = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    super::image_annotate::execute_save_mode(
+                        mode,
+                        &vault_root,
+                        &source_path,
+                        active_doc_path.as_deref(),
+                        &expected_scan,
+                        &doc,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |e, window, cx| match result {
+                super::image_annotate::SaveExecution::SavedCopy(rel) => {
+                    if let Some(lb) = &mut e.img.lightbox {
+                        lb.annotator = None;
+                        lb.rot = 0;
+                    }
+                    let msg = if crate::settings::lang() == crate::settings::Lang::Zh {
+                        format!("已保存批注副本：{rel}")
+                    } else {
+                        format!("Saved annotated copy: {rel}")
+                    };
+                    e.toast_kind(ToastKind::Success, &msg, cx);
+                    cx.notify();
+                }
+                super::image_annotate::SaveExecution::OverwroteCurrent { new_path, new_rel } => {
+                    e.core.checkpoint(EditKind::Other);
+                    if let Some(BlockKind::Image { src, crop, .. }) = e.core.block_mut(block_id).map(|b| &mut b.kind) {
+                        *src = if e.markdown {
+                            new_path.to_string_lossy().into_owned()
+                        } else {
+                            new_rel.clone()
+                        };
+                        *crop = None;
+                    }
+                    e.img.dims.borrow_mut().remove(&new_path);
+                    e.img.generation = e.img.generation.wrapping_add(1);
+                    if let Some(lb) = &mut e.img.lightbox {
+                        lb.annotator = None;
+                        lb.rot = 0;
+                        lb.need_fit = true;
+                    }
+                    e.changed_preserving_viewport(window, cx);
+                    e.toast_kind(
+                        ToastKind::Success,
+                        pick("Updated current document reference", "已保存并仅更新当前文档引用"),
+                        cx,
+                    );
+                }
+                super::image_annotate::SaveExecution::OverwroteAll { path, ref_count } => {
+                    invalidate_cached_picture(&path, window, cx);
+                    e.img.dims.borrow_mut().remove(&path);
+                    e.img.generation = e.img.generation.wrapping_add(1);
+                    if let Some(lb) = &mut e.img.lightbox {
+                        if let Some((_, _, Some(im))) = lb.rotated.take() {
+                            let _ = window.drop_image(im);
+                        }
+                        lb.thumbs.borrow_mut().remove(&path);
+                        lb.annotator = None;
+                        lb.rot = 0;
+                        lb.need_fit = true;
+                    }
+                    let msg = if crate::settings::lang() == crate::settings::Lang::Zh {
+                        format!("已覆盖原图（原文件已备份至回收站，影响 {ref_count} 篇文档）")
+                    } else {
+                        format!("Overwrote image (original backed up to Trash; {ref_count} doc(s) affected)")
+                    };
+                    e.toast_kind(ToastKind::Success, &msg, cx);
+                    cx.notify();
+                }
+                super::image_annotate::SaveExecution::ConcurrentChange(fresh_scan) => {
+                    if let Some(lb) = &mut e.img.lightbox
+                        && let Some(ann) = &mut lb.annotator
+                        && let Some(modal) = &mut ann.save_modal
+                    {
+                        modal.saving = false;
+                        modal.scan = fresh_scan;
+                        modal.concurrent_warning = Some(
+                            pick(
+                                "References changed while confirming. Review the refreshed list and click again.",
+                                "确认期间引用列表发生变化，请核对刷新后的引用列表后再次确认。",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    cx.notify();
+                }
+                super::image_annotate::SaveExecution::Failed(err) => {
+                    if let Some(lb) = &mut e.img.lightbox
+                        && let Some(ann) = &mut lb.annotator
+                        && let Some(modal) = &mut ann.save_modal
+                    {
+                        modal.saving = false;
+                        modal.error = Some(err);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1937,6 +2360,9 @@ impl Editor {
 
     fn lb_go(&mut self, d: isize, cx: &mut Context<Self>) {
         let Some(lb) = &mut self.img.lightbox else { return };
+        if lb.annotator.is_some() {
+            return;
+        }
         let ix = lb.ix as isize + d;
         if ix < 0 || ix as usize >= lb.ids.len() {
             return;
@@ -1963,6 +2389,10 @@ impl Editor {
     }
 
     fn lb_rotate(&mut self, cx: &mut Context<Self>) {
+        if self.img.lightbox.as_ref().is_some_and(|lb| lb.annotator.is_some()) {
+            self.annotate_rotate(cx);
+            return;
+        }
         let Some(lb) = &mut self.img.lightbox else { return };
         if lb.diagram.is_some() { return }
         lb.rot = (lb.rot + 1) % 4;
@@ -2078,6 +2508,9 @@ impl Editor {
             if let Some((_, _, Some(im))) = lb.rotated.take() {
                 let _ = window.drop_image(im);
             }
+            if let Some(Some(im)) = lb.diagram_hi.take() {
+                let _ = window.drop_image(im);
+            }
             for im in lb.thumbs.take().into_values().flatten() { let _ = window.drop_image(im); }
             self.img.lightbox = None;
             self.img.chrome_task = None;
@@ -2131,7 +2564,11 @@ impl Editor {
         let backdrop = 0.8;
         let can_drag = sw > vw + 0.5 || sh > vh + 0.5;
         let pic = if let Some(d) = &lb.diagram {
-            div().absolute().left(px(left)).top(px(top)).w(px(sw)).h(px(sh)).rounded(px(8.)).bg(crate::theme::Theme::code_bg()).child(img(d.source()).size_full().object_fit(ObjectFit::Fill))
+            let src = match &lb.diagram_hi {
+                Some(Some(hi)) => img(hi.clone()),
+                _ => img(d.source()),
+            };
+            div().absolute().left(px(left)).top(px(top)).w(px(sw)).h(px(sh)).rounded(px(8.)).bg(crate::theme::Theme::code_bg()).child(src.size_full().object_fit(ObjectFit::Fill))
         } else if let Some((path, crop, _, _)) = source.as_ref().filter(|_| lb.rot == 0) {
             let (path, crop) = (path, *crop);
             let (frw, frh) = (crop[2] - crop[0], crop[3] - crop[1]);
@@ -2260,9 +2697,9 @@ impl Editor {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(lb.diagram.is_none(), |d| {
-                d.child(tool("lb-prev", "chevron-left", crate::settings::text("上一张"), lb.ix > 0, |e, _, cx| e.lb_go(-1, cx)))
+                d.child(tool("lb-prev", "chevron-left", crate::settings::text("上一张"), lb.ix > 0 && lb.annotator.is_none(), |e, _, cx| e.lb_go(-1, cx)))
                     .child(label(format!("{}/{}", lb.ix + 1, n), 0.))
-                    .child(tool("lb-next", "chevron-right", crate::settings::text("下一张"), lb.ix + 1 < n, |e, _, cx| e.lb_go(1, cx)))
+                    .child(tool("lb-next", "chevron-right", crate::settings::text("下一张"), lb.ix + 1 < n && lb.annotator.is_none(), |e, _, cx| e.lb_go(1, cx)))
                     .child(sep())
             })
             .child(tool("lb-out", "zoom-out", crate::settings::text("缩小"), lb.scale > 0.1 + 1e-4, |e, _, cx| e.lb_zoom(1. / 1.15, cx)))
@@ -2274,9 +2711,19 @@ impl Editor {
                 tool("lb-size", "one-to-one", crate::settings::text("原始尺寸"), true, |e, _, cx| e.lb_toggle(cx))
             })
             .child(sep())
-            .when(lb.diagram.is_none(), |d| d.child(tool("lb-rotate", "rotate-ccw-square", crate::settings::text("旋转"), true, |e, _, cx| e.lb_rotate(cx))))
+            .when(lb.diagram.is_none(), |d| {
+                d.child(tool("lb-rotate", "rotate-ccw-square", crate::settings::text("旋转"), true, |e, _, cx| e.lb_rotate(cx)))
+                    .when(!self.read_only, |d| {
+                        d.child(tool("lb-annotate", "pen-line", pick("Annotate", "批注"), true, |e, window, cx| e.toggle_annotate(window, cx)))
+                    })
+            })
             .child(tool("lb-download", "download", crate::settings::text("下载"), true, |e, _, cx| e.lb_download(cx)));
         let pill = div().absolute().bottom(px(20.)).left_0().w(px(vw)).flex().justify_center().opacity(chrome).child(pill);
+
+        let annotating = lb.annotator.is_some();
+        let ann_canvas = lb.annotator.as_ref().map(|ann| super::image_annotate::render_annotation_canvas(ann, (left, top, sw, sh), cx));
+        let ann_toolbar = lb.annotator.as_ref().map(|ann| super::image_annotate::render_annotate_toolbar(ann, vw, cx));
+        let ann_modal = lb.annotator.as_ref().and_then(|ann| super::image_annotate::render_save_modal(ann, cx));
 
         let layer = div()
             .id("lightbox")
@@ -2288,7 +2735,26 @@ impl Editor {
             .h(px(vh))
             .bg(theme::rgbaf(0, 0, 0, backdrop))
             .opacity(fade)
-            .on_action(cx.listener(|e, _: &LbClose, window, cx| e.close_lightbox(window, cx)))
+            .on_action(cx.listener(|e, _: &LbClose, window, cx| {
+                if let Some(lb) = &mut e.img.lightbox
+                    && let Some(ann) = &mut lb.annotator
+                {
+                    if ann.save_modal.is_some() {
+                        ann.save_modal = None;
+                        cx.notify();
+                        return;
+                    }
+                    if ann.text_field.is_some() {
+                        ann.text_anchor = None;
+                        ann.text_field = None;
+                        cx.notify();
+                        return;
+                    }
+                    e.annotate_exit(cx);
+                    return;
+                }
+                e.close_lightbox(window, cx);
+            }))
             .on_action(cx.listener(|e, _: &LbPrev, _, cx| e.lb_go(-1, cx)))
             .on_action(cx.listener(|e, _: &LbNext, _, cx| e.lb_go(1, cx)))
             .on_action(cx.listener(|e, _: &LbZoomIn, _, cx| e.lb_zoom(1.15, cx)))
@@ -2310,6 +2776,7 @@ impl Editor {
                 cx.listener(|e, ev: &MouseDownEvent, _, cx| {
                     if ev.click_count >= 2 { return }
                     if let Some(lb) = &mut e.img.lightbox {
+                        if lb.annotator.is_some() { return }
                         lb.press = Some((ev.position, lb.tx, lb.ty));
                         lb.moved = false;
                         cx.notify();
@@ -2320,6 +2787,7 @@ impl Editor {
                 e.lb_show_chrome(cx);
                 let can_drag = e.lb_size().zip(e.img.lightbox.as_ref()).is_some_and(|((w, h), lb)| w * lb.scale > lb.vp.0 + 0.5 || h * lb.scale > lb.vp.1 + 0.5);
                 let Some(lb) = &mut e.img.lightbox else { return };
+                if lb.annotator.is_some() { return }
                 let Some((from, tx, ty)) = lb.press else { return };
                 if ev.pressed_button != Some(MouseButton::Left) {
                     lb.press = None;
@@ -2340,6 +2808,7 @@ impl Editor {
                 MouseButton::Left,
                 cx.listener(|e, _: &MouseUpEvent, window, cx| {
                     let Some(lb) = &mut e.img.lightbox else { return };
+                    if lb.annotator.is_some() { return }
                     if lb.press.take().is_some() && !lb.moved {
                         e.close_lightbox(window, cx);
                     }
@@ -2367,8 +2836,11 @@ impl Editor {
                 }
             }))
             .child(pic)
-            .child(close)
+            .children(ann_canvas)
+            .when(!annotating, |d| d.child(close))
+            .children(ann_toolbar)
             .child(pill)
+            .children(ann_modal)
             .child(crate::zoom::pinch_area(cx.listener(|e, ev: &PinchEvent, _, cx| e.lb_pinch(ev, cx))));
         let _ = window;
         Some(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(layer)).with_priority(10).into_any_element())
@@ -2445,7 +2917,9 @@ impl Editor {
     fn picture_side_at(&self, p: Point<Pixels>) -> Option<(BlockId, bool, Bounds<Pixels>)> {
         if !self.list.viewport_bounds().contains(&p) { return None }
         self.img.boxes.borrow().iter().find_map(|(&target, b)| {
-            if !self.core.takes_images_beside(target) { return None }
+            if !self.core.takes_images_beside(target) || self.image_row_column_count(target) >= MAX_IMAGE_ROW_COLS {
+                return None;
+            }
             let edge = b.size.width * 0.25;
             let mid = p.y > b.top() + b.size.height * 0.2 && p.y < b.bottom() - b.size.height * 0.2;
             let left = p.x >= b.left() - px(24.) && p.x <= b.left() + edge;

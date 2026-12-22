@@ -1129,6 +1129,324 @@ pub enum FileView {
     Preview,
 }
 
+pub const EMBED_MIN_HEIGHT: f32 = 160.;
+pub const EMBED_MAX_HEIGHT: f32 = 800.;
+pub const EMBED_DEFAULT_HEIGHT: f32 = 360.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum EmbedView {
+    #[default]
+    Card,
+    Preview,
+}
+
+impl EmbedView {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Card => "Card",
+            Self::Preview => "Preview",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("preview") {
+            Self::Preview
+        } else {
+            Self::Card
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmbedBlock {
+    pub target: String,
+    pub view: EmbedView,
+    pub height: Option<f32>,
+    pub title: Option<String>,
+    pub raw_wiki: Option<String>,
+}
+
+impl EmbedBlock {
+    pub fn new(target: impl Into<String>, view: EmbedView) -> Self {
+        Self {
+            target: target.into(),
+            view,
+            height: None,
+            title: None,
+            raw_wiki: None,
+        }
+    }
+
+    pub fn with_height(mut self, height: f32) -> Self {
+        if height.is_finite() {
+            self.height = Some(height.clamp(EMBED_MIN_HEIGHT, EMBED_MAX_HEIGHT));
+        }
+        self
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        let t = title.into();
+        self.title = (!t.trim().is_empty()).then_some(t);
+        self
+    }
+
+    pub fn with_raw_wiki(mut self, raw_wiki: impl Into<String>) -> Self {
+        let w = raw_wiki.into();
+        self.raw_wiki = (!w.trim().is_empty()).then_some(w);
+        self
+    }
+
+    pub fn clamped_height(&self) -> f32 {
+        self.height
+            .filter(|h| h.is_finite())
+            .unwrap_or(EMBED_DEFAULT_HEIGHT)
+            .clamp(EMBED_MIN_HEIGHT, EMBED_MAX_HEIGHT)
+    }
+
+    pub fn display_title(&self) -> String {
+        if let Some(t) = self.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            return t.to_string();
+        }
+        if let Some(raw) = self.raw_wiki.as_deref()
+            && let Some(inner) = raw.trim().strip_prefix("![[").and_then(|s| s.strip_suffix("]]"))
+        {
+            if let Some((_, alias)) = inner.split_once('|') {
+                let alias = alias.trim();
+                if !alias.is_empty() {
+                    return alias.to_string();
+                }
+            }
+            let base = inner.split('|').next().unwrap_or(inner).split('#').next().unwrap_or(inner).trim();
+            if let Some(stem) = std::path::Path::new(base).file_stem().and_then(|s| s.to_str())
+                && !stem.is_empty()
+            {
+                return stem.to_string();
+            }
+        }
+        std::path::Path::new(&self.target)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| display_title(&self.target))
+    }
+
+    pub fn to_docxml(&self) -> String {
+        crate::docxml::serialize_embed_xml(self)
+    }
+
+    pub fn from_docxml(xml: &str) -> Option<Self> {
+        crate::docxml::parse_embed_xml(xml)
+    }
+
+    pub fn to_markdown(&self) -> String {
+        if let Some(raw) = self.raw_wiki.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if raw.starts_with("![[") && raw.ends_with("]]") {
+                return raw.to_string();
+            }
+            return format!("![[{raw}]]");
+        }
+        format!("![[{}]]", self.target.trim())
+    }
+}
+
+pub const MIN_IMAGE_ROW_COLS: usize = 2;
+pub const MAX_IMAGE_ROW_COLS: usize = 5;
+pub const MIN_IMAGE_ROW_RATIO: f32 = 0.1;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageItem {
+    pub src_kind: String,
+    pub src: String,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub caption: Option<String>,
+    pub crop: Option<[f32; 4]>,
+    pub share: Option<f32>,
+    pub align: Align,
+}
+
+impl ImageItem {
+    pub fn new(src: impl Into<String>) -> Self {
+        Self {
+            src_kind: "src".into(),
+            src: src.into(),
+            width: None,
+            height: None,
+            caption: None,
+            crop: None,
+            share: None,
+            align: Align::Center,
+        }
+    }
+
+    pub fn from_block(b: &Block) -> Option<Self> {
+        let BlockKind::Image { src_kind, src, width, height, caption, crop, share } = &b.kind else {
+            return None;
+        };
+        Some(Self {
+            src_kind: src_kind.clone(),
+            src: src.clone(),
+            width: *width,
+            height: *height,
+            caption: caption.clone(),
+            crop: *crop,
+            share: *share,
+            align: b.align,
+        })
+    }
+
+    pub fn into_block(self) -> Block {
+        let mut b = Block::new(
+            BlockKind::Image {
+                src_kind: self.src_kind,
+                src: self.src,
+                width: self.width,
+                height: self.height,
+                caption: self.caption,
+                crop: self.crop,
+                share: self.share,
+            },
+            RichText::default(),
+        );
+        b.align = self.align;
+        b
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageRow {
+    pub items: Vec<ImageItem>,
+    pub ratios: Vec<f32>,
+}
+
+impl ImageRow {
+    pub fn new(items: Vec<ImageItem>, ratios: Vec<f32>) -> Option<Self> {
+        if !(MIN_IMAGE_ROW_COLS..=MAX_IMAGE_ROW_COLS).contains(&items.len()) {
+            return None;
+        }
+        let mut row = Self { items, ratios };
+        row.normalize_ratios();
+        Some(row)
+    }
+
+    pub fn from_block(b: &Block) -> Option<Self> {
+        if !matches!(b.kind, BlockKind::Grid)
+            || !(MIN_IMAGE_ROW_COLS..=MAX_IMAGE_ROW_COLS).contains(&b.children.len())
+        {
+            return None;
+        }
+        let mut items = Vec::with_capacity(b.children.len());
+        let mut ratios = Vec::with_capacity(b.children.len());
+        for col in &b.children {
+            let BlockKind::Column { ratio } = col.kind else { return None };
+            if col.children.len() != 1 {
+                return None;
+            }
+            let item = ImageItem::from_block(&col.children[0])?;
+            items.push(item);
+            ratios.push(ratio);
+        }
+        Self::new(items, ratios)
+    }
+
+    pub fn into_block(mut self) -> Block {
+        self.normalize_ratios();
+        let cols: Vec<Block> = self
+            .items
+            .into_iter()
+            .zip(self.ratios)
+            .map(|(item, ratio)| {
+                Block::new(BlockKind::Column { ratio }, RichText::default()).with_children(vec![item.into_block()])
+            })
+            .collect();
+        Block::new(BlockKind::Grid, RichText::default()).with_children(cols)
+    }
+
+    pub fn normalize_ratios(&mut self) {
+        let n = self.items.len();
+        if n == 0 {
+            self.ratios.clear();
+            return;
+        }
+        let valid = self.ratios.len() == n && self.ratios.iter().all(|r| r.is_finite() && *r > 0.);
+        if !valid {
+            let eq = 1. / n as f32;
+            self.ratios = vec![eq; n];
+            return;
+        }
+        let sum: f32 = self.ratios.iter().sum();
+        if !sum.is_finite() || sum <= 1e-6 {
+            let eq = 1. / n as f32;
+            self.ratios = vec![eq; n];
+            return;
+        }
+        for r in &mut self.ratios {
+            *r /= sum;
+        }
+    }
+
+    pub fn can_append(&self) -> bool {
+        self.items.len() < MAX_IMAGE_ROW_COLS
+    }
+
+    pub fn insert_item(&mut self, index: usize, item: ImageItem) -> bool {
+        if self.items.len() >= MAX_IMAGE_ROW_COLS {
+            return false;
+        }
+        let at = index.min(self.items.len());
+        let share = 1. / (self.items.len() as f32 + 1.);
+        for r in &mut self.ratios {
+            *r *= 1. - share;
+        }
+        self.items.insert(at, item);
+        self.ratios.insert(at, share);
+        self.normalize_ratios();
+        true
+    }
+
+    pub fn remove_item(&mut self, index: usize) -> Option<ImageItem> {
+        if index >= self.items.len() {
+            return None;
+        }
+        let removed = self.items.remove(index);
+        if index < self.ratios.len() {
+            self.ratios.remove(index);
+        }
+        self.normalize_ratios();
+        Some(removed)
+    }
+
+    pub fn unwrap_single(mut self) -> Option<ImageItem> {
+        (self.items.len() == 1).then(|| self.items.remove(0))
+    }
+
+    pub fn adjust_divider(&mut self, gap: usize, delta_ratio: f32) -> bool {
+        if gap + 1 >= self.ratios.len() || !delta_ratio.is_finite() {
+            return false;
+        }
+        let left = self.ratios[gap];
+        let right = self.ratios[gap + 1];
+        let pair = left + right;
+        if pair < 2. * MIN_IMAGE_ROW_RATIO {
+            return false;
+        }
+        let clamped = delta_ratio.clamp(MIN_IMAGE_ROW_RATIO - left, right - MIN_IMAGE_ROW_RATIO);
+        self.ratios[gap] = left + clamped;
+        self.ratios[gap + 1] = right - clamped;
+        self.normalize_ratios();
+        true
+    }
+
+    pub fn to_docxml(&self) -> String {
+        crate::docxml::serialize_image_row_xml(self)
+    }
+
+    pub fn from_docxml(xml: &str) -> Option<Self> {
+        crate::docxml::parse_image_row_xml(xml)
+    }
+}
+
 pub const COUNTDOWN_COLORS: [&str; 7] = ["#F76964", "#FF8800", "#FFC60A", "#62D256", "#4E83FD", "#935AF6", "#BBBFC4"];
 
 impl Default for Countdown {
@@ -1210,6 +1528,34 @@ impl Block {
     pub fn with_children(mut self, children: Vec<Block>) -> Self {
         self.children = children;
         self
+    }
+
+    pub fn embed(embed: EmbedBlock) -> Self {
+        Block::new(
+            BlockKind::Raw { tag: "figure".into(), xml: embed.to_docxml() },
+            RichText::default(),
+        )
+    }
+
+    pub fn as_embed(&self) -> Option<EmbedBlock> {
+        let BlockKind::Raw { tag, xml } = &self.kind else { return None };
+        if tag != "figure" {
+            return None;
+        }
+        EmbedBlock::from_docxml(xml)
+    }
+
+    pub fn set_embed(&mut self, embed: EmbedBlock) {
+        self.kind = BlockKind::Raw { tag: "figure".into(), xml: embed.to_docxml() };
+        self.text = RichText::default();
+    }
+
+    pub fn image_row(row: ImageRow) -> Self {
+        row.into_block()
+    }
+
+    pub fn as_image_row(&self) -> Option<ImageRow> {
+        ImageRow::from_block(self)
     }
 
     pub fn fresh_ids(&self) -> Block {
@@ -1330,6 +1676,15 @@ impl Document {
                 walk(&b.children, out);
                 if let BlockKind::Board(bd) = &b.kind {
                     let t = bd.plain_text();
+                    if !t.is_empty() {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(&t);
+                    }
+                }
+                if let Some(embed) = b.as_embed() {
+                    let t = embed.to_markdown();
                     if !t.is_empty() {
                         if !out.is_empty() {
                             out.push('\n');
@@ -1486,6 +1841,16 @@ impl Document {
                 {
                     out.push(f.src.clone());
                 }
+            }
+        });
+        out
+    }
+
+    pub fn embed_targets(&self) -> Vec<String> {
+        let mut out = vec![];
+        self.for_each_block(|b| {
+            if let Some(e) = b.as_embed() {
+                out.push(e.target);
             }
         });
         out
@@ -1688,5 +2053,52 @@ mod tests {
         assert!(!rs[0].is_countdown() && rs[0].notify == 1_761_199_700_000);
         assert!(rs[1].is_countdown());
         assert_eq!(rs[1], InlineReminder { expire: InlineReminder::COUNTDOWN_EXPIRE, notify: 1_800_000_060_001, should_notify: true, whole_day: false });
+    }
+
+    #[test]
+    fn embed_block_model_and_clamping() {
+        let e = EmbedBlock::new("notes/plan.md", EmbedView::Preview)
+            .with_height(950.)
+            .with_title("Quarterly Plan")
+            .with_raw_wiki("![[plan]]");
+        assert_eq!(e.clamped_height(), EMBED_MAX_HEIGHT);
+        assert_eq!(e.display_title(), "Quarterly Plan");
+        assert_eq!(e.to_markdown(), "![[plan]]");
+        let low = EmbedBlock::new("board.excalidraw", EmbedView::Card).with_height(40.);
+        assert_eq!(low.clamped_height(), EMBED_MIN_HEIGHT);
+        assert_eq!(low.display_title(), "board");
+        let b = Block::embed(e.clone());
+        let parsed = b.as_embed().expect("embed block");
+        assert_eq!(parsed.target, "notes/plan.md");
+        assert_eq!(parsed.view, EmbedView::Preview);
+        assert_eq!(parsed.height, Some(EMBED_MAX_HEIGHT));
+        assert_eq!(parsed.title.as_deref(), Some("Quarterly Plan"));
+        assert_eq!(parsed.raw_wiki.as_deref(), Some("![[plan]]"));
+    }
+
+    #[test]
+    fn image_row_model_ratios_cap_and_unwrap() {
+        assert!(ImageRow::new(vec![ImageItem::new("a.png")], vec![1.]).is_none());
+        assert!(ImageRow::new((0..6).map(|i| ImageItem::new(format!("{i}.png"))).collect(), vec![]).is_none());
+        let mut row = ImageRow::new(vec![ImageItem::new("a.png"), ImageItem::new("b.png")], vec![2., 6.]).unwrap();
+        assert!((row.ratios[0] - 0.25).abs() < 1e-5);
+        assert!((row.ratios[1] - 0.75).abs() < 1e-5);
+        assert!(row.adjust_divider(0, 0.25));
+        assert!((row.ratios[0] - 0.5).abs() < 1e-5);
+        assert!(row.insert_item(2, ImageItem::new("c.png")));
+        assert!(row.insert_item(3, ImageItem::new("d.png")));
+        assert!(row.insert_item(4, ImageItem::new("e.png")));
+        assert!(!row.can_append());
+        assert!(!row.insert_item(5, ImageItem::new("f.png")));
+        assert_eq!(row.items.len(), MAX_IMAGE_ROW_COLS);
+        let blk = Block::image_row(row.clone());
+        let back = blk.as_image_row().unwrap();
+        assert_eq!(back.items.len(), 5);
+        let sum: f32 = back.ratios.iter().sum();
+        assert!((sum - 1.).abs() < 1e-5);
+        let mut pair = ImageRow::new(vec![ImageItem::new("x.png"), ImageItem::new("y.png")], vec![]).unwrap();
+        assert_eq!(pair.remove_item(0).unwrap().src, "x.png");
+        let solo = pair.unwrap_single().unwrap();
+        assert_eq!(solo.src, "y.png");
     }
 }

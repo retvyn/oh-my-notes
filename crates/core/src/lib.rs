@@ -35,6 +35,7 @@ pub mod git_push;
 mod format_fuzz_tests;
 pub mod guides;
 pub mod html_page;
+pub mod image_annotate;
 pub mod lang;
 #[cfg(not(target_family = "wasm"))]
 pub mod local_backup;
