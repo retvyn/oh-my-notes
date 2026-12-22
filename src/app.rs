@@ -576,6 +576,10 @@ impl Workspace {
         let crypto_idle_task = cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(30)).await;
             let alive = this.update_in(cx, |w, window, cx| {
+                let has_keys = w.store.key_cache().with(|c| c.unlocked_count() > 0);
+                if has_keys && w.has_any_unsaved() {
+                    w.flush_all_unsaved(cx);
+                }
                 let evicted = w.store.key_cache().with(|c| c.evict_expired());
                 if evicted > 0 { w.reconcile_locked_crypto(window, cx); }
             });
@@ -2112,6 +2116,7 @@ impl Workspace {
     pub(crate) fn refresh_external(&mut self, on_stack: Option<gpui::WindowId>, cx: &mut Context<Self>) -> bool {
         if self.preview.is_some() || self.store.file_task_busy() || self.tree_writes_pending() || matches!(self.confirm, Some(Confirm::SaveFailed)) { return false }
         self.finish_save_job(cx);
+        self.land_markdown_rest(cx);
         let me = cx.entity_id();
         let peer_unsaved = |this: &Self, id: &str, cx: &App| {
             cx.windows().into_iter().filter(|h| Some(h.window_id()) != on_stack).filter_map(|h| h.downcast::<Workspace>()?.entity(cx).ok())
@@ -2636,12 +2641,12 @@ impl Workspace {
         let crypto_badge = (self.is_current_encrypted() && self.current.is_some()).then(|| {
             let cid = self.current.clone().unwrap_or_default();
             let ctitle = title.clone();
+            let target = self.resolve_crypto_target(crate::crypto_ui::CryptoTarget::Document { id: cid.clone(), title: ctitle });
             let unlocked = self.locked_screen.as_ref().is_none_or(|s| s.target.id() != cid);
             let ws = cx.entity().downgrade();
             let on_lock: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>> = unlocked.then(|| {
                 Box::new(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    let target = crate::crypto_ui::CryptoTarget::Document { id: cid.clone(), title: ctitle.clone() };
-                    let _ = ws.update(cx, |w, cx| w.lock_crypto_target(target, window, cx));
+                    let _ = ws.update(cx, |w, cx| w.lock_crypto_target(target.clone(), window, cx));
                 }) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>
             });
             div().ml(px(4.)).no_drag().flex_none().child(crate::crypto_ui::render_encrypted_badge(unlocked, on_lock))
@@ -3487,7 +3492,7 @@ impl Workspace {
     }
 
     pub(crate) fn finish_save_job(&mut self, cx: &mut Context<Self>) {
-        self.autosave_task = None;
+        let _keep = self.autosave_task.take();
         self.apply_landed_save(cx);
     }
 
@@ -3855,7 +3860,32 @@ impl Workspace {
         true
     }
 
+    pub(crate) fn resolve_crypto_target(&self, target: crate::crypto_ui::CryptoTarget) -> crate::crypto_ui::CryptoTarget {
+        let crate::crypto_ui::CryptoTarget::Document { ref id, .. } = target else {
+            return target;
+        };
+        let Some((vdir, _)) = self.store.enclosing_vault(id) else {
+            return target;
+        };
+        if let Some(entry) = self.entries.iter().find(|e| {
+            e.meta.folder.is_some() && self.store.dir_of_folder_row(&e.id).as_deref() == Some(vdir.as_path())
+        }) {
+            return crate::crypto_ui::CryptoTarget::Folder {
+                id: entry.id.clone(),
+                name: display_title(&entry.title),
+            };
+        }
+        if let Some((key, name, _, _)) = self.store.top_folders().into_iter().find(|(_, _, p, _)| p.as_path() == vdir.as_path()) {
+            return crate::crypto_ui::CryptoTarget::Folder {
+                id: crate::shared_store::top_row(&key),
+                name,
+            };
+        }
+        target
+    }
+
     pub(crate) fn crypto_menu_items(&self, target: crate::crypto_ui::CryptoTarget, cx: &Context<Self>) -> Vec<crate::design::MenuItem> {
+        let target = self.resolve_crypto_target(target);
         let id = target.id();
         let encrypted = self.store.is_encrypted(id);
         let unlocked = self.store.is_unlocked(id);
@@ -4061,6 +4091,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target = self.resolve_crypto_target(target);
         if kind != crate::crypto_ui::CryptoDialogKind::Unlock {
             let id = target.id().to_string();
             if let Some(by) = self.store.lock_of(&id) {
@@ -4214,10 +4245,7 @@ impl Workspace {
                                 Ok(CryptoOpDone::ChangedDoc(id, info.doc_id, key))
                             }
                             EnvelopeMode::Folder => {
-                                let (vdir, _) = vault.ok_or_else(|| CryptoError::FolderManifestMissing(path.clone()))?;
-                                let fmk = change_folder_password(&vdir, old_password.as_str(), new_password.as_str(), params)?;
-                                let manifest = read_folder_manifest(&vdir)?;
-                                Ok(CryptoOpDone::ChangedFolder(manifest.folder_id, fmk))
+                                Err(CryptoError::CryptoFailure("Manage folder vault password from the encrypted folder".into()))
                             }
                         }
                     }
@@ -4239,10 +4267,7 @@ impl Workspace {
                                 Ok(CryptoOpDone::RemovedDoc(id, info.doc_id))
                             }
                             EnvelopeMode::Folder => {
-                                let (vdir, _) = vault.ok_or_else(|| CryptoError::FolderManifestMissing(path.clone()))?;
-                                let manifest = read_folder_manifest(&vdir)?;
-                                decrypt_folder_recursive_permanently(&vdir, password.as_str())?;
-                                Ok(CryptoOpDone::RemovedFolder(manifest.folder_id))
+                                Err(CryptoError::CryptoFailure("Remove folder vault encryption from the encrypted folder".into()))
                             }
                         }
                     }
@@ -4344,9 +4369,14 @@ impl Workspace {
     }
 
     pub(crate) fn lock_crypto_target(&mut self, target: crate::crypto_ui::CryptoTarget, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_all_unsaved(cx);
+        let target = self.resolve_crypto_target(target);
+        if !self.flush_all_unsaved(cx) {
+            return;
+        }
         for peer in Self::other_workspaces(cx) {
-            peer.update(cx, |w, cx| { w.flush_all_unsaved(cx); });
+            if !peer.update(cx, |w, cx| w.flush_all_unsaved(cx)) {
+                return;
+            }
         }
         match &target {
             crate::crypto_ui::CryptoTarget::Document { id, .. } => {
@@ -4365,6 +4395,11 @@ impl Workspace {
         }
         self.show_toast(crate::settings::tr("已锁定", "Locked"), cx);
         cx.notify();
+    }
+
+    fn has_any_unsaved(&self) -> bool {
+        self.unsaved
+            || self.tabs.panes.iter().any(|p| p.tabs.iter().any(|t| t.state.as_ref().is_some_and(|s| s.unsaved)))
     }
 
     pub(crate) fn is_current_encrypted(&self) -> bool {
@@ -4406,6 +4441,7 @@ impl Workspace {
         for pane in &mut self.tabs.panes {
             for tab in &mut pane.tabs {
                 if let Some(st) = tab.state.as_mut()
+                    && !st.unsaved
                     && let Some(pid) = &st.current
                     && self.store.is_encrypted(pid)
                     && !self.store.is_unlocked(pid)
@@ -4418,8 +4454,22 @@ impl Workspace {
         if let Some(cur) = self.current.clone() {
             let enc = self.store.is_encrypted(&cur);
             self.current_encrypted = Some((cur.clone(), enc));
-            if enc && !self.store.is_unlocked(&cur) && self.locked_screen.is_none() {
-                self.show_locked_doc_screen(&cur, window, cx);
+            if enc && !self.store.is_unlocked(&cur) && !self.unsaved {
+                if self.view == View::Doc {
+                    if self.locked_screen.is_none() {
+                        self.show_locked_doc_screen(&cur, window, cx);
+                    }
+                } else {
+                    if self.document_peers(&cur, window, cx).is_empty() {
+                        self.store.forget_loaded(&cur);
+                    }
+                    self.editor = None;
+                    self.editor_sub = None;
+                    self.save_task = None;
+                    self.dirty_since = None;
+                    self.locked_screen = None;
+                    self.locked_screen_subs.clear();
+                }
             }
         } else {
             self.current_encrypted = None;

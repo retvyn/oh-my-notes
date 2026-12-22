@@ -3590,6 +3590,7 @@ impl Store {
         let _lock = self.begin_write()?;
         anyhow::ensure!(self.index.contains_key(id), "文档不存在");
         self.ensure_unlocked(id)?;
+        self.ensure_crypto_subtree_unlocked(id)?;
         let title = if self.named_by_file(id) { title.trim().to_string() } else { self.load(id)?.title.text.trim().to_string() };
         if title.is_empty() { return Ok(()); }
         self.follow_title(id, &title, true)
@@ -4599,9 +4600,7 @@ impl Store {
         self.ensure_unlocked(id)?;
         let parent = self.index.get(id).and_then(|m| m.parent.clone());
         self.ensure_open_folder(parent.as_deref())?;
-        if self.is_encrypted(id) && !self.is_unlocked(id) {
-            return Err(crate::doc_crypto::CryptoError::Locked(id.to_string()).into());
-        }
+        self.ensure_crypto_subtree_unlocked(id)?;
         let before = self.file_state(id);
         if self.index.get(id).is_some_and(|m| m.folder.is_some() || m.named_by_file()) {
             self.follow_title(id, title, true)?;
@@ -4872,6 +4871,64 @@ impl Store {
         let vault_dir = crate::doc_crypto::find_enclosing_vault(&self.top_dir, &dir)?;
         let manifest = crate::doc_crypto::read_folder_manifest(&vault_dir).ok()?;
         Some((vault_dir, manifest.folder_id))
+    }
+
+    pub(crate) fn subtree_ids(&self, id: &str) -> Vec<String> {
+        let mut out = vec![id.to_string()];
+        let Some(m) = self.index.get(id) else { return out };
+        if m.local() || self.flat { return out }
+        if let Some(folder_id) = self.folder_of_note(id)
+            && !out.contains(&folder_id)
+        {
+            out.push(folder_id.clone());
+            if let Some(fm) = self.index.get(&folder_id) && !fm.rel.is_empty() {
+                let prefix = format!("{}/", fm.rel);
+                for (k, c) in &self.index {
+                    if !c.local() && c.rel.starts_with(&prefix) && !out.contains(k) {
+                        out.push(k.clone());
+                    }
+                }
+            }
+        }
+        if m.folder.is_some() && !m.rel.is_empty() {
+            let prefix = format!("{}/", m.rel);
+            for (k, c) in &self.index {
+                if !c.local() && c.rel.starts_with(&prefix) && !out.contains(k) {
+                    out.push(k.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn ensure_crypto_subtree_unlocked(&self, id: &str) -> Result<()> {
+        for k in self.subtree_ids(id) {
+            if (self.is_encrypted(&k) || self.enclosing_vault(&k).is_some()) && !self.is_unlocked(&k) {
+                return Err(crate::doc_crypto::CryptoError::Locked(k).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_encrypted_in_subtree(&self, id: &str) -> bool {
+        self.subtree_ids(id).into_iter().any(|k| self.is_encrypted(&k))
+    }
+
+    pub(crate) fn ensure_crypto_move_allowed(&self, id: &str, parent: Option<&str>) -> Result<()> {
+        self.ensure_crypto_subtree_unlocked(id)?;
+        let src_parent = self.index.get(id).and_then(|m| m.parent.as_deref());
+        let src_vault = self.enclosing_vault_for_parent(src_parent);
+        let dst_vault = self.enclosing_vault_for_parent(parent);
+        if let Some((_, ref fid)) = dst_vault {
+            let unlocked = self.keys.with(|c| c.is_unlocked(&crate::doc_crypto::KeyScope::Folder(fid.clone())));
+            if !unlocked {
+                return Err(crate::doc_crypto::CryptoError::Locked(fid.clone()).into());
+            }
+        }
+        if src_vault != dst_vault {
+            anyhow::bail!("不能跨加密文件夹边界移动文档或文件夹，请先取消加密后再移动");
+        }
+        Ok(())
     }
 
     fn ensure_vault_unlocked_for_parent(&self, parent: Option<&str>) -> Result<()> {
@@ -11205,6 +11262,52 @@ mod tests {
         fresh.remove_folder_password(Some(&folder_id), "vault-pass-999").unwrap();
         assert!(!fresh.is_folder_encrypted(Some(&folder_id)));
         assert!(std::fs::read_to_string(&new_path).unwrap().contains("NEW_VAULT_SECRET"));
+    }
+
+    #[test]
+    fn f10_crypto_move_and_rename_guards() {
+        let lib = Lib::new("f10-move-guards");
+        let mut s = lib.open();
+        let params = crate::doc_crypto::KdfParams::fast_for_test();
+
+        let dir_a = s.create_folder("DirA", None).unwrap();
+        let dir_b = s.create_folder("DirB", None).unwrap();
+        let solo = s.create_from_in(&doc_with("SoloSecret", "SOLO_BODY"), Some(&dir_a)).unwrap();
+        s.list();
+        s.encrypt_doc(&solo, "solo-pass-123", params).unwrap();
+        s.lock_doc(&solo);
+
+        let err_move = s.move_in_tree(&solo, Some(&dir_b), None).unwrap_err();
+        assert!(matches!(err_move.downcast_ref::<crate::doc_crypto::CryptoError>(), Some(crate::doc_crypto::CryptoError::Locked(_))));
+
+        let err_ren_dir = s.rename(&dir_a, "DirARenamed").unwrap_err();
+        assert!(matches!(err_ren_dir.downcast_ref::<crate::doc_crypto::CryptoError>(), Some(crate::doc_crypto::CryptoError::Locked(_))));
+
+        let err_move_dir = s.move_in_tree(&dir_a, Some(&dir_b), None).unwrap_err();
+        assert!(matches!(err_move_dir.downcast_ref::<crate::doc_crypto::CryptoError>(), Some(crate::doc_crypto::CryptoError::Locked(_))));
+
+        s.unlock_doc(&solo, "solo-pass-123").unwrap();
+        s.move_in_tree(&solo, Some(&dir_b), None).unwrap();
+        s.rename(&dir_b, "DirBMoved").unwrap();
+        s.lock_doc(&solo);
+        let mut reopened = lib.open();
+        reopened.list();
+        reopened.unlock_doc(&solo, "solo-pass-123").unwrap();
+        assert!(reopened.load(&solo).unwrap().plain_text().contains("SOLO_BODY"));
+
+        let vault = reopened.create_folder("VaultMove", None).unwrap();
+        let in_vault = reopened.create_from_in(&doc_with("InVault", "VAULT_BODY"), Some(&vault)).unwrap();
+        let plain = reopened.create_from(&doc_with("PlainNote", "PLAIN_BODY")).unwrap();
+        reopened.list();
+        reopened.encrypt_folder(Some(&vault), "vault-pass-123", params).unwrap();
+
+        assert!(reopened.move_in_tree(&in_vault, None, None).is_err());
+        assert!(reopened.move_in_tree(&plain, Some(&vault), None).is_err());
+
+        let lib2 = Lib::new("f10-move-dest");
+        let mut s2 = lib2.open();
+        assert!(reopened.move_across(&mut s2, &solo, None, Place::Before(None)).is_err());
+        assert!(reopened.move_across(&mut s2, &in_vault, None, Place::Before(None)).is_err());
     }
 
 }

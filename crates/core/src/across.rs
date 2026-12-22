@@ -77,10 +77,21 @@ impl Store {
         anyhow::ensure!(!self.flat && !to.flat, "旧格式的文档库没有真实文件夹");
         anyhow::ensure!(self.index_has(id), "文档或文件夹不存在");
         self.ensure_can_delete(id)?;
+        self.ensure_crypto_subtree_unlocked(id)?;
         let m = self.index[id].clone();
         anyhow::ensure!(!m.local(), "单独打开的文件只能复制进文件夹");
         to.validate_folder(None, parent)?;
         to.ensure_open_folder(parent)?;
+        if let Some((_, fid)) = to.enclosing_vault_for_parent(parent) {
+            let unlocked = to.keys.with(|c| c.is_unlocked(&crate::doc_crypto::KeyScope::Folder(fid.clone())));
+            if !unlocked {
+                return Err(crate::doc_crypto::CryptoError::Locked(fid).into());
+            }
+            anyhow::bail!("不能跨空间或跨加密文件夹边界移动加密内容，请先取消加密后再移动");
+        }
+        if self.has_encrypted_in_subtree(id) || self.enclosing_vault(id).is_some() {
+            anyhow::bail!("不能跨空间或跨加密文件夹边界移动加密内容，请先取消加密后再移动");
+        }
         if let Place::Before(Some(anchor)) = &place {
             anyhow::ensure!(to.index.get(anchor).is_some_and(|m| m.parent.as_deref() == parent) && to.index_has(anchor), "目标位置已改变，请重试");
         }

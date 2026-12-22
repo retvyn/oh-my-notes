@@ -220,6 +220,7 @@ impl Store {
         siblings.insert(pos, id.to_string());
         let mut previous = self.index.clone();
         if self.index[id].parent.as_deref() != parent && !self.index[id].local() && !self.flat {
+            self.ensure_crypto_move_allowed(id, parent)?;
             self.relocate(&[(id.to_string(), self.rel_in(id, parent))])?;
             for (k, m) in &self.index { if let Some(p) = previous.get_mut(k) { p.rel = m.rel.clone(); p.folder = m.folder.clone(); p.name = m.name.clone(); } }
         }
