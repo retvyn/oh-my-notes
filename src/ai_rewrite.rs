@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::design::{
     Align, Badge, Button, ButtonSize, Card, Field, FieldSize, Item, Notice, Pointer, Popover, Segment, Segmented,
     Separator, Spinner, Switch, alpha, color, geo, hang, icon, space,
@@ -946,6 +944,7 @@ impl AiSettingsState {
         me
     }
 
+    #[allow(dead_code)]
     pub fn config(&self) -> &AiConfig {
         &self.config
     }

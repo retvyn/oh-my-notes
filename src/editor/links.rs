@@ -8,7 +8,7 @@ use crate::settings::display_title;
 use crate::model::{BlockId, DocLink};
 use crate::editor_theme::Theme;
 use crate::editor_ui::{TipExt, icon, ui_text};
-use crate::design::{Button, ButtonSize, MenuItem, Popover, color};
+use crate::design::{Button, ButtonSize, MenuItem, MenuLabel, Popover, color};
 use gpui::{prelude::FluentBuilder, *};
 use crate::design::Pointer;
 
@@ -88,6 +88,7 @@ pub struct Mention {
     pub trigger: usize,
     pub start: usize,
     pub selected: usize,
+    pub embed: bool,
 }
 
 const INIT_RENDER: usize = 10;
@@ -177,8 +178,22 @@ impl Editor {
         if !self.core.kind_of(h.block).is_some_and(|k| k.has_text()) {
             return;
         }
-        self.mention = Some(Mention { block: h.block, trigger: h.offset - trigger_len, start: h.offset, selected: 0 });
+        self.mention = Some(Mention { block: h.block, trigger: h.offset - trigger_len, start: h.offset, selected: 0, embed: false });
         self.mention_scroll.set_offset(Point::default());
+    }
+
+    pub(super) fn open_embed_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let h = self.core.sel.head;
+        if h.block == crate::editor::core::TITLE || self.core.is_code(h.block) {
+            return;
+        }
+        if !self.core.kind_of(h.block).is_some_and(|k| k.has_text()) {
+            return;
+        }
+        self.mention = Some(Mention { block: h.block, trigger: h.offset, start: h.offset, selected: 0, embed: true });
+        self.mention_scroll.set_offset(Point::default());
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     pub(super) fn sync_mention(&mut self) {
@@ -186,12 +201,13 @@ impl Editor {
         let sel = self.core.sel;
         let text = self.core.text_of(m.block).map(|t| t.text.clone()).unwrap_or_default();
         let query = text.get(m.start..sel.head.offset.max(m.start)).unwrap_or("");
+        let bad_prefix = !m.embed && !matches!(text.get(m.trigger..m.start), Some("@") | Some("＠"));
         let close = !sel.is_collapsed()
             || self.core.in_block_mode()
             || sel.head.block != m.block
             || sel.head.offset < m.start
             || sel.head.offset > text.len()
-            || !matches!(text.get(m.trigger..m.start), Some("@") | Some("＠"))
+            || bad_prefix
             || query.contains('\n')
             || query.chars().count() > 40
             || (query.ends_with(' ') && self.mention_results().is_empty());
@@ -211,7 +227,13 @@ impl Editor {
         text.get(m.start..self.core.sel.head.offset).unwrap_or("").trim().to_string()
     }
 
-    fn mention_results(&self) -> Vec<DocRef> { self.doc_matches(&self.mention_query()) }
+    fn mention_results(&self) -> Vec<DocRef> {
+        let mut out = self.doc_matches(&self.mention_query());
+        if self.mention.as_ref().is_some_and(|m| m.embed) {
+            out.retain(|d| !d.folder || d.glyph == Some("doc-table"));
+        }
+        out
+    }
 
     pub(super) fn doc_matches(&self, q: &str) -> Vec<DocRef> {
         let q = q.to_lowercase();
@@ -258,6 +280,20 @@ impl Editor {
     fn pick_mention(&mut self, d: DocRef, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.mention.take() else { return };
         let head = self.core.sel.head;
+        if m.embed {
+            self.core.begin_group();
+            if head.block == m.block && head.offset > m.trigger {
+                self.core.sel = Selection { anchor: Pos::new(m.block, m.trigger), head };
+                self.core.delete_selection();
+            }
+            if crate::editor::datatable::embeddable_table_ref(&d.id, cx).is_some() {
+                self.embed_database_doc(&d.id, window, cx);
+            } else {
+                self.insert_embed_doc(&d, crate::model::EmbedView::Preview, window, cx);
+            }
+            self.core.end_group();
+            return;
+        }
         self.core.sel = Selection { anchor: Pos::new(m.block, m.trigger), head };
         let link = crate::model::InlineDocLink { id: d.id, title: display_title(&d.title).to_string() };
         if self.core.insert_doc_link(&link).is_none() {
@@ -273,6 +309,10 @@ impl Editor {
         let results = self.mention_results();
         let pad = crate::design::menu::PAD;
         let mut list = crate::design::scroll::make_room(div().id("mention-list").max_h(px(366.)).overflow_y_scroll().track_scroll(&self.mention_scroll).py(px(pad)).flex().flex_col(), "mention-list", pad).child(crate::design::scroll::bar("mention-list", &self.mention_scroll, crate::design::geo().menu_r));
+        if m.embed {
+            let (label, _, _) = super::embed::slash_embed_item();
+            list = list.child(MenuLabel::new(label));
+        }
         if results.is_empty() {
             list = list.child(div().p(px(16.)).text_size(px(13.)).line_height(px(20.)).text_color(Theme::text_caption()).child(ui_text(crate::settings::text("没有匹配结果，换个关键词试试吧"))));
         }

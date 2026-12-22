@@ -819,7 +819,7 @@ impl Workspace {
 
     pub(crate) fn flush_parked_tab(&mut self, pi: usize, ti: usize, cx: &mut Context<Self>) -> bool {
         let Some(mut st) = self.tabs.panes[pi].tabs[ti].state.take() else { return true };
-        if let Some(ed) = st.editor.clone() { ed.update(cx, |e, cx| { e.commit_tables(cx); e.save_table_notes(cx); }); }
+        if let Some(ed) = st.editor.clone() { ed.update(cx, |e, cx| { e.commit_tables(cx); e.save_table_notes(cx); e.save_embeds(cx); }); }
         let ok = if st.unsaved && st.preview.is_none() {
             self.swap_tab(&mut st);
             let saved = self.flush_in_use(cx);

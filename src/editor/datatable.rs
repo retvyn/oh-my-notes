@@ -168,7 +168,6 @@ fn resolve_table_target(t: &TableRef, owner_doc_id: &str, doc_dir: Option<&Path>
     ResolvedTarget { path, kind, doc_id, title }
 }
 
-#[allow(dead_code)]
 pub fn embeddable_table_ref(doc_id: &str, cx: &App) -> Option<TableRef> {
     let st = store_opt(cx)?;
     let target = resolve_by_doc_id(doc_id, &st)?;
@@ -190,7 +189,6 @@ fn datatable_to_link_in_core(core: &mut Core, id: BlockId, doc_id: String, title
     true
 }
 
-#[allow(dead_code)]
 fn link_to_datatable_in_core(core: &mut Core, pos: Pos, tref: TableRef) -> Option<BlockId> {
     core.doc_link_at(pos)?;
     let obj_len = super::core::EQUATION.len();
@@ -457,7 +455,6 @@ impl Editor {
         true
     }
 
-    #[allow(dead_code)]
     pub fn turn_link_into_datatable(&mut self, pos: Pos, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
         let link = self.core.doc_link_at(pos)?;
         let tref = embeddable_table_ref(&link.id, cx)?;
@@ -466,7 +463,6 @@ impl Editor {
         Some(nid)
     }
 
-    #[allow(dead_code)]
     pub fn embed_database_doc(&mut self, doc_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
         let tref = embeddable_table_ref(doc_id, cx)?;
         let nid = self.core.insert_block(Block::new(BlockKind::DataTable(tref), RichText::default()));
@@ -679,6 +675,7 @@ impl Editor {
     pub fn holds_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx) || self.tables_focused(window, cx)
             || self.board_view().is_some_and(|b| b.read(cx).focus.contains_focused(window, cx))
+            || self.embeds.holds_focus(window, cx)
     }
 
     pub fn reset_tables(&mut self) {
@@ -781,5 +778,22 @@ mod tests {
         assert_eq!(rebind_action(&folder_a, &folder_b), RebindAction::Reopen);
         assert_eq!(rebind_action(&base_a, &base_b), RebindAction::Reopen);
         assert_eq!(rebind_action(&sql_a, &folder_a), RebindAction::Reopen);
+    }
+
+    #[core::prelude::v1::test]
+    fn doc_mention_to_datatable_embed_is_single_undo_step() {
+        let mut core = Core::new(Document { blocks: vec![Block::text("")], ..Default::default() });
+        let first = core.doc.blocks[0].id;
+        core.sel = Selection::caret(Pos::new(first, 0));
+        let pos = core
+            .insert_doc_link(&InlineDocLink { id: "db-wave3".into(), title: "Issues".into() })
+            .unwrap();
+        let tref = TableRef { doc_id: Some("db-wave3".into()), src: "Issues.sqlite".into(), ..TableRef::new("") };
+        let dt_id = link_to_datatable_in_core(&mut core, pos, tref.clone()).unwrap();
+        assert!(matches!(core.block(dt_id).map(|b| &b.kind), Some(BlockKind::DataTable(t)) if t == &tref));
+        assert!(core.undo());
+        assert_eq!(core.doc_link_at(pos).map(|l| l.id), Some("db-wave3".to_string()));
+        assert!(core.redo());
+        assert!(matches!(core.block(dt_id).map(|b| &b.kind), Some(BlockKind::DataTable(t)) if t == &tref));
     }
 }

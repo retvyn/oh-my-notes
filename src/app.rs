@@ -355,7 +355,6 @@ struct PendingMarkdownRest {
     editor: Entity<Editor>,
     slot: MarkdownRestSlot,
     first_blocks: usize,
-    initial_gen: u64,
     _task: Task<()>,
 }
 
@@ -1171,6 +1170,7 @@ impl Workspace {
         let pinned = meta.as_ref().is_some_and(|m| !m.catalogue_closed);
         let doc_path = self.store.file_path(id);
         let html_path = meta.as_ref().filter(|m| m.html()).and_then(|_| doc_path.clone());
+        let embed_self_path = doc_path.clone();
         let doc_dir = doc_path.and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let editor = cx.new(|cx| {
             let mut e = Editor::new(doc, modified, width, window, cx);
@@ -1180,6 +1180,7 @@ impl Workspace {
             e.board_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Board);
             e.doc_id = id.to_string();
             e.doc_dir = doc_dir;
+            e.set_embed_self_path(embed_self_path);
             if e.markdown {
                 e.tight_blocks = crate::editor::tight_markdown_blocks(&e.core.doc.blocks, &md_gaps);
             }
@@ -1194,7 +1195,6 @@ impl Workspace {
             }
             e
         });
-        let initial_gen = editor.read(cx).core.generation;
         if let Some(peer) = self.document_peers(id, window, cx).first() {
             let core = peer.read(cx).core.clone();
             editor.update(cx, |e, cx| e.receive_document(&core, cx));
@@ -1255,6 +1255,7 @@ impl Workspace {
                     let _ = this.store.set_catalogue(&id, *pinned);
                 }
             }
+            EditorEvent::OpenAiSettings => this.open_settings(crate::settings::Page::Agents, cx),
         }));
         if !self.search_open {
             { let f = editor.read(cx).focus.clone(); window.focus(&f, cx); }
@@ -1277,7 +1278,7 @@ impl Workspace {
         self.editor = Some(editor.clone());
         self.current = Some(id.to_string());
         if let Some(rest) = md_rest {
-            self.start_markdown_rest(id.to_string(), editor, first_blocks, initial_gen, rest, cx);
+            self.start_markdown_rest(id.to_string(), editor, first_blocks, rest, cx);
         }
         crate::disk_watch::look_again();
         if self.store.set_active(id) { cx.defer(crate::settings::top_switched); }
@@ -2227,7 +2228,7 @@ impl Workspace {
         self.save_task = None;
         self.finish_save_job(cx);
         self.land_markdown_rest(cx);
-        if let Some(ed) = self.editor.clone() { ed.update(cx, |e, cx| e.save_table_notes(cx)); }
+        if let Some(ed) = self.editor.clone() { ed.update(cx, |e, cx| { e.save_table_notes(cx); e.save_embeds(cx); }); }
         crate::table::flush_all(cx);
         if self.preview.is_some() { return true }
         if !self.unsaved {
@@ -3439,7 +3440,7 @@ impl Workspace {
             self.unsaved = false;
             return;
         };
-        ed.update(cx, |e, cx| e.save_table_notes(cx));
+        ed.update(cx, |e, cx| { e.save_table_notes(cx); e.save_embeds(cx); });
         crate::table::flush_all(cx);
         match self.autosave.copy(&ed, slowly, cx) {
             crate::shared_store::autosave::Copied::Later(delay) => {
@@ -3596,7 +3597,6 @@ impl Workspace {
         id: String,
         editor: Entity<Editor>,
         first_blocks: usize,
-        initial_gen: u64,
         rest: crate::store::MarkdownRest,
         cx: &mut Context<Self>,
     ) {
@@ -3611,7 +3611,7 @@ impl Workspace {
             bg.await;
             let _ = this.update(cx, |w, cx| w.land_markdown_rest(cx));
         });
-        self.markdown_rest = Some(PendingMarkdownRest { id, editor, slot, first_blocks, initial_gen, _task: fg });
+        self.markdown_rest = Some(PendingMarkdownRest { id, editor, slot, first_blocks, _task: fg });
     }
 
     pub(crate) fn land_markdown_rest(&mut self, cx: &mut Context<Self>) {
@@ -3629,37 +3629,27 @@ impl Workspace {
         if self.current.as_deref() != Some(pending.id.as_str()) || self.editor.as_ref() != Some(&pending.editor) {
             return;
         }
-        let edited = pending.editor.read(cx).core.generation != pending.initial_gen;
-        if !edited {
+        if whole_doc.blocks.len() >= pending.first_blocks {
+            let tail: Vec<_> = whole_doc.blocks.into_iter().skip(pending.first_blocks).collect();
+            let tail_gaps: Vec<usize> = whole_gaps.into_iter().skip(pending.first_blocks).collect();
+            pending.editor.update(cx, |e, cx| {
+                let prefix_len = e.core.doc.blocks.len();
+                e.append_loaded_blocks(tail);
+                if e.markdown {
+                    e.tight_blocks.extend(crate::editor::tight_markdown_tail_blocks(
+                        &e.core.doc.blocks,
+                        prefix_len,
+                        &tail_gaps,
+                    ));
+                }
+                e.refresh_find(false, cx);
+                cx.notify();
+            });
+        } else {
             let mut core = crate::editor::core::Core::new(whole_doc);
             core.markdown = true;
             pending.editor.update(cx, |e, cx| {
                 e.tight_blocks = crate::editor::tight_markdown_blocks(&core.doc.blocks, &whole_gaps);
-                e.receive_markdown(&core, cx);
-            });
-        } else {
-            let mut merged = pending.editor.read(cx).core.committed_doc().into_owned();
-            let prefix_len = merged.blocks.len();
-            let mut tail: Vec<_> = whole_doc.blocks.into_iter().skip(pending.first_blocks).collect();
-            let shift = prefix_len as isize - pending.first_blocks as isize;
-            let merged_gaps: Vec<usize> = whole_gaps
-                .into_iter()
-                .filter_map(|g| {
-                    if g >= pending.first_blocks {
-                        let ng = g as isize + shift;
-                        (ng >= 0).then_some(ng as usize)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            merged.blocks.append(&mut tail);
-            let mut core = crate::editor::core::Core::new(merged);
-            core.markdown = true;
-            pending.editor.update(cx, |e, cx| {
-                let mut tight = e.tight_blocks.clone();
-                tight.extend(crate::editor::tight_markdown_blocks(&core.doc.blocks, &merged_gaps));
-                e.tight_blocks = tight;
                 e.receive_markdown(&core, cx);
             });
         }

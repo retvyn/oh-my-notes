@@ -2949,4 +2949,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("已取消密码加密", "Şifreleme kaldırıldı"),
     ("已解锁", "Kilidi açıldı"),
     ("已锁定", "Kilitlendi"),
+    ("嵌入文档", "Belge Göm"),
+    ("内嵌数据库视图", "Veritabanı Görünümünü Göm"),
+    ("链接视图", "Bağlantı Görünümü"),
 ];

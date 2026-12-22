@@ -7,20 +7,21 @@ use crate::model::{
     Block, BlockId, Document, EMBED_DEFAULT_HEIGHT, EMBED_MAX_HEIGHT, EMBED_MIN_HEIGHT, EmbedBlock,
     EmbedView, InlineDocLink, InlineKind, Marks, RichText,
 };
+use crate::shared_store::SharedStore;
 use crate::whiteboard::Board;
 use fdl_core::vfs::PathExt as _;
 use gpui::{prelude::FluentBuilder, *};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
-#[allow(dead_code)]
 pub(crate) const MAX_EMBED_DEPTH: usize = 1;
 const SUMMARY_MAX_BYTES: u64 = 512 * 1024;
 const EXCERPT_CHARS: usize = 160;
 
-#[allow(dead_code)]
 fn pick(en: &'static str, zh: &'static str) -> &'static str {
     match crate::settings::lang() {
         crate::settings::Lang::Zh => zh,
@@ -29,7 +30,6 @@ fn pick(en: &'static str, zh: &'static str) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum EmbedTargetKind {
     Markdown,
@@ -38,7 +38,6 @@ pub(crate) enum EmbedTargetKind {
     Unknown,
 }
 
-#[allow(dead_code)]
 pub(crate) fn target_kind(path: &Path) -> EmbedTargetKind {
     match path
         .extension()
@@ -53,7 +52,35 @@ pub(crate) fn target_kind(path: &Path) -> EmbedTargetKind {
     }
 }
 
-#[allow(dead_code)]
+pub(crate) fn resolve_embed_path_with_store(
+    target: &str,
+    doc_dir: Option<&Path>,
+    library_root: &Path,
+    store: Option<&SharedStore>,
+) -> Option<PathBuf> {
+    let clean = target.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(st) = store
+        && let Some(p) = st.file_path(clean)
+        && p.fs_is_file()
+        && fdl_core::markdown::is_embed_doc_path(&p)
+    {
+        return Some(p);
+    }
+    let space_root = store
+        .and_then(|st| doc_dir.and_then(|d| st.folder_of_path(d)).and_then(|k| st.top_path(&k)))
+        .unwrap_or_else(|| library_root.to_path_buf());
+    resolve_embed_path(clean, doc_dir, &space_root).or_else(|| {
+        if space_root != library_root {
+            resolve_embed_path(clean, doc_dir, library_root)
+        } else {
+            None
+        }
+    })
+}
+
 pub(crate) fn resolve_embed_path(target: &str, doc_dir: Option<&Path>, library_root: &Path) -> Option<PathBuf> {
     let clean = target.trim();
     if clean.is_empty() {
@@ -79,7 +106,6 @@ pub(crate) fn resolve_embed_path(target: &str, doc_dir: Option<&Path>, library_r
     fdl_core::markdown::resolve_embed_target(clean, library_root, Some(library_root))
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EmbedSummary {
     pub title: String,
@@ -113,10 +139,14 @@ fn trim_excerpt(text: &str) -> String {
     out
 }
 
-#[allow(dead_code)]
-pub(crate) fn load_embed_summary(embed: &EmbedBlock, doc_dir: Option<&Path>, library_root: &Path) -> EmbedSummary {
+pub(crate) fn load_embed_summary_with_store(
+    embed: &EmbedBlock,
+    doc_dir: Option<&Path>,
+    library_root: &Path,
+    store: Option<&SharedStore>,
+) -> EmbedSummary {
     let fallback_title = embed.display_title();
-    let Some(path) = resolve_embed_path(&embed.target, doc_dir, library_root) else {
+    let Some(path) = resolve_embed_path_with_store(&embed.target, doc_dir, library_root, store) else {
         return EmbedSummary {
             title: fallback_title,
             excerpt: pick("Document not found", "未找到目标文档").to_string(),
@@ -125,6 +155,16 @@ pub(crate) fn load_embed_summary(embed: &EmbedBlock, doc_dir: Option<&Path>, lib
             missing: true,
         };
     };
+    load_embed_summary_from_path(&path, fallback_title)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn load_embed_summary(embed: &EmbedBlock, doc_dir: Option<&Path>, library_root: &Path) -> EmbedSummary {
+    load_embed_summary_with_store(embed, doc_dir, library_root, None)
+}
+
+fn load_embed_summary_from_path(path: &Path, fallback_title: String) -> EmbedSummary {
+    let path = path.to_path_buf();
     let kind = target_kind(&path);
     let Ok(bytes) = fdl_core::store::read_bounded(&path, SUMMARY_MAX_BYTES) else {
         return EmbedSummary {
@@ -220,7 +260,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(crate) fn save_embedded_doc(path: &Path, doc: &Document, is_markdown: bool, library_root: &Path) -> anyhow::Result<()> {
     let bytes = if is_markdown {
         let original = fdl_core::vfs::read_to_string(path).ok();
@@ -242,13 +281,11 @@ pub(crate) fn save_embedded_doc(path: &Path, doc: &Document, is_markdown: bool, 
     atomic_write(path, &bytes)
 }
 
-#[allow(dead_code)]
 pub(crate) fn save_embedded_board(path: &Path, board: &Board, library_root: &Path) -> anyhow::Result<()> {
     let json = board.file_json_in(library_root);
     atomic_write(path, json.as_bytes())
 }
 
-#[allow(dead_code)]
 pub(crate) fn clamp_embed_height(h: f32) -> f32 {
     if !h.is_finite() {
         return EMBED_DEFAULT_HEIGHT;
@@ -256,12 +293,11 @@ pub(crate) fn clamp_embed_height(h: f32) -> f32 {
     h.clamp(EMBED_MIN_HEIGHT, EMBED_MAX_HEIGHT)
 }
 
-#[allow(dead_code)]
-pub(crate) fn embed_to_link_block(embed: &EmbedBlock) -> Block {
+pub(crate) fn embed_to_link_block_with_id(embed: &EmbedBlock, resolved_id: Option<&str>) -> Block {
     let title = embed.display_title();
     let mut rt = RichText::default();
     let inline = fdl_core::docxml::to_inline(InlineKind::DocLink(InlineDocLink {
-        id: embed.target.clone(),
+        id: resolved_id.unwrap_or(&embed.target).to_string(),
         title,
     }));
     rt.push(
@@ -274,7 +310,11 @@ pub(crate) fn embed_to_link_block(embed: &EmbedBlock) -> Block {
     Block::new(crate::model::BlockKind::Text, rt)
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn embed_to_link_block(embed: &EmbedBlock) -> Block {
+    embed_to_link_block_with_id(embed, None)
+}
+
 pub(crate) fn create_embed_block(target: &str, title: Option<&str>, view: EmbedView) -> Block {
     let mut embed = EmbedBlock::new(target, view);
     if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
@@ -283,7 +323,6 @@ pub(crate) fn create_embed_block(target: &str, title: Option<&str>, view: EmbedV
     Block::embed(embed)
 }
 
-#[allow(dead_code)]
 pub(crate) fn slash_embed_item() -> (&'static str, &'static str, &'static [&'static str]) {
     (
         pick("Embed Document", "嵌入文档"),
@@ -292,13 +331,11 @@ pub(crate) fn slash_embed_item() -> (&'static str, &'static str, &'static [&'sta
     )
 }
 
-#[allow(dead_code)]
 pub(crate) enum EmbedSurface {
-    Doc(Entity<Editor>, PathBuf, bool),
-    Board(Entity<BoardView>, PathBuf),
+    Doc(Entity<Editor>, PathBuf, bool, Rc<Cell<u64>>),
+    Board(Entity<BoardView>, PathBuf, Rc<Cell<bool>>),
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EmbedHeightDrag {
     pub block: BlockId,
@@ -307,27 +344,24 @@ pub(crate) struct EmbedHeightDrag {
     pub live_h: f32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) enum EmbedAction {
     SwitchView(BlockId, EmbedView),
     ConvertToLink(BlockId),
     OpenTarget(BlockId, String, Option<PathBuf>),
-    ResizeHeight(BlockId, f32),
+    Delete(BlockId),
 }
 
-#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct EmbedUi {
     surfaces: HashMap<BlockId, (String, EmbedSurface, Subscription)>,
     summaries: RefCell<HashMap<String, EmbedSummary>>,
+    surface_gen: u64,
     pub height_drag: Option<EmbedHeightDrag>,
-    pub hover: Option<BlockId>,
     pub depth: usize,
     pub ancestors: HashSet<PathBuf>,
 }
 
-#[allow(dead_code)]
 impl EmbedUi {
     pub fn with_guard(depth: usize, ancestors: HashSet<PathBuf>) -> Self {
         Self {
@@ -335,6 +369,11 @@ impl EmbedUi {
             ancestors,
             ..Default::default()
         }
+    }
+
+    pub fn set_self_path(&mut self, path: &Path) {
+        self.ancestors
+            .insert(path.fs_canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     }
 
     pub fn allows_preview(&self, target_path: Option<&Path>) -> bool {
@@ -356,12 +395,23 @@ impl EmbedUi {
         (self.depth.saturating_add(1), next)
     }
 
-    pub fn summary(&self, embed: &EmbedBlock, doc_dir: Option<&Path>, library_root: &Path) -> EmbedSummary {
-        let key = format!("{}|{}", embed.target, doc_dir.map(|d| d.to_string_lossy()).unwrap_or_default());
+    pub fn summary(
+        &self,
+        embed: &EmbedBlock,
+        doc_dir: Option<&Path>,
+        library_root: &Path,
+        store: Option<&SharedStore>,
+    ) -> EmbedSummary {
+        let key = format!(
+            "{}|{}|{}",
+            embed.target,
+            doc_dir.map(|d| d.to_string_lossy()).unwrap_or_default(),
+            library_root.to_string_lossy()
+        );
         self.summaries
             .borrow_mut()
             .entry(key)
-            .or_insert_with(|| load_embed_summary(embed, doc_dir, library_root))
+            .or_insert_with(|| load_embed_summary_with_store(embed, doc_dir, library_root, store))
             .clone()
     }
 
@@ -389,6 +439,66 @@ impl EmbedUi {
         self.height_drag.take().map(|d| (d.block, clamp_embed_height(d.live_h)))
     }
 
+    pub fn overrides(&self) -> Vec<(BlockId, u64)> {
+        let mut out = Vec::new();
+        if let Some(d) = self.height_drag {
+            let mut h = rustc_hash::FxHasher::default();
+            d.live_h.to_bits().hash(&mut h);
+            out.push((d.block, h.finish() | 1));
+        }
+        if self.surface_gen > 0 {
+            for &id in self.surfaces.keys() {
+                if self.height_drag.is_some_and(|d| d.block == id) {
+                    continue;
+                }
+                out.push((id, self.surface_gen.wrapping_mul(0x9e37_79b9) | 1));
+            }
+        }
+        out
+    }
+
+    pub fn holds_focus(&self, window: &Window, cx: &App) -> bool {
+        self.surfaces.values().any(|(_, s, _)| match s {
+            EmbedSurface::Doc(ed, ..) => ed.read(cx).holds_focus(window, cx),
+            EmbedSurface::Board(bv, ..) => bv.read(cx).focus.contains_focused(window, cx),
+        })
+    }
+
+    pub fn save_all(&self, library_root: &Path, cx: &mut App) {
+        let items: Vec<_> = self
+            .surfaces
+            .values()
+            .map(|(_, s, _)| match s {
+                EmbedSurface::Doc(ed, p, is_md, saved_gen) => (Some((ed.clone(), p.clone(), *is_md, saved_gen.clone())), None),
+                EmbedSurface::Board(bv, p, dirty) => (None, Some((bv.clone(), p.clone(), dirty.clone()))),
+            })
+            .collect();
+        for (doc_item, board_item) in items {
+            if let Some((ed, path, is_md, saved_gen)) = doc_item {
+                ed.update(cx, |child, cx| {
+                    child.commit_tables(cx);
+                    child.save_table_notes(cx);
+                    child.save_embeds(cx);
+                });
+                let cur_gen = ed.read(cx).core.generation;
+                if cur_gen != saved_gen.get() {
+                    let committed = ed.read(cx).core.committed_doc();
+                    if save_embedded_doc(&path, committed.as_ref(), is_md, library_root).is_ok() {
+                        saved_gen.set(cur_gen);
+                    }
+                }
+            }
+            if let Some((bv, path, dirty)) = board_item
+                && dirty.get()
+            {
+                let bd = bv.read(cx).board();
+                if save_embedded_board(&path, &bd, library_root).is_ok() {
+                    dirty.set(false);
+                }
+            }
+        }
+    }
+
     pub fn sync_preview(
         &mut self,
         id: BlockId,
@@ -399,13 +509,18 @@ impl EmbedUi {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) {
-        let resolved = resolve_embed_path(&embed.target, doc_dir, library_root);
+        let store = cx.try_global::<SharedStore>().cloned();
+        let resolved = resolve_embed_path_with_store(&embed.target, doc_dir, library_root, store.as_ref());
         if embed.view != EmbedView::Preview || !self.allows_preview(resolved.as_deref()) {
-            self.surfaces.remove(&id);
+            if self.surfaces.remove(&id).is_some() {
+                self.surface_gen = self.surface_gen.wrapping_add(1);
+            }
             return;
         }
         let Some(path) = resolved else {
-            self.surfaces.remove(&id);
+            if self.surfaces.remove(&id).is_some() {
+                self.surface_gen = self.surface_gen.wrapping_add(1);
+            }
             return;
         };
         let key = path.to_string_lossy().into_owned();
@@ -426,6 +541,7 @@ impl EmbedUi {
                     let mut d = fdl_core::markdown::parse_file(&text, stem, path.parent());
                     if let Some(dir) = path.parent() {
                         fdl_core::markdown::wiki_images(&mut d.blocks, dir, Some(library_root));
+                        fdl_core::markdown::wiki_embeds_resolve(&mut d.blocks, dir, Some(library_root));
                     }
                     d
                 } else {
@@ -436,21 +552,38 @@ impl EmbedUi {
                 };
                 let modified = fdl_core::vfs::file_times(&path).map_or(0, |(_, m)| m);
                 let child_dir = path.parent().map(Path::to_path_buf);
+                let child_path = path.clone();
+                let (child_depth, child_ancestors) = self.child_guard(&path);
                 let ed = cx.new(|cx| {
                     let mut e = Editor::new(doc, modified, None, window, cx);
                     e.markdown = is_md;
+                    e.core.markdown = is_md;
                     e.doc_dir = child_dir;
                     e.read_only = read_only;
+                    e.embeds = EmbedUi::with_guard(child_depth, child_ancestors);
+                    e.embeds.set_self_path(&child_path);
                     e
                 });
+                let saved_gen = Rc::new(Cell::new(ed.read(cx).core.generation));
+                let saved_gen_sub = saved_gen.clone();
                 let save_path = path.clone();
-                let sub = cx.subscribe_in(&ed, window, move |_host, child, ev: &EditorEvent, _window, cx| {
-                    if matches!(ev, EditorEvent::Changed | EditorEvent::Save) {
+                let sub = cx.subscribe_in(&ed, window, move |_host, child, ev: &EditorEvent, _window, cx| match ev {
+                    EditorEvent::Changed | EditorEvent::Save => {
                         let committed = child.read(cx).core.committed_doc();
-                        let _ = save_embedded_doc(&save_path, committed.as_ref(), is_md, &root_buf);
+                        if save_embedded_doc(&save_path, committed.as_ref(), is_md, &root_buf).is_ok() {
+                            saved_gen_sub.set(child.read(cx).core.generation);
+                        }
                     }
+                    EditorEvent::OpenDoc(doc_id) => cx.emit(EditorEvent::OpenDoc(doc_id.clone())),
+                    EditorEvent::OpenDocAt(doc_id, ord) => cx.emit(EditorEvent::OpenDocAt(doc_id.clone(), *ord)),
+                    EditorEvent::OpenPath(p) => cx.emit(EditorEvent::OpenPath(p.clone())),
+                    EditorEvent::OpenRelative(url) => cx.emit(EditorEvent::OpenRelative(url.clone())),
+                    EditorEvent::OpenAiSettings => cx.emit(EditorEvent::OpenAiSettings),
+                    _ => {}
                 });
-                self.surfaces.insert(id, (key, EmbedSurface::Doc(ed, path, is_md), sub));
+                self.surfaces
+                    .insert(id, (key, EmbedSurface::Doc(ed, path, is_md, saved_gen), sub));
+                self.surface_gen = self.surface_gen.wrapping_add(1);
             }
             EmbedTargetKind::Excalidraw => {
                 let Some(board) = Board::from_scene(&text, embed.clamped_height()) else {
@@ -463,14 +596,21 @@ impl EmbedUi {
                     }
                     bv
                 });
+                let dirty = Rc::new(Cell::new(false));
+                let dirty_sub = dirty.clone();
                 let save_path = path.clone();
                 let sub = cx.subscribe_in(&view, window, move |_host, bv, ev: &BoardEvent, _window, cx| {
                     if matches!(ev, BoardEvent::Changed) {
+                        dirty_sub.set(true);
                         let bd = bv.read(cx).board();
-                        let _ = save_embedded_board(&save_path, &bd, &root_buf);
+                        if save_embedded_board(&save_path, &bd, &root_buf).is_ok() {
+                            dirty_sub.set(false);
+                        }
                     }
                 });
-                self.surfaces.insert(id, (key, EmbedSurface::Board(view, path), sub));
+                self.surfaces
+                    .insert(id, (key, EmbedSurface::Board(view, path, dirty), sub));
+                self.surface_gen = self.surface_gen.wrapping_add(1);
             }
             EmbedTargetKind::Unknown => {}
         }
@@ -481,11 +621,14 @@ impl EmbedUi {
     }
 
     pub fn retain_blocks(&mut self, live: &HashSet<BlockId>) {
+        let before = self.surfaces.len();
         self.surfaces.retain(|id, _| live.contains(id));
+        if self.surfaces.len() != before {
+            self.surface_gen = self.surface_gen.wrapping_add(1);
+        }
     }
 }
 
-#[allow(dead_code)]
 fn target_icon_name(kind: EmbedTargetKind) -> &'static str {
     match kind {
         EmbedTargetKind::Excalidraw => "board",
@@ -494,12 +637,12 @@ fn target_icon_name(kind: EmbedTargetKind) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn render_embed_hover_bar(
     id: BlockId,
     embed: &EmbedBlock,
     summary: &EmbedSummary,
     preview_allowed: bool,
+    read_only: bool,
     on_action: impl Fn(EmbedAction, &mut Editor, &mut Window, &mut Context<Editor>) + Clone + 'static,
     cx: &mut Context<Editor>,
 ) -> AnyElement {
@@ -507,60 +650,64 @@ pub(crate) fn render_embed_hover_bar(
     let path = summary.path.clone();
     let is_card = embed.view == EmbedView::Card || !preview_allowed;
     let is_preview = embed.view == EmbedView::Preview && preview_allowed;
+    let missing = summary.missing;
 
     let act_link = on_action.clone();
     let act_card = on_action.clone();
     let act_preview = on_action.clone();
-    let act_open = on_action;
+    let act_open = on_action.clone();
+    let act_delete = on_action;
 
     Toolbar::new(("embed-bar", id.0))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             cx.stop_propagation();
             window.prevent_default();
         })
-        .child(
-            Toggle::new(("embed-v-link", id.0))
-                .editor_icon("view-text")
-                .label(pick("Link", "链接视图"))
-                .pressed(false)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, window, cx| {
-                        cx.stop_propagation();
-                        act_link(EmbedAction::ConvertToLink(id), e, window, cx);
-                    }),
-                ),
-        )
-        .child(
-            Toggle::new(("embed-v-card", id.0))
-                .editor_icon("view-card")
-                .label(pick("Card", "卡片视图"))
-                .pressed(is_card)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, window, cx| {
-                        cx.stop_propagation();
-                        act_card(EmbedAction::SwitchView(id, EmbedView::Card), e, window, cx);
-                    }),
-                ),
-        )
-        .child(
-            Toggle::new(("embed-v-preview", id.0))
-                .editor_icon("view-preview")
-                .label(pick("Preview", "预览视图"))
-                .pressed(is_preview)
-                .disabled(!preview_allowed || summary.missing)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, window, cx| {
-                        cx.stop_propagation();
-                        if preview_allowed {
-                            act_preview(EmbedAction::SwitchView(id, EmbedView::Preview), e, window, cx);
-                        }
-                    }),
-                ),
-        )
-        .child(ButtonGroupSeparator::new())
+        .when(!read_only, |d| {
+            d.child(
+                Toggle::new(("embed-v-link", id.0))
+                    .editor_icon("view-text")
+                    .label(pick("Link", "链接视图"))
+                    .pressed(false)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            act_link(EmbedAction::ConvertToLink(id), e, window, cx);
+                        }),
+                    ),
+            )
+            .child(
+                Toggle::new(("embed-v-card", id.0))
+                    .editor_icon("view-card")
+                    .label(pick("Card", "卡片视图"))
+                    .pressed(is_card)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            act_card(EmbedAction::SwitchView(id, EmbedView::Card), e, window, cx);
+                        }),
+                    ),
+            )
+            .child(
+                Toggle::new(("embed-v-preview", id.0))
+                    .editor_icon("view-preview")
+                    .label(pick("Preview", "预览视图"))
+                    .pressed(is_preview)
+                    .disabled(!preview_allowed || missing)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            if preview_allowed && !missing {
+                                act_preview(EmbedAction::SwitchView(id, EmbedView::Preview), e, window, cx);
+                            }
+                        }),
+                    ),
+            )
+            .child(ButtonGroupSeparator::new())
+        })
         .child(
             Button::ghost(("embed-v-open", id.0))
                 .sized(ButtonSize::Sm)
@@ -575,15 +722,29 @@ pub(crate) fn render_embed_hover_bar(
                     }),
                 ),
         )
+        .when(!read_only, |d| {
+            d.child(ButtonGroupSeparator::new()).child(
+                Button::ghost(("embed-v-del", id.0))
+                    .sized(ButtonSize::Sm)
+                    .editor_icon("trash-2")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            act_delete(EmbedAction::Delete(id), e, window, cx);
+                        }),
+                    ),
+            )
+        })
         .into_any_element()
 }
 
-#[allow(dead_code)]
 pub(crate) fn render_embed_card(
     id: BlockId,
     embed: &EmbedBlock,
     summary: &EmbedSummary,
     nested_guard: bool,
+    read_only: bool,
     on_action: impl Fn(EmbedAction, &mut Editor, &mut Window, &mut Context<Editor>) + Clone + 'static,
     cx: &mut Context<Editor>,
 ) -> AnyElement {
@@ -591,7 +752,7 @@ pub(crate) fn render_embed_card(
     let target = embed.target.clone();
     let path = summary.path.clone();
     let open_act = on_action.clone();
-    let hover_bar = render_embed_hover_bar(id, embed, summary, !nested_guard, on_action, cx);
+    let hover_bar = render_embed_hover_bar(id, embed, summary, !nested_guard, read_only, on_action, cx);
     let badge = if nested_guard {
         Some(pick("Nested preview shown as card", "嵌套预览已折叠为卡片"))
     } else if summary.missing {
@@ -696,19 +857,19 @@ pub(crate) fn render_embed_card(
         .into_any_element()
 }
 
-#[allow(dead_code)]
 pub(crate) fn render_embed_preview(
     id: BlockId,
     embed: &EmbedBlock,
     ui: &EmbedUi,
     summary: &EmbedSummary,
+    read_only: bool,
     on_action: impl Fn(EmbedAction, &mut Editor, &mut Window, &mut Context<Editor>) + Clone + 'static,
     on_resize_start: impl Fn(BlockId, f32, f32, &mut Editor, &mut Window, &mut Context<Editor>) + Clone + 'static,
     cx: &mut Context<Editor>,
 ) -> AnyElement {
     let preview_allowed = ui.allows_preview(summary.path.as_deref());
     if embed.view == EmbedView::Card || !preview_allowed || summary.missing {
-        return render_embed_card(id, embed, summary, !preview_allowed, on_action, cx);
+        return render_embed_card(id, embed, summary, !preview_allowed, read_only, on_action, cx);
     }
 
     let group = SharedString::from(format!("embed-preview-{}", id.0));
@@ -720,16 +881,23 @@ pub(crate) fn render_embed_preview(
     let target = embed.target.clone();
     let path = summary.path.clone();
     let open_act = on_action.clone();
-    let hover_bar = render_embed_hover_bar(id, embed, summary, true, on_action, cx);
+    let hover_bar = render_embed_hover_bar(id, embed, summary, true, read_only, on_action, cx);
 
     let body: AnyElement = match ui.surface(id) {
-        Some(EmbedSurface::Doc(ed, _, _)) => div()
+        Some(EmbedSurface::Doc(ed, ..)) => div()
             .id(("embed-scroll", id.0))
             .size_full()
             .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(ed.clone())
             .into_any_element(),
-        Some(EmbedSurface::Board(bv, _)) => div().size_full().child(bv.clone()).into_any_element(),
+        Some(EmbedSurface::Board(bv, ..)) => div()
+            .size_full()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(bv.clone())
+            .into_any_element(),
         None => div()
             .size_full()
             .p(px(14.))
@@ -749,23 +917,25 @@ pub(crate) fn render_embed_preview(
             .into_any_element(),
     };
 
-    let resize_handle = div()
-        .id(("embed-resize", id.0))
-        .h(px(10.))
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor(CursorStyle::ResizeUpDown)
-        .hover(|s| s.bg(Theme::fill_hover()))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                on_resize_start(id, f32::from(ev.position.y), height, e, window, cx);
-            }),
-        )
-        .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(Theme::line_border()));
+    let resize_handle = (!read_only).then(|| {
+        div()
+            .id(("embed-resize", id.0))
+            .h(px(10.))
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::ResizeUpDown)
+            .hover(|s| s.bg(Theme::fill_hover()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    on_resize_start(id, f32::from(ev.position.y), height, e, window, cx);
+                }),
+            )
+            .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(Theme::line_border()))
+    });
 
     div()
         .id(("embed-preview", id.0))
@@ -815,7 +985,7 @@ pub(crate) fn render_embed_preview(
                 ),
         )
         .child(div().w_full().h(px(height)).overflow_hidden().child(body))
-        .child(resize_handle)
+        .children(resize_handle)
         .child(
             div()
                 .absolute()

@@ -24,6 +24,7 @@ pub enum SlashKind {
     Reminder,
     Board,
     DataTable,
+    Embed,
 }
 
 pub struct SlashItem {
@@ -171,6 +172,7 @@ pub const SLASH_ITEMS: &[SlashItem] = &[
     },
     SlashItem { kind: SlashKind::DataTable, label: "数据库", icon: "doc-table", color: TEAL, group: 1, keywords: &["数据库", "数据表", "多维表格", "shujuku", "sjk", "shujubiao", "sjb", "duoweibiaoge", "database", "bitable", "datatable", "base"] },
     SlashItem { kind: SlashKind::Board, label: "画板", icon: "board", color: GREEN, group: 1, keywords: &["画板", "huaban", "hb", "board", "whiteboard", "excalidraw", "draw"] },
+    SlashItem { kind: SlashKind::Embed, label: "嵌入文档", icon: "doc", color: BLUE, group: 1, keywords: &["embed", "qianru", "qr", "page", "doc", "wiki", "![["] },
     SlashItem { kind: SlashKind::Button, label: "按钮", icon: "button", color: BLUE, group: 1, keywords: &["按钮", "anniu", "an", "button"] },
     SlashItem {
         kind: SlashKind::Reminder,
@@ -218,7 +220,7 @@ pub struct TileGroup {
 pub const TILES: &[TileGroup] = &[
     TileGroup { title: "文本", kinds: &[SlashKind::Text, SlashKind::Heading(1), SlashKind::Heading(2), SlashKind::Heading(3), SlashKind::Heading(4), SlashKind::Heading(5)] },
     TileGroup { title: "列表与块", kinds: &[SlashKind::Bullet, SlashKind::Ordered, SlashKind::Todo, SlashKind::Quote, SlashKind::Callout, SlashKind::Code, SlashKind::Divider] },
-    TileGroup { title: "媒体", kinds: &[SlashKind::Image, SlashKind::File, SlashKind::Link, SlashKind::Formula] },
+    TileGroup { title: "媒体", kinds: &[SlashKind::Image, SlashKind::File, SlashKind::Link, SlashKind::Embed, SlashKind::Formula] },
     TileGroup { title: "表格与画板", kinds: &[SlashKind::Table, SlashKind::Grid, SlashKind::DataTable, SlashKind::Board] },
     TileGroup { title: "小应用", kinds: &[SlashKind::Button, SlashKind::Reminder, SlashKind::Countdown] },
 ];
@@ -272,10 +274,10 @@ pub fn tile_columns(groups: &[Vec<usize>], cols: usize) -> Vec<std::ops::Range<u
 
 const PINYIN: &[(char, &str)] = &[
     ('一', "yi"), ('三', "san"), ('二', "er"), ('五', "wu"), ('亮', "liang"), ('代', "dai"), ('件', "jian"),
-    ('任', "ren"), ('倒', "dao"), ('公', "gong"), ('分', "fen"), ('列', "lie"), ('务', "wu"), ('四', "si"),
-    ('图', "tu"), ('块', "kuai"), ('序', "xu"), ('库', "ku"), ('式', "shi"), ('引', "yin"), ('或', "huo"),
+    ('任', "ren"), ('倒', "dao"), ('入', "ru"), ('公', "gong"), ('分', "fen"), ('列', "lie"), ('务', "wu"), ('四', "si"),
+    ('图', "tu"), ('块', "kuai"), ('嵌', "qian"), ('序', "xu"), ('库', "ku"), ('式', "shi"), ('引', "yin"), ('或', "huo"),
     ('按', "an"), ('据', "ju"), ('接', "jie"), ('提', "ti"), ('数', "shu"), ('文', "wen"), ('无', "wu"),
-    ('日', "ri"), ('时', "shi"), ('有', "you"), ('期', "qi"), ('本', "ben"), ('板', "ban"), ('标', "biao"),
+    ('日', "ri"), ('时', "shi"), ('有', "you"), ('期', "qi"), ('本', "ben"), ('板', "ban"), ('档', "dang"), ('标', "biao"),
     ('栏', "lan"), ('格', "ge"), ('片', "pian"), ('用', "yong"), ('画', "hua"), ('码', "ma"), ('级', "ji"),
     ('线', "xian"), ('表', "biao"), ('视', "shi"), ('计', "ji"), ('醒', "xing"), ('钮', "niu"), ('链', "lian"),
     ('隔', "ge"), ('频', "pin"), ('题', "ti"), ('高', "gao"),
@@ -294,7 +296,12 @@ pub fn filter_slash(query: &str) -> Vec<usize> {
     let contains = |words: &[&str]| words.iter().any(|w| w.to_lowercase().contains(&q));
     let mut ranked: Vec<(u8, usize)> = vec![];
     for (i, it) in SLASH_ITEMS.iter().enumerate() {
-        let item_words: Vec<&str> = [it.label, crate::settings::localize(it.label, true)].into_iter().chain(it.keywords.iter().copied()).collect();
+        let extra = if it.kind == SlashKind::Embed { super::embed::slash_embed_item().2 } else { &[] };
+        let item_words: Vec<&str> = [it.label, crate::settings::localize(it.label, true)]
+            .into_iter()
+            .chain(it.keywords.iter().copied())
+            .chain(extra.iter().copied())
+            .collect();
         let group_words = GROUPS[it.group].keywords;
         let rank = if prefix(&item_words) || pinyin(it.label).is_some_and(|p| p.starts_with(&q)) {
             0
@@ -455,7 +462,7 @@ mod tests {
         assert_eq!(tile_columns(&groups, 5).len(), 5);
         assert_eq!(tallest(5), 8);
         assert_eq!(tallest(4), 9);
-        assert_eq!(tallest(3), 13);
+        assert_eq!(tallest(3), 14);
         assert_eq!(tile_columns(&groups, 3).iter().map(|r| r.len()).sum::<usize>(), TILES.len());
         for g in TILES { for k in g.kinds { assert_eq!(SLASH_ITEMS[item_of(*k)].kind, *k) } }
     }
@@ -479,7 +486,11 @@ mod tests {
         assert_eq!(SLASH_ITEMS[r[0]].label, "表格");
         let r = filter_slash("cy");
         assert!(r.iter().all(|i| SLASH_ITEMS[*i].group == 1));
-        assert_eq!(r.len(), 10);
+        assert_eq!(r.len(), 11);
+        for q in ["embed", "qianru", "![["] {
+            let m = filter_slash(q);
+            assert!(m.iter().any(|i| SLASH_ITEMS[*i].kind == SlashKind::Embed), "{q}");
+        }
         assert!(filter_slash("zzz").is_empty());
         assert_eq!(SLASH_ITEMS[filter_slash("djs")[0]].label, "倒计时");
         let r = filter_slash("list");

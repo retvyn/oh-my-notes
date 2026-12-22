@@ -40,7 +40,7 @@ mod reading;
 mod scrollbar;
 pub mod reminder;
 mod render;
-pub(crate) use render::{equation_numbers, tight_markdown_blocks};
+pub(crate) use render::{equation_numbers, tight_markdown_blocks, tight_markdown_tail_blocks};
 mod subpages;
 pub mod vim;
 pub mod table;

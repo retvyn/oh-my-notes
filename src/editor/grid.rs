@@ -12,8 +12,31 @@ use web_time::Instant;
 use crate::design::Pointer;
 
 const GAP: f32 = 20.;
+const IMAGE_ROW_GAP: f32 = 12.;
 const HORIZONTAL_MIN: f32 = 578.;
 const ANIMATION: Duration = Duration::from_millis(250);
+
+pub(super) fn clamp_column_drag(start: &[f32], gap: usize, mut delta: f32, min_ratio: f32) -> Option<Vec<f32>> {
+    if gap + 1 >= start.len() {
+        return None;
+    }
+    let (s, a) = (start[gap], start[gap + 1]);
+    if s + a < 2. * min_ratio {
+        return None;
+    }
+    let even = (s + a) / 2. - s;
+    let tenth = (10. * (s + delta)).round() / 10. - s;
+    if (even - delta).abs() < 0.01 {
+        delta = even;
+    } else if (tenth - delta).abs() < 0.01 {
+        delta = tenth;
+    }
+    delta = delta.max(min_ratio - s).min(a - min_ratio);
+    let mut live = start.to_vec();
+    live[gap] = s + delta;
+    live[gap + 1] = a - delta;
+    Some(live)
+}
 
 pub(super) fn column_span(share: f32, page: f32) -> f32 {
     let gutter = GAP + 4.;
@@ -81,6 +104,7 @@ impl Editor {
             out.push((id, key(&[t0.elapsed().as_secs_f32()])));
         }
         out.extend(self.table_override());
+        out.extend(self.embeds.overrides());
         out
     }
 
@@ -122,23 +146,16 @@ impl Editor {
     }
 
     pub(super) fn col_drag_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(grid_id) = self.col_drag.as_ref().map(|d| d.grid) else { return };
+        let min_ratio = if self.core.block(grid_id).is_some_and(|b| b.as_image_row().is_some()) {
+            MIN_IMAGE_ROW_RATIO
+        } else {
+            MIN_COLUMN_RATIO
+        };
         let Some(d) = &mut self.col_drag else { return };
-        let (s, a) = (d.start[d.gap], d.start[d.gap + 1]);
-        if s + a < 2. * MIN_COLUMN_RATIO {
-            return;
-        }
-        let mut o = (f32::from(x) - d.x0) / d.width;
-        let even = (s + a) / 2. - s;
-        let tenth = (10. * (s + o)).round() / 10. - s;
-        if (even - o).abs() < 0.01 {
-            o = even;
-        } else if (tenth - o).abs() < 0.01 {
-            o = tenth;
-        }
-        o = o.max(MIN_COLUMN_RATIO - s).min(a - MIN_COLUMN_RATIO);
-        d.live.clone_from(&d.start);
-        d.live[d.gap] = s + o;
-        d.live[d.gap + 1] = a - o;
+        let delta = (f32::from(x) - d.x0) / d.width;
+        let Some(live) = clamp_column_drag(&d.start, d.gap, delta, min_ratio) else { return };
+        d.live = live;
         cx.notify();
     }
 
@@ -162,6 +179,122 @@ impl Editor {
 }
 
 impl R<'_> {
+    pub(super) fn image_row(&self, b: &Block, row: &ImageRow, env: Env, cx: &mut Context<Editor>) -> AnyElement {
+        let ed = self.ed;
+        let n = b.children.len().max(1);
+        let live_ratios = ed.grid_ratios(b);
+        let ratios = if live_ratios.len() == n { live_ratios } else { row.ratios.clone() };
+        let sum = ratios.iter().sum::<f32>().max(1e-6);
+        let gap = IMAGE_ROW_GAP;
+        ed.grids_across.borrow_mut().insert(b.id);
+        let dragging = ed.col_drag.as_ref().is_some_and(|d| d.grid == b.id);
+        let span = env.width + if env.root { 4. } else { 0. };
+        let free = (span - gap * (n - 1) as f32).max(1.);
+        let mut grid = div()
+            .id(("image-row", b.id.0))
+            .relative()
+            .flex()
+            .items_start()
+            .when(env.root, |d| d.mx(px(-2.)));
+        for (i, c) in b.children.iter().enumerate() {
+            let r = ratios.get(i).copied().unwrap_or(1. / n as f32) / sum;
+            let width = (free * r - 4.).max(super::image::MIN);
+            let col_env = Env { root: false, column: true, row: true, width, ..env };
+            let cid = c.id;
+            let mut col = div()
+                .relative()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .px(px(2.))
+                .child(self.blocks(&c.children, col_env, cx))
+                .child(record_bounds(cid, self.bounds.clone()))
+                .when(dragging, |d| {
+                    d.child(deferred(
+                        div()
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(6.))
+                            .px(px(5.))
+                            .rounded(px(6.))
+                            .bg(theme::ca(craft::N950, 0.78))
+                            .font_family(theme::ui_family())
+                            .text_size(px(11.))
+                            .line_height(px(18.))
+                            .text_color(Theme::bg_body())
+                            .child(format!("{}%", (100. * r).round() as i32)),
+                    ))
+                });
+            col.style().flex_basis = Some(px(0.).into());
+            col.style().flex_grow = Some(r);
+            col.style().flex_shrink = Some(1.);
+            grid = grid.child(col);
+            if i + 1 < n {
+                grid = grid.child(self.image_row_gap(b.id, i, gap, cx));
+            }
+        }
+        grid.into_any_element()
+    }
+
+    fn image_row_gap(&self, gid: BlockId, i: usize, width: f32, cx: &mut Context<Editor>) -> AnyElement {
+        let ed = self.ed;
+        if ed.read_only || self.ghost {
+            return div().w(px(width)).flex_none().into_any_element();
+        }
+        let drag = ed.col_drag.as_ref().filter(|d| d.grid == gid);
+        let this_drag = drag.is_some_and(|d| d.gap == i);
+        let hover = ed.gap_hover.filter(|h| h.0 == gid && h.1 == i);
+        let shown = (hover.is_some() || this_drag) && !ed.dragging;
+        let key = gid.0.wrapping_mul(16).wrapping_add(i as u64);
+        let hs_group = SharedString::from(format!("img-row-gap-hs-{key}"));
+        let pill = div()
+            .w(px(3.))
+            .flex_1()
+            .min_h(px(28.))
+            .rounded(px(2.))
+            .bg(if this_drag { Theme::primary_500() } else { Theme::line_border() })
+            .when(drag.is_none(), |d| d.group_hover(hs_group.clone(), |s| s.bg(Theme::primary_500())));
+        div()
+            .id(("img-row-gap", key))
+            .w(px(width))
+            .flex_none()
+            .self_stretch()
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .group(hs_group)
+            .cursor(CursorStyle::ResizeLeftRight)
+            .opacity(if shown { 1. } else { 0.001 })
+            .hover(|s| s.opacity(1.))
+            .on_hover(cx.listener(move |e, hovered: &bool, _, cx| {
+                let me = (gid, i, false);
+                if *hovered {
+                    e.gap_hover = Some(me);
+                } else if e.gap_hover == Some(me) {
+                    e.gap_hover = None;
+                } else {
+                    return;
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if ev.click_count == 2 {
+                        return e.even_columns(gid, window, cx);
+                    }
+                    e.start_col_drag(gid, i, ev.position.x);
+                    cx.notify();
+                }),
+            )
+            .child(pill)
+            .into_any_element()
+    }
+
     pub(super) fn grid(&self, b: &Block, env: Env, cx: &mut Context<Editor>) -> AnyElement {
         let ed = self.ed;
         let n = b.children.len().max(1);

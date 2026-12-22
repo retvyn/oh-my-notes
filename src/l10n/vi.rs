@@ -2992,4 +2992,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("已取消密码加密", "Đã gỡ bỏ mã hóa"),
     ("已解锁", "Đã mở khóa"),
     ("已锁定", "Đã khóa"),
+    ("嵌入文档", "Nhúng tài liệu"),
+    ("内嵌数据库视图", "Nhúng chế độ xem cơ sở dữ liệu"),
+    ("链接视图", "Chế độ liên kết"),
 ];

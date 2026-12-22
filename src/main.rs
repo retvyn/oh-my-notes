@@ -49,7 +49,6 @@ mod copy_path;
 mod docmenu;
 mod editor;
 mod emoji_style;
-#[allow(dead_code)]
 mod export_formats;
 mod highlight;
 mod history;
@@ -62,9 +61,7 @@ mod html;
 mod input;
 mod logging;
 mod crash;
-#[allow(dead_code)]
 mod crypto_ui;
-#[allow(dead_code)]
 mod lock_ui;
 mod modes;
 mod spelling;

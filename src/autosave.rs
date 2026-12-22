@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::editor::view::Editor;
 use crate::model::Document;
 use crate::shared_store::SharedStore;
@@ -183,6 +181,7 @@ impl Autosave {
         self.land(store, current, editor, cx)
     }
 
+    #[cfg(test)]
     pub(crate) fn run_sync_hops(store: &SharedStore, id: &str, copy: DocCopy) -> Option<(SavedRow, anyhow::Result<(Meta, bool)>)> {
         let mut job = store.with(Some(id), |s| Ok(s.save_job(id, move || copy.make()))).ok().flatten()?;
         job.prepare();

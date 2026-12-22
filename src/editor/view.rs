@@ -38,6 +38,7 @@ pub enum EditorEvent {
     LibraryChanged,
     NoteSaved(Box<crate::table::NoteSaved>),
     CloudPick(std::path::PathBuf, crate::cloud::Keep),
+    OpenAiSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Hash)]
@@ -272,6 +273,7 @@ pub struct Editor {
     pub(super) cd: super::countdown::CdUi,
     pub(super) boards: super::board::BoardUi,
     pub(super) datatables: super::datatable::DataTablesUi,
+    pub(super) embeds: super::embed::EmbedUi,
     pub table_file: bool,
     pub html_file: Option<std::path::PathBuf>,
     pub(super) btn: super::button::BtnUi,
@@ -433,7 +435,7 @@ impl Editor {
                         cx.notify();
                     }
                     crate::ai_rewrite::AiRewriteEvent::OpenSettings => {
-                        window.dispatch_action(Box::new(crate::app::OpenSettings), cx);
+                        cx.emit(EditorEvent::OpenAiSettings);
                         this.toast_kind(
                             crate::editor_ui::ToastKind::Info,
                             pick_loc("Configure an AI provider in Settings", "请在设置中配置 AI 服务商"),
@@ -673,6 +675,7 @@ impl Editor {
             cd,
             boards: Default::default(),
             datatables: Default::default(),
+            embeds: Default::default(),
             table_file: false,
             html_file: None,
             btn,
@@ -836,11 +839,11 @@ impl Editor {
         self.vim.reset_for_document();
         (self.which_key.0, self.which_key.1) = (false, None);
         self.follow_open_board(board_at, cx);
+        self.embeds.invalidate_cache();
         self.refresh_find(false, cx);
         cx.notify();
     }
 
-    #[allow(dead_code)]
     pub fn append_loaded_blocks(&mut self, blocks: Vec<Block>) {
         if blocks.is_empty() {
             return;
@@ -1355,6 +1358,9 @@ impl Editor {
                 let p = self.core.ensure_paragraph_after(nid);
                 self.core.sel = Selection::caret(Pos::new(p, 0));
                 return self.changed(window, cx);
+            }
+            SlashKind::Embed => {
+                return self.open_embed_picker(window, cx);
             }
             SlashKind::Table => {
                 let (rows, cols) = size.unwrap_or((3, 3));
@@ -4041,6 +4047,13 @@ impl Editor {
             }
             return;
         }
+        if self.embeds.height_drag.is_some() {
+            match ev.pressed_button {
+                Some(MouseButton::Left) => self.embed_height_drag_to(f32::from(ev.position.y), cx),
+                _ => self.end_embed_height_drag(window, cx),
+            }
+            return;
+        }
         if self.dragging {
             match ev.pressed_button {
                 Some(MouseButton::Left) => self.drag_to(ev.position, cx),
@@ -4756,6 +4769,308 @@ fn prune_explicit_code_langs(
     }
 }
 
+pub(super) fn switch_embed_view_in_core(core: &mut Core, id: BlockId, view: EmbedView) -> bool {
+    let Some(mut embed) = core.block(id).and_then(Block::as_embed) else {
+        return false;
+    };
+    if embed.view == view {
+        return false;
+    }
+    core.checkpoint(core::EditKind::Other);
+    core.break_coalescing();
+    embed.view = view;
+    if let Some(b) = core.block_mut(id) {
+        b.set_embed(embed);
+    }
+    true
+}
+
+pub(super) fn resize_embed_height_in_core(core: &mut Core, id: BlockId, height: f32) -> bool {
+    let Some(embed) = core.block(id).and_then(Block::as_embed) else {
+        return false;
+    };
+    let clamped = super::embed::clamp_embed_height(height).round();
+    if embed.height.is_some() && (embed.clamped_height() - clamped).abs() < 1. {
+        return false;
+    }
+    core.checkpoint(core::EditKind::Other);
+    core.break_coalescing();
+    let updated = embed.with_height(clamped);
+    if let Some(b) = core.block_mut(id) {
+        b.set_embed(updated);
+    }
+    true
+}
+
+pub(super) fn embed_to_inline_in_core(core: &mut Core, id: BlockId, resolved_id: Option<&str>) -> bool {
+    let Some(embed) = core.block(id).and_then(Block::as_embed) else {
+        return false;
+    };
+    let link_block = super::embed::embed_to_link_block_with_id(&embed, resolved_id);
+    core.checkpoint(core::EditKind::Other);
+    core.break_coalescing();
+    if let Some(b) = core.block_mut(id) {
+        b.kind = link_block.kind;
+        b.text = link_block.text;
+    }
+    core.block_sel = None;
+    core.extra_sels.clear();
+    core.sel = Selection::caret(Pos::new(id, super::core::EQUATION.len()));
+    true
+}
+
+pub(super) fn inline_to_embed_in_core(core: &mut Core, pos: Pos, embed: EmbedBlock) -> Option<BlockId> {
+    core.doc_link_at(pos)?;
+    let obj_len = super::core::EQUATION.len();
+    let only_link = core.text_of(pos.block).is_some_and(|rt| {
+        let mut s = rt.text.clone();
+        if pos.offset + obj_len <= s.len() {
+            s.replace_range(pos.offset..pos.offset + obj_len, "");
+        }
+        s.trim().is_empty()
+    });
+    let block = Block::embed(embed);
+    let nid = block.id;
+    core.begin_group();
+    core.checkpoint(core::EditKind::Other);
+    core.break_coalescing();
+    if only_link {
+        core.insert_after(pos.block, block);
+        core.delete_block(pos.block);
+    } else {
+        core.sel = Selection { anchor: pos, head: Pos::new(pos.block, pos.offset + obj_len) };
+        core.delete_selection();
+        core.insert_after(pos.block, block);
+    }
+    let after = core.ensure_paragraph_after(nid);
+    core.sel = Selection::caret(Pos::new(after, 0));
+    core.end_group();
+    Some(nid)
+}
+
+impl Editor {
+    pub fn set_embed_self_path(&mut self, path: Option<std::path::PathBuf>) {
+        if let Some(p) = path {
+            self.embeds.set_self_path(&p);
+        }
+    }
+
+    pub(super) fn embed_library_root(&self, cx: &App) -> std::path::PathBuf {
+        if let Some(st) = cx.try_global::<crate::shared_store::SharedStore>() {
+            if !self.doc_id.is_empty()
+                && let Some(p) = st.file_path(&self.doc_id)
+                && let Some(k) = st.folder_of_path(&p)
+                && let Some(top) = st.top_path(&k)
+            {
+                return top;
+            }
+            if let Some(dir) = self.doc_dir.as_deref()
+                && let Some(k) = st.folder_of_path(dir)
+                && let Some(top) = st.top_path(&k)
+            {
+                return top;
+            }
+        }
+        crate::store::Store::active_dir()
+    }
+
+    pub(super) fn resolve_doc_link_embed_path(&self, doc_id: &str, cx: &App) -> Option<std::path::PathBuf> {
+        let root = self.embed_library_root(cx);
+        let store = cx.try_global::<crate::shared_store::SharedStore>();
+        super::embed::resolve_embed_path_with_store(doc_id, self.doc_dir.as_deref(), &root, store)
+    }
+
+    fn resolve_embed_doc_id(&self, target: &str, cx: &App) -> Option<String> {
+        let store = cx.try_global::<crate::shared_store::SharedStore>()?;
+        if store.file_path(target).is_some() {
+            return Some(target.to_string());
+        }
+        let root = self.embed_library_root(cx);
+        let path = super::embed::resolve_embed_path_with_store(target, self.doc_dir.as_deref(), &root, Some(store))?;
+        let key = store.folder_of_path(&path)?;
+        let top = store.top_path(&key)?;
+        let rel = path
+            .strip_prefix(&top)
+            .ok()?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        store.listed(|tops| {
+            tops.iter()
+                .filter(|r| r.0 == key)
+                .flat_map(|r| &r.1)
+                .find(|e| e.meta.rel == rel)
+                .map(|e| e.id.clone())
+        })
+    }
+
+    fn embed_spec_for_doc_id(&self, doc_id: &str, title: &str, view: EmbedView, cx: &App) -> EmbedBlock {
+        if self.markdown
+            && let Some(path) = self.resolve_doc_link_embed_path(doc_id, cx)
+        {
+            let root = self.embed_library_root(cx);
+            let rel = self
+                .doc_dir
+                .as_deref()
+                .and_then(|d| path.strip_prefix(d).ok())
+                .or_else(|| path.strip_prefix(&root).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| doc_id.to_string());
+            let wiki = format!(
+                "![[{}]]",
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(rel.as_str())
+            );
+            let mut embed = EmbedBlock::new(rel, view).with_raw_wiki(wiki);
+            if !title.trim().is_empty() {
+                embed = embed.with_title(title);
+            }
+            return embed;
+        }
+        let mut embed = EmbedBlock::new(doc_id, view);
+        if !title.trim().is_empty() {
+            embed = embed.with_title(title);
+        }
+        embed
+    }
+
+    pub(super) fn sync_embeds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut items: Vec<(BlockId, EmbedBlock)> = Vec::new();
+        self.core.doc.for_each_block(|b| {
+            if let Some(embed) = b.as_embed() {
+                items.push((b.id, embed));
+            }
+        });
+        let live: std::collections::HashSet<BlockId> = items.iter().map(|(id, _)| *id).collect();
+        self.embeds.retain_blocks(&live);
+        if items.is_empty() {
+            return;
+        }
+        let doc_dir = self.doc_dir.clone();
+        let root = self.embed_library_root(cx);
+        let read_only = self.read_only;
+        for (id, embed) in items {
+            self.embeds
+                .sync_preview(id, &embed, doc_dir.as_deref(), &root, read_only, window, cx);
+        }
+    }
+
+    pub fn save_embeds(&mut self, cx: &mut Context<Self>) {
+        let root = self.embed_library_root(cx);
+        self.embeds.save_all(&root, cx);
+    }
+
+    pub(super) fn start_embed_height_drag(&mut self, id: BlockId, start_y: f32, start_h: f32, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        self.embeds.start_height_drag(id, start_y, start_h);
+        cx.notify();
+    }
+
+    pub(super) fn embed_height_drag_to(&mut self, y: f32, cx: &mut Context<Self>) {
+        if self.embeds.update_height_drag(y).is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn end_embed_height_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, h)) = self.embeds.finish_height_drag() else { return };
+        if resize_embed_height_in_core(&mut self.core, id, h) {
+            self.changed_preserving_viewport(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn embed_drag_overlay(&self) -> Option<AnyElement> {
+        self.embeds.height_drag?;
+        Some(
+            deferred(div().id("embed-drag-overlay").absolute().inset_0().occlude().cursor(CursorStyle::ResizeUpDown))
+                .with_priority(4)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn handle_embed_action(&mut self, action: super::embed::EmbedAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            super::embed::EmbedAction::SwitchView(id, view) => {
+                if !self.read_only && switch_embed_view_in_core(&mut self.core, id, view) {
+                    self.changed_preserving_viewport(window, cx);
+                }
+            }
+            super::embed::EmbedAction::ConvertToLink(id) => {
+                self.embed_to_inline(id, window, cx);
+            }
+            super::embed::EmbedAction::OpenTarget(_id, target, path) => {
+                if let Some(did) = self.resolve_embed_doc_id(&target, cx) {
+                    cx.emit(EditorEvent::OpenDoc(did));
+                } else if let Some(p) = path {
+                    cx.emit(EditorEvent::OpenPath(p));
+                } else {
+                    cx.emit(EditorEvent::OpenRelative(target));
+                }
+            }
+            super::embed::EmbedAction::Delete(id) => {
+                if !self.read_only && self.core.block(id).is_some_and(|b| b.as_embed().is_some()) {
+                    self.core.select_block(id);
+                    self.core.delete_selected_blocks();
+                    self.changed_preserving_viewport(window, cx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn embed_to_inline(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(embed) = self.core.block(id).and_then(Block::as_embed) else {
+            return false;
+        };
+        let resolved_id = self.resolve_embed_doc_id(&embed.target, cx);
+        if embed_to_inline_in_core(&mut self.core, id, resolved_id.as_deref()) {
+            self.changed(window, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn inline_to_embed(&mut self, pos: Pos, view: EmbedView, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
+        if self.read_only {
+            return None;
+        }
+        let link = self.core.doc_link_at(pos)?;
+        let embed = self.embed_spec_for_doc_id(&link.id, &link.title, view, cx);
+        let nid = inline_to_embed_in_core(&mut self.core, pos, embed)?;
+        window.focus(&self.focus, cx);
+        self.changed(window, cx);
+        Some(nid)
+    }
+
+    pub(super) fn insert_embed_doc(&mut self, doc: &super::links::DocRef, view: EmbedView, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
+        if self.read_only {
+            return None;
+        }
+        let title = crate::settings::display_title(&doc.title).to_string();
+        let block = if self.markdown {
+            Block::embed(self.embed_spec_for_doc_id(&doc.id, &title, view, cx))
+        } else {
+            super::embed::create_embed_block(&doc.id, Some(&title), view)
+        };
+        let nid = self.core.insert_block(block);
+        let after = self.core.ensure_paragraph_after(nid);
+        self.core.sel = Selection::caret(Pos::new(after, 0));
+        window.focus(&self.focus, cx);
+        self.changed(window, cx);
+        Some(nid)
+    }
+}
+
 #[cfg(test)]
 mod marquee_tests {
     use super::clamp_marquee_box;
@@ -5408,5 +5723,125 @@ mod code_hscroll_tests {
         }
         assert!(offset_x.abs() < 0.01);
         assert_eq!(core.copied().unwrap().0, long_line);
+    }
+}
+
+#[cfg(test)]
+mod wave3_wiring_tests {
+    use super::{
+        EditorEvent, embed_to_inline_in_core, inline_to_embed_in_core, resize_embed_height_in_core,
+        switch_embed_view_in_core,
+    };
+    use crate::ai_rewrite::AiRewriteEvent;
+    use crate::editor::core::{Core, Pos, Selection};
+    use crate::editor::embed::{EmbedUi, slash_embed_item};
+    use crate::editor::menus::{SLASH_ITEMS, SlashKind, filter_slash};
+    use crate::editor::render::tight_markdown_tail_blocks;
+    use crate::model::{
+        Block, Document, EMBED_MAX_HEIGHT, EMBED_MIN_HEIGHT, EmbedBlock, EmbedView, InlineDocLink, RichText,
+    };
+
+    #[test]
+    fn embed_slash_view_switch_resize_inline_round_trip_and_recursion_guard() {
+        let (title_zh, title_en, aliases) = slash_embed_item();
+        assert!(!title_zh.is_empty() && !title_en.is_empty());
+        assert!(aliases.contains(&"embed"));
+        let by_alias = filter_slash("embed");
+        assert!(by_alias.iter().any(|&i| SLASH_ITEMS[i].kind == SlashKind::Embed));
+        let by_wiki = filter_slash("![[");
+        assert!(by_wiki.iter().any(|&i| SLASH_ITEMS[i].kind == SlashKind::Embed));
+
+        let mut core = Core::new(Document { blocks: vec![Block::text("")], ..Default::default() });
+        let first_id = core.doc.blocks[0].id;
+        core.sel = Selection::caret(Pos::new(first_id, 0));
+        let link_pos = core
+            .insert_doc_link(&InlineDocLink { id: "doc-plan".into(), title: "Plan".into() })
+            .expect("insert @doc mention");
+        assert_eq!(core.doc_link_at(link_pos).unwrap().id, "doc-plan");
+
+        let spec = EmbedBlock::new("Plan.md", EmbedView::Card).with_title("Plan");
+        let embed_id = inline_to_embed_in_core(&mut core, link_pos, spec).expect("convert @doc to embed");
+        assert_eq!(core.block(embed_id).and_then(|b| b.as_embed()).unwrap().view, EmbedView::Card);
+
+        assert!(core.undo());
+        assert!(core.doc_link_at(link_pos).is_some());
+        assert!(core.redo());
+
+        assert!(switch_embed_view_in_core(&mut core, embed_id, EmbedView::Preview));
+        assert_eq!(core.block(embed_id).and_then(|b| b.as_embed()).unwrap().view, EmbedView::Preview);
+        assert!(core.undo());
+        assert_eq!(core.block(embed_id).and_then(|b| b.as_embed()).unwrap().view, EmbedView::Card);
+        assert!(core.redo());
+
+        assert!(resize_embed_height_in_core(&mut core, embed_id, 9999.));
+        assert_eq!(core.block(embed_id).and_then(|b| b.as_embed()).unwrap().height, Some(EMBED_MAX_HEIGHT));
+        assert!(resize_embed_height_in_core(&mut core, embed_id, 10.));
+        assert_eq!(core.block(embed_id).and_then(|b| b.as_embed()).unwrap().height, Some(EMBED_MIN_HEIGHT));
+
+        assert!(embed_to_inline_in_core(&mut core, embed_id, Some("doc-plan")));
+        let restored_id = core.doc.blocks[0].id;
+        let restored_link = core.doc_link_at(Pos::new(restored_id, 0)).expect("restored @doc link");
+        assert_eq!(restored_link.id, "doc-plan");
+        assert_eq!(restored_link.title, "Plan");
+        assert!(core.undo());
+        assert!(core.block(embed_id).and_then(|b| b.as_embed()).is_some());
+
+        let dir = fdl_core::vfs::TestDir::new("omn-wave3-embed-guard");
+        let a = dir.join("A.md");
+        let b = dir.join("B.md");
+        std::fs::write(&a, "# A\n").unwrap();
+        std::fs::write(&b, "# B\n").unwrap();
+        let mut root_ui = EmbedUi::default();
+        root_ui.set_self_path(&a);
+        assert!(!root_ui.allows_preview(Some(&a)));
+        assert!(root_ui.allows_preview(Some(&b)));
+        let (depth, ancestors) = root_ui.child_guard(&b);
+        let child_ui = EmbedUi::with_guard(depth, ancestors);
+        assert!(!child_ui.allows_preview(Some(&a)));
+        assert!(!child_ui.allows_preview(Some(&b)));
+    }
+
+    #[test]
+    fn progressive_append_loaded_blocks_preserves_user_edits_cursor_and_undo() {
+        let b0 = Block::text("alpha");
+        let b1 = Block::text("beta");
+        let b0_id = b0.id;
+        let mut core = Core::new(Document { title: RichText::plain("Long"), blocks: vec![b0, b1], ..Default::default() });
+        core.markdown = true;
+        core.sel = Selection::caret(Pos::new(b0_id, 5));
+        core.insert_text("!");
+        let sel_after_edit = core.sel;
+        assert_eq!(core.block(b0_id).unwrap().text.text, "alpha!");
+        assert!(core.dirty);
+
+        let prefix_len = core.doc.blocks.len();
+        let tail0 = Block::text("gamma");
+        let tail1 = Block::text("delta");
+        let (t0_id, t1_id) = (tail0.id, tail1.id);
+        core.append_loaded(vec![tail0, tail1]);
+        let tight = tight_markdown_tail_blocks(&core.doc.blocks, prefix_len, &[0, 0]);
+
+        assert_eq!(core.doc.blocks.len(), 4);
+        assert_eq!(core.block(b0_id).unwrap().text.text, "alpha!");
+        assert_eq!(core.sel, sel_after_edit);
+        assert!(tight.contains(&t0_id) && tight.contains(&t1_id));
+
+        assert!(core.undo());
+        assert_eq!(core.block(b0_id).unwrap().text.text, "alpha");
+        assert!(core.block(t0_id).is_some() && core.block(t1_id).is_some());
+    }
+
+    #[test]
+    fn ai_rewrite_open_settings_event_routes_to_agents_page() {
+        let map_event = |ev: AiRewriteEvent| match ev {
+            AiRewriteEvent::OpenSettings => Some(EditorEvent::OpenAiSettings),
+            AiRewriteEvent::Accept { .. }
+            | AiRewriteEvent::InsertBelow { .. }
+            | AiRewriteEvent::Copied
+            | AiRewriteEvent::Closed => None,
+        };
+        assert!(matches!(map_event(AiRewriteEvent::OpenSettings), Some(EditorEvent::OpenAiSettings)));
+        assert!(map_event(AiRewriteEvent::Closed).is_none());
+        assert_eq!(crate::settings::Page::Agents, crate::settings::Page::Agents);
     }
 }

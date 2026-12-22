@@ -2949,4 +2949,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("已取消密码加密", "Cifrado eliminado"),
     ("已解锁", "Desbloqueado"),
     ("已锁定", "Bloqueado"),
+    ("嵌入文档", "Incrustar documento"),
+    ("内嵌数据库视图", "Incrustar vista de base de datos"),
+    ("链接视图", "Vista de enlace"),
 ];

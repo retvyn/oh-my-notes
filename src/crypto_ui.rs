@@ -951,6 +951,7 @@ pub fn build_encrypt_menu_items(
     ]
 }
 
+#[allow(dead_code)]
 pub fn render_idle_lock_hint(minutes: Option<u64>) -> AnyElement {
     let g = geo();
     let text = match minutes {
@@ -980,20 +981,6 @@ pub fn render_idle_lock_hint(minutes: Option<u64>) -> AnyElement {
         .child(ui_para(SharedString::from(text)))
         .into_any_element()
 }
-
-pub const INTEGRATION_HOOKS: &str = "\
-Wave 2 UI Integration Hooks for F10 (src/crypto_ui.rs):
-1. src/main.rs: keep `mod crypto_ui;` (remove #[allow(dead_code)] once wired)
-2. src/app.rs:
-   - Store `crypto_keys: fdl_core::doc_crypto::SessionKeyCache`, `crypto_dialog: Option<crypto_ui::CryptoDialog>`, and `locked_screen: Option<crypto_ui::LockedDocScreen>` on `Workspace`.
-   - Subscribe to `TextFieldEvent::Submit` / `Cancel` / `Changed` on `dialog.active_fields()` and `screen.password_field`.
-   - When opening an encrypted locked doc, instantiate `LockedDocScreen::new(...)` and render it in the editor pane instead of `Editor`.
-   - When `crypto_dialog` is `Some`, render `dialog.render(window, cx, ...)` on top of Workspace.
-   - Render `crypto_ui::render_encrypted_badge` beside the title for unlocked encrypted documents (1-click Lock Now).
-3. src/docmenu.rs & src/sidebar.rs:
-   - Append `crypto_ui::build_encrypt_menu_items(...)` to document '...' and folder context menus.
-4. src/l10n/*.rs: add translations for F10 UI strings and switch `pick`/`fmt1` to `tr`/`localized_format!`.
-";
 
 #[cfg(test)]
 mod tests {

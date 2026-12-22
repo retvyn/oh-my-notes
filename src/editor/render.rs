@@ -141,6 +141,7 @@ pub(super) fn hash_block(b: &Block, orders: &rustc_hash::FxHashMap<BlockId, Stri
         BlockKind::File(f) => (&f.src, &f.name, f.view).hash(h),
         BlockKind::Board(bd) => bd.height.to_bits().hash(h),
         BlockKind::DataTable(t) => (&t.src, t.height.to_bits()).hash(h),
+        BlockKind::Raw { tag, xml } => (tag, xml).hash(h),
         BlockKind::Table(t) => {
             t.col_widths.iter().for_each(|w| w.to_bits().hash(h));
             (t.header_rows, t.header_col, t.caption.as_ref().map(String::len), &t.nowrap).hash(h);
@@ -263,6 +264,17 @@ pub(crate) fn tight_markdown_blocks(blocks: &[Block], gaps: &[usize]) -> rustc_h
     let mut out = rustc_hash::FxHashSet::default();
     for i in 1..blocks.len().min(gaps.len()) {
         if gaps[i] == 0 && is_plain_text_block(&blocks[i - 1]) && is_plain_text_block(&blocks[i]) {
+            out.insert(blocks[i].id);
+        }
+    }
+    out
+}
+
+pub(crate) fn tight_markdown_tail_blocks(blocks: &[Block], prefix_len: usize, tail_gaps: &[usize]) -> rustc_hash::FxHashSet<BlockId> {
+    let mut out = rustc_hash::FxHashSet::default();
+    for (j, &gap) in tail_gaps.iter().enumerate() {
+        let i = prefix_len + j;
+        if i > 0 && i < blocks.len() && gap == 0 && is_plain_text_block(&blocks[i - 1]) && is_plain_text_block(&blocks[i]) {
             out.insert(blocks[i].id);
         }
     }
@@ -591,18 +603,43 @@ impl R<'_> {
             BlockKind::File(f) => self.file(b, f, env, cx),
             BlockKind::Table(t) if self.ghost => self.ghost_table(b, t, env.width, cx),
             BlockKind::Table(t) => self.table(b, t, env.root, env.width, cx),
-            BlockKind::Grid => self.grid(b, env, cx),
+            BlockKind::Grid => {
+                if let Some(row) = b.as_image_row() {
+                    self.image_row(b, &row, env, cx)
+                } else {
+                    self.grid(b, env, cx)
+                }
+            }
             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
-            BlockKind::Raw { tag, .. } => div()
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(if feishu { 8. } else { 5. }))
-                .bg(Theme::bg_overlay())
-                .text_size(px(if feishu { 14. } else { 13. }))
-                .line_height(px(if feishu { 22. } else { 20. }))
-                .text_color(Theme::text_caption())
-                .child(crate::localized_format!("<{tag}> 本地版暂不支持编辑，已原样保留", "<{tag}> Editing is not supported; original content is preserved"))
-                .into_any_element(),
+            BlockKind::Raw { tag, .. } => {
+                if let Some(embed) = b.as_embed() {
+                    let root = self.ed.embed_library_root(cx);
+                    let store = cx.try_global::<crate::shared_store::SharedStore>();
+                    let summary = self.ed.embeds.summary(&embed, self.ed.doc_dir.as_deref(), &root, store);
+                    let read_only = self.ed.read_only || self.ghost;
+                    super::embed::render_embed_preview(
+                        b.id,
+                        &embed,
+                        &self.ed.embeds,
+                        &summary,
+                        read_only,
+                        |act, e, window, cx| e.handle_embed_action(act, window, cx),
+                        |id, y, h, e, _, cx| e.start_embed_height_drag(id, y, h, cx),
+                        cx,
+                    )
+                } else {
+                    div()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(if feishu { 8. } else { 5. }))
+                        .bg(Theme::bg_overlay())
+                        .text_size(px(if feishu { 14. } else { 13. }))
+                        .line_height(px(if feishu { 22. } else { 20. }))
+                        .text_color(Theme::text_caption())
+                        .child(crate::localized_format!("<{tag}> 本地版暂不支持编辑，已原样保留", "<{tag}> Editing is not supported; original content is preserved"))
+                        .into_any_element()
+                }
+            }
         };
         let atomic_sel = !self.ghost
             && !b.kind.has_text()
@@ -2511,6 +2548,7 @@ impl Editor {
         let lightbox = self.lightbox_el(window, cx);
         let board = self.board_el();
         self.sync_tables(window, cx);
+        self.sync_embeds(window, cx);
         let probes = std::mem::take(&mut *self.probes.borrow_mut());
         let origin0 = self.content_origin.get();
         let zoom_badge = self.zoom_badge_el(window);
@@ -2615,6 +2653,8 @@ impl Editor {
         let dragging = self.dragging;
         let col_dragging = self.col_drag.is_some();
         let col_overlay = self.col_drag_overlay();
+        let embed_dragging = self.embeds.height_drag.is_some();
+        let embed_overlay = self.embed_drag_overlay();
         let table_dragging = self.tables.drag.is_some();
         let table_overlay = self.table_drag_overlay();
         let block_dragging = self.block_drag.is_some();
@@ -2705,6 +2745,23 @@ impl Editor {
                     window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble {
                             e.update(cx, |ed, cx| ed.end_col_drag(window, cx));
+                        }
+                    });
+                }
+                if embed_dragging {
+                    let e = entity.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            e.update(cx, |ed, cx| match ev.pressed_button {
+                                Some(MouseButton::Left) => ed.embed_height_drag_to(f32::from(ev.position.y), cx),
+                                _ => ed.end_embed_height_drag(window, cx),
+                            });
+                        }
+                    });
+                    let e = entity.clone();
+                    window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            e.update(cx, |ed, cx| ed.end_embed_height_drag(window, cx));
                         }
                     });
                 }
@@ -2814,6 +2871,7 @@ impl Editor {
                     ed.end_resize(cx);
                     ed.end_crop_drag(cx);
                     ed.end_col_drag(window, cx);
+                    ed.end_embed_height_drag(window, cx);
                     ed.end_table_drag(window, cx);
                     ed.end_block_drag(Some(ev.position), window, cx);
                     ed.button_release(ev.position, cx);
@@ -2868,6 +2926,7 @@ impl Editor {
             .children(catalogue)
             .children(overlays)
             .children(col_overlay)
+            .children(embed_overlay)
             .children(table_overlay)
             .children(block_overlay)
             .children(image_layer)

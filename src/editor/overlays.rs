@@ -605,10 +605,16 @@ impl Editor {
                 picker_at = Some((kind, content_h - PAD));
             }
             content_h += ROW_H;
+            let (item_icon, item_label) = if kind == menus::SlashKind::Embed {
+                let (l, ic, _) = super::embed::slash_embed_item();
+                (ic, l.to_string())
+            } else {
+                (it.icon, crate::settings::label(it.label))
+            };
             list = list.child(
                 MenuItem::new(("slash", n))
-                    .leading(icon(it.icon, 16., theme::c(it.color)))
-                    .label(crate::settings::label(it.label))
+                    .leading(icon(item_icon, 16., theme::c(it.color)))
+                    .label(item_label)
                     .submenu(sub)
                     .selected(n == selected)
                     .open(sub && n == selected)
@@ -677,10 +683,16 @@ impl Editor {
                     let n = start[gi] + k;
                     let it = &SLASH_ITEMS[*i];
                     let kind = it.kind;
+                    let (item_icon, item_label) = if kind == menus::SlashKind::Embed {
+                        let (l, ic, _) = super::embed::slash_embed_item();
+                        (ic, l.to_string())
+                    } else {
+                        (it.icon, crate::settings::label(it.label))
+                    };
                     col = col.child(
                         MenuItem::new(("tile", n))
-                            .leading(icon(it.icon, 16., theme::c(it.color)))
-                            .label(crate::settings::label(it.label))
+                            .leading(icon(item_icon, 16., theme::c(it.color)))
+                            .label(item_label)
                             .when_some(menus::tile_hint(kind), |m, h| m.shortcut(h))
                             .selected(n == selected)
                             .on_mouse_move(crate::design::sub_move(cx.listener(move |e: &mut Editor, _: &MouseMoveEvent, _, cx| {
@@ -2516,6 +2528,114 @@ impl Editor {
             .child(m)
             .children(sub_el);
         Some(at(self.rel(origin), Anchor::TopLeft, el))
+    }
+
+    pub(super) fn doc_link_card(&self, pos: Pos, link: &InlineDocLink, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let r = self.probed(Probe::Button(pos))?;
+        let is_db = crate::editor::datatable::embeddable_table_ref(&link.id, cx).is_some();
+        let embed_path = (!is_db).then(|| self.resolve_doc_link_embed_path(&link.id, cx)).flatten();
+        let known = is_db
+            || embed_path.is_some()
+            || super::text::DOC_TITLES.with(|t| t.borrow().contains_key(&link.id));
+        if !known {
+            return None;
+        }
+        let open_id = link.id.clone();
+        let mut bar = Toolbar::new("doc-link-card")
+            .on_hover(cx.listener(|e, h: &bool, _, cx| {
+                e.btn.card_over = *h;
+                e.sync_button_card(cx);
+            }))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                cx.stop_propagation();
+                window.prevent_default();
+            })
+            .child(
+                Button::ghost("dl-open")
+                    .sized(ButtonSize::Sm)
+                    .editor_icon("maximize")
+                    .tip_above(crate::settings::text("打开"), None)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            e.hide_button_card(cx);
+                            cx.emit(super::view::EditorEvent::OpenDoc(open_id.clone()));
+                        }),
+                    ),
+            );
+        if is_db {
+            bar = bar.child(ButtonGroupSeparator::new()).child(
+                Button::ghost("dl-embed-db")
+                    .sized(ButtonSize::Sm)
+                    .editor_icon("doc-table")
+                    .label(crate::settings::tr("内嵌数据库视图", "Embed Database"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            e.hide_button_card(cx);
+                            e.turn_link_into_datatable(pos, window, cx);
+                        }),
+                    ),
+            );
+        } else if let Some(ref path) = embed_path {
+            let preview_ok = self.embeds.allows_preview(Some(path));
+            bar = bar
+                .child(ButtonGroupSeparator::new())
+                .child(
+                    Toggle::new("dl-link")
+                        .editor_icon("view-text")
+                        .pressed(true)
+                        .tip_above(crate::settings::tr("链接视图", "Link"), None),
+                )
+                .child(
+                    Toggle::new("dl-card")
+                        .editor_icon("view-card")
+                        .pressed(false)
+                        .tip_above(crate::settings::text("卡片视图"), None)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |e, _, window, cx| {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                e.hide_button_card(cx);
+                                e.inline_to_embed(pos, EmbedView::Card, window, cx);
+                            }),
+                        ),
+                )
+                .child(
+                    Toggle::new("dl-preview")
+                        .editor_icon("view-preview")
+                        .pressed(false)
+                        .disabled(!preview_ok)
+                        .tip_above(crate::settings::text("预览视图"), None)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |e, _, window, cx| {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                if preview_ok {
+                                    e.hide_button_card(cx);
+                                    e.inline_to_embed(pos, EmbedView::Preview, window, cx);
+                                }
+                            }),
+                        ),
+                );
+        }
+        let est_w = if is_db { 180. } else if embed_path.is_some() { 136. } else { 40. };
+        let viewport = self.list.viewport_bounds();
+        let x = (f32::from(r.center().x) - est_w / 2.)
+            .clamp(f32::from(viewport.left()) + 8., (f32::from(viewport.right()) - est_w - 8.).max(f32::from(viewport.left()) + 8.));
+        let above = r.top() - px(4. + TOOLBAR_H) >= viewport.top();
+        let (pt, anchor) = if above {
+            (point(px(x), r.top() - px(4.)), Anchor::BottomLeft)
+        } else {
+            (point(px(x), r.bottom() + px(4.)), Anchor::TopLeft)
+        };
+        Some(at(self.rel(pt), anchor, bar))
     }
 }
 

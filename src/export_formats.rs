@@ -11,26 +11,6 @@ use gpui::{App, Context, Window};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-pub const INTEGRATOR_HOOKUP: &str = r#"
-1. src/main.rs:
-   Add `mod export_formats;` alongside `mod transfer;`.
-
-2. src/docmenu.rs (inside `Some(DocSub::Export)` popover around line 470):
-   let (docx, epub, mdz) = (id.clone(), id.clone(), id.clone());
-   .when(page == Page::Doc, |d| d
-       .child(sub_item("dm-docx", "Word (.docx)").on_click(cx.listener(move |w, _, window, cx| w.export_docx(&docx, window, cx))))
-       .child(sub_item("dm-epub", "EPUB (.epub)").on_click(cx.listener(move |w, _, window, cx| w.export_epub(&epub, window, cx))))
-       .child(sub_item("dm-mdz", "Markdown Bundle (.mdz)").on_click(cx.listener(move |w, _, window, cx| w.export_mdz(&mdz, window, cx)))))
-
-3. src/local_files.rs:
-   - Include `"mdz"` in open file picker extensions and `Incoming::push_args` / `push_urls`.
-   - In `Workspace::open_paths`, route `export_formats::is_mdz_path(p)` to `w.open_mdz_path(p, window, cx)` and register the returned `(doc_id, session)` in `MdzRegistry`.
-   - On save of a doc_id present in `MdzRegistry`, call `export_formats::save_mdz_session` using `core.committed_doc()` and handle `ExternallyModified` via confirmation dialog.
-
-4. src/transfer.rs:
-   - Optional: re-export or expose `export_formats::{export_docx_file, export_epub_file, export_mdz_file}` for batch/CLI export flows.
-"#;
-
 pub fn is_mdz_path(path: &Path) -> bool {
     mdz::is_mdz_path(path)
 }
@@ -140,6 +120,7 @@ impl MdzRegistry {
         self.sessions.get(doc_id)
     }
 
+    #[allow(dead_code)]
     pub fn get_mut(&mut self, doc_id: &str) -> Option<&mut MdzSession> {
         self.sessions.get_mut(doc_id)
     }

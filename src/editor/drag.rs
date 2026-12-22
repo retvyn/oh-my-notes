@@ -348,7 +348,7 @@ impl Editor {
         if f32::from(m.x).hypot(f32::from(m.y)) > 10.
             && let Some(drop) = d.drop
             && match drop.side {
-                Some(before) => self.core.move_beside(&d.ids, drop.target, before),
+                Some(before) => self.drop_beside(&d.ids, drop.target, before),
                 None => self.core.move_blocks(&d.ids, drop.target, drop.place),
             }
         {
@@ -669,20 +669,11 @@ impl Editor {
         if !self.list.viewport_bounds().contains(&p) {
             return None;
         }
-        if let [image] = ids {
-            for (&target, bounds) in self.img.boxes.borrow().iter() {
-                if !self.core.can_move_image_beside(*image, target) { continue; }
-                let edge = bounds.size.width * 0.25;
-                let central_y = p.y > bounds.top() + bounds.size.height * 0.2
-                    && p.y < bounds.bottom() - bounds.size.height * 0.2;
-                let left = p.x >= bounds.left() - px(24.) && p.x <= bounds.left() + edge;
-                let right = p.x >= bounds.right() - edge && p.x <= bounds.right() + px(24.);
-                if central_y && (left || right) {
-                    let x = if left { bounds.left() - px(4.) } else { bounds.right() + px(2.) };
-                    let line = Bounds::from_corners(point(x, bounds.top()), point(x + px(2.), bounds.bottom()));
-                    return Some(BlockDrop { target, place: DropPlace::After, side: Some(left), line, area: None });
-                }
-            }
+        if let [image] = ids
+            && matches!(self.core.kind_of(*image), Some(BlockKind::Image { .. }))
+            && let Some((target, left, line)) = self.picture_side_at_for(p, Some(*image))
+        {
+            return Some(BlockDrop { target, place: DropPlace::After, side: Some(left), line, area: None });
         }
         if !ids.is_empty() && let Some(d) = self.side_drop(p, ids) {
             return Some(d);
@@ -796,6 +787,31 @@ impl Editor {
             return Some(BlockDrop { target, place: DropPlace::After, side: Some(before), line, area: None });
         }
         None
+    }
+
+    fn drop_beside(&mut self, ids: &[BlockId], target: BlockId, before: bool) -> bool {
+        if let [dragged] = ids
+            && matches!(self.core.kind_of(*dragged), Some(BlockKind::Image { .. }))
+            && matches!(self.core.kind_of(target), Some(BlockKind::Image { .. }))
+        {
+            if pair_image_drop_in_core(&mut self.core, *dragged, target, before) {
+                return true;
+            }
+            let same_row = self
+                .core
+                .parent_of(target)
+                .and_then(|c| self.core.parent_of(c.id))
+                .is_some_and(|g| {
+                    self.core
+                        .parent_of(*dragged)
+                        .and_then(|c| self.core.parent_of(c.id))
+                        .is_some_and(|dg| dg.id == g.id)
+                });
+            if !same_row && self.image_row_column_count(target) >= MAX_IMAGE_ROW_COLS {
+                return false;
+            }
+        }
+        self.core.move_beside(ids, target, before)
     }
 
     pub(super) fn block_autoscroll(&mut self, window: &mut Window) {
@@ -974,7 +990,6 @@ impl R<'_> {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn unwrap_image_row_if_single(blocks: &mut [Block], grid_id: BlockId) -> bool {
     for b in blocks.iter_mut() {
         if b.id == grid_id && matches!(b.kind, BlockKind::Grid) {
@@ -1002,7 +1017,7 @@ fn take_image_block(blocks: &mut Vec<Block>, id: BlockId) -> Option<(Block, Opti
         return Some((blocks.remove(ix), None));
     }
     for b in blocks.iter_mut() {
-        if matches!(b.kind, BlockKind::Grid) {
+        if b.as_image_row().is_some() {
             for col_ix in 0..b.children.len() {
                 if let Some(img_ix) = b.children[col_ix]
                     .children
@@ -1030,10 +1045,9 @@ fn take_image_block(blocks: &mut Vec<Block>, id: BlockId) -> Option<(Block, Opti
     None
 }
 
-#[allow(dead_code)]
 pub(crate) fn extract_image_from_row(blocks: &mut Vec<Block>, image_id: BlockId) -> bool {
     let Some(grid_ix) = blocks.iter().position(|b| {
-        matches!(b.kind, BlockKind::Grid)
+        b.as_image_row().is_some()
             && b.children.iter().any(|c| c.children.iter().any(|img| img.id == image_id && matches!(img.kind, BlockKind::Image { .. })))
     }) else {
         return false;
@@ -1048,7 +1062,6 @@ pub(crate) fn extract_image_from_row(blocks: &mut Vec<Block>, image_id: BlockId)
     true
 }
 
-#[allow(dead_code)]
 pub(crate) fn try_pair_image_drop(blocks: &mut Vec<Block>, dragged_id: BlockId, target_id: BlockId, before: bool) -> bool {
     if dragged_id == target_id {
         return false;
@@ -1060,7 +1073,7 @@ pub(crate) fn try_pair_image_drop(blocks: &mut Vec<Block>, dragged_id: BlockId, 
             target_solo_ix = Some(i);
             break;
         }
-        if matches!(b.kind, BlockKind::Grid)
+        if b.as_image_row().is_some()
             && let Some(ci) = b.children.iter().position(|c| c.children.iter().any(|img| img.id == target_id && matches!(img.kind, BlockKind::Image { .. })))
         {
             target_grid_ix = Some((i, ci));
@@ -1097,7 +1110,7 @@ pub(crate) fn try_pair_image_drop(blocks: &mut Vec<Block>, dragged_id: BlockId, 
             blocks.insert(i, grid);
             return true;
         }
-        if matches!(blocks[i].kind, BlockKind::Grid)
+        if blocks[i].as_image_row().is_some()
             && let Some(ci) = blocks[i].children.iter().position(|c| c.children.iter().any(|img| img.id == target_id))
         {
             let at = ci + usize::from(!before);
@@ -1120,6 +1133,44 @@ pub(crate) fn try_pair_image_drop(blocks: &mut Vec<Block>, dragged_id: BlockId, 
     }
     blocks.push(dragged);
     false
+}
+
+pub(crate) fn pair_image_drop_in_core(
+    core: &mut super::core::Core,
+    dragged_id: BlockId,
+    target_id: BlockId,
+    before: bool,
+) -> bool {
+    let mut next = core.doc.blocks.clone();
+    if !try_pair_image_drop(&mut next, dragged_id, target_id, before) {
+        return false;
+    }
+    core.checkpoint(super::core::EditKind::Other);
+    core.break_coalescing();
+    core.doc.blocks = next;
+    core.clear_block_sel();
+    core.cell_sel = None;
+    core.sel = super::core::Selection::caret(super::core::Pos::new(dragged_id, 0));
+    core.fix_selection();
+    true
+}
+
+pub(crate) fn detach_image_from_row_in_core(
+    core: &mut super::core::Core,
+    image_id: BlockId,
+) -> bool {
+    let mut next = core.doc.blocks.clone();
+    if !extract_image_from_row(&mut next, image_id) {
+        return false;
+    }
+    core.checkpoint(super::core::EditKind::Other);
+    core.break_coalescing();
+    core.doc.blocks = next;
+    core.clear_block_sel();
+    core.cell_sel = None;
+    core.sel = super::core::Selection::caret(super::core::Pos::new(image_id, 0));
+    core.fix_selection();
+    true
 }
 
 #[cfg(test)]
@@ -1177,5 +1228,60 @@ mod tests {
         assert_eq!(pair.len(), 2);
         assert!(matches!(&pair[0].kind, BlockKind::Image { src, .. } if src == "a.png"));
         assert!(matches!(&pair[1].kind, BlockKind::Image { src, .. } if src == "b.png"));
+    }
+
+    #[test]
+    fn image_row_pair_resize_detach_and_unwrap_use_single_undo_steps() {
+        use super::{detach_image_from_row_in_core, pair_image_drop_in_core};
+        use crate::editor::core::Core;
+        use crate::editor::grid::clamp_column_drag;
+        use crate::model::{Document, MIN_IMAGE_ROW_RATIO};
+
+        let blocks: Vec<Block> = (1..=6).map(|i| img_blk(&format!("pic{i}.png"))).collect();
+        let ids: Vec<_> = blocks.iter().map(|b| b.id).collect();
+        let mut core = Core::new(Document { blocks, ..Default::default() });
+
+        assert!(pair_image_drop_in_core(&mut core, ids[1], ids[0], false));
+        assert_eq!(core.doc.blocks.len(), 5);
+        let grid_id = core.doc.blocks[0].id;
+        assert_eq!(core.doc.blocks[0].as_image_row().unwrap().items.len(), 2);
+
+        assert!(core.undo());
+        assert_eq!(core.doc.blocks.len(), 6);
+        assert!(core.doc.blocks[0].as_image_row().is_none());
+
+        assert!(core.redo());
+        assert_eq!(core.doc.blocks.len(), 5);
+        let resized = clamp_column_drag(&[0.5, 0.5], 0, -0.49, MIN_IMAGE_ROW_RATIO).unwrap();
+        assert!((resized[0] - MIN_IMAGE_ROW_RATIO).abs() < 1e-5);
+        assert!((resized[1] - (1. - MIN_IMAGE_ROW_RATIO)).abs() < 1e-5);
+        let live_grid_id = core.doc.blocks[0].id;
+        core.set_column_ratios(live_grid_id, &resized);
+        let saved_ratios = core.column_ratios(live_grid_id);
+        assert!((saved_ratios[0] - MIN_IMAGE_ROW_RATIO).abs() < 1e-5);
+
+        assert!(pair_image_drop_in_core(&mut core, ids[2], ids[0], true));
+        assert!(pair_image_drop_in_core(&mut core, ids[3], ids[1], false));
+        assert!(pair_image_drop_in_core(&mut core, ids[4], ids[3], false));
+        assert_eq!(core.doc.blocks[0].as_image_row().unwrap().items.len(), MAX_IMAGE_ROW_COLS);
+        let gen_before_overflow = core.generation;
+        assert!(!pair_image_drop_in_core(&mut core, ids[5], ids[4], false));
+        assert_eq!(core.generation, gen_before_overflow);
+
+        let mut pair_core = Core::new(Document {
+            blocks: vec![img_blk("left.png"), img_blk("right.png")],
+            ..Default::default()
+        });
+        let (l_id, r_id) = (pair_core.doc.blocks[0].id, pair_core.doc.blocks[1].id);
+        assert!(pair_image_drop_in_core(&mut pair_core, r_id, l_id, false));
+        assert!(pair_core.doc.blocks[0].as_image_row().is_some());
+        assert!(detach_image_from_row_in_core(&mut pair_core, r_id));
+        assert_eq!(pair_core.doc.blocks.len(), 2);
+        assert!(matches!(pair_core.doc.blocks[0].kind, BlockKind::Image { .. }));
+        assert!(matches!(pair_core.doc.blocks[1].kind, BlockKind::Image { .. }));
+        assert!(pair_core.undo());
+        assert_eq!(pair_core.doc.blocks.len(), 1);
+        assert!(pair_core.doc.blocks[0].as_image_row().is_some());
+        let _ = grid_id;
     }
 }

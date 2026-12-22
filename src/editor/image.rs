@@ -1118,6 +1118,72 @@ impl R<'_> {
             })
         });
         let overlay = cropping.then(|| ui.crop.as_ref().map(|c| self.crop_overlay(c, bw, bh, cx))).flatten();
+        let row_actions = (env.row
+            && !self.ghost
+            && !cropping
+            && hovered
+            && ed.block_drag.is_none()
+            && ed.col_drag.is_none())
+        .then(|| {
+            let white = gpui::white();
+            let act_btn = |key: &'static str, ic: &'static str, tip: &'static str, f: fn(&mut Editor, BlockId, &mut Window, &mut Context<Editor>)| {
+                div()
+                    .id((key, id.0))
+                    .size(px(24.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_control()
+                    .hover(|s| s.bg(theme::rgbaf(255, 255, 255, 0.18)))
+                    .tip_above(tip, None)
+                    .child(icon(ic, 14., white))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            f(e, id, window, cx);
+                        }),
+                    )
+            };
+            let mut pill = div()
+                .id(("img-row-actions", id.0))
+                .absolute()
+                .top(px(6.))
+                .right(px(6.))
+                .px(px(3.))
+                .py(px(2.))
+                .rounded(px(6.))
+                .bg(theme::rgbaf(0x14, 0x15, 0x17, 0.72))
+                .border_1()
+                .border_color(theme::rgbaf(255, 255, 255, 0.14))
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                })
+                .child(act_btn("ir-zoom", "maximize", pick("Zoom Image", "查看大图"), |e, id, window, cx| {
+                    e.open_lightbox(id, window, cx);
+                }));
+            if can_annotate_src(ui, src, ed.read_only) {
+                pill = pill.child(act_btn("ir-annotate", "pen-line", pick("Annotate Image", "批注图片"), |e, id, window, cx| {
+                    e.open_lightbox_annotate(id, window, cx);
+                }));
+            }
+            if !ed.read_only {
+                pill = pill
+                    .child(act_btn("ir-detach", "unlink", pick("Detach to Standalone Image", "拆分为独立图片"), |e, id, window, cx| {
+                        e.detach_image_from_row(id, window, cx);
+                    }))
+                    .child(act_btn("ir-delete", "trash-2", pick("Delete Image", "删除图片"), |e, id, window, cx| {
+                        e.delete_image_block(id, window, cx);
+                    }));
+            }
+            pill
+        });
         let boxes = ui.boxes.clone();
         let recorder = (!self.ghost).then(|| {
             canvas(move |bounds, _, _| { boxes.borrow_mut().insert(id, bounds); }, |_, _, _, _| {})
@@ -1136,6 +1202,7 @@ impl R<'_> {
             .when_some(handles, |d, hs| d.children(hs))
             .children(overlay)
             .children(recorder)
+            .children(row_actions)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
@@ -1910,6 +1977,10 @@ impl Editor {
 
     pub(super) fn detach_image_from_row(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.core.in_picture_row(id) {
+            return;
+        }
+        if super::drag::detach_image_from_row_in_core(&mut self.core, id) {
+            self.changed_preserving_viewport(window, cx);
             return;
         }
         let Some(col) = self.core.parent_of(id) else { return };
@@ -3057,10 +3128,32 @@ impl Editor {
         fdl_core::editor::core::picture_rows(blocks, 3)
     }
 
-    fn picture_side_at(&self, p: Point<Pixels>) -> Option<(BlockId, bool, Bounds<Pixels>)> {
-        if !self.list.viewport_bounds().contains(&p) { return None }
+    pub(super) fn picture_side_at_for(&self, p: Point<Pixels>, dragged: Option<BlockId>) -> Option<(BlockId, bool, Bounds<Pixels>)> {
+        if !self.list.viewport_bounds().contains(&p) {
+            return None;
+        }
         self.img.boxes.borrow().iter().find_map(|(&target, b)| {
-            if !self.core.takes_images_beside(target) || self.image_row_column_count(target) >= MAX_IMAGE_ROW_COLS {
+            if dragged == Some(target) {
+                return None;
+            }
+            if let Some(drag_id) = dragged {
+                if !self.core.can_move_image_beside(drag_id, target) {
+                    return None;
+                }
+                let same_row = self
+                    .core
+                    .parent_of(target)
+                    .and_then(|c| self.core.parent_of(c.id))
+                    .is_some_and(|g| {
+                        self.core
+                            .parent_of(drag_id)
+                            .and_then(|c| self.core.parent_of(c.id))
+                            .is_some_and(|dg| dg.id == g.id)
+                    });
+                if !same_row && self.image_row_column_count(target) >= MAX_IMAGE_ROW_COLS {
+                    return None;
+                }
+            } else if !self.core.takes_images_beside(target) || self.image_row_column_count(target) >= MAX_IMAGE_ROW_COLS {
                 return None;
             }
             let edge = b.size.width * 0.25;
@@ -3069,9 +3162,13 @@ impl Editor {
             let right = p.x >= b.right() - edge && p.x <= b.right() + px(24.);
             (mid && (left || right)).then(|| {
                 let x = if left { b.left() - px(4.) } else { b.right() + px(2.) };
-                (target, left, Bounds::from_corners(point(x, b.top()), point(x + px(2.), b.bottom())))
+                (target, left, Bounds::from_corners(point(x, b.top()), point(x + px(3.), b.bottom())))
             })
         })
+    }
+
+    fn picture_side_at(&self, p: Point<Pixels>) -> Option<(BlockId, bool, Bounds<Pixels>)> {
+        self.picture_side_at_for(p, None)
     }
 
     pub(super) fn caret_drop(&self) -> Option<(BlockId, DropPlace)> {
@@ -3886,5 +3983,77 @@ mod tests {
         assert!(!super::is_annotatable_src(".assets/a.png", false, false));
         assert!(!super::is_annotatable_src("https://example.com/a.png", false, true));
         assert!(!super::is_annotatable_src("http://example.com/a.png", false, true));
+    }
+
+    #[test]
+    fn annotation_pipeline_works_for_standalone_and_image_row_items() {
+        use crate::editor::core::Core;
+        use crate::editor::image_annotate::{AnnotatorState, SaveExecution, SaveMode, execute_save_mode};
+        use crate::model::{Document, ImageItem, ImageRow};
+        use fdl_core::image_annotate::{AnnotationItem, NormPoint, RgbaColor};
+
+        let dir = fdl_core::vfs::TestDir::new("omn-wave3-annotate");
+        let assets = dir.join(".assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let solo_png = photo(&assets, 32, 32);
+        let row_png = assets.join("row-item.png");
+        std::fs::copy(&solo_png, &row_png).unwrap();
+        let doc_path = dir.join("Note.md");
+        std::fs::write(&doc_path, "# Note\n").unwrap();
+
+        let solo_blk = ImageItem::new(solo_png.to_string_lossy().as_ref()).into_block();
+        let solo_id = solo_blk.id;
+        let row_blk = Block::image_row(
+            ImageRow::new(
+                vec![
+                    ImageItem::new(row_png.to_string_lossy().as_ref()),
+                    ImageItem::new(solo_png.to_string_lossy().as_ref()),
+                ],
+                vec![0.5, 0.5],
+            )
+            .unwrap(),
+        );
+        let row_child_id = row_blk.children[0].children[0].id;
+        let mut core = Core::new(Document { blocks: vec![solo_blk, row_blk], ..Default::default() });
+
+        let mut lb_ids = vec![];
+        core.doc.for_each_block(&mut |b: &Block| {
+            if matches!(b.kind, BlockKind::Image { .. }) {
+                lb_ids.push(b.id);
+            }
+        });
+        assert!(lb_ids.contains(&solo_id) && lb_ids.contains(&row_child_id));
+
+        for (bid, path) in [(solo_id, solo_png.clone()), (row_child_id, row_png.clone())] {
+            let mut ann = AnnotatorState::new(bid, path.clone(), None, dir.path().to_path_buf(), None);
+            assert_eq!(ann.block_id, bid);
+            ann.session.push_item(AnnotationItem::Rect {
+                start: NormPoint::new(0.1, 0.1),
+                end: NormPoint::new(0.8, 0.8),
+                color: RgbaColor::RED,
+                width: 3.,
+                filled: false,
+            });
+            ann.open_save_modal();
+            let scan = ann.save_modal.as_ref().unwrap().scan.clone();
+            let res = execute_save_mode(
+                SaveMode::CurrentRef,
+                dir.path(),
+                &path,
+                None,
+                None,
+                &scan,
+                &ann.session.doc,
+            );
+            let SaveExecution::OverwroteCurrent { new_path, .. } = res else {
+                panic!("expected OverwroteCurrent, got {res:?}");
+            };
+            assert!(new_path.exists());
+            if let Some(BlockKind::Image { src, .. }) = core.block_mut(bid).map(|b| &mut b.kind) {
+                *src = new_path.to_string_lossy().into_owned();
+            }
+        }
+        let _ = doc_path;
+        assert!(core.doc.blocks[1].as_image_row().is_some());
     }
 }

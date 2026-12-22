@@ -3111,6 +3111,8 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "数字" => "Number",
         "数字格式" => "Number format",
         "数据库" => "Database",
+        "嵌入文档" => "Embed Document",
+        "打开" => "Open",
         "整数" => "Integer",
         "新增字段" => "Add field",
         "新增记录" => "Add record",

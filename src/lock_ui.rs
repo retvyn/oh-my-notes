@@ -31,6 +31,7 @@ fn fmt2(en: &str, zh: &str, first: &str, second: &str) -> String {
     tpl.replacen("{}", first, 1).replacen("{}", second, 1)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn locked_message(err: &anyhow::Error) -> Option<String> {
     let locked = LockedError::from_anyhow(err)?;
     Some(describe_locked_error(locked))
@@ -273,6 +274,7 @@ pub fn locked_child_blocks_delete_toast(err: &LockedError) -> Toast {
         .description(describe_locked_error(err))
 }
 
+#[allow(dead_code)]
 pub fn render_lock_notice_card(
     by: &LockedBy,
     folder_name: &str,
@@ -349,20 +351,6 @@ pub fn render_lock_notice_card(
         })
         .into_any_element()
 }
-
-pub const INTEGRATION_HOOKS: &str = "\
-Wave 2 UI Integration Hooks for F1 (src/lock_ui.rs):
-1. src/main.rs: keep `mod lock_ui;` (remove #[allow(dead_code)] once wired)
-2. src/docmenu.rs & src/sidebar.rs:
-   - Insert `lock_ui::build_lock_menu_item` in page '...' menu and sidebar document row menu.
-   - Insert `lock_ui::build_folder_lock_menu_item` in subfolder and top-level space context menus.
-   - Render `lock_ui::render_sidebar_lock_icon` beside locked rows in sidebar tree.
-3. src/app.rs & src/editor/view.rs:
-   - Render `lock_ui::render_title_lock_badge` next to the open page title when locked.
-   - Render `lock_ui::render_readonly_banner` above the editor viewport when locked, and put Editor/Board/Table into read-only mode.
-   - On blocked edit/rename/move/delete/create attempts, call `self.show_toast_with(lock_ui::refused_locked_toast(...), cx)`.
-4. src/l10n/*.rs: add translations for F1 UI strings and switch `pick`/`fmt1`/`fmt2` to `tr`/`localized_format!`.
-";
 
 #[cfg(test)]
 mod tests {
