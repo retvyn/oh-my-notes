@@ -2410,6 +2410,9 @@ fn parse_image_row_html_block(b: &Block) -> Option<ImageRow> {
         return None;
     }
     let open_end = raw.find('>')?;
+    if open_end + 1 > raw.len().saturating_sub(6) {
+        return None;
+    }
     let open_tag = &raw[..=open_end];
     let class_attr = extract_html_attr(open_tag, "class")?;
     if !class_attr.split_whitespace().any(|c| c == "image-row") {
@@ -4802,5 +4805,10 @@ mod html_blocks {
         assert_eq!(parsed.items[0].align, Align::Left);
         assert_eq!(parsed.items[2].align, Align::Right);
         assert_eq!(write_file(&back, "", None), md);
+
+        let malformed = parse_file("<div class=\"image-row\" a=\"</div>\n", "Bad", None);
+        assert!(malformed.blocks.iter().all(|b| b.as_image_row().is_none()));
+        let empty_row = parse_file("<div class=\"image-row\"></div>\n", "Empty", None);
+        assert!(empty_row.blocks.iter().all(|b| b.as_image_row().is_none()));
     }
 }

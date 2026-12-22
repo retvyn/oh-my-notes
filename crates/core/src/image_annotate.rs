@@ -820,6 +820,10 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+const MAX_PNG_DIM: u32 = 16_384;
+const MAX_PNG_PIXELS: usize = 64 * 1024 * 1024;
+const MAX_PNG_INFLATE_BYTES: usize = 256 * 1024 * 1024 + 65_536;
+
 pub fn decode_png(bytes: &[u8]) -> Result<RgbaBuffer> {
     if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         bail!("Not a PNG file");
@@ -839,7 +843,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaBuffer> {
         let kind = &bytes[pos + 4..pos + 8];
         let data_start = pos + 8;
         let data_end = data_start.checked_add(len).ok_or_else(|| anyhow!("PNG chunk overflow"))?;
-        if data_end + 4 > bytes.len() {
+        let next_pos = data_end.checked_add(4).ok_or_else(|| anyhow!("PNG chunk overflow"))?;
+        if next_pos > bytes.len() {
             bail!("Truncated PNG chunk");
         }
         let payload = &bytes[data_start..data_end];
@@ -864,11 +869,15 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaBuffer> {
             b"IEND" => break,
             _ => {}
         }
-        pos = data_end + 4;
+        pos = next_pos;
     }
-    if width == 0 || height == 0 || bit_depth != 8 || interlace != 0 {
+    if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM || bit_depth != 8 || interlace != 0 {
         bail!("Unsupported PNG format (w={width} h={height} depth={bit_depth} interlace={interlace})");
     }
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&px| px <= MAX_PNG_PIXELS)
+        .ok_or_else(|| anyhow!("PNG dimensions exceed maximum allowed pixel count"))?;
     let bpp: usize = match color_type {
         0 => 1,
         2 => 3,
@@ -877,16 +886,29 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaBuffer> {
         6 => 4,
         _ => bail!("Unsupported PNG color type {color_type}"),
     };
-    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).map_err(|e| anyhow!("PNG inflate failed: {e:?}"))?;
-    let stride = (width as usize) * bpp;
-    if raw.len() < (stride + 1) * (height as usize) {
+    let stride = (width as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| anyhow!("PNG stride overflow"))?;
+    let row_bytes = stride
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("PNG row overflow"))?;
+    let expected_raw = row_bytes
+        .checked_mul(height as usize)
+        .filter(|&n| n <= MAX_PNG_INFLATE_BYTES)
+        .ok_or_else(|| anyhow!("PNG inflated size exceeds limit"))?;
+    let out_bytes = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("PNG RGBA buffer overflow"))?;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, expected_raw)
+        .map_err(|e| anyhow!("PNG inflate failed: {e:?}"))?;
+    if raw.len() < expected_raw {
         bail!("PNG image data too short");
     }
     let mut prev = vec![0u8; stride];
     let mut curr = vec![0u8; stride];
-    let mut pixels = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    let mut pixels = Vec::with_capacity(out_bytes);
     for y in 0..height as usize {
-        let row_start = y * (stride + 1);
+        let row_start = y * row_bytes;
         let filter = raw[row_start];
         let src = &raw[row_start + 1..row_start + 1 + stride];
         for i in 0..stride {
@@ -1319,16 +1341,124 @@ fn xml_escape_amp(s: &str) -> String {
     s.replace('&', "&amp;")
 }
 
+fn is_left_boundary(bytes: &[u8], start: usize) -> bool {
+    start == 0
+        || matches!(
+            bytes[start - 1],
+            b'/' | b'\\' | b'"' | b'\'' | b'(' | b'[' | b'<' | b'=' | b':' | b' ' | b'\t' | b'\r' | b'\n' | b'?'
+        )
+}
+
+fn is_right_boundary(bytes: &[u8], end: usize) -> bool {
+    end >= bytes.len()
+        || matches!(
+            bytes[end],
+            b'"' | b'\'' | b')' | b']' | b'>' | b'|' | b'#' | b'?' | b'&' | b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'}'
+        )
+}
+
+fn parent_matches(bytes: &[u8], start: usize, expected_parent: Option<&str>) -> bool {
+    let Some(expected) = expected_parent.filter(|p| !p.is_empty()) else {
+        return true;
+    };
+    if start == 0 || !matches!(bytes[start - 1], b'/' | b'\\') {
+        return true;
+    }
+    let prefix = &bytes[..start - 1];
+    let mut seg_start = prefix.len();
+    while seg_start > 0 {
+        let ch = prefix[seg_start - 1];
+        if matches!(ch, b'/' | b'\\' | b'"' | b'\'' | b'(' | b'[' | b'<' | b'=' | b':' | b' ' | b'\t' | b'\r' | b'\n') {
+            break;
+        }
+        seg_start -= 1;
+    }
+    let seg = std::str::from_utf8(&prefix[seg_start..]).unwrap_or("");
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return true;
+    }
+    let exp_last = expected.rsplit(['/', '\\']).next().unwrap_or(expected);
+    seg.eq_ignore_ascii_case(exp_last)
+        || decoded_doc_text(seg).eq_ignore_ascii_case(exp_last)
+}
+
+fn count_bounded(haystack: &str, needle: &str, expected_parent: Option<&str>) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let bytes = haystack.as_bytes();
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < haystack.len() {
+        let Some(rel) = haystack[pos..].find(needle) else { break };
+        let start = pos + rel;
+        let end = start + needle.len();
+        if is_left_boundary(bytes, start) && is_right_boundary(bytes, end) && parent_matches(bytes, start, expected_parent) {
+            count += 1;
+            pos = end;
+        } else {
+            pos = start + 1;
+            while pos < haystack.len() && !haystack.is_char_boundary(pos) {
+                pos += 1;
+            }
+        }
+    }
+    count
+}
+
+fn replace_bounded(text: &str, from: &str, to: &str, expected_parent: Option<&str>) -> (String, usize) {
+    if from.is_empty() || from == to {
+        return (text.to_string(), 0);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    while pos < text.len() {
+        let Some(rel) = text[pos..].find(from) else { break };
+        let start = pos + rel;
+        let end = start + from.len();
+        if is_left_boundary(bytes, start) && is_right_boundary(bytes, end) && parent_matches(bytes, start, expected_parent) {
+            out.push_str(&text[cursor..start]);
+            out.push_str(to);
+            count += 1;
+            cursor = end;
+            pos = end;
+        } else {
+            pos = start + 1;
+            while pos < text.len() && !text.is_char_boundary(pos) {
+                pos += 1;
+            }
+        }
+    }
+    out.push_str(&text[cursor..]);
+    (out, count)
+}
+
 fn count_asset_matches(text: &str, asset_rel: &str, file_name: &str) -> usize {
     if file_name.is_empty() {
         return 0;
     }
     let norm_rel = asset_rel.replace('\\', "/");
-    let rel_hits = if !norm_rel.is_empty() { text.matches(&norm_rel).count() } else { 0 };
-    let direct_hits = text.matches(file_name).count();
+    let expected_parent = Path::new(&norm_rel)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|p| !p.is_empty());
+    let rel_hits = if !norm_rel.is_empty() {
+        count_bounded(text, &norm_rel, None)
+    } else {
+        0
+    };
+    let direct_hits = count_bounded(text, file_name, expected_parent);
     let loose = decoded_doc_text(text);
-    let loose_hits = loose.matches(file_name).count();
-    rel_hits.max(direct_hits).max(loose_hits)
+    let loose_rel_hits = if !norm_rel.is_empty() {
+        count_bounded(&loose, &norm_rel, None)
+    } else {
+        0
+    };
+    let loose_hits = count_bounded(&loose, file_name, expected_parent);
+    rel_hits.max(direct_hits).max(loose_rel_hits).max(loose_hits)
 }
 
 pub fn scan_image_references(vault_root: &Path, asset_rel_path: &str) -> ReferenceScan {
@@ -1442,24 +1572,33 @@ pub struct OverwriteCurrentResult {
     pub replacements: usize,
 }
 
-fn replace_asset_in_text(text: &str, old_name: &str, new_name: &str) -> (String, usize) {
-    let variants = [
-        (old_name.to_string(), new_name.to_string()),
-        (percent_encode_spaces(old_name), percent_encode_spaces(new_name)),
-        (xml_escape_amp(old_name), xml_escape_amp(new_name)),
-        (xml_escape_amp(&percent_encode_spaces(old_name)), xml_escape_amp(&percent_encode_spaces(new_name))),
-    ];
+fn replace_asset_in_text(text: &str, old_rel: &str, new_rel: &str, old_name: &str, new_name: &str) -> (String, usize) {
+    let expected_parent = Path::new(old_rel)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|p| !p.is_empty());
+    let mut variants: Vec<(String, String, Option<&str>)> = Vec::new();
+    if !old_rel.is_empty() && !new_rel.is_empty() && old_rel != old_name {
+        variants.push((old_rel.to_string(), new_rel.to_string(), None));
+        variants.push((percent_encode_spaces(old_rel), percent_encode_spaces(new_rel), None));
+        variants.push((xml_escape_amp(old_rel), xml_escape_amp(new_rel), None));
+        variants.push((xml_escape_amp(&percent_encode_spaces(old_rel)), xml_escape_amp(&percent_encode_spaces(new_rel)), None));
+    }
+    variants.push((old_name.to_string(), new_name.to_string(), expected_parent));
+    variants.push((percent_encode_spaces(old_name), percent_encode_spaces(new_name), expected_parent));
+    variants.push((xml_escape_amp(old_name), xml_escape_amp(new_name), expected_parent));
+    variants.push((xml_escape_amp(&percent_encode_spaces(old_name)), xml_escape_amp(&percent_encode_spaces(new_name)), expected_parent));
     let mut out = text.to_string();
     let mut total = 0usize;
     let mut seen = Vec::new();
-    for (from, to) in variants {
+    for (from, to, parent_opt) in variants {
         if from.is_empty() || from == to || seen.contains(&from) {
             continue;
         }
         seen.push(from.clone());
-        let hits = out.matches(&from).count();
+        let (next, hits) = replace_bounded(&out, &from, &to, parent_opt);
         if hits > 0 {
-            out = out.replace(&from, &to);
+            out = next;
             total += hits;
         }
     }
@@ -1476,6 +1615,7 @@ pub fn overwrite_current_reference(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("Original image has invalid filename"))?;
+    let old_rel = rel_to_vault(vault_root, original_abs_path);
     let doc_bytes = crate::vfs::read(active_doc_path).context("Failed to read active document")?;
     let doc_text = String::from_utf8(doc_bytes).context("Active document is not valid UTF-8")?;
     let copy = save_annotated_copy(vault_root, original_abs_path, encoded_bytes)?;
@@ -1484,7 +1624,7 @@ pub fn overwrite_current_reference(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("Annotated copy has invalid filename"))?;
-    let (updated, replacements) = replace_asset_in_text(&doc_text, old_name, new_name);
+    let (updated, replacements) = replace_asset_in_text(&doc_text, &old_rel, &copy.new_rel_path, old_name, new_name);
     if replacements == 0 {
         let _ = crate::vfs::remove_file(&copy.new_abs_path);
         bail!("Active document no longer references {old_name}");
@@ -1737,5 +1877,74 @@ mod tests {
         assert_eq!(all.affected_references.len(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reference_scan_and_replace_respect_path_and_token_boundaries() {
+        let root = crate::vfs::TestDir::new("omn-img-boundaries");
+        let r = root.path();
+        std::fs::create_dir_all(r.join(".assets")).unwrap();
+        std::fs::create_dir_all(r.join("other")).unwrap();
+
+        let png = encode_png(&RgbaBuffer::new(8, 8, RgbaColor::GREEN)).unwrap();
+        let target = r.join(".assets/1.png");
+        std::fs::write(&target, &png).unwrap();
+        std::fs::write(
+            r.join("note.md"),
+            "![](.assets/1.png)\n![](.assets/11.png)\n![](.assets/fig1.png)\n![](.assets/1.png.bak)\n![](other/1.png)\n![[1.png]]\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("unrelated.md"), "![](.assets/11.png)\n![](.assets/fig1.png)\n![](other/1.png)\n").unwrap();
+
+        let scan = scan_image_references(r, ".assets/1.png");
+        assert_eq!(scan.references.len(), 1, "{:?}", scan.references);
+        assert_eq!(scan.references[0].doc_rel_path, "note.md");
+        assert_eq!(scan.references[0].match_count, 2);
+
+        let updated_png = encode_png(&RgbaBuffer::new(8, 8, RgbaColor::RED)).unwrap();
+        let res = overwrite_current_reference(r, &target, &r.join("note.md"), &updated_png).unwrap();
+        assert_eq!(res.replacements, 2);
+        let note = std::fs::read_to_string(r.join("note.md")).unwrap();
+        assert!(note.contains("![](.assets/1-annotated.png)"), "{note}");
+        assert!(note.contains("![[1-annotated.png]]"), "{note}");
+        assert!(note.contains("![](.assets/11.png)"), "{note}");
+        assert!(note.contains("![](.assets/fig1.png)"), "{note}");
+        assert!(note.contains("![](.assets/1.png.bak)"), "{note}");
+        assert!(note.contains("![](other/1.png)"), "{note}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decode_png_rejects_oversized_dimensions_overflows_and_zip_bombs() {
+        let mut huge = Vec::new();
+        huge.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&100_000u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&100_000u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        push_png_chunk(&mut huge, b"IHDR", &ihdr);
+        push_png_chunk(&mut huge, b"IEND", &[]);
+        assert!(decode_png(&huge).is_err());
+
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut small_ihdr = [0u8; 13];
+        small_ihdr[0..4].copy_from_slice(&2u32.to_be_bytes());
+        small_ihdr[4..8].copy_from_slice(&2u32.to_be_bytes());
+        small_ihdr[8] = 8;
+        small_ihdr[9] = 6;
+        push_png_chunk(&mut bomb, b"IHDR", &small_ihdr);
+        let big_payload = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; 128 * 1024], 6);
+        push_png_chunk(&mut bomb, b"IDAT", &big_payload);
+        push_png_chunk(&mut bomb, b"IEND", &[]);
+        assert!(decode_png(&bomb).is_err());
+
+        let mut overflow_chunk = b"\x89PNG\r\n\x1a\n".to_vec();
+        overflow_chunk.extend_from_slice(&u32::MAX.to_be_bytes());
+        overflow_chunk.extend_from_slice(b"IHDR");
+        overflow_chunk.extend_from_slice(&[0u8; 16]);
+        assert!(decode_png(&overflow_chunk).is_err());
     }
 }

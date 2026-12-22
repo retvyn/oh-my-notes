@@ -57,6 +57,7 @@ pub(super) struct SaveModalState {
 pub(super) struct AnnotatorState {
     pub session: AnnotationSession,
     pub source_path: PathBuf,
+    pub base_crop: Option<[f32; 4]>,
     pub vault_root: PathBuf,
     pub asset_rel: String,
     pub active_doc_path: Option<PathBuf>,
@@ -71,6 +72,7 @@ impl AnnotatorState {
     pub(super) fn new(
         block_id: BlockId,
         source_path: PathBuf,
+        base_crop: Option<[f32; 4]>,
         vault_root: PathBuf,
         active_doc_path: Option<PathBuf>,
     ) -> Self {
@@ -87,6 +89,7 @@ impl AnnotatorState {
         Self {
             session: AnnotationSession::new(),
             source_path,
+            base_crop,
             vault_root,
             asset_rel,
             active_doc_path,
@@ -224,13 +227,25 @@ pub(super) fn norm_to_screen(pt: NormPoint, img_rect: (f32, f32, f32, f32), rot:
     point(px(left + r.x.clamp(0., 1.) * w), px(top + r.y.clamp(0., 1.) * h))
 }
 
-pub(crate) fn bake_annotated_image_file(source: &Path, doc: &AnnotationDoc) -> anyhow::Result<Vec<u8>> {
+pub(super) fn cw_to_lb_rot(rot: Rotation) -> u8 {
+    (4 - rot.quarters()) % 4
+}
+
+pub(crate) fn bake_annotated_image_file(
+    source: &Path,
+    base_crop: Option<[f32; 4]>,
+    doc: &AnnotationDoc,
+) -> anyhow::Result<Vec<u8>> {
     let decoded = super::image::decode_shown(source)
         .ok_or_else(|| anyhow::anyhow!("Failed to decode source image"))?;
     let rgba = decoded.into_rgba8();
     let (w, h) = rgba.dimensions();
-    let base = RgbaBuffer::from_raw(w, h, rgba.into_raw())
+    let mut base = RgbaBuffer::from_raw(w, h, rgba.into_raw())
         .ok_or_else(|| anyhow::anyhow!("Invalid decoded RGBA buffer"))?;
+    if let Some(c) = base_crop {
+        let rect = CropRect { left: c[0], top: c[1], right: c[2], bottom: c[3] };
+        base = base.crop(rect);
+    }
     let composited = render_annotated_image(&base, doc);
     let fmt = format_from_path(source);
     encode_image(&composited, fmt, 90)
@@ -255,11 +270,12 @@ pub(super) fn execute_save_mode(
     mode: SaveMode,
     vault_root: &Path,
     source_path: &Path,
+    base_crop: Option<[f32; 4]>,
     active_doc_path: Option<&Path>,
     expected_scan: &ReferenceScan,
     doc: &AnnotationDoc,
 ) -> SaveExecution {
-    let encoded = match bake_annotated_image_file(source_path, doc) {
+    let encoded = match bake_annotated_image_file(source_path, base_crop, doc) {
         Ok(b) => b,
         Err(e) => return SaveExecution::Failed(e.to_string()),
     };
@@ -983,8 +999,8 @@ pub(super) fn render_save_modal(state: &AnnotatorState, cx: &mut Context<Editor>
 #[cfg(test)]
 mod tests {
     use super::{
-        SaveExecution, SaveMode, bake_annotated_image_file, execute_save_mode, norm_to_screen,
-        screen_to_norm,
+        SaveExecution, SaveMode, bake_annotated_image_file, cw_to_lb_rot, execute_save_mode,
+        norm_to_screen, screen_to_norm,
     };
     use fdl_core::image_annotate::{
         AnnotationItem, AnnotationSession, NormPoint, RgbaColor, Rotation, scan_image_references,
@@ -1006,6 +1022,10 @@ mod tests {
             let round = norm_to_screen(n, rect, rot);
             assert!((f32::from(round.x) - 220.).abs() < 1e-2 && (f32::from(round.y) - 110.).abs() < 1e-2, "{rot:?}");
         }
+        assert_eq!(cw_to_lb_rot(Rotation::Deg0), 0);
+        assert_eq!(cw_to_lb_rot(Rotation::Deg90), 3);
+        assert_eq!(cw_to_lb_rot(Rotation::Deg180), 2);
+        assert_eq!(cw_to_lb_rot(Rotation::Deg270), 1);
     }
 
     #[test]
@@ -1038,11 +1058,24 @@ mod tests {
             filled: true,
         });
 
-        let baked_png = bake_annotated_image_file(&png_path, &session.doc).unwrap();
+        let baked_png = bake_annotated_image_file(&png_path, None, &session.doc).unwrap();
         let dec_png = image::load_from_memory_with_format(&baked_png, image::ImageFormat::Png).unwrap();
         assert_eq!((dec_png.width(), dec_png.height()), (64, 48));
 
-        let baked_jpg = bake_annotated_image_file(&jpg_path, &session.doc).unwrap();
+        let mut rot_session = AnnotationSession::new();
+        rot_session.push_item(AnnotationItem::Stroke {
+            points: vec![NormPoint::new(0.5, 0.5)],
+            color: RgbaColor::RED,
+            width: 8.,
+        });
+        rot_session.rotate_cw();
+        let cropped_rot_png = bake_annotated_image_file(&png_path, Some([0.25, 0.25, 0.75, 0.75]), &rot_session.doc).unwrap();
+        let dec_cr = image::load_from_memory_with_format(&cropped_rot_png, image::ImageFormat::Png).unwrap().into_rgba8();
+        assert_eq!((dec_cr.width(), dec_cr.height()), (24, 32));
+        let center_px = dec_cr.get_pixel(12, 16);
+        assert!(center_px[0] > 200 && center_px[1] < 100, "{center_px:?}");
+
+        let baked_jpg = bake_annotated_image_file(&jpg_path, None, &session.doc).unwrap();
         let mut jd = jpeg_decoder::Decoder::new(std::io::Cursor::new(&baked_jpg));
         let pixels = jd.decode().unwrap();
         let info = jd.info().unwrap();
@@ -1054,17 +1087,17 @@ mod tests {
         let scan = scan_image_references(r, ".assets/sample.png");
         assert_eq!(scan.references.len(), 2);
 
-        let copy_res = execute_save_mode(SaveMode::Copy, r, &png_path, Some(&r.join("doc1.md")), &scan, &session.doc);
+        let copy_res = execute_save_mode(SaveMode::Copy, r, &png_path, None, Some(&r.join("doc1.md")), &scan, &session.doc);
         assert!(matches!(copy_res, SaveExecution::SavedCopy(..)));
 
-        let cur_res = execute_save_mode(SaveMode::CurrentRef, r, &png_path, Some(&r.join("doc1.md")), &scan, &session.doc);
+        let cur_res = execute_save_mode(SaveMode::CurrentRef, r, &png_path, None, Some(&r.join("doc1.md")), &scan, &session.doc);
         assert!(matches!(cur_res, SaveExecution::OverwroteCurrent { .. }));
 
-        let stale_all = execute_save_mode(SaveMode::AllRefs, r, &png_path, Some(&r.join("doc1.md")), &scan, &session.doc);
+        let stale_all = execute_save_mode(SaveMode::AllRefs, r, &png_path, None, Some(&r.join("doc1.md")), &scan, &session.doc);
         assert!(matches!(stale_all, SaveExecution::ConcurrentChange(_)));
 
         let fresh = scan_image_references(r, ".assets/sample.png");
-        let ok_all = execute_save_mode(SaveMode::AllRefs, r, &png_path, Some(&r.join("doc2.md")), &fresh, &session.doc);
+        let ok_all = execute_save_mode(SaveMode::AllRefs, r, &png_path, None, Some(&r.join("doc2.md")), &fresh, &session.doc);
         assert!(matches!(ok_all, SaveExecution::OverwroteAll { ref_count: 1, .. }));
 
         let _ = std::fs::remove_dir_all(&dir);

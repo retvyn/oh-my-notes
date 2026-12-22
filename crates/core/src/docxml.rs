@@ -630,13 +630,15 @@ fn parse_block(e: &Element<'_>, out: &mut Vec<Block>) {
         }
         "table" => Block::new(BlockKind::Table(parse_table(e)), RichText::default()),
         "source" => Block::new(BlockKind::File(file_of(e, FileView::Card)), RichText::default()),
-        "figure" if figure_source(e).is_some() => {
-            let view = if e.attr("view-type").is_some_and(|v| v.eq_ignore_ascii_case("preview")) { FileView::Preview } else { FileView::Card };
-            Block::new(BlockKind::File(file_of(figure_source(e).unwrap_or(e), view)), RichText::default())
-        }
-        "figure" if figure_doc_cite(e).is_some() => {
-            let embed = embed_of_figure(e).unwrap();
-            Block::embed(embed)
+        "figure" => {
+            if let Some(src) = figure_source(e) {
+                let view = if e.attr("view-type").is_some_and(|v| v.eq_ignore_ascii_case("preview")) { FileView::Preview } else { FileView::Card };
+                Block::new(BlockKind::File(file_of(src, view)), RichText::default())
+            } else if let Some(embed) = embed_of_figure(e) {
+                Block::embed(embed)
+            } else {
+                Block::new(BlockKind::Raw { tag: name.to_string(), xml: serialize_el(e) }, RichText::default())
+            }
         }
         _ if is_inline_object(name) => {
             let mut rt = RichText::default();
@@ -2439,6 +2441,10 @@ mod tests {
         let (summary_text, summary_link) = raw_summary(&serialize_embed_xml(&doc.blocks[0].as_embed().unwrap()));
         assert_eq!(summary_text, "Q4 Plan & Goals");
         assert_eq!(summary_link.as_deref(), Some("notes/plan.md"));
+
+        let empty_cite = parse("<title>T</title>\n<figure><cite type=\"doc\"/></figure>\n<figure view-type=\"Card\"><cite type=\"doc\" href=\"   \"/></figure>\n").unwrap();
+        assert_eq!(empty_cite.blocks.len(), 2);
+        assert!(empty_cite.blocks.iter().all(|b| matches!(b.kind, BlockKind::Raw { .. }) && b.as_embed().is_none()));
     }
 
     #[test]

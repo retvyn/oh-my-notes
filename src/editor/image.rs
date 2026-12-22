@@ -199,6 +199,43 @@ fn pick(en: &'static str, zh: &'static str) -> &'static str {
     }
 }
 
+fn resolve_annotate_vault_root(doc_dir: Option<&Path>, image_path: &Path, active_dir: PathBuf) -> PathBuf {
+    if image_path.starts_with(&active_dir) {
+        return active_dir;
+    }
+    if let Some(dir) = doc_dir {
+        if let Some(vault) = dir
+            .ancestors()
+            .find(|a| a.join(".obsidian").fs_is_dir())
+            .filter(|a| image_path.starts_with(a))
+        {
+            return vault.to_path_buf();
+        }
+        if image_path.starts_with(dir) {
+            return dir.to_path_buf();
+        }
+        if let Some(parent) = dir.parent().filter(|p| image_path.starts_with(p)) {
+            return parent.to_path_buf();
+        }
+    }
+    image_path.parent().map(Path::to_path_buf).unwrap_or(active_dir)
+}
+
+fn is_annotatable_src(src: &str, read_only: bool, on_disk_exists: bool) -> bool {
+    !read_only
+        && !src.starts_with("http://")
+        && !src.starts_with("https://")
+        && on_disk_exists
+}
+
+fn can_annotate_src(img: &ImageUi, src: &str, read_only: bool) -> bool {
+    is_annotatable_src(
+        src,
+        read_only,
+        img.on_disk(src).is_some_and(|(_, exists)| exists),
+    )
+}
+
 fn invalidate_cached_picture(path: &Path, window: &mut Window, cx: &mut App) {
     if let Some(e) = PICTURES.with(|p| p.get().cloned()) {
         let map = e.read(cx).0.clone();
@@ -1741,7 +1778,7 @@ impl Editor {
                         .on_mouse_down(MouseButton::Left, act(|e, id, window, cx| e.open_lightbox(id, window, cx))),
                 );
             widths.extend([tw::SEPARATOR, tw::BUTTON]);
-            if ok && !self.read_only {
+            if can_annotate_src(&self.img, src, self.read_only) {
                 bar = bar.child(
                     btn("itb-annotate", "pen-line")
                         .tip_above(pick("Annotate Image", "批注图片"), None)
@@ -1977,16 +2014,41 @@ impl Editor {
             }
             if lb.annotator.is_some() {
                 lb.annotator = None;
-                lb.rot = 0;
+                if lb.rot != 0 {
+                    lb.rot = 0;
+                    lb.tx = 0.;
+                    lb.ty = 0.;
+                    lb.need_fit = true;
+                }
                 return cx.notify();
             }
             *lb.ids.get(lb.ix).unwrap_or(&BlockId(0))
         };
+        let Some(BlockKind::Image { src, crop, .. }) = self.core.kind_of(cur) else { return };
+        if !can_annotate_src(&self.img, src, self.read_only) {
+            return;
+        }
+        let base_crop = valid_crop(*crop);
         let Some((path, ..)) = self.lb_source(cur) else { return };
-        let vault_root = crate::store::Store::active_dir();
+        let vault_root = resolve_annotate_vault_root(
+            self.doc_dir.as_deref(),
+            &path,
+            crate::store::Store::active_dir(),
+        );
         if let Some(lb) = &mut self.img.lightbox {
-            lb.annotator = Some(super::image_annotate::AnnotatorState::new(cur, path, vault_root, None));
-            lb.rot = 0;
+            lb.annotator = Some(super::image_annotate::AnnotatorState::new(
+                cur,
+                path,
+                base_crop,
+                vault_root,
+                None,
+            ));
+            if lb.rot != 0 {
+                lb.rot = 0;
+                lb.tx = 0.;
+                lb.ty = 0.;
+                lb.need_fit = true;
+            }
             lb.chrome = true;
             lb.chrome_t = Instant::now();
             cx.notify();
@@ -2051,31 +2113,64 @@ impl Editor {
     }
 
     pub(super) fn annotate_rotate(&mut self, cx: &mut Context<Self>) {
-        if let Some(lb) = &mut self.img.lightbox
+        let rotated = if let Some(lb) = &mut self.img.lightbox
             && let Some(ann) = &mut lb.annotator
         {
             ann.session.rotate_cw();
-            lb.rot = ann.session.doc.rotation.quarters();
+            lb.rot = super::image_annotate::cw_to_lb_rot(ann.session.doc.rotation);
+            lb.tx = 0.;
+            lb.ty = 0.;
+            lb.need_fit = true;
+            true
+        } else {
+            false
+        };
+        if rotated {
+            self.lb_clamp();
             cx.notify();
         }
     }
 
     pub(super) fn annotate_undo(&mut self, cx: &mut Context<Self>) {
-        if let Some(lb) = &mut self.img.lightbox
+        let changed = if let Some(lb) = &mut self.img.lightbox
             && let Some(ann) = &mut lb.annotator
             && ann.session.undo()
         {
-            lb.rot = ann.session.doc.rotation.quarters();
+            let rot = super::image_annotate::cw_to_lb_rot(ann.session.doc.rotation);
+            if lb.rot != rot {
+                lb.rot = rot;
+                lb.tx = 0.;
+                lb.ty = 0.;
+                lb.need_fit = true;
+            }
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.lb_clamp();
             cx.notify();
         }
     }
 
     pub(super) fn annotate_redo(&mut self, cx: &mut Context<Self>) {
-        if let Some(lb) = &mut self.img.lightbox
+        let changed = if let Some(lb) = &mut self.img.lightbox
             && let Some(ann) = &mut lb.annotator
             && ann.session.redo()
         {
-            lb.rot = ann.session.doc.rotation.quarters();
+            let rot = super::image_annotate::cw_to_lb_rot(ann.session.doc.rotation);
+            if lb.rot != rot {
+                lb.rot = rot;
+                lb.tx = 0.;
+                lb.ty = 0.;
+                lb.need_fit = true;
+            }
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.lb_clamp();
             cx.notify();
         }
     }
@@ -2128,7 +2223,12 @@ impl Editor {
     pub(super) fn annotate_exit(&mut self, cx: &mut Context<Self>) {
         if let Some(lb) = &mut self.img.lightbox {
             lb.annotator = None;
-            lb.rot = 0;
+            if lb.rot != 0 {
+                lb.rot = 0;
+                lb.tx = 0.;
+                lb.ty = 0.;
+                lb.need_fit = true;
+            }
             cx.notify();
         }
     }
@@ -2139,7 +2239,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (vault_root, source_path, active_doc_path, block_id, expected_scan, doc) = {
+        let (vault_root, source_path, base_crop, active_doc_path, block_id, expected_scan, doc) = {
             let Some(lb) = &mut self.img.lightbox else { return };
             let Some(ann) = &mut lb.annotator else { return };
             let Some(modal) = &mut ann.save_modal else { return };
@@ -2152,6 +2252,7 @@ impl Editor {
             (
                 ann.vault_root.clone(),
                 ann.source_path.clone(),
+                ann.base_crop,
                 ann.active_doc_path.clone(),
                 ann.block_id,
                 modal.scan.clone(),
@@ -2167,6 +2268,7 @@ impl Editor {
                         mode,
                         &vault_root,
                         &source_path,
+                        base_crop,
                         active_doc_path.as_deref(),
                         &expected_scan,
                         &doc,
@@ -2177,7 +2279,12 @@ impl Editor {
                 super::image_annotate::SaveExecution::SavedCopy(rel) => {
                     if let Some(lb) = &mut e.img.lightbox {
                         lb.annotator = None;
-                        lb.rot = 0;
+                        if lb.rot != 0 {
+                            lb.rot = 0;
+                            lb.tx = 0.;
+                            lb.ty = 0.;
+                            lb.need_fit = true;
+                        }
                     }
                     let msg = if crate::settings::lang() == crate::settings::Lang::Zh {
                         format!("已保存批注副本：{rel}")
@@ -2189,19 +2296,29 @@ impl Editor {
                 }
                 super::image_annotate::SaveExecution::OverwroteCurrent { new_path, new_rel } => {
                     e.core.checkpoint(EditKind::Other);
-                    if let Some(BlockKind::Image { src, crop, .. }) = e.core.block_mut(block_id).map(|b| &mut b.kind) {
-                        *src = if e.markdown {
-                            new_path.to_string_lossy().into_owned()
-                        } else {
+                    if let Some(BlockKind::Image { src, height, crop, .. }) = e.core.block_mut(block_id).map(|b| &mut b.kind) {
+                        *src = if !e.markdown
+                            && new_rel.contains('/')
+                            && new_path.starts_with(crate::store::Store::active_dir())
+                        {
                             new_rel.clone()
+                        } else {
+                            new_path.to_string_lossy().into_owned()
                         };
                         *crop = None;
+                        *height = None;
                     }
                     e.img.dims.borrow_mut().remove(&new_path);
                     e.img.generation = e.img.generation.wrapping_add(1);
                     if let Some(lb) = &mut e.img.lightbox {
+                        if let Some((_, _, Some(im))) = lb.rotated.take() {
+                            let _ = window.drop_image(im);
+                        }
+                        lb.thumbs.borrow_mut().remove(&new_path);
                         lb.annotator = None;
                         lb.rot = 0;
+                        lb.tx = 0.;
+                        lb.ty = 0.;
                         lb.need_fit = true;
                     }
                     e.changed_preserving_viewport(window, cx);
@@ -2212,6 +2329,15 @@ impl Editor {
                     );
                 }
                 super::image_annotate::SaveExecution::OverwroteAll { path, ref_count } => {
+                    let mut clear_ids = Vec::new();
+                    e.core.doc.for_each_block(&mut |b: &Block| {
+                        if let BlockKind::Image { src, crop, height, .. } = &b.kind
+                            && (crop.is_some() || height.is_some())
+                            && (b.id == block_id || e.img.local(src).as_deref() == Some(path.as_path()))
+                        {
+                            clear_ids.push(b.id);
+                        }
+                    });
                     invalidate_cached_picture(&path, window, cx);
                     e.img.dims.borrow_mut().remove(&path);
                     e.img.generation = e.img.generation.wrapping_add(1);
@@ -2222,7 +2348,19 @@ impl Editor {
                         lb.thumbs.borrow_mut().remove(&path);
                         lb.annotator = None;
                         lb.rot = 0;
+                        lb.tx = 0.;
+                        lb.ty = 0.;
                         lb.need_fit = true;
+                    }
+                    if !clear_ids.is_empty() {
+                        e.core.checkpoint(EditKind::Other);
+                        for bid in clear_ids {
+                            if let Some(BlockKind::Image { crop, height, .. }) = e.core.block_mut(bid).map(|b| &mut b.kind) {
+                                *crop = None;
+                                *height = None;
+                            }
+                        }
+                        e.changed_preserving_viewport(window, cx);
                     }
                     let msg = if crate::settings::lang() == crate::settings::Lang::Zh {
                         format!("已覆盖原图（原文件已备份至回收站，影响 {ref_count} 篇文档）")
@@ -2415,6 +2553,7 @@ impl Editor {
             let _ = this.update(cx, |e, cx| {
                 if let Some(lb) = &mut e.img.lightbox
                     && lb.chrome
+                    && lb.annotator.is_none()
                     && lb.last_move.elapsed() >= Duration::from_millis(4990)
                 {
                     lb.chrome = false;
@@ -2558,7 +2697,7 @@ impl Editor {
         };
         let k = ease_out((lb.chrome_t.elapsed().as_secs_f32() / FADE).min(1.));
         let chrome = if lb.chrome { k } else { 1. - k };
-        if !lb.chrome && k >= 1. { crate::devtools::hide_cursor(cx); }
+        if !lb.chrome && lb.annotator.is_none() && k >= 1. { crate::devtools::hide_cursor(cx); }
         let (sw, sh) = (w * lb.scale, h * lb.scale);
         let (left, top) = (vw / 2. + lb.tx - sw / 2., vh / 2. + lb.ty - sh / 2.);
         let backdrop = 0.8;
@@ -2712,8 +2851,12 @@ impl Editor {
             })
             .child(sep())
             .when(lb.diagram.is_none(), |d| {
+                let can_annotate = matches!(
+                    self.core.kind_of(id),
+                    Some(BlockKind::Image { src, .. }) if can_annotate_src(&self.img, src, self.read_only)
+                );
                 d.child(tool("lb-rotate", "rotate-ccw-square", crate::settings::text("旋转"), true, |e, _, cx| e.lb_rotate(cx)))
-                    .when(!self.read_only, |d| {
+                    .when(can_annotate, |d| {
                         d.child(tool("lb-annotate", "pen-line", pick("Annotate", "批注"), true, |e, window, cx| e.toggle_annotate(window, cx)))
                     })
             })
@@ -3692,5 +3835,56 @@ mod tests {
         for (src, want) in [(r"C:\Users\a\pic.png", r"C:\Users\a\pic.png"), ("C:/Users/a/pic.png", "C:/Users/a/pic.png"), (r"\\server\share\pic.png", r"\\server\share\pic.png"), ("file:///C:/Users/a%20b/pic.png", "C:/Users/a b/pic.png")] {
             assert_eq!(local_file(src), Some(std::path::PathBuf::from(want)), "{src}");
         }
+    }
+
+    #[test]
+    fn annotate_vault_root_and_source_guard() {
+        let dir = fdl_core::vfs::TestDir::new("ann-vault-root");
+        let active = dir.join("library");
+        let lib_img = active.join(".assets").join("a.png");
+        std::fs::create_dir_all(lib_img.parent().unwrap()).unwrap();
+        std::fs::write(&lib_img, b"png").unwrap();
+        assert_eq!(
+            super::resolve_annotate_vault_root(None, &lib_img, active.clone()),
+            active
+        );
+
+        let ext_vault = dir.join("ext-vault");
+        let sub_doc = ext_vault.join("notes").join("sub");
+        let ext_img = ext_vault.join("assets").join("fig.png");
+        std::fs::create_dir_all(ext_vault.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(&sub_doc).unwrap();
+        std::fs::create_dir_all(ext_img.parent().unwrap()).unwrap();
+        std::fs::write(&ext_img, b"png").unwrap();
+        assert_eq!(
+            super::resolve_annotate_vault_root(Some(&sub_doc), &ext_img, active.clone()),
+            ext_vault
+        );
+
+        let plain = dir.join("plain-folder");
+        let plain_sub = plain.join("chapter");
+        let plain_img = plain.join("img").join("shot.png");
+        std::fs::create_dir_all(&plain_sub).unwrap();
+        std::fs::create_dir_all(plain_img.parent().unwrap()).unwrap();
+        std::fs::write(&plain_img, b"png").unwrap();
+        assert_eq!(
+            super::resolve_annotate_vault_root(Some(&plain_sub), &plain_img, active.clone()),
+            plain
+        );
+
+        let standalone_dir = dir.join("standalone");
+        let standalone_img = standalone_dir.join("solo.png");
+        std::fs::create_dir_all(&standalone_dir).unwrap();
+        std::fs::write(&standalone_img, b"png").unwrap();
+        assert_eq!(
+            super::resolve_annotate_vault_root(Some(&plain_sub), &standalone_img, active),
+            standalone_dir
+        );
+
+        assert!(super::is_annotatable_src(".assets/a.png", false, true));
+        assert!(!super::is_annotatable_src(".assets/a.png", true, true));
+        assert!(!super::is_annotatable_src(".assets/a.png", false, false));
+        assert!(!super::is_annotatable_src("https://example.com/a.png", false, true));
+        assert!(!super::is_annotatable_src("http://example.com/a.png", false, true));
     }
 }
