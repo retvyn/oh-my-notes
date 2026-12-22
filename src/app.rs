@@ -198,6 +198,7 @@ fn menu_bar(markdown: bool) -> Vec<Menu> {
 
 pub fn bind_keys(cx: &mut App) {
     let keys = vec![
+        KeyBinding::new("cmd-a", crate::editor::keymap::SelectAll, Some("Workspace")),
         KeyBinding::new("cmd-z", crate::editor::keymap::Undo, Some("Workspace")),
         KeyBinding::new("cmd-shift-z", crate::editor::keymap::Redo, Some("Workspace")),
         KeyBinding::new("cmd-y", crate::editor::keymap::Redo, Some("Workspace")),
@@ -576,6 +577,9 @@ impl Workspace {
                 let _s = crate::devtools::span("activate");
                 crate::cloud::e2ee::FRONT.store(window.is_window_active(), std::sync::atomic::Ordering::Relaxed);
                 if window.is_window_active() {
+                    if window.focused(cx).is_none_or(|f| !f.is_rendered(window)) && this.focus.is_rendered(window) {
+                        window.focus(&this.focus, cx);
+                    }
                     cx.set_reduce_motion(crate::reduce_motion::on());
                     crate::settings::reread(this, cx);
                     if let Some(id) = &this.current { crate::quick_note::used(id, cx); }
@@ -603,7 +607,12 @@ impl Workspace {
                     TextFieldEvent::Down => this.move_search_sel(1, cx),
                     TextFieldEvent::Submit => {
                         if let Some(ix) = this.search_sel {
-                            this.pick_search(ix, window, cx)
+                            this.pick_search(ix, crate::tabs::OpenIn::Here, window, cx)
+                        }
+                    }
+                    TextFieldEvent::SecondarySubmit => {
+                        if let Some(ix) = this.search_sel {
+                            this.pick_search(ix, crate::tabs::OpenIn::Tab, window, cx)
                         }
                     }
                     TextFieldEvent::Cancel => this.close_search(window, cx),
@@ -945,7 +954,7 @@ impl Workspace {
     }
 
     pub fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_here(id, window, cx);
+        self.open_in(id, crate::tabs::OpenIn::Here, window, cx);
     }
 
     pub(crate) fn open_beside(&mut self, id: &str, sidebar_keys: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1030,11 +1039,15 @@ impl Workspace {
     }
 
     pub fn try_open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.open_in(id, crate::tabs::OpenIn::Here, window, cx)
+    }
+
+    pub(crate) fn try_open_in_place(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let _s = crate::devtools::span("try-open");
         if self.opening.as_deref().is_some_and(|o| o != id) { self.opening = None; self.preloaded = None; cx.notify(); }
         if self.history.is_some() { self.close_history(cx); }
         self.remember_scroll(cx);
-        if let Some(note) = self.entries.iter().find(|e| e.id == id).and_then(|e| e.note.clone()) { return self.try_open(&note, window, cx); }
+        if let Some(note) = self.entries.iter().find(|e| e.id == id).and_then(|e| e.note.clone()) { return self.try_open_in_place(&note, window, cx); }
         if self.entries.iter().any(|e| e.id == id && e.meta.folder.is_some()) { return self.open_folder(id, window, cx); }
         if self.view != View::Doc {
             self.view = View::Doc;
@@ -2277,7 +2290,7 @@ impl Workspace {
     }
 
     fn open_at(&mut self, id: &str, ordinal: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.try_open(id, window, cx) {
+        if !self.open_in(id, crate::tabs::OpenIn::Here, window, cx) {
             return;
         }
         let Some(ed) = self.editor.clone() else { return };
@@ -2931,6 +2944,9 @@ impl Workspace {
         crate::design::focus::root(div()
             .id("workspace")
             .key_context("Workspace"))
+            .on_action(cx.listener(|w, _: &crate::editor::keymap::SelectAll, window, cx| {
+                if w.select_sidebar_all(window, cx) { cx.stop_propagation(); } else { cx.propagate(); }
+            }))
             .capture_action(cx.listener(|w, _: &crate::editor::keymap::Undo, window, cx| w.capture_file_history(false, window, cx)))
             .capture_action(cx.listener(|w, _: &crate::editor::keymap::Redo, window, cx| w.capture_file_history(true, window, cx)))
             .track_focus(&self.focus)

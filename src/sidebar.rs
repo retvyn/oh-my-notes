@@ -22,19 +22,12 @@ const ROW_ITEM: f32 = crate::design::menu::ROW_H;
 const ROW_DIVIDER: f32 = crate::design::menu::SEP_H;
 const ROW_ITEMS: usize = 12;
 const ROW_DIVIDERS: usize = 2;
-const DOWNLOAD_INDEX: usize = 8;
-const DIVIDERS_BEFORE_DOWNLOAD: usize = 1;
 
 const fn row_menu_height(items: usize, dividers: usize) -> f32 {
     crate::design::menu::PAD * 2. + items as f32 * ROW_ITEM + dividers as f32 * ROW_DIVIDER
 }
 
-const fn row_sub_top(menu_top: f32) -> f32 {
-    menu_top + DOWNLOAD_INDEX as f32 * ROW_ITEM + DIVIDERS_BEFORE_DOWNLOAD as f32 * ROW_DIVIDER
-}
-
 const _: () = assert!(row_menu_height(ROW_ITEMS, ROW_DIVIDERS) == 409.);
-const _: () = assert!(row_sub_top(0.) == 264.5);
 
 pub(crate) const SB_X: f32 = 14.;
 
@@ -507,7 +500,14 @@ impl Workspace {
         let row = div().h(px(if idx == 1 { library_h() } else { SECTION_H })).pl(px(4.)).pt(px(SECTION_TOP)).flex().items_center().group(group.clone());
         if let (1, Some(sel)) = (idx, self.batch.as_ref()) {
             let n = sel.len();
-            let scope: Vec<String> = crate::tree::Tree::new(&self.entries).rows(|_| true).into_iter().filter(|(e, _)| self.in_batch_scope(&e.id)).take(BATCH_LIMIT).map(|(e, _)| e.id.clone()).collect();
+            let active_space = self.active_space_tree_scope();
+            let scope: Vec<String> = crate::tree::Tree::new(&self.entries)
+                .rows(|_| true)
+                .into_iter()
+                .filter(|(e, _)| self.in_batch_scope(&e.id) && active_space.as_ref().is_none_or(|k| &e.top == k))
+                .take(BATCH_LIMIT)
+                .map(|(e, _)| e.id.clone())
+                .collect();
             let all = n > 0 && n >= scope.len();
             return row
                 .child(
@@ -621,11 +621,12 @@ impl Workspace {
             .cursor_default()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |w, ev: &MouseDownEvent, window, cx| {
                     if w.rename.as_ref().is_some_and(|r| r.id == id) {
                         return;
                     }
                     w.row_menu = None;
+                    if in_lib { w.tree_cursor = Some(id.clone()); }
                     if in_lib && !ev.modifiers.shift && w.batch.as_ref().is_some_and(|b| b.contains(&id)) {
                         w.folder_drag.batch_press = true;
                         w.arm_folder_drag(&id, ev.position, cx);
@@ -633,6 +634,7 @@ impl Workspace {
                     }
                     if in_lib && (w.batch.is_some() || ev.modifiers.shift) && w.in_batch_scope(&id) {
                         w.toggle_check(&id);
+                        window.focus(&w.focus, cx);
                         cx.notify();
                         return;
                     }
@@ -641,10 +643,11 @@ impl Workspace {
                     else if pinned { w.arm_pin_drag(&id, ev.position, cx); }
                 }),
             )
-            .on_mouse_up(MouseButton::Middle, cx.listener({ let id = id2.clone(); move |w, _, window, cx| { let to = w.note_or(&id); w.open_in_new_tab(&to, false, window, cx) } }))
+            .on_mouse_up(MouseButton::Middle, cx.listener({ let id = id2.clone(); move |w, _, window, cx| { let to = w.note_or(&id); w.open_in(&to, crate::tabs::OpenIn::Behind, window, cx); } }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |w, ev: &MouseDownEvent, window, cx| {
+                    if in_lib { w.tree_cursor = Some(id2.clone()); }
                     let batch = in_lib && w.batch.is_some();
                     if batch && !w.batch.as_ref().is_some_and(|b| b.contains(&id2)) && !w.toggle_check(&id2) {
                         return;
@@ -995,13 +998,13 @@ impl Workspace {
                     .on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_child(&sub_doc, window, cx); })),
             ))
             .child(item("rm-tab", "plus", crate::settings::tr("在新标签页中打开", "Open in New Tab")).on_hover(set_sub(false))
-                .on_click(cx.listener({ let id = new_window.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_in_new_tab(&id, true, window, cx) } })))
+                .on_click(cx.listener({ let id = new_window.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_in(&id, crate::tabs::OpenIn::Tab, window, cx); } })))
             .child(item("rm-side", "page-width", crate::settings::tr("在右侧打开", "Open to the Side")).on_hover(set_sub(false))
-                .on_click(cx.listener({ let id = new_window.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_to_side(&id, window, cx) } })))
+                .on_click(cx.listener({ let id = new_window.clone(); move |w, _, window, cx| { w.row_menu = None; w.open_in(&id, crate::tabs::OpenIn::Side, window, cx); } })))
             .child(
                 item("rm-window", "copy", crate::settings::text("在新窗口中打开"))
                     .on_hover(set_sub(false))
-                    .on_click(cx.listener(move |w, _, window, cx| w.open_in_new_window(new_window.clone(), window, cx))),
+                    .on_click(cx.listener(move |w, _, window, cx| { w.open_in(&new_window, crate::tabs::OpenIn::Window, window, cx); })),
             )
             .child(
                 item("rm-copy", "copy", crate::settings::text("创建副本"))
@@ -1046,6 +1049,7 @@ impl Workspace {
             .child(divider())
             .child(
                 item("rm-download", "export", crate::settings::text("下载"))
+                    .child(crate::design::record_row("rm-download"))
                     .submenu(true)
                     .open(m.sub)
                     .on_hover(set_sub(true))
@@ -1067,15 +1071,9 @@ impl Workspace {
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, _, cx| w.ask_delete(&del, cx))),
             );
-        let extra = usize::from(child) + usize::from(convertible);
-        let menu_h = row_menu_height(ROW_ITEMS + extra, ROW_DIVIDERS);
         let (origin, corner) = (m.pos, m.corner);
         let room = crate::design::room(origin, corner);
         let scrolled = window.use_keyed_state("row-menu-scroll", cx, |_, _| ScrollHandle::new()).read(cx).clone();
-        let menu_top = match corner {
-            Anchor::BottomLeft | Anchor::BottomRight => f32::from(origin.y) - menu_h.min(room),
-            _ => f32::from(origin.y),
-        } + f32::from(scrolled.offset().y);
         let mut out = vec![
             deferred(anchored().anchor(corner).position(origin).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(room).scroll(&scrolled)))
                 .with_priority(2)
@@ -1084,28 +1082,24 @@ impl Workspace {
         if m.sub {
             let record = self.row_sub_bounds.clone();
             record.set(None);
-            let top = row_sub_top(menu_top + (usize::from(child) + usize::from(in_folder)) as f32 * ROW_ITEM);
-            let menu_w = ROW_MENU_W;
-            let left = match corner {
-                Anchor::TopRight | Anchor::BottomRight => origin.x - px(menu_w),
-                _ => origin.x,
-            };
-            out.push(
-                deferred(
-                    crate::design::beside(Bounds::new(point(left, px(top)), size(px(menu_w), px(0.))), 4., false).child(
-                        Popover::new("rm-download-menu")
-                            .menu()
-                            .submenu()
-                            .keyboard(crate::docmenu::on_ws(cx, |w, cx| { if let Some(m) = w.row_menu.as_mut() { m.sub = false; } cx.notify(); }))
-                            .w(px(crate::design::menu_w::SM))
-                            .child(canvas(move |b, _, _| record.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
-                            .when(crate::printing::SUPPORTED, |d| d.child(crate::docmenu::sub_item("rm-pdf", "PDF").on_click(cx.listener(move |w, _, window, cx| w.export_pdf(&pdf, window, cx)))))
-                            .child(crate::docmenu::sub_item("rm-md", "Markdown").on_click(cx.listener(move |w, _, _, cx| w.open_export_md(&dl, cx)))),
-                    ),
-                )
-                .with_priority(2)
-                .into_any_element(),
-            );
+            if let Some(row) = crate::design::painted_row("rm-download") {
+                out.push(
+                    deferred(
+                        crate::design::beside_row(row, false).child(
+                            Popover::new("rm-download-menu")
+                                .menu()
+                                .submenu()
+                                .keyboard(crate::docmenu::on_ws(cx, |w, cx| { if let Some(m) = w.row_menu.as_mut() { m.sub = false; } cx.notify(); }))
+                                .w(px(crate::design::menu_w::SM))
+                                .child(canvas(move |b, _, _| record.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
+                                .when(crate::printing::SUPPORTED, |d| d.child(crate::docmenu::sub_item("rm-pdf", "PDF").on_click(cx.listener(move |w, _, window, cx| w.export_pdf(&pdf, window, cx)))))
+                                .child(crate::docmenu::sub_item("rm-md", "Markdown").on_click(cx.listener(move |w, _, _, cx| w.open_export_md(&dl, cx)))),
+                        ),
+                    )
+                    .with_priority(2)
+                    .into_any_element(),
+                );
+            }
         } else {
             self.row_sub_bounds.set(None);
         }

@@ -25,10 +25,71 @@ pub fn tree_step(depths: &[usize], at: Option<usize>, key: &str, opens: impl Fn(
     })
 }
 
+pub(crate) fn sibling_scope(rows: &[(String, usize)], at: usize) -> Vec<String> {
+    let Some((id, depth)) = rows.get(at) else { return vec![] };
+    let depth = *depth;
+    if crate::shared_store::top_of_row(id).is_some() {
+        let rest = &rows[at + 1..];
+        let end = rest.iter().position(|(_, d)| *d <= depth).unwrap_or(rest.len());
+        return rest[..end]
+            .iter()
+            .filter(|(r, d)| *d == depth + 1 && crate::shared_store::top_of_row(r).is_none())
+            .map(|(r, _)| r.clone())
+            .collect();
+    }
+    let (start, end) = match rows[..at].iter().rposition(|(_, d)| *d < depth) {
+        Some(parent) => {
+            let p_depth = rows[parent].1;
+            let rest = &rows[parent + 1..];
+            let len = rest.iter().position(|(_, d)| *d <= p_depth).unwrap_or(rest.len());
+            (parent + 1, parent + 1 + len)
+        }
+        None => (0, rows.len()),
+    };
+    rows[start..end]
+        .iter()
+        .filter(|(r, d)| *d == depth && crate::shared_store::top_of_row(r).is_none())
+        .map(|(r, _)| r.clone())
+        .collect()
+}
+
 impl Workspace {
     fn tree_at(&self, rows: &[(String, usize)]) -> Option<usize> {
-        let pick = |id: &Option<String>| id.as_ref().and_then(|id| rows.iter().position(|r| &r.0 == id));
-        pick(&self.tree_cursor).or_else(|| pick(&self.current)).or_else(|| pick(&self.folder_current))
+        let pick = |id: Option<String>| id.and_then(|id| rows.iter().position(|r| r.0 == id));
+        pick(self.tree_cursor.clone())
+            .or_else(|| pick(self.current.as_deref().map(|c| self.row_of(c))))
+            .or_else(|| pick(self.folder_current.clone()))
+    }
+
+    pub(crate) fn select_sidebar_all(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.focus.is_focused(window)
+            || !self.sidebar_open
+            || self.focus_mode.on()
+            || matches!(self.view, crate::app::View::Settings | crate::app::View::Trash)
+            || self.layer_open(window)
+            || self.rename.is_some()
+            || self.row_menu.is_some()
+            || self.create_menu.is_some()
+            || self.doc_menu
+            || self.mode_menu
+            || self.history.is_some()
+        {
+            return false;
+        }
+        let rows = self.tree_rows();
+        let at = self.tree_at(&rows)
+            .or_else(|| self.batch.as_ref().and_then(|b| rows.iter().position(|(id, _)| b.contains(id))));
+        let Some(at) = at else { return false };
+        let ids: Vec<String> = sibling_scope(&rows, at)
+            .into_iter()
+            .filter(|id| self.in_batch_scope(id))
+            .take(crate::sidebar::BATCH_LIMIT)
+            .collect();
+        if ids.is_empty() { return false }
+        if self.batch.is_none() { self.batch_top = None; }
+        self.batch = Some(ids);
+        cx.notify();
+        true
     }
 
     pub(crate) fn enter_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -92,7 +153,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::tree_step;
+    use super::{sibling_scope, tree_step};
 
     #[test]
     fn arrows_walk_the_tree() {
@@ -112,5 +173,38 @@ mod tests {
         assert_eq!(tree_step(&d, None, "down", opens, open), Some(Ok(0)));
         assert_eq!(tree_step(&d, None, "up", opens, open), Some(Ok(3)));
         assert_eq!(tree_step(&d, Some(1), "x", opens, open), None);
+    }
+
+    #[test]
+    fn select_all_stays_in_focused_rows_parent_folder() {
+        let rows: Vec<(String, usize)> = vec![
+            ("folder-a".into(), 1),
+            ("a-1".into(), 2),
+            ("a-sub".into(), 2),
+            ("a-sub-1".into(), 3),
+            ("a-2".into(), 2),
+            ("doc-b".into(), 1),
+            ("folder-c".into(), 1),
+            ("c-1".into(), 2),
+        ];
+        assert_eq!(sibling_scope(&rows, 1), vec!["a-1", "a-sub", "a-2"]);
+        assert_eq!(sibling_scope(&rows, 4), vec!["a-1", "a-sub", "a-2"]);
+        assert_eq!(sibling_scope(&rows, 3), vec!["a-sub-1"]);
+        assert_eq!(sibling_scope(&rows, 5), vec!["folder-a", "doc-b", "folder-c"]);
+        assert_eq!(sibling_scope(&rows, 0), vec!["folder-a", "doc-b", "folder-c"]);
+        assert_eq!(sibling_scope(&rows, 7), vec!["c-1"]);
+        assert!(sibling_scope(&rows, 99).is_empty());
+
+        let with_top: Vec<(String, usize)> = vec![
+            (crate::shared_store::top_row("s1"), 0),
+            ("f1".into(), 1),
+            ("f1-doc".into(), 2),
+            ("d1".into(), 1),
+            (crate::shared_store::top_row("s2"), 0),
+            ("d2".into(), 1),
+        ];
+        assert_eq!(sibling_scope(&with_top, 0), vec!["f1", "d1"]);
+        assert_eq!(sibling_scope(&with_top, 3), vec!["f1", "d1"]);
+        assert_eq!(sibling_scope(&with_top, 2), vec!["f1-doc"]);
     }
 }

@@ -16,12 +16,8 @@ pub enum DocSub {
 const MENU_W: f32 = crate::design::menu_w::MD;
 const PAD: f32 = menu::PAD;
 
-thread_local! {
-    static ROWS: std::cell::RefCell<std::collections::HashMap<&'static str, Bounds<Pixels>>> = Default::default();
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Item { Setup, View, Read, Typewriter, Paragraph, FocusToggle, Refs, Mark, OnTop, Find, IndentAll, Move, Pin, Child, Window, Copy, Template, CopyMenu, Export, CopyMd, CopyPath, CopyRel, Print, Info, History, PageComment, Comments, Delete, Shortcuts, Rule }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Item { Setup, View, Read, Typewriter, Paragraph, FocusToggle, Refs, Mark, OnTop, Find, IndentAll, Move, Pin, Child, Window, Copy, Template, CopyMenu, Export, CopyMd, CopyPath, CopyRel, Print, Info, History, PageComment, Comments, Delete, Shortcuts, Settings, Rule }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page { Doc, Board, BoardFile, Table }
@@ -32,10 +28,10 @@ fn items(page: Page, child: bool) -> Vec<Item> {
     let top_rule: &[Item] = if crate::on_top::SUPPORTED { &[OnTop, Rule] } else { &[] };
     let top: &[Item] = if crate::on_top::SUPPORTED { &[OnTop] } else { &[] };
     let list: Vec<&[Item]> = match page {
-        Page::Doc => vec![&[Setup, View], top, &[Find, Rule, Move, Pin], child, &[Rule, Window, Copy, Template, Rule, CopyMenu, Export, Rule, Info, History, PageComment, Comments, Rule, Delete, Rule, Shortcuts]],
-        Page::Board => vec![&[View], top, &[Rule, Move, Pin], child, &[Rule, Window, Copy, Template, Rule, CopyMenu, Export, Rule, Info, History, Rule, Delete]],
-        Page::BoardFile => vec![top_rule, &[Move, Pin, Rule, Window, Copy, Template, Rule, CopyMenu, Export, Rule, Info, History, Rule, Delete]],
-        Page::Table => vec![top_rule, &[Move, Pin, Rule, Window, Copy, Template, Rule, CopyMenu, Rule, History, Rule, Delete]],
+        Page::Doc => vec![&[Setup, View], top, &[Find, Rule, Move, Pin], child, &[Rule, Window, Copy, Template, Rule, CopyMenu, Export, Rule, Info, History, PageComment, Comments, Rule, Delete, Rule, Shortcuts, Settings]],
+        Page::Board => vec![&[View], top, &[Rule, Move, Pin], child, &[Rule, Window, Copy, Template, Rule, CopyMenu, Export, Rule, Info, History, Rule, Delete, Rule, Settings]],
+        Page::BoardFile => vec![top_rule, &[Move, Pin, Rule, Window, Copy, Template, Rule, CopyMenu, Export, Rule, Info, History, Rule, Delete, Rule, Settings]],
+        Page::Table => vec![top_rule, &[Move, Pin, Rule, Window, Copy, Template, Rule, CopyMenu, Rule, History, Rule, Delete, Rule, Settings]],
     };
     let copy = !sub_items(page).copy.is_empty();
     let list: Vec<Item> = list.concat().into_iter().filter(|i| copy || *i != CopyMenu).collect();
@@ -60,10 +56,6 @@ fn tidy(list: Vec<Item>) -> Vec<Item> {
     for i in list { if i != Item::Rule || out.last().is_some_and(|l| *l != Item::Rule) { out.push(i) } }
     while out.last() == Some(&Item::Rule) { out.pop(); }
     out
-}
-
-fn record_row(key: &'static str) -> impl IntoElement {
-    canvas(move |b, _, _| ROWS.with(|m| { m.borrow_mut().insert(key, b); }), |_, _, _, _| {}).absolute().inset_0()
 }
 
 fn menu_item(id: &'static str, ic: &'static str, label: impl Into<SharedString>, sub: bool, open: bool) -> MenuItem {
@@ -301,7 +293,7 @@ impl Workspace {
             let tpl_id = dup_id.clone();
             let opener = |key: &'static str, glyph: &'static str, label: &'static str, s: DocSub| {
                 let open = sub == Some(s);
-                menu_item(key, glyph, label, true, open).child(record_row(key)).opens(open_sub(s)).on_hover(hover_sub(Some(s))).into_any_element()
+                menu_item(key, glyph, label, true, open).child(crate::design::record_row(key)).opens(open_sub(s)).on_hover(hover_sub(Some(s))).into_any_element()
             };
             let k = crate::shortcuts::hint;
             match item {
@@ -434,6 +426,13 @@ impl Workspace {
                         w.shortcuts = true;
                         cx.notify();
                     })).into_any_element(),
+                Item::Settings => menu_item("dm-settings", "settings-gear", crate::settings::text("设置"), false, false)
+                    .shortcut(k("workspace::OpenSettings", "⌘ + ,"))
+                    .on_hover(hover_sub(stay))
+                    .on_click(cx.listener(|w, _, _, cx| {
+                        w.close_doc_menu(cx);
+                        w.show_view(crate::app::View::Settings, cx);
+                    })).into_any_element(),
             }
         };
         for item in &list { menu = menu.child(make(*item, None)); }
@@ -457,10 +456,8 @@ impl Workspace {
             rows.into_iter().fold(Popover::new(key).menu().submenu().keyboard(shut_to(back)).w(px(w)).child(recorder()), |m, i| m.child(make(i, Some(stay)))).into_any_element()
         };
         let lists = sub_items(page);
-        let beside_row = |key: &'static str, el: AnyElement| ROWS.with(|m| m.borrow().get(key).copied()).map(|row| {
-            let span = Bounds::new(point(row.left() - px(PAD), row.top() - px(PAD)), size(row.size.width + px(2. * PAD), px(0.)));
-            deferred(crate::design::beside(span, 4., true).child(el)).with_priority(2).into_any_element()
-        });
+        let beside_row = |key: &'static str, el: AnyElement| crate::design::painted_row(key)
+            .map(|row| deferred(crate::design::beside_row(row, true).child(el)).with_priority(2).into_any_element());
         let view = || sub_menu("dm-view-menu", lists.view.clone(), DocSub::View, None, crate::design::menu_w::LG);
         let subs: Vec<(&'static str, AnyElement)> = match sub {
             Some(DocSub::View) => vec![("dm-view", view())],
@@ -592,5 +589,21 @@ pub(crate) fn loss_label(l: crate::markdown::Loss) -> &'static str {
         SubPages => tr("子页面列表", "subpage lists"),
         Unknown => tr("无法识别的内容（如书签、电子表格）", "content Oh My Notes doesn't recognize (bookmarks, sheets …)"),
         FrontMatter => tr("文件开头的 YAML 信息（front matter）", "the YAML front matter at the top of the file"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, Page, items};
+
+    #[test]
+    fn settings_is_last_in_every_page_menu() {
+        for page in [Page::Doc, Page::Board, Page::BoardFile, Page::Table] {
+            for child in [false, true] {
+                let list = items(page, child);
+                assert_eq!(list.last(), Some(&Item::Settings));
+                assert!(list.iter().filter(|i| **i == Item::Settings).count() == 1);
+            }
+        }
     }
 }

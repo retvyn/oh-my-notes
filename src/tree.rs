@@ -192,18 +192,53 @@ fn step_tree_scroll(
         if w.folder_drag.reveal_seq != seq || !w.sidebar_open {
             return;
         }
+        let mut ready = false;
         if let Some(i) = w.tree_rows().iter().position(|(r, _)| *r == row) {
-            w.tree_reveal(i);
-            cx.notify();
+            ready = w.tree_row_box(i).is_some() && f32::from(w.list_scroll.bounds().size.height) > 0.;
+            if ready {
+                w.tree_reveal(i);
+                cx.notify();
+            }
         }
         now_opening = w.folder_drag.has_opening_drawers();
-        keep_going = remaining > 0 && (now_opening || saw_opening_drawer);
+        keep_going = remaining > 0 && (!ready || now_opening || saw_opening_drawer);
     });
     if keep_going {
         window.on_next_frame(move |window, cx| {
             step_tree_scroll(this, row, seq, remaining - 1, now_opening, window, cx);
         });
     }
+}
+
+pub(crate) fn should_open_sidebar_for_reveal(focus_mode_on: bool, sidebar_open: bool) -> bool {
+    !focus_mode_on && !sidebar_open
+}
+
+fn ancestor_ids(entries: &[Entry], id: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut cur = entries.iter().find(|e| e.id == id);
+    while let Some(p) = cur.and_then(|e| e.meta.parent.as_deref()).and_then(|p| entries.iter().find(|e| e.id == p)) {
+        if p.id == id || out.iter().any(|seen| seen == &p.id) {
+            break;
+        }
+        out.push(p.id.clone());
+        cur = Some(p);
+    }
+    if out.first().is_some_and(|first| entries.iter().any(|e| &e.id == first && e.note.as_deref() == Some(id))) {
+        out.remove(0);
+    }
+    out.reverse();
+    out
+}
+
+fn row_id_of(entries: &[Entry], id: &str) -> String {
+    entries.iter().find(|e| e.note.as_deref() == Some(id)).map_or_else(|| id.to_string(), |f| f.id.clone())
+}
+
+pub(crate) fn reveal_target(entries: &[Entry], id: &str) -> (String, Vec<String>) {
+    let row = row_id_of(entries, id);
+    let ancestors = ancestor_ids(entries, &row);
+    (row, ancestors)
 }
 
 impl Workspace {
@@ -248,7 +283,7 @@ impl Workspace {
     }
 
     pub(crate) fn reveal_in_tree(&mut self, id: &str) {
-        let ids: Vec<String> = self.ancestors(id).iter().map(|e| e.id.clone()).collect();
+        let ids = ancestor_ids(&self.entries, id);
         self.expanded.extend(ids);
     }
 
@@ -267,6 +302,18 @@ impl Workspace {
         let row = self.row_of(id);
         self.reveal_in_tree(&row);
         self.scroll_in_tree(&row, window, cx);
+    }
+
+    pub(crate) fn reveal_search_pick(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (row, ancestors) = reveal_target(&self.entries, id);
+        if should_open_sidebar_for_reveal(self.focus_mode.on(), self.sidebar_open) {
+            self.set_sidebar(true, cx);
+        }
+        self.expanded.extend(ancestors);
+        self.tree_cursor = Some(row.clone());
+        self.update_sidebar_here();
+        self.scroll_in_tree(&row, window, cx);
+        cx.notify();
     }
 
     pub(crate) fn here_row(&self) -> Option<String> {
@@ -786,5 +833,36 @@ mod tests {
                 assert_eq!(shape(&a, &entries), shape(&b, &entries), "round {round}");
             }
         }
+    }
+
+    #[test]
+    fn search_pick_reveal_expands_all_ancestors_and_respects_focus_mode() {
+        let e = |id: &str, folder: bool, parent: Option<&str>| entry(id.into(), folder, parent.map(str::to_string), 0);
+        let mut entries = vec![
+            e("top:space-a", true, None),
+            e("folder-1", true, Some("top:space-a")),
+            e("folder-2", true, Some("folder-1")),
+            e("doc-deep", false, Some("folder-2")),
+            e("folder-note", true, Some("folder-1")),
+            e("doc-note", false, Some("folder-note")),
+        ];
+        entries[4].note = Some("doc-note".into());
+
+        let (row, ancestors) = super::reveal_target(&entries, "doc-deep");
+        assert_eq!(row, "doc-deep");
+        assert_eq!(ancestors, vec!["top:space-a", "folder-1", "folder-2"]);
+        let mut expanded: HashSet<String> = HashSet::new();
+        expanded.extend(ancestors.iter().cloned());
+        let above: Vec<&str> = ancestors.iter().map(String::as_str).collect();
+        assert_eq!(super::shown_row(&above, &row, |f| expanded.contains(f)), "doc-deep");
+
+        let (note_row, note_ancestors) = super::reveal_target(&entries, "doc-note");
+        assert_eq!(note_row, "folder-note");
+        assert_eq!(note_ancestors, vec!["top:space-a", "folder-1"]);
+
+        assert!(super::should_open_sidebar_for_reveal(false, false));
+        assert!(!super::should_open_sidebar_for_reveal(false, true));
+        assert!(!super::should_open_sidebar_for_reveal(true, false));
+        assert!(!super::should_open_sidebar_for_reveal(true, true));
     }
 }

@@ -10,7 +10,6 @@ pub const STRIP_H: f32 = crate::app::HEADER_H;
 const TAB_MAX_W: f32 = 256.;
 const TAB_MIN_W: f32 = 80.;
 const TITLE_W: f32 = 112.;
-const PINNED_W: f32 = 56.;
 const FLARE: f32 = 12.;
 const TOP_R: f32 = 10.;
 const OVERLAP: f32 = 2. * FLARE - 6.;
@@ -329,6 +328,35 @@ impl Glyph {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum OpenIn {
+    #[default]
+    Here,
+    Tab,
+    Behind,
+    Side,
+    Window,
+}
+
+impl OpenIn {
+    pub fn click(m: &Modifiers, cx: &App) -> Self { Self::held(m.secondary(cx)) }
+    pub fn held(secondary: bool) -> Self { if secondary { OpenIn::Behind } else { OpenIn::Here } }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Landing { Front, Showing(u64), NewTab { front: bool }, Side, Window }
+
+fn landing(how: OpenIn, tabs_on: bool, pinned: bool, front: Option<&str>, showing: Option<u64>, id: &str) -> Landing {
+    match how {
+        OpenIn::Window => Landing::Window,
+        _ if !tabs_on => Landing::Front,
+        OpenIn::Here if pinned && front.is_some_and(|t| t != id) => showing.map_or(Landing::NewTab { front: true }, Landing::Showing),
+        OpenIn::Here => Landing::Front,
+        OpenIn::Tab | OpenIn::Behind => showing.map_or(Landing::NewTab { front: how == OpenIn::Tab }, Landing::Showing),
+        OpenIn::Side => Landing::Side,
+    }
+}
+
 impl Workspace {
     fn swap_tab(&mut self, t: &mut TabState) {
         use std::mem::swap as s;
@@ -363,21 +391,30 @@ impl Workspace {
         match target {
             TRASH => self.show_view(View::Trash, cx),
             SETTINGS => self.show_view(View::Settings, cx),
-            id if self.entries.iter().any(|e| e.id == id) => { self.try_open(id, window, cx); }
+            id if self.entries.iter().any(|e| e.id == id) => { self.try_open_in_place(id, window, cx); }
             _ => {}
         }
     }
 
     pub(crate) fn tabs_on(&self) -> bool { !self.tabs.compact.get() }
 
-    pub(crate) fn open_here(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.tabs_on() && self.tabs.front_pinned() && self.target_now().is_some_and(|t| t != id) {
-            if let Some(t) = self.tab_showing(id) { self.activate_tab(t, window, cx); return true }
-            self.new_tab(Some(id.to_string()), true, window, cx);
-            return true;
+    pub(crate) fn open_in(&mut self, id: &str, how: OpenIn, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let id = self.note_or(id);
+        let now = self.target_now();
+        let to = landing(how, self.tabs_on(), self.tabs.front_pinned(), now.as_deref(), self.tab_showing(&id), &id);
+        match to {
+            Landing::Front => {
+                crate::crash::crumb("open", match self.store.kind(&id) { crate::store::DocKind::Board => "board", crate::store::DocKind::Table => "table", crate::store::DocKind::Doc => "doc" });
+                self.try_open_in_place(&id, window, cx)
+            }
+            Landing::Showing(t) => self.activate_tab(t, window, cx),
+            Landing::NewTab { front } => {
+                self.new_tab(Some(id.clone()), front, window, cx);
+                front && self.target_now().as_deref() == Some(id.as_str())
+            }
+            Landing::Side => { self.open_to_side(&id, window, cx); false }
+            Landing::Window => { self.open_in_new_window(id, window, cx); false }
         }
-        crate::crash::crumb("open", match self.store.kind(id) { crate::store::DocKind::Board => "board", crate::store::DocKind::Table => "table", crate::store::DocKind::Doc => "doc" });
-        self.try_open(id, window, cx)
     }
 
     pub(crate) fn tab_showing(&self, id: &str) -> Option<u64> {
@@ -394,9 +431,7 @@ impl Workspace {
     }
 
     pub(crate) fn open_in_new_tab(&mut self, id: &str, front: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tabs_on() { self.open(id, window, cx); return }
-        if let Some(t) = self.tab_showing(id) { self.activate_tab(t, window, cx); return }
-        self.new_tab(Some(id.to_string()), front, window, cx);
+        self.open_in(id, if front { OpenIn::Tab } else { OpenIn::Behind }, window, cx);
     }
 
     pub(crate) fn new_tab(&mut self, target: Option<String>, front: bool, window: &mut Window, cx: &mut Context<Self>) -> u64 {
@@ -1017,11 +1052,10 @@ impl Workspace {
             sc.settle.set(2);
         }
         let hovered = self.tabs.hovered;
-        let pinned_n = p.pinned();
-        let loose = p.tabs.len() - pinned_n;
-        let titled = loose == 0 || sc.width.get() == 0. || {
-            let room = sc.width.get() - left - right - 34. - pinned_n as f32 * PINNED_W + OVERLAP * p.tabs.len().saturating_sub(1) as f32;
-            room / loose as f32 >= TITLE_W
+        let n = p.tabs.len().max(1);
+        let titled = sc.width.get() == 0. || {
+            let room = sc.width.get() - left - right - 34. + OVERLAP * p.tabs.len().saturating_sub(1) as f32;
+            room / n as f32 >= TITLE_W
         };
         let tabs = p.tabs.iter().enumerate().map(|(i, t)| {
             let (title, glyph) = self.face_of(t);
@@ -1042,24 +1076,29 @@ impl Workspace {
                 .relative()
                 .h_full()
                 .flex_none()
-                .when(pinned, |d| d.w(px(PINNED_W)))
-                .when(!pinned, |d| d.flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W)))
+                .flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W))
                 .when(i > 0, |d| d.ml(px(-OVERLAP)))
                 .no_drag()
-                .tip_label_when(pinned, title.to_string())
                 .children(face)
                 .children(lit)
                 .when(divider, |d| d.child(div().absolute().left(px(OVERLAP / 2. - 1.)).top(px((STRIP_H - STRIP_TOP - FOOT - 16.) / 2.)).h(px(16.)).w(px(1.)).bg(Theme::line_sheet())))
                 .child(div().relative().size_full().flex().items_center().gap(px(6.)).pb(px(FOOT))
-                    .when(pinned, |d| d.justify_center())
-                    .when(!pinned, |d| d.pl(px(FLARE + 8.)).pr(px(FLARE + 6.)))
+                    .pl(px(FLARE + 8.)).pr(px(FLARE + 6.))
                     .text_size(px(theme::ui_font()))
                     .text_color(if active { Theme::text() } else { Theme::text_caption() })
                     .when(active && !focused, |d| d.opacity(0.85))
                     .child(glyph.el())
-                    .when(!pinned && titled, |d| d
+                    .when(titled, |d| d
                         .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(title.clone()))))
-                    .when(!pinned && !titled, |d| d.justify_between())
+                    .when(!titled, |d| d.justify_between())
+                    .when(pinned, |d| d
+                        .child(div().flex_none().size(px(20.)).flex().items_center().justify_center().rounded(px(4.))
+                            .id(("tab-pin", id))
+                            .hover(|s| s.bg(Theme::fill_hover_strong()))
+                            .child(icon("pin", 12., Theme::icon()))
+                            .tip_label(crate::settings::tr("取消固定", "Unpin").to_string(), crate::ui::TipSide::Below)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.toggle_tab_pin(id, cx); }))))
                     .when(!pinned, |d| d
                         .child(div().flex_none().size(px(20.)).flex().items_center().justify_center().rounded(px(4.))
                             .id(("tab-x", id))
@@ -1081,7 +1120,7 @@ impl Workspace {
                 .into_any_element()
         }).collect::<Vec<_>>();
         let handle = sc.handle.clone();
-        let want = p.tabs.iter().map(|t| if t.pinned { PINNED_W } else { TAB_MAX_W }).sum::<f32>() - OVERLAP * p.tabs.len().saturating_sub(1) as f32;
+        let want = TAB_MAX_W * p.tabs.len() as f32 - OVERLAP * p.tabs.len().saturating_sub(1) as f32;
         let row = div()
             .id(("strip-tabs", pane))
             .size_full()
@@ -1594,14 +1633,37 @@ fn drop_shade(d: Div, c: Corners<Pixels>) -> Div {
 }
 fn drop_bar() -> Hsla { crate::design::color::muted_foreground() }
 
-trait TipWhen: Sized { fn tip_label_when(self, on: bool, label: String) -> Self; }
-impl<T: crate::ui::TipExt> TipWhen for T {
-    fn tip_label_when(self, on: bool, label: String) -> Self { if on { self.tip_label(label, crate::ui::TipSide::Below) } else { self } }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Anchors, Axis, Layout, Pane, SETTINGS, SavedNode, SavedTab, TRASH, Tab, View, non_settings, saved_target_of, target_of};
+    use super::{Anchors, Axis, Landing, Layout, OpenIn, Pane, SETTINGS, SavedNode, SavedTab, TRASH, Tab, View, landing, non_settings, saved_target_of, target_of};
+
+    #[test]
+    fn a_pinned_tab_keeps_its_page() {
+        let open = |how, pinned, front: Option<&str>, showing| landing(how, true, pinned, front, showing, "b");
+        assert_eq!(open(OpenIn::Here, false, Some("a"), None), Landing::Front);
+        assert_eq!(open(OpenIn::Here, true, Some("a"), None), Landing::NewTab { front: true });
+        assert_eq!(open(OpenIn::Here, true, Some("a"), Some(7)), Landing::Showing(7));
+        assert_eq!(open(OpenIn::Here, true, Some("b"), Some(1)), Landing::Front);
+        assert_eq!(open(OpenIn::Here, true, None, None), Landing::Front);
+        assert_eq!(open(OpenIn::Here, true, Some(SETTINGS), None), Landing::NewTab { front: true });
+    }
+
+    #[test]
+    fn held_keys_and_menu_items_pick_the_tab() {
+        let open = |how, showing| landing(how, true, false, Some("a"), showing, "b");
+        assert_eq!(open(OpenIn::Behind, None), Landing::NewTab { front: false });
+        assert_eq!(open(OpenIn::Tab, None), Landing::NewTab { front: true });
+        assert_eq!(open(OpenIn::Tab, Some(3)), Landing::Showing(3));
+        assert_eq!(open(OpenIn::Behind, Some(3)), Landing::Showing(3));
+        assert_eq!(open(OpenIn::Side, None), Landing::Side);
+        assert_eq!(open(OpenIn::Window, None), Landing::Window);
+        for how in [OpenIn::Here, OpenIn::Tab, OpenIn::Behind, OpenIn::Side] {
+            assert_eq!(landing(how, false, true, Some("a"), None, "b"), Landing::Front, "{how:?}");
+        }
+        assert_eq!(landing(OpenIn::Window, false, false, None, None, "b"), Landing::Window);
+        assert_eq!(OpenIn::held(true), OpenIn::Behind);
+        assert_eq!(OpenIn::held(false), OpenIn::Here);
+    }
 
     #[test]
     fn another_page_in_the_same_tab_is_a_change() {

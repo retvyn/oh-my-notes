@@ -2,10 +2,15 @@ use super::style::*;
 use super::*;
 use crate::ui::ui_text;
 
+pub(crate) fn one_line(s: &str) -> String {
+    if !s.contains(['\n', '\r', '\u{2028}', '\u{2029}']) { return s.to_string() }
+    s.replace("\r\n", "\n").replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ")
+}
+
 fn text_line(s: String, color: Hsla, wrap: bool, cut: Option<Rc<std::cell::Cell<bool>>>) -> Div {
     let rtl = crate::editor::bidi::rtl_line(s.split('\n').next().unwrap_or(""));
     if wrap { div().w_full().text_color(color).line_height(px(20.)).overflow_hidden().when(rtl, |d| d.text_align(TextAlign::Right)).child(SharedString::from(s)) }
-    else { div().w_full().when(rtl, |d| d.flex().justify_end()).text_color(color).line_height(px(20.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(s).strut().map(|t| if rtl { t.end() } else { t }).map(|t| match cut { Some(c) => t.cut(c), None => t })) }
+    else { div().w_full().when(rtl, |d| d.flex().justify_end()).text_color(color).line_height(px(20.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(one_line(&s)).strut().map(|t| if rtl { t.end() } else { t }).map(|t| match cut { Some(c) => t.cut(c), None => t })) }
 }
 
 pub(crate) fn value_view(base: &Base, f: &Field, v: &Value, wrap: bool) -> AnyElement { value_view_cut(base, f, v, wrap, None) }
@@ -21,12 +26,12 @@ fn value_view_cut(base: &Base, f: &Field, v: &Value, wrap: bool, cut: Option<Rc<
             let other = f.opts.link_table.and_then(|t| base.table(t));
             chips().children(ids.iter().map(|id| {
                 let title = other.and_then(|t| t.record(*id).map(|r| t.title(r))).unwrap_or_default();
-                link_chip(if title.is_empty() { crate::settings::text("未命名记录") } else { &title })
+                link_chip(&if title.is_empty() { crate::settings::text("未命名记录").to_string() } else { one_line(&title) })
             })).into_any_element()
         }
         Value::Files(fs) => chips().children(fs.iter().map(|a| div().flex_none().h(px(22.)).max_w(px(160.)).px(px(6.)).rounded(px(4.)).border_1().border_color(line()).flex().items_center().gap(px(4.))
             .child(icon("paperclip", 12., Theme::text_caption()))
-            .child(div().text_size(px(12.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(a.name.clone()))))).into_any_element(),
+            .child(div().text_size(px(12.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(one_line(&a.name)))))).into_any_element(),
         Value::Number(n) if f.ty == FieldType::Rating => div().flex().items_center().gap(px(2.)).children((1..=f.stars()).map(|s| icon("star", 15., if (s as f64) <= *n { star() } else { crate::design::color::border() }))).into_any_element(),
         Value::Number(n) if f.ty == FieldType::Progress => div().w_full().flex().items_center().gap(px(8.))
             .child(div().flex_1().min_w(px(20.)).h(px(6.)).rounded(px(3.)).bg(crate::design::color::muted()).child(div().h_full().rounded(px(3.)).bg(Theme::primary()).w(relative(n.clamp(0., 1.) as f32))))
@@ -66,5 +71,21 @@ pub(crate) fn content(v: &TableView, base: &Base, _t: &Table, f: &Field, r: &Rec
         }
         FieldType::Note => match val { Value::Text(href) => notes::cell_view(v, href), _ => div().into_any_element() },
         _ => value_view_cut(base, f, val, wrap, cut),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_line;
+
+    #[test]
+    fn a_one_line_cell_has_no_line_breaks() {
+        assert_eq!(one_line("123\n你好啊你好啊"), "123 你好啊你好啊");
+        assert_eq!(one_line("a\r\nb\rc\u{2028}d\u{2029}e"), "a b c d e");
+        assert_eq!(one_line("\n\n"), "  ");
+        assert_eq!(one_line("plain"), "plain");
+        for s in ["x\ny", "x\r\ny", "x\ry", "x\u{2028}y", "x\u{2029}y"] {
+            assert!(!one_line(s).contains(['\n', '\r', '\u{2028}', '\u{2029}']));
+        }
     }
 }

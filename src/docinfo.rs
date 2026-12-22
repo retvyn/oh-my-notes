@@ -53,7 +53,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn render_doc_info(&self, _window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_doc_info(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let info = self.doc_info.clone()?;
         let g = crate::design::geo();
         let (lh, sec_lh) = (crate::design::text::primary_line(), crate::design::text::secondary_line());
@@ -61,6 +61,11 @@ impl Workspace {
         let section = |title: &'static str| {
             div().text_size(px(g.text)).line_height(px(lh)).font_weight(FontWeight::MEDIUM).text_color(crate::design::color::foreground()).child(crate::ui::ui_text(title).optical())
         };
+        let labels = ["创建时间", "最近修改", "总字数", "总字符数", "大小"].map(crate::settings::text);
+        let label_w = labels.iter().map(|l| {
+            let run = TextRun { len: l.len(), font: font(crate::theme::ui_family()), color: crate::design::color::muted_foreground(), background_color: None, underline: None, strikethrough: None };
+            f32::from(window.text_system().shape_line(SharedString::from(*l), px(g.text), &[run], None).width)
+        }).fold(0., f32::max).ceil();
         let tile = |label: &'static str, value: String, big: bool| {
             div()
                 .w(px(278.))
@@ -71,7 +76,7 @@ impl Workspace {
                 .gap(px(crate::design::space::S4))
                 .rounded(px(crate::design::R))
                 .bg(crate::design::color::muted())
-                .child(div().text_size(px(g.text)).line_height(px(lh)).text_color(crate::design::color::muted_foreground()).child(crate::ui::ui_text(label).optical()))
+                .child(div().flex_none().w(px(label_w)).text_size(px(g.text)).line_height(px(lh)).text_color(crate::design::color::muted_foreground()).child(crate::ui::ui_text(label).optical()))
                 .child(
                     div()
                         .text_size(px(if big { g.text + 6. } else { g.text }))

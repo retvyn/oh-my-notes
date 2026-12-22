@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 pub const SIDE_OFFSET: f32 = 4.;
 pub const EDGE: f32 = 8.;
+pub const SUB_GAP: f32 = SIDE_OFFSET;
+pub const SUB_RISE: f32 = PAD;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Align { Start, End }
@@ -24,6 +26,26 @@ pub fn hang(b: Bounds<Pixels>, align: Align, menu_h: Option<f32>) -> (Point<Pixe
 pub fn beside(menu: Bounds<Pixels>, gap: f32, left: bool) -> Anchored {
     let (corner, anchor, dx) = if left { (Anchor::TopLeft, Anchor::TopRight, -gap) } else { (Anchor::TopRight, Anchor::TopLeft, gap) };
     anchored().attach(menu, corner).anchor(anchor).offset(point(px(dx), px(0.))).snap_to_window_with_margin(margin())
+}
+
+pub(crate) fn row_menu_span(row: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(point(row.left() - px(PAD), row.top() - px(SUB_RISE)), size(row.size.width + px(2. * PAD), px(0.)))
+}
+
+pub fn beside_row(row: Bounds<Pixels>, left: bool) -> Anchored {
+    beside(row_menu_span(row), SUB_GAP, left)
+}
+
+thread_local! {
+    static SUB_ROWS: RefCell<std::collections::HashMap<&'static str, Bounds<Pixels>>> = Default::default();
+}
+
+pub fn record_row(key: &'static str) -> impl IntoElement {
+    canvas(move |b, _, _| SUB_ROWS.with(|m| { m.borrow_mut().insert(key, b); }), |_, _, _, _| {}).absolute().inset_0()
+}
+
+pub fn painted_row(key: &'static str) -> Option<Bounds<Pixels>> {
+    SUB_ROWS.with(|m| m.borrow().get(key).copied())
 }
 
 pub fn beside_in(menu_w: f32, top: f32, gap: f32, el: impl IntoElement) -> AnyElement {
@@ -114,7 +136,7 @@ impl RenderOnce for Popover {
                 .when(own_right, |d| d.pr(px(if padded { g.popover_pad } else { 0. } + room)))
                 .when_some(fit, |d, (h, (handle, bar))| d.max_h(px(h)).overflow_y_scroll().track_scroll(&handle).child(bar.render(&handle)))
                 .when(self.sub, |d| d.child(submenu_area()))
-                .when(menu && !self.sub, |d| d.child(canvas(|_, _, _| SUB.with(|s| s.borrow_mut().clear()), |_, _, _, _| {}).absolute().inset_0()))
+                .when(menu && !self.sub, |d| d.child(canvas(|_, _, _| SUB.with(|s| s.borrow_mut().clear()), |_, _, _, _| {}).absolute().top(relative(0.5)).left(relative(0.5)).size_0()))
         });
         let sub = self.sub;
         let d = match (keys, rows.clone()) {
@@ -340,7 +362,8 @@ fn end_grace(run: bool, window: &mut Window, cx: &mut App) {
 }
 
 pub fn submenu_area() -> impl IntoElement {
-    canvas(|b, _, _| SUB.with(|s| { let mut s = s.borrow_mut(); if s.len() >= 4 { s.remove(0); } s.push(b) }), |_, _, _, _| {}).absolute().inset_0()
+    let mark = |b: Bounds<Pixels>| Bounds::new(point(b.origin.x, b.origin.y - px(PAD)), size(b.size.width, b.size.height + px(2. * PAD)));
+    canvas(move |b, _, _| SUB.with(|s| { let mut s = s.borrow_mut(); if s.len() >= 4 { s.remove(0); } s.push(mark(b)) }), |_, _, _, _| {}).absolute().top(px(PAD)).bottom(px(PAD)).left_0().right_0()
 }
 
 fn row_sub(row: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
@@ -519,7 +542,7 @@ impl RenderOnce for MenuItem {
                 .when_some(checked, |d, on| d.child(div().flex_none().w(px(16.)).flex().justify_center().when(on, |d| d.child(icon("check", 16., fg)))))
                 .when(submenu, |d| d.child(icon("chevron-right", 16., fg)))
                 .when_some(switch, |d, on| d.child(match key { Some(k) => super::Switch::new(on).keyed(k), None => super::Switch::new(on) }))
-                .when(off, |d| d.child(div().absolute().inset_0().occlude()))
+                .when(off, |d| d.child(div().absolute().inset_0().block_mouse_except_scroll()))
         })
     }
 }
@@ -612,5 +635,15 @@ mod tests {
         assert!(!inside((700., 82.), sub, false, (700., 110.)), "straight down to 阅读模式");
         assert!(!inside((610., 52.), sub, false, (598., 20.)), "above the submenu");
         assert!(!inside((610., 52.), sub, false, (598., 180.)), "below the submenu");
+    }
+
+    #[test]
+    fn row_menu_span_reaches_parent_menu_edges() {
+        let row = b(24., 180., 216., 32.);
+        let span = super::row_menu_span(row);
+        assert_eq!(span.left(), px(24. - super::PAD));
+        assert_eq!(span.right(), px(24. + 216. + super::PAD));
+        assert_eq!(span.top(), px(180. - super::SUB_RISE));
+        assert_eq!(span.size.height, px(0.));
     }
 }

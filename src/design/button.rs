@@ -200,7 +200,7 @@ impl Button {
                     .children(extra)
                     .when(has_overlays && !placed, |d| d.relative())
                     .children(overlays)
-                    .when(disabled, |d| d.when(!placed, |d| d.relative()).child(div().absolute().inset_0().occlude()))
+                    .when(disabled, |d| d.when(!placed, |d| d.relative()).child(div().absolute().inset_0().block_mouse_except_scroll()))
             })
         };
         match id { Some(id) if !disabled && super::focus::showing(&id, window, cx) => out.opacity(1.), _ => out }

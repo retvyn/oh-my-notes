@@ -10,7 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     field,
-    [Backspace, DeleteToHome, Delete, Left, Right, SelectLeft, SelectRight, WordLeft, WordRight, SelectWordLeft, SelectWordRight, Home, End, SelectAll, Copy, Cut, Paste, Submit, ShiftSubmit, Cancel, Up, Down, Undo, Redo, Tab, ShiftTab]
+    [Backspace, DeleteToHome, Delete, DeleteWordBack, DeleteWordForward, Left, Right, SelectLeft, SelectRight, WordLeft, WordRight, SelectWordLeft, SelectWordRight, Home, End, FieldStart, FieldEnd, ExtendFieldStart, ExtendFieldEnd, ExtendHome, ExtendEnd, ExtendUp, ExtendDown, SelectAll, Copy, Cut, Paste, Submit, ShiftSubmit, SecondarySubmit, Cancel, Up, Down, Undo, Redo, Tab, ShiftTab]
 );
 
 pub(crate) fn clamp_range(s: &str, r: Range<usize>) -> Range<usize> {
@@ -24,6 +24,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", Backspace, c),
         KeyBinding::new("cmd-backspace", DeleteToHome, c),
         KeyBinding::new("delete", Delete, c),
+        KeyBinding::new("alt-backspace", DeleteWordBack, c),
+        KeyBinding::new("alt-delete", DeleteWordForward, c),
         KeyBinding::new("left", Left, c),
         KeyBinding::new("right", Right, c),
         KeyBinding::new("shift-left", SelectLeft, c),
@@ -36,12 +38,23 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-right", End, c),
         KeyBinding::new("home", Home, c),
         KeyBinding::new("end", End, c),
+        KeyBinding::new("cmd-up", FieldStart, Some("CommentField")),
+        KeyBinding::new("cmd-down", FieldEnd, Some("CommentField")),
+        KeyBinding::new("cmd-shift-up", ExtendFieldStart, Some("CommentField")),
+        KeyBinding::new("cmd-shift-down", ExtendFieldEnd, Some("CommentField")),
+        KeyBinding::new("cmd-shift-left", ExtendHome, Some("CommentField")),
+        KeyBinding::new("cmd-shift-right", ExtendEnd, Some("CommentField")),
+        KeyBinding::new("shift-home", ExtendHome, Some("CommentField")),
+        KeyBinding::new("shift-end", ExtendEnd, Some("CommentField")),
+        KeyBinding::new("shift-up", ExtendUp, Some("CommentField")),
+        KeyBinding::new("shift-down", ExtendDown, Some("CommentField")),
         KeyBinding::new("cmd-a", SelectAll, c),
         KeyBinding::new("cmd-c", Copy, c),
         KeyBinding::new("cmd-x", Cut, c),
         KeyBinding::new("cmd-v", Paste, c),
         KeyBinding::new("enter", Submit, c),
         KeyBinding::new("shift-enter", ShiftSubmit, c),
+        KeyBinding::new("cmd-enter", SecondarySubmit, c),
         KeyBinding::new("escape", Cancel, c),
         KeyBinding::new("up", Up, c),
         KeyBinding::new("down", Down, c),
@@ -59,6 +72,7 @@ pub enum TextFieldEvent {
     Changed,
     Submit,
     ShiftSubmit,
+    SecondarySubmit,
     Cancel,
     Up,
     Down,
@@ -89,6 +103,10 @@ pub struct TextField {
     pub align: Align,
     pub wrap: bool,
     pub multiline: bool,
+    pub(crate) comment_navigation: bool,
+    row_end: bool,
+    preferred_x: Option<Pixels>,
+    at_dismissed: Option<usize>,
     pub mono: bool,
     pub font_runs: Option<crate::editor::text::FontRuns>,
     pub font: Option<&'static str>,
@@ -102,6 +120,7 @@ pub struct TextField {
     pub tab_events: bool,
     pub shift_newline: bool,
     pub hide_caret: bool,
+    glide: crate::editor::caret_glide::CaretGlide,
     selecting: bool,
     pointer_hidden: bool,
     scroll: Rc<Cell<Pixels>>,
@@ -164,6 +183,10 @@ impl TextField {
             align: Align::Left,
             wrap: false,
             multiline: false,
+            comment_navigation: false,
+            row_end: false,
+            preferred_x: None,
+            at_dismissed: None,
             mono: false,
             font_runs: None,
             font: None,
@@ -177,6 +200,7 @@ impl TextField {
             tab_events: false,
             shift_newline: false,
             hide_caret: false,
+            glide: Default::default(),
             selecting: false,
             pointer_hidden: false,
             scroll: Rc::new(Cell::new(px(0.))),
@@ -192,6 +216,8 @@ impl TextField {
     }
 
     pub fn set_text(&mut self, s: &str, cx: &mut Context<Self>) {
+        self.reset_row();
+        self.at_dismissed = None;
         self.text = s.to_string();
         self.sel = self.text.len()..self.text.len();
         self.marked = None;
@@ -214,6 +240,8 @@ impl TextField {
     fn step(&mut self, back: bool, cx: &mut Context<Self>) -> bool {
         let now = self.snapshot();
         let Some(to) = self.history.step(back, now) else { return false };
+        self.reset_row();
+        self.at_dismissed = None;
         (self.text, self.sel, self.reversed) = (to.text, to.sel, to.reversed);
         self.marked = None;
         cx.emit(TextFieldEvent::Changed);
@@ -222,12 +250,14 @@ impl TextField {
     }
 
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.reset_row();
         self.sel = 0..self.text.len();
         self.reversed = false;
         cx.notify();
     }
 
     pub(crate) fn caret_to_end(&mut self, cx: &mut Context<Self>) {
+        self.reset_row();
         self.sel = self.text.len()..self.text.len();
         self.reversed = false;
         self.marked = None;
@@ -235,6 +265,7 @@ impl TextField {
     }
 
     pub fn select_range(&mut self, r: Range<usize>, cx: &mut Context<Self>) {
+        self.reset_row();
         let (a, b) = (r.start.min(r.end), r.start.max(r.end));
         self.sel = clamp_range(&self.text, a..b);
         self.reversed = false;
@@ -256,6 +287,7 @@ impl TextField {
     }
 
     fn move_to(&mut self, o: usize, cx: &mut Context<Self>) {
+        self.reset_row();
         self.history.typing_at = None;
         self.sel = o..o;
         self.reversed = false;
@@ -263,6 +295,7 @@ impl TextField {
     }
 
     fn select_to(&mut self, o: usize, cx: &mut Context<Self>) {
+        self.reset_row();
         self.history.typing_at = None;
         if self.reversed {
             self.sel.start = o;
@@ -287,6 +320,8 @@ impl TextField {
     fn replace(&mut self, range: Range<usize>, s: &str, cx: &mut Context<Self>) { self.replace_as(range, s, true, cx) }
 
     fn replace_as(&mut self, range: Range<usize>, s: &str, record: bool, cx: &mut Context<Self>) {
+        self.reset_row();
+        self.at_dismissed = None;
         let range = clamp_range(&self.text, range);
         let typed = range.is_empty() && !s.is_empty() && !s.contains(['\n', '\r']);
         if record { self.remember(range.start, typed); }
@@ -342,6 +377,18 @@ impl TextField {
         self.replace(self.sel.clone(), "", cx);
     }
 
+    fn delete_word(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.sel.is_empty() {
+            let to = word_end(&self.text, self.cursor(), forward, self.masked);
+            self.select_to(to, cx);
+        }
+        self.replace(self.sel.clone(), "", cx);
+    }
+
+    fn delete_word_back(&mut self, _: &DeleteWordBack, _: &mut Window, cx: &mut Context<Self>) { self.delete_word(false, cx) }
+
+    fn delete_word_forward(&mut self, _: &DeleteWordForward, _: &mut Window, cx: &mut Context<Self>) { self.delete_word(true, cx) }
+
     fn line_rtl(&self) -> bool {
         !self.masked && line_rtl_at(&self.text, self.cursor())
     }
@@ -371,12 +418,57 @@ impl TextField {
 
     fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) { self.move_h(true, true, true, cx); }
 
+    fn wrapped_nav(&self) -> bool {
+        self.comment_navigation || (self.wrap && self.shift_newline && !self.multiline)
+    }
+
+    fn reset_row(&mut self) {
+        self.row_end = false;
+        self.preferred_x = None;
+    }
+
+    fn place_caret(&mut self, offset: usize, end: bool, extend: bool, cx: &mut Context<Self>) {
+        let offset = self.text.floor_char_boundary(offset);
+        if extend { self.select_to(offset, cx) } else { self.move_to(offset, cx) }
+        self.row_end = end;
+    }
+
+    fn line_edge(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
+        let mut target = (if end { self.text.len() } else { 0 }, false);
+        if self.wrapped_nav() && !self.text.is_empty() {
+            let cache = self.cache.borrow();
+            if let Some(l) = cache.get(&self.id) {
+                let i = l.row_index_for_caret(self.cursor(), self.row_end);
+                if let Some(row) = l.rows.get(i) {
+                    target = if end != self.line_rtl() { (row.range.end, l.row_wraps(i)) } else { (row.range.start, false) };
+                }
+            }
+        }
+        self.place_caret(target.0, target.1, extend, cx);
+    }
+
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, cx);
+        self.line_edge(false, false, cx);
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.text.len(), cx);
+        self.line_edge(true, false, cx);
+    }
+
+    pub(crate) fn comment_step(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        if self.text.is_empty() || self.marked8().is_some() { return }
+        let (offset, end, x) = {
+            let cache = self.cache.borrow();
+            let Some(l) = cache.get(&self.id) else { return };
+            let i = l.row_index_for_caret(self.cursor(), self.row_end);
+            let x = self.preferred_x.unwrap_or_else(|| if self.row_end { l.position_at_row_end(self.cursor()).x } else { l.position_for(self.cursor()).x });
+            let (offset, end) = if !down && i == 0 { (0, false) }
+                else if down && i + 1 >= l.rows.len() { (self.text.len(), false) }
+                else { l.caret_in_row(if down { i + 1 } else { i - 1 }, x) };
+            (offset, end, x)
+        };
+        self.place_caret(offset, end, extend, cx);
+        self.preferred_x = Some(x);
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -407,6 +499,11 @@ impl TextField {
             return self.replace(self.sel.clone(), "\n", cx);
         }
         cx.emit(TextFieldEvent::Submit);
+    }
+
+    fn secondary_submit(&mut self, _: &SecondarySubmit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.multiline { return cx.propagate() }
+        cx.emit(TextFieldEvent::SecondarySubmit);
     }
 
     fn shift_submit(&mut self, _: &ShiftSubmit, _: &mut Window, cx: &mut Context<Self>) {
@@ -458,6 +555,9 @@ impl TextField {
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        if self.wrap && self.shift_newline && !self.multiline {
+            self.at_dismissed = Some(self.cursor());
+        }
         cx.emit(TextFieldEvent::Cancel);
     }
 
@@ -465,12 +565,18 @@ impl TextField {
         if self.multiline {
             return self.move_line(-1., cx);
         }
+        if !self.comment_navigation && self.wrap && self.shift_newline && !at_mention_active(&self.text, self.cursor(), self.at_dismissed) {
+            return self.comment_step(false, false, cx);
+        }
         cx.emit(TextFieldEvent::Up);
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
         if self.multiline {
             return self.move_line(1., cx);
+        }
+        if !self.comment_navigation && self.wrap && self.shift_newline && !at_mention_active(&self.text, self.cursor(), self.at_dismissed) {
+            return self.comment_step(true, false, cx);
         }
         cx.emit(TextFieldEvent::Down);
     }
@@ -600,6 +706,8 @@ impl EntityInputHandler for TextField {
             self.remember(r.start, r.is_empty());
         }
         let (sel, marked) = compose(&mut self.text, &self.sel, self.marked.clone(), range, s, new_sel);
+        self.reset_row();
+        self.at_dismissed = None;
         (self.sel, self.marked) = (sel, marked);
         self.reversed = false;
         cx.emit(TextFieldEvent::Changed);
@@ -629,6 +737,7 @@ impl EntityInputHandler for TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
+        self.glide.frame();
         let (size, line_height) = resolve_size(self.size, self.line_height, crate::theme::ui_font());
         let color = resolve_color(self.color, self.init_dark);
         let placeholder_color = resolve_placeholder_color(self.placeholder_color, self.init_dark);
@@ -658,10 +767,10 @@ impl Render for TextField {
             placeholder_dx: 0.,
             selection: (focused && !self.sel.is_empty()).then(|| self.shown(self.sel.start)..self.shown(self.sel.end)),
             caret: Some(self.shown(self.cursor())),
-            caret_row_end: false,
+            caret_row_end: self.row_end,
             fit_content: false,
             inert: false,
-            glide: None,
+            glide: (focused && !self.hide_caret && !self.masked && crate::settings::smooth_caret()).then(|| self.glide.clone()),
             marked: if self.masked { None } else { self.marked8() },
             cache: self.cache.clone(),
             show_caret: focused && !self.hide_caret && self.sel.is_empty(),
@@ -681,7 +790,7 @@ impl Render for TextField {
         div()
             .id(("text-field", self.id.0))
             .track_focus(&self.focus)
-            .key_context("TextField")
+            .key_context(if self.wrapped_nav() { "TextField CommentField" } else { "TextField" })
             .cursor(CursorStyle::IBeam)
             .relative()
             .flex_1()
@@ -690,6 +799,8 @@ impl Render for TextField {
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete_to_home))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_back))
+            .on_action(cx.listener(Self::delete_word_forward))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::select_left))
@@ -700,12 +811,21 @@ impl Render for TextField {
             .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(|f, _: &FieldStart, _, cx| f.move_to(0, cx)))
+            .on_action(cx.listener(|f, _: &FieldEnd, _, cx| f.move_to(f.text.len(), cx)))
+            .on_action(cx.listener(|f, _: &ExtendFieldStart, _, cx| f.select_to(0, cx)))
+            .on_action(cx.listener(|f, _: &ExtendFieldEnd, _, cx| f.select_to(f.text.len(), cx)))
+            .on_action(cx.listener(|f, _: &ExtendHome, _, cx| f.line_edge(false, true, cx)))
+            .on_action(cx.listener(|f, _: &ExtendEnd, _, cx| f.line_edge(true, true, cx)))
+            .on_action(cx.listener(|f, _: &ExtendUp, _, cx| f.comment_step(false, true, cx)))
+            .on_action(cx.listener(|f, _: &ExtendDown, _, cx| f.comment_step(true, true, cx)))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::shift_submit))
+            .on_action(cx.listener(Self::secondary_submit))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
@@ -776,6 +896,21 @@ fn line_rtl_at(text: &str, offset: usize) -> bool {
     crate::editor::bidi::rtl_line(text[start..].split('\n').next().unwrap_or(""))
 }
 
+fn word_end(text: &str, cursor: usize, forward: bool, masked: bool) -> usize {
+    if masked { return if forward { text.len() } else { 0 } }
+    move_h_offset(text, &(cursor..cursor), cursor, forward, true, true)
+}
+
+fn at_mention_active(text: &str, cursor: usize, dismissed: Option<usize>) -> bool {
+    if dismissed == Some(cursor) { return false }
+    let o = text.floor_char_boundary(cursor);
+    let line_start = text[..o].rfind('\n').map_or(0, |i| i + 1);
+    let before = &text[line_start..o];
+    let Some((idx, ch)) = before.char_indices().rev().find(|&(_, c)| matches!(c, '@' | '＠')) else { return false };
+    let q = &before[idx + ch.len_utf8()..];
+    q.chars().count() <= 40 && !q.ends_with(' ')
+}
+
 fn move_h_offset(text: &str, sel: &Range<usize>, cursor: usize, forward: bool, word: bool, extend: bool) -> usize {
     if !extend && !sel.is_empty() {
         return if forward { sel.end } else { sel.start };
@@ -793,6 +928,26 @@ mod tests {
     use super::*;
 
     fn at(text: &str) -> Snapshot { Snapshot { text: text.into(), sel: text.len()..text.len(), reversed: false } }
+
+    #[core::prelude::v1::test]
+    fn option_delete_takes_a_word() {
+        let t = "Weekly notes draft";
+        assert_eq!(&t[word_end(t, t.len(), false, false)..], "draft");
+        assert_eq!(&t[..word_end(t, 0, true, false)], "Weekly");
+        assert_eq!(word_end(t, 12, false, true), 0);
+        assert_eq!(word_end(t, 12, true, true), t.len());
+        assert_eq!(word_end("", 0, false, false), 0);
+    }
+
+    #[core::prelude::v1::test]
+    fn comment_at_mention_guard_yields_to_wrapped_navigation() {
+        assert!(at_mention_active("see @doc", 8, None));
+        assert!(at_mention_active("see ＠笔记", "see ＠笔记".len(), None));
+        assert!(!at_mention_active("see @doc", 8, Some(8)));
+        assert!(!at_mention_active("see @doc ", 9, None));
+        assert!(!at_mention_active("see @doc\nsecond line", "see @doc\nsecond line".len(), None));
+        assert!(!at_mention_active("plain wrapped comment", 21, None));
+    }
 
     #[core::prelude::v1::test]
     fn typing_joins_one_step() {

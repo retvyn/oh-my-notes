@@ -27,7 +27,7 @@ pub use field::{Field, FieldSize, Label, Textarea};
 pub use morph::IconMorph;
 pub use scroll::ScrollBar;
 pub use status::{Avatar, Notice, Progress, Spinner, StatusDot};
-pub use menu::{Align, MenuItem, MenuLabel, MenuSeparator, Popover, beside, menu_has_focus, beside_in, hang, room, sub_hover, sub_move, submenu_area};
+pub use menu::{Align, MenuItem, MenuLabel, MenuSeparator, Popover, beside, beside_row, record_row, painted_row, menu_has_focus, beside_in, hang, room, sub_hover, sub_move, submenu_area};
 pub use toolbar::{ButtonGroup, ButtonGroupSeparator, Toggle, ToggleGroup, ToggleSize, Toolbar};
 
 pub const CONTROL_CURSOR: gpui::CursorStyle = gpui::CursorStyle::PointingHand;

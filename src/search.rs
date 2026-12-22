@@ -1,7 +1,7 @@
 use crate::app::Workspace;
 use crate::settings::display_title;
 use crate::store::Entry;
-use crate::design::{Button, ButtonSize, Dialog, Pointer as _, Segment, Segmented, Separator, scrim};
+use crate::design::{Button, ButtonSize, Dialog, Pointer as _, Separator, scrim};
 use crate::theme::{self, Theme};
 use crate::ui::{ROW_RADIUS, TipExt, TipSide, format_visit, icon, ui_runs, ui_text};
 use gpui::{prelude::FluentBuilder, *};
@@ -45,17 +45,36 @@ pub(crate) struct SearchOptions {
     pub case: bool,
     pub word: bool,
     pub title_only: bool,
-    pub here: bool,
 }
 
 impl SearchOptions {
     pub(crate) fn has_active_filter(self) -> bool {
-        self.case || self.word || self.title_only || self.here
+        self.case || self.word || self.title_only
     }
 
     pub(crate) fn reset_for_open(&mut self) {
         self.title_only = false;
     }
+}
+
+pub(crate) fn apply_active_space_scope(entries: &[Entry], active_space: Option<&str>, mask: &mut [bool]) {
+    let Some(space) = active_space else { return };
+    for (m, e) in mask.iter_mut().zip(entries) {
+        *m |= e.top != space || crate::shared_store::top_of_row(&e.id).is_some();
+    }
+}
+
+fn search_scope_label(active_space_name: Option<&str>) -> Option<&str> {
+    active_space_name.filter(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn recent_entries(entries: &[Entry], mask: &[bool]) -> Vec<usize> {
+    let mut recent: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].note.is_none() && !entries[i].meta.attachment() && !mask.get(i).copied().unwrap_or(false))
+        .collect();
+    recent.sort_by_key(|&i| std::cmp::Reverse(entries[i].meta.opened.max(entries[i].meta.modified)));
+    recent.truncate(RECENT);
+    recent
 }
 
 fn wordy(c: char) -> bool {
@@ -387,6 +406,7 @@ pub(crate) struct SearchCache {
     generation: u64,
     hits: Option<Hits>,
     pub(crate) options: SearchOptions,
+    pub(crate) menu: Option<(usize, Point<Pixels>)>,
     ascii: Option<(&'static str, u32, [f32; 128])>,
     prop_keys: std::rc::Rc<Vec<String>>,
 }
@@ -428,7 +448,7 @@ impl SearchCache {
         let o = self.options;
         if !matches!(&self.hits, Some(h) if h.generation == self.generation && h.q == q && h.options == o && h.twins == twins) {
             let filters = prop_filters(q);
-            let plain = SearchOptions { here: false, ..o } == SearchOptions::default();
+            let plain = o == SearchOptions::default();
             let ts = terms(q);
             let tags: Vec<String> = q.split_whitespace().filter_map(tag_term).map(str::to_lowercase).collect();
             let hit = |text: &str, lower: &str, t: &str| if plain { lower.contains(t) } else { find_opt(text, lower, t, o, 0).is_some() };
@@ -646,7 +666,11 @@ impl Workspace {
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.still_loading(cx) { return }
         self.sync_open_search_entry(cx);
-        self.search_cache.borrow_mut().options.reset_for_open();
+        {
+            let mut cache = self.search_cache.borrow_mut();
+            cache.options.reset_for_open();
+            cache.menu = None;
+        }
         self.search_open = true;
         self.search_sel = Some(0);
         self.row_menu = None;
@@ -669,6 +693,7 @@ impl Workspace {
             return;
         }
         self.search_open = false;
+        self.search_cache.borrow_mut().menu = None;
         if let Some(ed) = &self.editor {
             { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
         } else {
@@ -681,7 +706,44 @@ impl Workspace {
         (!self.search_results(cx).is_empty()).then_some(0)
     }
 
-    pub(crate) fn pick_search(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn result_clicks(&self, d: Stateful<Div>, row: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        d.on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| w.pick_search(row, crate::tabs::OpenIn::click(&ev.modifiers(), cx), window, cx)))
+            .on_mouse_up(MouseButton::Middle, cx.listener(move |w, _, window, cx| w.pick_search(row, crate::tabs::OpenIn::Behind, window, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                w.search_sel = Some(row);
+                w.search_cache.borrow_mut().menu = Some((row, ev.position));
+                cx.notify();
+            }))
+    }
+
+    fn search_result_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::design::{MenuItem, Popover};
+        use crate::tabs::OpenIn;
+        let (row, pos) = self.search_cache.borrow().menu?;
+        let go = |id: &'static str, ic: &'static str, label: &'static str, how: OpenIn| {
+            MenuItem::new(id).icon(ic).label(label)
+                .on_click(cx.listener(move |w, _, window, cx| w.pick_search(row, how, window, cx)))
+        };
+        let menu = Popover::new("search-result-menu")
+            .menu()
+            .w(px(crate::design::menu_w::SM))
+            .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.search_cache.borrow_mut().menu = None; cx.notify(); }))
+            .child(go("sr-tab", "plus", crate::settings::tr("在新标签页中打开", "Open in New Tab"), OpenIn::Tab))
+            .child(go("sr-side", "page-width", crate::settings::tr("在右侧打开", "Open to the Side"), OpenIn::Side))
+            .child(go("sr-window", "copy", crate::settings::text("在新窗口中打开"), OpenIn::Window));
+        Some(
+            anchored()
+                .anchor(Anchor::TopLeft)
+                .position(pos)
+                .snap_to_window_with_margin(crate::design::menu::margin())
+                .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(menu.fit(crate::design::room(pos, Anchor::TopLeft))))
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn pick_search(&mut self, row: usize, how: crate::tabs::OpenIn, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_cache.borrow_mut().menu = None;
         let (q, o) = (self.search_query(cx), self.search_options());
         let Some(&(i, at)) = self.search_items(&q).get(row) else { return };
         let e = &self.entries[i];
@@ -689,17 +751,28 @@ impl Workspace {
         let top = e.top.clone();
         let at = at.or_else(|| body_hit(e, &q, o).then_some(0));
         let anchor = at.and_then(|at| hit_anchor(&e.body, at, &q, o));
+        if how == crate::tabs::OpenIn::Behind {
+            self.open_in(&id, how, window, cx);
+            window.focus(&self.search.focus_handle(cx), cx);
+            return cx.notify();
+        }
         self.close_search(window, cx);
         if !top.is_empty() && self.resolved_active_space().is_some_and(|s| s.1 != top) {
             self.activate_space_only(&top, cx);
         }
         self.record_space_last_doc(&id);
-        self.open(&id, window, cx);
+        self.open_in(&id, how, window, cx);
+        if how != crate::tabs::OpenIn::Window {
+            self.reveal_search_pick(&id, window, cx);
+        }
         if let Some(ed) = &self.editor {
             if let Some((term, line, nth)) = anchor && self.current.as_deref() == Some(id.as_str()) {
                 ed.update(cx, |e, cx| e.reveal_body_hit(&term, Some((&line, nth)), window, cx));
             }
-            { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
+            if self.view == crate::app::View::Doc {
+                let f = ed.read(cx).focus.clone();
+                window.focus(&f, cx);
+            }
         }
     }
 
@@ -738,28 +811,23 @@ impl Workspace {
     }
 
     fn search_mask(&self) -> Vec<bool> {
-        let top = self.store.active_top().unwrap_or_default();
-        let mut mask = self.store.twins(&self.entries, &top);
-        if self.search_options().here && self.search_scopes().is_some() {
-            for (m, e) in mask.iter_mut().zip(&self.entries) { *m |= e.top != top; }
-        }
+        let active = self.active_space_tree_scope();
+        let top = active.as_deref().unwrap_or("");
+        let mut mask = self.store.twins(&self.entries, top);
+        apply_active_space_scope(&self.entries, active.as_deref(), &mut mask);
         mask
     }
 
-    fn search_scopes(&self) -> Option<String> {
-        let tops = self.store.shown_tops();
-        if tops.len() < 2 { return None }
-        let top = self.store.active_top()?;
-        tops.into_iter().find(|t| t.0 == top).map(|t| t.1)
+    fn active_search_space_name(&self) -> Option<String> {
+        self.resolved_active_space().map(|(_, _, name, meta)| {
+            meta.space_name.filter(|s| !s.trim().is_empty()).unwrap_or(name)
+        })
     }
 
     fn search_rows(&self, q: &str) -> Vec<usize> {
         let twins = self.search_mask();
         if q.is_empty() {
-            let mut recent: Vec<usize> = (0..self.entries.len()).filter(|&i| self.entries[i].note.is_none() && !self.entries[i].meta.attachment() && !twins[i]).collect();
-            recent.sort_by_key(|&i| std::cmp::Reverse(self.entries[i].meta.opened.max(self.entries[i].meta.modified)));
-            recent.truncate(RECENT);
-            return recent;
+            return recent_entries(&self.entries, &twins);
         }
         self.search_cache.borrow_mut().rows(&self.entries, q, twins).rows.clone()
     }
@@ -827,7 +895,7 @@ impl Workspace {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |w, _, window, cx| w.pick_search(row, window, cx)))
+            .map(|d| self.result_clicks(d, row, cx))
             .child(entry_icon(e))
             .child(result_info(e, crate::entries::path_line(&self.entries.folder_path(&e.id)), q, o, summary, INFO_W, window))
     }
@@ -851,7 +919,7 @@ impl Workspace {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |w, _, window, cx| w.pick_search(ix, window, cx)))
+            .map(|d| self.result_clicks(d, ix, cx))
             .child(
                 div()
                     .flex_1()
@@ -967,7 +1035,7 @@ impl Workspace {
         let grow = (theme::ui_font() - 13.).max(0.) * 2.;
         let vh = f32::from(window.viewport_size().height);
         let dialog_h = 630f32.min(vh - 120.).max(200.);
-        let footer_h = if self.search_scopes().is_some() { 44. + grow } else { 36. + grow };
+        let footer_h = 36. + grow;
 
         let input = div()
             .flex_none()
@@ -1032,7 +1100,7 @@ impl Workspace {
             );
         }
         if results.is_empty() && !q.is_empty() {
-            let base_twins = self.store.twins(&self.entries, &self.store.active_top().unwrap_or_default());
+            let base_twins = self.search_mask();
             let hidden = self.search_cache.borrow_mut().has_unfiltered_hit(&self.entries, &q, &base_twins);
             let msg = if hidden && o.title_only {
                 crate::settings::tr("当前仅搜索标题，正文中存在匹配结果", "Titles only is on — matches exist in document bodies")
@@ -1109,13 +1177,22 @@ impl Workspace {
             .whitespace_nowrap()
             .overflow_hidden()
             .child(div().flex_1().min_w_0().overflow_hidden().child(ui_text(crate::settings::tr("支持 ↑↓ 键选择、Enter 键打开", "Use ↑↓ to select, Enter to open"))))
-            .children(self.search_scopes().map(|name| {
-                let here = o.here;
-                Segmented::new().named("search-scope").flex_none()
-                    .child(Segment::new(("search-scope", 0usize), crate::settings::tr("全部文件夹", "All folders")).selected(!here)
-                        .on_click(cx.listener(|w, _, window, cx| if w.search_options().here { w.toggle_search_option(|o| o.here = false, window, cx) })))
-                    .child(Segment::new(("search-scope", 1usize), name).selected(here)
-                        .on_click(cx.listener(|w, _, window, cx| if !w.search_options().here { w.toggle_search_option(|o| o.here = true, window, cx) })))
+            .children(self.active_search_space_name().as_deref().and_then(|n| search_scope_label(Some(n))).map(str::to_string).map(|name| {
+                div()
+                    .flex_none()
+                    .max_w(px(180.))
+                    .ml(px(8.))
+                    .px(px(8.))
+                    .h(px(22. + (theme::ui_font() - 13.).max(0.)))
+                    .rounded(px(6.))
+                    .bg(crate::design::color::muted())
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(g.text_xs))
+                    .text_color(Theme::text_caption())
+                    .child(icon("folder", 12., Theme::icon_muted()).flex_none())
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(name)))
             }));
 
         let modal = Dialog::new("search-dialog")
@@ -1130,12 +1207,14 @@ impl Workspace {
             .child(div().flex_1().min_h_0().relative().flex().flex_col().child(list).child(self.folder_page.search_scrollbar.render(&self.search_scroll)))
             .child(footer);
 
+        let menu = self.search_result_menu(cx);
         Some(
             deferred(
                 scrim()
                     .id("search-mask")
                     .on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| w.close_search(window, cx)))
-                    .child(modal),
+                    .child(modal)
+                    .children(menu),
             )
             .with_priority(3)
             .into_any_element(),
@@ -1187,7 +1266,7 @@ mod tests {
         assert_eq!(all("Apple apple APPLE", "apple", SearchOptions::default()), ["Apple", "apple", "APPLE"]);
         assert_eq!(all("Apple apple APPLE", "Apple", CASE), ["Apple"]);
         assert_eq!(all("pineapple apples apple_pie (apple) 吃apple了 Apple.", "apple", WORD), ["apple", "apple", "Apple"]);
-        assert_eq!(all("Apple apple Apples", "Apple", SearchOptions { case: true, word: true, title_only: false, here: false }), ["Apple"]);
+        assert_eq!(all("Apple apple Apples", "Apple", SearchOptions { case: true, word: true, title_only: false }), ["Apple"]);
         assert_eq!(all("a.b a.bc xa.b", "a.b", WORD), ["a.b"]);
         assert_eq!((all("中文内容测试内容", "内容", WORD), all("İstanbul istanbul", "istanbul", WORD).len()), (vec!["内容".into(), "内容".into()], 1));
 
@@ -1199,7 +1278,7 @@ mod tests {
         cache.options = TITLE;
         assert_eq!(rows(&mut cache, &opt_entries, "rust"), [0, 2]);
         assert!(snippet("learn rust", "rust", TITLE).is_none());
-        cache.options = SearchOptions { case: true, word: true, title_only: true, here: false };
+        cache.options = SearchOptions { case: true, word: true, title_only: true };
         assert_eq!(rows(&mut cache, &opt_entries, "Rust"), [0]);
         cache.options = SearchOptions::default();
 
@@ -1299,7 +1378,58 @@ mod tests {
         assert_eq!(cache.rows(&live, "新标题", none).rows, [0]);
     }
 
-    const CASE: SearchOptions = SearchOptions { case: true, word: false, title_only: false, here: false };
-    const WORD: SearchOptions = SearchOptions { case: false, word: true, title_only: false, here: false };
-    const TITLE: SearchOptions = SearchOptions { case: false, word: false, title_only: true, here: false };
+    #[test]
+    fn search_is_strictly_scoped_to_active_space() {
+        let mut s1_top = entry(&crate::shared_store::top_row("work"), "Work", "");
+        s1_top.top = "work".into();
+        let mut s1_doc = entry("w1", "Roadmap", "shared keyword alpha");
+        s1_doc.top = "work".into();
+        s1_doc.meta.opened = 100;
+        let mut s1_only = entry("w2", "Sprint", "work-only token");
+        s1_only.top = "work".into();
+        s1_only.meta.opened = 200;
+        let mut s2_doc = entry("p1", "Journal", "shared keyword beta");
+        s2_doc.top = "personal".into();
+        s2_doc.meta.opened = 500;
+        let mut s2_only = entry("p2", "Recipe", "personal-only secret");
+        s2_only.top = "personal".into();
+        s2_only.meta.opened = 400;
+        let mut local_doc = entry("loc", "Scratch", "shared keyword local");
+        local_doc.top = String::new();
+        local_doc.meta.opened = 900;
+
+        let entries = vec![s1_top, s1_doc, s1_only, s2_doc, s2_only, local_doc];
+        let mut cache = SearchCache::default();
+
+        let mut mask_work = vec![false; entries.len()];
+        super::apply_active_space_scope(&entries, Some("work"), &mut mask_work);
+        assert_eq!(mask_work, vec![true, false, false, true, true, true]);
+        assert_eq!(cache.rows(&entries, "shared keyword", mask_work.clone()).rows, vec![1]);
+        assert_eq!(cache.rows(&entries, "personal-only", mask_work.clone()).rows, Vec::<usize>::new());
+        assert_eq!(super::recent_entries(&entries, &mask_work), vec![2, 1]);
+
+        cache.options.title_only = true;
+        assert!(!cache.has_unfiltered_hit(&entries, "personal-only", &mask_work));
+        assert!(cache.has_unfiltered_hit(&entries, "work-only", &mask_work));
+        cache.options = SearchOptions::default();
+
+        let mut mask_personal = vec![false; entries.len()];
+        super::apply_active_space_scope(&entries, Some("personal"), &mut mask_personal);
+        assert_eq!(cache.rows(&entries, "shared keyword", mask_personal.clone()).rows, vec![3]);
+        assert_eq!(cache.rows(&entries, "personal-only", mask_personal.clone()).rows, vec![4]);
+        assert_eq!(super::recent_entries(&entries, &mask_personal), vec![3, 4]);
+
+        let mut mask_none = vec![false; entries.len()];
+        super::apply_active_space_scope(&entries, None, &mut mask_none);
+        assert_eq!(mask_none, vec![false; entries.len()]);
+
+        assert_eq!(super::search_scope_label(Some("Work")), Some("Work"));
+        assert_ne!(super::search_scope_label(Some("Work")), Some("全部文件夹"));
+        assert_eq!(super::search_scope_label(Some("  ")), None);
+        assert_eq!(super::search_scope_label(None), None);
+    }
+
+    const CASE: SearchOptions = SearchOptions { case: true, word: false, title_only: false };
+    const WORD: SearchOptions = SearchOptions { case: false, word: true, title_only: false };
+    const TITLE: SearchOptions = SearchOptions { case: false, word: false, title_only: true };
 }
