@@ -1684,83 +1684,90 @@ fn sync_items_state(
         && st.items.len() >= 2
         && st.items.len() == st.item_keys.len()
         && st.items.len() == st.item_base_keys.len()
-        && (core.text_edits_since(prev.generation).is_some() || core.dirty_text_log_since(prev.display_gen).is_some())
     {
-        let last = st.item_keys.len() - 1;
-        let mut dirty_rows: Vec<usize> = Vec::new();
-        if let Some(trail_ids) = core.text_edits_since(prev.generation) {
-            for &bid in trail_ids {
-                if bid != TITLE
-                    && let Some(&ix) = st.item_by_block.get(&bid)
-                    && ix > 0 && ix < last
-                    && !dirty_rows.contains(&ix)
-                {
-                    dirty_rows.push(ix);
-                }
-            }
-        } else if let Some(dirty_log) = core.dirty_text_log_since(prev.display_gen) {
-            for &(_, bid) in dirty_log {
-                if bid != TITLE
-                    && let Some(&ix) = st.item_by_block.get(&bid)
-                    && ix > 0 && ix < last
-                    && !dirty_rows.contains(&ix)
-                {
-                    dirty_rows.push(ix);
-                }
-            }
-        }
-        if prev.nonces != nonces {
-            for &(bid, _) in prev.nonces.iter().chain(&nonces) {
-                if let Some(&ix) = st.item_by_block.get(&bid)
-                    && ix > 0 && ix < last
-                    && !dirty_rows.contains(&ix)
-                {
-                    dirty_rows.push(ix);
-                }
-            }
-        }
-        let mut changed: Option<(usize, usize)> = None;
-        let mut mark = |ix: usize| {
-            changed = Some(match changed {
-                Some((lo, hi)) => (lo.min(ix), hi.max(ix)),
-                None => (ix, ix),
-            });
-        };
-        st.item_base_keys[0] = header_key;
-        if st.item_keys[0] != header_key {
-            st.item_keys[0] = header_key;
-            mark(0);
-        }
-        st.item_base_keys[last] = links;
-        if st.item_keys[last] != links {
-            st.item_keys[last] = links;
-            mark(last);
-        }
-        for ix in dirty_rows {
-            if let Some(base) = row_base_key(&core.doc.blocks, &st.items[ix], st.heading_orders, seed) {
-                st.item_base_keys[ix] = base;
-                let mut key = base;
-                for &(nid, nonce) in &nonces {
-                    if st.item_by_block.get(&nid) == Some(&ix) {
-                        key ^= nonce;
+        let dirty_log = core.dirty_text_log_since(prev.display_gen);
+        let trail_ids = core.text_edits_since(prev.generation);
+        let covered = prev.display_gen == core.display_gen
+            || dirty_log.is_some()
+            || (!core.is_composing() && core.generation != prev.generation && trail_ids.is_some());
+        if covered {
+            let last = st.item_keys.len() - 1;
+            let mut dirty_rows: Vec<usize> = Vec::new();
+            if let Some(dirty_log) = dirty_log {
+                for &(_, bid) in dirty_log {
+                    if bid != TITLE
+                        && let Some(&ix) = st.item_by_block.get(&bid)
+                        && ix > 0 && ix < last
+                        && !dirty_rows.contains(&ix)
+                    {
+                        dirty_rows.push(ix);
                     }
                 }
-                if st.item_keys[ix] != key {
-                    st.item_keys[ix] = key;
-                    mark(ix);
+            }
+            if let Some(trail_ids) = trail_ids {
+                for &bid in trail_ids {
+                    if bid != TITLE
+                        && let Some(&ix) = st.item_by_block.get(&bid)
+                        && ix > 0 && ix < last
+                        && !dirty_rows.contains(&ix)
+                    {
+                        dirty_rows.push(ix);
+                    }
                 }
             }
+            if prev.nonces != nonces {
+                for &(bid, _) in prev.nonces.iter().chain(&nonces) {
+                    if let Some(&ix) = st.item_by_block.get(&bid)
+                        && ix > 0 && ix < last
+                        && !dirty_rows.contains(&ix)
+                    {
+                        dirty_rows.push(ix);
+                    }
+                }
+            }
+            let mut changed: Option<(usize, usize)> = None;
+            let mut mark = |ix: usize| {
+                changed = Some(match changed {
+                    Some((lo, hi)) => (lo.min(ix), hi.max(ix)),
+                    None => (ix, ix),
+                });
+            };
+            st.item_base_keys[0] = header_key;
+            if st.item_keys[0] != header_key {
+                st.item_keys[0] = header_key;
+                mark(0);
+            }
+            st.item_base_keys[last] = links;
+            if st.item_keys[last] != links {
+                st.item_keys[last] = links;
+                mark(last);
+            }
+            for ix in dirty_rows {
+                if let Some(base) = row_base_key(&core.doc.blocks, &st.items[ix], st.heading_orders, seed) {
+                    st.item_base_keys[ix] = base;
+                    let mut key = base;
+                    for &(nid, nonce) in &nonces {
+                        if st.item_by_block.get(&nid) == Some(&ix) {
+                            key ^= nonce;
+                        }
+                    }
+                    if st.item_keys[ix] != key {
+                        st.item_keys[ix] = key;
+                        mark(ix);
+                    }
+                }
+            }
+            #[cfg(debug_assertions)]
+            check_items_invariants(&core.doc.blocks, st.items, st.item_keys, st.item_by_block, st.heading_orders, seed, &nonces);
+            *st.items_synced = Some(ItemsSync {
+                generation: core.generation,
+                struct_gen: core.struct_gen,
+                display_gen: core.display_gen,
+                seed,
+                nonces,
+            });
+            return (changed.map(|(lo, hi)| (lo..hi + 1, hi + 1 - lo)), None);
         }
-        #[cfg(debug_assertions)]
-        check_items_invariants(&core.doc.blocks, st.items, st.item_keys, st.item_by_block, st.heading_orders, seed, &nonces);
-        *st.items_synced = Some(ItemsSync {
-            generation: core.generation,
-            struct_gen: core.struct_gen,
-            display_gen: core.display_gen,
-            seed,
-            nonces,
-        });
-        return (changed.map(|(lo, hi)| (lo..hi + 1, hi + 1 - lo)), None);
     }
 
     if let Some(prev) = st.items_synced.as_ref()
@@ -3340,6 +3347,19 @@ mod rtl_tests {
         let outline_after: Vec<(crate::model::BlockId, usize)> =
             super::super::catalogue::entries(&core.doc).into_iter().skip(1).map(|e| (e.id, e.item)).collect();
         assert_eq!(outline_before, outline_after);
+
+        let gen_before_ime = core.generation;
+        core.preview_composition(p_id, 0..0, "ni", None);
+        assert_eq!(core.generation, gen_before_ime);
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "ime_preedit_start");
+        core.preview_composition(p_id, 0..2, "nihao", None);
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "ime_preedit_update");
+        core.cancel_composition();
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "ime_preedit_cancel");
+        core.preview_composition(p_id, 0..0, "你好", None);
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "ime_preedit_reenter");
+        core.finish_composition();
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "ime_preedit_commit");
     }
 
     #[test]

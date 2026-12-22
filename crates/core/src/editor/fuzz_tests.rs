@@ -439,7 +439,7 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
                         c.set_multi_selections(p1, vec![p2]);
                     }
                 }
-                match rng.below(7) {
+                match rng.below(8) {
                     0 => c.insert_text(rng.pick(TEXTS)),
                     1 => c.backspace(),
                     2 => c.delete_forward(),
@@ -456,6 +456,7 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
                         let _ = c.copied();
                         c.delete_selection();
                     }
+                    6 => c.enter(),
                     _ => {
                         c.clear_extra_cursors();
                     }
@@ -1761,37 +1762,30 @@ fn run(seed: u64, steps: usize) {
             if got_gone != want_gone {
                 fail(&log, &c, format!("changes_since gone mismatch: want {want_gone:?}, got {got_gone:?}"));
             }
-            if ch.shape {
-                let want_ids: HashSet<BlockId> = full.ids.iter().copied().collect();
-                if !want_ids.is_subset(&got_ids) {
-                    fail(&log, &c, format!("changes_since missed changed ids: want {want_ids:?}, got {got_ids:?}"));
+            let top_of = |id: BlockId| -> BlockId {
+                if id == TITLE {
+                    return TITLE;
                 }
-                if full.headings && !ch.headings {
-                    fail(&log, &c, format!("changes_since missed heading change: ch={ch:?}, full={full:?}"));
+                match c.path(id).and_then(|p| p.first().copied()) {
+                    Some(Seg::Child(k)) => c.doc.blocks.get(k).map_or(id, |b| b.id),
+                    _ => id,
                 }
-            } else {
-                for bid in changed_text_blocks(&before_doc, &c.doc) {
-                    if !got_ids.contains(&bid) {
-                        fail(&log, &c, format!("changes_since text trail missed {bid:?}: got {got_ids:?}"));
-                    }
-                    if bid != TITLE && matches!(c.kind_of(bid), Some(BlockKind::Heading { .. })) && !ch.headings {
-                        fail(&log, &c, format!("changes_since text trail missed heading {bid:?}"));
-                    }
+            };
+            let got_tops: HashSet<BlockId> = got_ids.iter().copied().map(top_of).collect();
+            let want_tops: HashSet<BlockId> = full.ids.iter().copied().map(top_of).collect();
+            if !want_tops.is_subset(&got_tops) {
+                fail(&log, &c, format!("changes_since missed top blocks: want {want_tops:?}, got {got_tops:?}"));
+            }
+            for bid in changed_text_blocks(&before_doc, &c.doc) {
+                if !got_ids.contains(&bid) {
+                    fail(&log, &c, format!("changes_since missed text edit {bid:?}: got {got_ids:?}"));
                 }
-                let top_of = |id: BlockId| -> BlockId {
-                    if id == TITLE {
-                        return TITLE;
-                    }
-                    match c.path(id).and_then(|p| p.first().copied()) {
-                        Some(Seg::Child(k)) => c.doc.blocks.get(k).map_or(id, |b| b.id),
-                        _ => id,
-                    }
-                };
-                let got_tops: HashSet<BlockId> = got_ids.iter().copied().map(top_of).collect();
-                let want_tops: HashSet<BlockId> = full.ids.iter().copied().map(top_of).collect();
-                if !want_tops.is_subset(&got_tops) {
-                    fail(&log, &c, format!("changes_since text trail missed top blocks: want {want_tops:?}, got {got_tops:?}"));
+                if bid != TITLE && matches!(c.kind_of(bid), Some(BlockKind::Heading { .. })) && !ch.headings {
+                    fail(&log, &c, format!("changes_since missed heading {bid:?}"));
                 }
+            }
+            if toc_snapshot(&after_committed) != before_toc && !ch.headings && !got_ids.contains(&TITLE) {
+                fail(&log, &c, format!("changes_since missed toc change: ch={ch:?}, full={full:?}"));
             }
         }
         if c.display_gen == before_gens.1 && c.doc != before_doc {

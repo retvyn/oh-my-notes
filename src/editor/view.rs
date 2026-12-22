@@ -414,6 +414,13 @@ impl Editor {
         let focus = cx.focus_handle().tab_stop(true);
         let mut subs = vec![
             cx.subscribe_in(&ai_rewrite, window, |this, _, ev: &crate::ai_rewrite::AiRewriteEvent, window, cx| {
+                if matches!(
+                    ev,
+                    crate::ai_rewrite::AiRewriteEvent::Accept { .. }
+                        | crate::ai_rewrite::AiRewriteEvent::InsertBelow { .. }
+                ) {
+                    this.core.clear_extra_cursors();
+                }
                 if crate::ai_rewrite::apply_event_to_core(&mut this.core, ev) {
                     this.changed(window, cx);
                 }
@@ -837,6 +844,9 @@ impl Editor {
     pub fn append_loaded_blocks(&mut self, blocks: Vec<Block>) {
         if blocks.is_empty() {
             return;
+        }
+        if let Some(d) = &mut self.ro_doc {
+            d.blocks.extend(blocks.clone());
         }
         self.core.append_loaded(blocks);
         self.items_key = None;
@@ -3291,6 +3301,7 @@ impl Editor {
         self.menu = None;
         self.slash = None;
         self.format_painter = None;
+        self.core.clear_extra_cursors();
         let viewport = self.list.viewport_bounds();
         let fallback = Bounds::new(
             point(viewport.left() + px(32.), viewport.top() + px(64.)),

@@ -2318,6 +2318,7 @@ impl Core {
         let mut ins = RichText::default();
         ins.push(EQUATION, marks);
         self.text_mut(s.block)?.replace(s.offset..e.offset, &ins);
+        self.extra_sels.clear();
         self.sel = Selection::caret(Pos::new(s.block, s.offset + EQUATION.len()));
         Some(s)
     }
@@ -2347,6 +2348,7 @@ impl Core {
         let mut ins = RichText::default();
         ins.push(EQUATION, marks);
         t.replace(p.offset..p.offset, &ins);
+        self.extra_sels.clear();
         self.sel = Selection::caret(Pos::new(p.block, p.offset + EQUATION.len()));
         Some(p)
     }
@@ -2492,6 +2494,7 @@ impl Core {
         b.kind = BlockKind::Text;
         b.text = t;
         self.block_sel = None;
+        self.extra_sels.clear();
         self.sel = Selection::caret(Pos::new(id, EQUATION.len()));
     }
 
@@ -2515,6 +2518,7 @@ impl Core {
             id
         };
         self.block_sel = None;
+        self.extra_sels.clear();
         self.sel = Selection::caret(Pos::new(id, 0));
         Some(id)
     }
@@ -3393,6 +3397,9 @@ impl Core {
         let Some(b) = self.block_mut(id) else { return false };
         b.folded = folded;
         self.dirty = true;
+        if folded {
+            self.extra_sels.retain(|s| s.head.block != id && s.anchor.block != id);
+        }
         if folded && self.block_sel.is_none() && (self.sel.head.block == id || self.sel.anchor.block == id) {
             self.select_block(id);
         }
@@ -3519,6 +3526,8 @@ impl Core {
         if !us.iter().any(|u| u.id == self.sel.head.block) || !us.iter().any(|u| u.id == self.sel.anchor.block) {
             self.sel = Selection::caret(Pos::new(id, self.len_of(id)));
             self.fix_selection();
+        } else if !self.extra_sels.is_empty() {
+            self.normalize_extra_sels();
         }
     }
 
@@ -6258,8 +6267,24 @@ impl Core {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         self.pending_marks = None;
-        let mut next_primary = self.sel;
-        let mut next_extra = Vec::new();
+        let mut next_primary: Option<Selection> = None;
+        let mut next_extra: Vec<Selection> = Vec::new();
+        let shift_recorded = |block_id: BlockId, delta: isize, next_primary: &mut Option<Selection>, next_extra: &mut [Selection]| {
+            let apply = |s: &mut Selection| {
+                if s.anchor.block == block_id {
+                    s.anchor.offset = (s.anchor.offset as isize + delta).max(0) as usize;
+                }
+                if s.head.block == block_id {
+                    s.head.offset = (s.head.offset as isize + delta).max(0) as usize;
+                }
+            };
+            if let Some(p) = next_primary {
+                apply(p);
+            }
+            for s in next_extra.iter_mut() {
+                apply(s);
+            }
+        };
         for (sel, primary) in all.into_iter().rev() {
             let id = sel.head.block;
             let lo = sel.anchor.offset.min(sel.head.offset);
@@ -6267,9 +6292,10 @@ impl Core {
             if id == TITLE {
                 if lo < hi {
                     self.doc.title.delete_range(lo..hi);
+                    shift_recorded(TITLE, -((hi - lo) as isize), &mut next_primary, &mut next_extra);
                 }
                 let next_sel = Selection::caret(Pos::new(TITLE, lo));
-                if primary { next_primary = next_sel; } else { next_extra.push(next_sel); }
+                if primary { next_primary = Some(next_sel); } else { next_extra.push(next_sel); }
                 continue;
             }
             let Some(block) = self.block(id).cloned() else { continue };
@@ -6277,9 +6303,10 @@ impl Core {
                 if let Some(t) = self.text_mut(id) {
                     if lo < hi { t.delete_range(lo..hi); }
                     t.insert_plain(lo, "\n", Marks::default());
+                    shift_recorded(id, 1isize - (hi - lo) as isize, &mut next_primary, &mut next_extra);
                 }
                 let next_sel = Selection::caret(Pos::new(id, lo + 1));
-                if primary { next_primary = next_sel; } else { next_extra.push(next_sel); }
+                if primary { next_primary = Some(next_sel); } else { next_extra.push(next_sel); }
                 continue;
             }
             if let Some(t) = self.text_mut(id) && lo < hi {
@@ -6287,6 +6314,7 @@ impl Core {
             }
             let tail = self.text_mut(id).unwrap().split_off(lo);
             let new_kind = match &block.kind {
+                BlockKind::Heading { level, .. } if block.folded => BlockKind::Heading { level: *level, seq_auto: false },
                 BlockKind::Heading { .. } => BlockKind::Text,
                 BlockKind::Ordered { .. } => BlockKind::Ordered { seq: None },
                 BlockKind::Todo { .. } => BlockKind::Todo { done: false },
@@ -6306,11 +6334,14 @@ impl Core {
                 self.insert_after(after, nb);
             }
             let next_sel = Selection::caret(Pos::new(nid, 0));
-            if primary { next_primary = next_sel; } else { next_extra.push(next_sel); }
+            if primary { next_primary = Some(next_sel); } else { next_extra.push(next_sel); }
         }
-        self.sel = next_primary;
+        self.normalize();
+        if let Some(p) = next_primary {
+            self.sel = p;
+        }
         self.extra_sels = next_extra;
-        self.normalize_extra_sels();
+        self.fix_selection();
     }
 
     fn step_sel_horizontal(&self, sel: Selection, right: bool, word: bool, extend: bool, us: &[Unit]) -> Selection {
@@ -6622,8 +6653,9 @@ impl Core {
                 let target_kind = pk.to_block_kind();
                 for id in &kind_targets {
                     if let Some(b) = me.block_mut(*id) && b.kind.nests() {
+                        let switched_heading = matches!(b.kind, BlockKind::Heading { .. }) != matches!(target_kind, BlockKind::Heading { .. });
                         b.kind = target_kind.clone();
-                        if !matches!(b.kind, BlockKind::Heading { .. }) && b.children.is_empty() {
+                        if switched_heading || (!matches!(b.kind, BlockKind::Heading { .. }) && b.children.is_empty()) {
                             b.folded = false;
                         }
                     }
@@ -9839,6 +9871,83 @@ mod tests {
         assert!(matches!(c.kind_of(p1), Some(BlockKind::Text)));
         assert!(matches!(c.kind_of(p2), Some(BlockKind::Text)));
         c.check_invariants();
+    }
+
+    #[test]
+    fn format_painter_heading_onto_folded_list_resets_folded_flag() {
+        let mut c = doc("<title>T</title><h2>Head</h2><ul><li folded=\"true\">Parent<ul><li>Child</li></ul></li></ul><p>After</p>");
+        let h2 = c.doc.blocks[0].id;
+        let li = c.doc.blocks[1].id;
+        let after = c.doc.blocks[2].id;
+        c.sel = Selection { anchor: Pos::new(h2, 0), head: Pos::new(h2, 4) };
+        let h2_fmt = c.pick_format().expect("h2 format");
+        c.sel = Selection::caret(Pos::new(li, 1));
+        assert!(c.paint_format(&h2_fmt));
+        assert!(matches!(c.kind_of(li), Some(BlockKind::Heading { level: 2, .. })));
+        assert!(!c.block(li).unwrap().folded, "switching bullet to heading must reset folded");
+        assert!(!c.is_hidden(after), "following paragraph must not become hidden");
+        c.check_invariants();
+    }
+
+    #[test]
+    fn multi_enter_handles_folded_headings_and_same_block_code_or_title_offsets() {
+        let mut c = doc("<title>abcdef</title><h2 folded=\"true\">Head</h2><p>Hidden</p><h2>Visible</h2><pre lang=\"rust\"><code>one two three</code></pre>");
+        let h2 = c.doc.blocks[0].id;
+        let hidden = c.doc.blocks[1].id;
+        let code = c.doc.blocks[3].id;
+
+        c.sel = Selection::caret(Pos::new(h2, 4));
+        assert!(c.add_cursor(Pos::new(code, 3)));
+        assert!(c.add_cursor(Pos::new(code, 7)));
+        c.enter();
+        c.check_invariants();
+        assert!(c.is_hidden(hidden));
+        assert_eq!(c.text_of(code).unwrap().text, "one\n two\n three");
+        assert!(!c.is_hidden(c.sel.head.block));
+        assert!(c.extra_sels.iter().all(|s| !c.is_hidden(s.head.block)));
+        assert!(c.undo());
+        c.check_invariants();
+
+        c.set_multi_selections(
+            Selection { anchor: Pos::new(TITLE, 1), head: Pos::new(TITLE, 3) },
+            vec![
+                Selection { anchor: Pos::new(TITLE, 4), head: Pos::new(TITLE, 6) },
+                Selection { anchor: Pos::new(code, 0), head: Pos::new(code, 3) },
+                Selection::caret(Pos::new(code, 7)),
+            ],
+        );
+        c.enter();
+        c.check_invariants();
+        assert_eq!(c.doc.title.text, "ad");
+        assert_eq!(c.sel, Selection::caret(Pos::new(TITLE, 1)));
+        assert!(c.extra_sels.contains(&Selection::caret(Pos::new(TITLE, 2))));
+        assert_eq!(c.text_of(code).unwrap().text, "\n two\n three");
+        assert!(c.extra_sels.contains(&Selection::caret(Pos::new(code, 1))));
+        assert!(c.extra_sels.contains(&Selection::caret(Pos::new(code, 6))));
+        assert!(c.undo());
+        c.check_invariants();
+    }
+
+    #[test]
+    fn fold_and_code_fold_drop_hidden_extra_cursors() {
+        let mut c = doc("<title>T</title><h2>H</h2><p>Child</p><pre lang=\"rust\"><code>fn a() {}</code></pre>");
+        let h2 = c.doc.blocks[0].id;
+        let p = c.doc.blocks[1].id;
+        let code = c.doc.blocks[2].id;
+
+        c.sel = Selection::caret(Pos::new(h2, 0));
+        assert!(c.add_cursor(Pos::new(p, 2)));
+        c.toggle_fold(h2);
+        c.check_invariants();
+        assert!(!c.has_extra_cursors());
+        assert!(c.is_hidden(p));
+
+        c.toggle_fold(h2);
+        c.sel = Selection::caret(Pos::new(h2, 0));
+        assert!(c.add_cursor(Pos::new(code, 3)));
+        assert!(c.set_code_folded(code, true));
+        c.check_invariants();
+        assert!(!c.has_extra_cursors());
     }
 
     #[test]
