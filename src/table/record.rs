@@ -1,10 +1,22 @@
 use super::style::*;
 use super::*;
-use crate::ui::{ui_text};
+use crate::editor::view::{Editor, EditorEvent};
+use crate::ui::{TipExt, ui_text};
 
 const LABEL_W: f32 = 160.;
 
 fn label(s: &str) -> String { crate::settings::label(s) }
+
+struct InlineBody {
+    table: TableId,
+    rec: RecId,
+    folder_page: Option<PathBuf>,
+    editor: Entity<Editor>,
+    dirty: bool,
+    last_xml: Option<String>,
+    save: Option<Task<()>>,
+    _sub: Subscription,
+}
 
 #[derive(Default)]
 pub(crate) struct RecordUi {
@@ -12,13 +24,167 @@ pub(crate) struct RecordUi {
     editing: Option<CellId>,
     menu: Option<Point<Pixels>>,
     show_hidden: bool,
+    props_collapsed: bool,
+    body: Option<InlineBody>,
     _subs: Vec<Subscription>,
 }
 
+fn should_persist_body(last: &Option<String>, next: &Option<String>) -> bool {
+    last != next
+}
+
+pub(crate) fn typing(v: &TableView, window: &Window, cx: &App) -> bool {
+    v.record.body.as_ref().is_some_and(|b| b.editor.read(cx).focus.contains_focused(window, cx))
+}
+
+pub(crate) fn clear_body_state(v: &mut TableView) {
+    v.record.body = None;
+}
+
+pub(crate) fn drop_body_for_records(v: &mut TableView, ids: &[RecId]) {
+    if v.record.body.as_ref().is_some_and(|b| ids.contains(&b.rec)) {
+        v.record.body = None;
+    }
+}
+
+pub(crate) fn flush_body(v: &mut TableView, cx: &mut Context<TableView>) {
+    let Some((tid, rec)) = v.record.body.as_ref().filter(|b| b.dirty).map(|b| (b.table, b.rec)) else { return };
+    flush_body_for(v, tid, rec, cx);
+}
+
+fn flush_body_for(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<TableView>) {
+    let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec && b.dirty) else { return };
+    b.save = None;
+    b.dirty = false;
+    let editor = b.editor.clone();
+    let folder_page = b.folder_page.clone();
+    let last_xml = b.last_xml.clone();
+    let doc = editor.read(cx).core.committed_doc().into_owned();
+    let next_xml = serialize_body_doc(&doc);
+    if !should_persist_body(&last_xml, &next_xml) { return; }
+    if folder_page.is_some() {
+        let wrote = v.state.update(cx, |s, _| s.write_folder_body(rec, &doc));
+        if let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec) {
+            b.last_xml = next_xml;
+        }
+        if wrote {
+            cx.emit(TableEvent::LibraryChanged);
+            cx.notify();
+        }
+        return;
+    }
+    if let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec) {
+        b.last_xml = next_xml.clone();
+    }
+    v.edit(cx, |d| d.set_record_body(tid, rec, next_xml.as_deref()));
+    cx.notify();
+}
+
+pub(crate) fn sync_body_external(v: &mut TableView, rec: RecId, cx: &mut Context<TableView>) {
+    let tid = v.table;
+    let Some(b) = v.record.body.as_mut() else { return };
+    if b.table != tid || b.rec != rec {
+        v.record.body = None;
+        return;
+    }
+    if b.dirty || b.folder_page.is_some() { return; }
+    let disk_xml = v.state.read(cx).doc.get_record_body(tid, rec).map(str::to_string);
+    if disk_xml == b.last_xml { return; }
+    let editor = b.editor.clone();
+    b.last_xml = disk_xml.clone();
+    let next_doc = disk_xml.as_deref().map(parse_body_doc).unwrap_or_default();
+    editor.update(cx, |e, cx| e.receive_external(&next_doc, cx));
+}
+
+fn body_changed(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<TableView>) {
+    let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec) else { return };
+    b.dirty = true;
+    b.save = Some(cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(Duration::from_millis(400)).await;
+        let _ = this.update(cx, |v, cx| flush_body_for(v, tid, rec, cx));
+    }));
+    cx.notify();
+}
+
+fn mount_body(v: &mut TableView, rec: RecId, initial_xml: Option<String>, folder_page: Option<PathBuf>, focus_now: bool, window: &mut Window, cx: &mut Context<TableView>) {
+    let doc = match (&folder_page, &initial_xml) {
+        (Some(page), _) => folder::read_body_doc(page).unwrap_or_default(),
+        (None, Some(xml)) => parse_body_doc(xml),
+        (None, None) => crate::model::Document::default(),
+    };
+    let last_xml = if folder_page.is_some() { serialize_body_doc(&doc) } else { initial_xml };
+    let doc_dir = folder_page.as_ref().and_then(|p| p.parent().map(Path::to_path_buf))
+        .or_else(|| v.state.read(cx).path.parent().map(Path::to_path_buf));
+    let read_only = v.state.read(cx).read_only;
+    let first_block = doc.blocks.first().map(|b| b.id);
+    let editor = cx.new(|cx| {
+        let mut e = Editor::new(doc, crate::time::now(), Some(crate::store::PageWidth::Full), window, cx);
+        e.doc_dir = doc_dir;
+        e.cat_pinned = false;
+        e.read_only = read_only;
+        e.info = crate::store::InfoRow { hidden: true, ..Default::default() };
+        e.restore_top = Some((1, 0.));
+        if let Some(bid) = first_block {
+            e.core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(bid, 0));
+        }
+        e
+    });
+    let tid = v.table;
+    let sub = cx.subscribe_in(&editor, window, move |v, _, ev: &EditorEvent, window, cx| match ev {
+        EditorEvent::Changed => body_changed(v, tid, rec, cx),
+        EditorEvent::Save => flush_body_for(v, tid, rec, cx),
+        EditorEvent::OpenDoc(id) | EditorEvent::OpenDocAt(id, _) => {
+            flush_body_for(v, tid, rec, cx);
+            cx.emit(TableEvent::OpenNote(id.clone()));
+        }
+        EditorEvent::Dismiss => {
+            flush_body_for(v, tid, rec, cx);
+            window.focus(&v.focus, cx);
+            cx.notify();
+        }
+        _ => {}
+    });
+    if focus_now {
+        window.focus(&editor.focus_handle(cx), cx);
+    }
+    v.record.body = Some(InlineBody {
+        table: tid,
+        rec,
+        folder_page,
+        editor,
+        dirty: false,
+        last_xml,
+        save: None,
+        _sub: sub,
+    });
+}
+
+fn activate_body(v: &mut TableView, rec: RecId, window: &mut Window, cx: &mut Context<TableView>) {
+    commit(v, true, window, cx);
+    if let Some(b) = v.record.body.as_ref().filter(|b| b.table == v.table && b.rec == rec) {
+        let fh = b.editor.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+        return;
+    }
+    let (existing_xml, folder_page) = {
+        let st = v.state.read(cx);
+        (st.doc.get_record_body(v.table, rec).map(str::to_string), st.folder_page(rec))
+    };
+    mount_body(v, rec, existing_xml, folder_page, true, window, cx);
+    cx.notify();
+}
+
 pub(crate) fn open(v: &mut TableView, rec: RecId, window: &mut Window, cx: &mut Context<TableView>) {
-    if let Some(page) = v.state.read(cx).folder_page(rec) { cx.emit(TableEvent::OpenPage(page)); return; }
+    if v.expanded == Some(rec) && v.record.body.as_ref().is_none_or(|b| b.table == v.table && b.rec == rec) {
+        notes::close(v, cx);
+        cx.notify();
+        return;
+    }
     v.commit_edit(true, window, cx);
     commit(v, true, window, cx);
+    flush_body(v, cx);
+    v.record.body = None;
     if v.record.input.is_none() {
         let input = cx.new(|cx| { let mut t = TextField::new("", cx); t.size = text_sm(); t.wrap = true; t });
         v.record._subs = vec![
@@ -34,11 +200,20 @@ pub(crate) fn open(v: &mut TableView, rec: RecId, window: &mut Window, cx: &mut 
     v.record.menu = None;
     notes::close(v, cx);
     v.expanded = Some(rec);
+    let (existing_xml, folder_page, folder_has_body) = {
+        let st = v.state.read(cx);
+        (st.doc.get_record_body(v.table, rec).map(str::to_string), st.folder_page(rec), st.folder_row_has_body(rec))
+    };
+    if existing_xml.is_some() || (folder_page.is_some() && folder_has_body) {
+        mount_body(v, rec, existing_xml, folder_page, false, window, cx);
+    }
     cx.notify();
 }
 
 pub(crate) fn close(v: &mut TableView, window: &mut Window, cx: &mut Context<TableView>) {
     commit(v, true, window, cx);
+    flush_body(v, cx);
+    v.record.body = None;
     notes::close(v, cx);
     v.record.menu = None;
     v.expanded = None;
@@ -124,11 +299,19 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, r: &Rec
             .child(if up { glyph.with_transformation(Transformation::rotate(percentage(0.5))) } else { glyph })
             .on_click(cx.listener(move |v, _, window, cx| if let Some(to) = to { open(v, to, window, cx) }))
     };
+    let folder_page = v.state.read(cx).folder_page(rid);
     let head = div().flex_none().h(px(if modal { 64. } else { 48. })).px(px(if modal { 24. } else { 12. })).flex().items_center().gap(px(4.))
         .child(nav("tb-rec-prev", true, prev))
         .child(nav("tb-rec-next", false, next))
         .when_some(place, |d, p| d.child(div().pl(px(4.)).text_size(px(12.)).text_color(Theme::text_placeholder()).child(format!("{}/{}", p + 1, v.result.records.len()))))
         .child(div().flex_1())
+        .when_some(folder_page, |d, page| {
+            d.child(button("tb-rec-open-page", "expand", true).tip(pick("Open Full Page", "整页打开"), None).on_click(cx.listener(move |v, _, window, cx| {
+                commit(v, true, window, cx);
+                flush_body(v, cx);
+                cx.emit(TableEvent::OpenPage(page.clone()));
+            })))
+        })
         .child(button("tb-rec-more", "ellipsis", true).on_click(cx.listener(|v, ev: &ClickEvent, window, cx| {
             commit(v, true, window, cx);
             let p = ev.position();
@@ -186,22 +369,55 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, r: &Rec
 
     let fields = t.ordered_fields(view);
     let (shown, hidden): (Vec<&Field>, Vec<&Field>) = fields.into_iter().skip(1).partition(|f| !view.opts.hidden.contains(&f.id));
-    let mut list = div().w_full().flex().flex_col().gap(px(2.)).child(title_el).children(shown.into_iter().map(row));
-    if !hidden.is_empty() {
-        list = list.child(div().px(px(16.)).pt(px(8.)).flex().child(crate::design::Button::ghost("tb-rec-hidden").sized(crate::design::ButtonSize::Xs)
-            .icon(if ui.show_hidden { "triangle-down" } else { "triangle-right" }).label({ let n = hidden.len(); crate::localized_count!(n, "{n} 个隐藏字段", "{n} hidden field", "{n} hidden fields") })
-            .on_click(cx.listener(|v, _, _, cx| { v.record.show_hidden = !v.record.show_hidden; cx.notify(); }))));
-        if ui.show_hidden { list = list.children(hidden.into_iter().map(row)); }
+    let mut list = div().w_full().flex().flex_col().gap(px(2.)).child(title_el);
+    if !ui.props_collapsed {
+        list = list.children(shown.into_iter().map(row));
+        if !hidden.is_empty() {
+            list = list.child(div().px(px(16.)).pt(px(8.)).flex().child(crate::design::Button::ghost("tb-rec-hidden").sized(crate::design::ButtonSize::Xs)
+                .icon(if ui.show_hidden { "triangle-down" } else { "triangle-right" }).label({ let n = hidden.len(); crate::localized_count!(n, "{n} 个隐藏字段", "{n} hidden field", "{n} hidden fields") })
+                .on_click(cx.listener(|v, _, _, cx| { v.record.show_hidden = !v.record.show_hidden; cx.notify(); }))));
+            if ui.show_hidden { list = list.children(hidden.into_iter().map(row)); }
+        }
+        list = list
+            .child(div().px(px(16.)).pt(px(8.)).flex().child(div().relative().child(v.anchor("tb-rec-add")).child(ghost_btn("tb-rec-add", "plus", label("新增字段")).sized(crate::design::ButtonSize::Sm)
+                .on_click(cx.listener(|v, _: &ClickEvent, window, cx| {
+                    commit(v, true, window, cx);
+                    v.hang_popup("tb-rec-add", crate::design::Align::Start, |v, pos| menus::add_field(v, None, pos, window, cx));
+                })))))
+            .child(div().px(px(24.)).pt(px(12.)).pb(px(14.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_placeholder())
+                .child(format!("{} {}", label("创建于"), field::format_date(r.created, DateFmt::Dash, true)))
+                .child(format!("{} {}", label("最后更新于"), field::format_date(r.modified, DateFmt::Dash, true))));
     }
-    list = list
-        .child(div().px(px(16.)).pt(px(8.)).flex().child(div().relative().child(v.anchor("tb-rec-add")).child(ghost_btn("tb-rec-add", "plus", label("新增字段")).sized(crate::design::ButtonSize::Sm)
-            .on_click(cx.listener(|v, _: &ClickEvent, window, cx| {
-                commit(v, true, window, cx);
-                v.hang_popup("tb-rec-add", crate::design::Align::Start, |v, pos| menus::add_field(v, None, pos, window, cx));
-            })))))
-        .child(div().px(px(24.)).pt(px(16.)).pb(px(24.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_placeholder())
-            .child(format!("{} {}", label("创建于"), field::format_date(r.created, DateFmt::Dash, true)))
-            .child(format!("{} {}", label("最后更新于"), field::format_date(r.modified, DateFmt::Dash, true))));
+
+    let active_body = ui.body.as_ref().filter(|b| b.table == t.id && b.rec == rid);
+    let body_head = div().flex_none().h(px(32.)).px(px(if modal { 56. } else { 24. })).flex().items_center().justify_between()
+        .child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(Theme::text_caption())
+            .child(icon("file-text", 13., Theme::text_placeholder()))
+            .child(ui_text(pick("Body", "正文"))))
+        .child(crate::design::Button::ghost("tb-rec-props-toggle").sized(crate::design::ButtonSize::Xs)
+            .icon(if ui.props_collapsed { "chevrons-up-down" } else { "chevrons-down-up" })
+            .label(pick(if ui.props_collapsed { "Show properties" } else { "Hide properties" }, if ui.props_collapsed { "展开属性" } else { "收起属性" }))
+            .on_click(cx.listener(|v, _, _, cx| { v.record.props_collapsed = !v.record.props_collapsed; cx.notify(); })));
+    let body_content: AnyElement = match active_body {
+        Some(b) => div().id("tb-rec-inline-editor").flex_1().min_h_0().w_full().overflow_hidden().child(b.editor.clone()).into_any_element(),
+        None => div().id("tb-rec-inline-placeholder").flex_1().min_h(px(160.)).w_full().px(px(if modal { 56. } else { 24. })).py(px(12.))
+            .cursor(CursorStyle::IBeam).hover(|s| s.bg(Theme::fill_hover().opacity(0.35)))
+            .text_size(px(text_sm())).text_color(Theme::text_placeholder())
+            .child(ui_text(pick("Write something...", "写点内容…")))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
+                cx.stop_propagation();
+                activate_body(v, rid, window, cx);
+            }))
+            .into_any_element(),
+    };
+    let inline_body = div().id("tb-rec-inline-wrap").flex_1().min_h(px(220.)).w_full().flex().flex_col().overflow_hidden()
+        .child(body_head)
+        .child(body_content);
+    let props_box = div().id("tb-rec-body").flex_none().when(!ui.props_collapsed, |d| d.max_h(px(if modal { 340. } else { 320. })))
+        .overflow_y_scroll().track_scroll(&crate::design::scroll::handle("tb-rec-body"))
+        .when(modal, |d| d.px(px(40.)))
+        .child(list)
+        .child(crate::design::scroll::bar_corners("tb-rec-body", &crate::design::scroll::handle("tb-rec-body"), 0., if modal { crate::design::geo().dialog_r } else { crate::design::scroll::WINDOW_R }));
 
     let menu = ui.menu.map(|pos| deferred(anchored().position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(
         crate::design::Popover::new("tb-rec-menu").occlude().w(px(crate::design::menu_w::SM)).py(px(4.)).on_mouse_down_out(cx.listener(|v, _, _, cx| { v.record.menu = None; cx.notify(); }))
@@ -226,7 +442,10 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, r: &Rec
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(head)
                     .child(crate::design::Separator::new())
-                    .child(div().id("tb-rec-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&crate::design::scroll::handle("tb-rec-body")).px(px(40.)).pb(px(24.)).child(list).child(crate::design::scroll::bar_corners("tb-rec-body", &crate::design::scroll::handle("tb-rec-body"), 0., crate::design::geo().dialog_r)))
+                    .child(div().flex_1().min_h_0().w_full().flex().flex_col().overflow_hidden()
+                        .child(props_box)
+                        .child(crate::design::Separator::new())
+                        .child(inline_body))
                     .children(menu)))).with_priority(4).into_any_element();
     }
     let panel = div().id("tb-record").relative().flex_none().w(px(notes::panel_w(v))).h_full().flex().flex_col().bg(Theme::bg_body()).border_l_1().border_color(line());
@@ -234,7 +453,10 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, r: &Rec
     panel
         .child(head)
         .child(crate::design::Separator::new())
-        .child(div().id("tb-rec-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&crate::design::scroll::handle("tb-rec-body")).child(list).child(crate::design::scroll::bar_corners("tb-rec-body", &crate::design::scroll::handle("tb-rec-body"), 0., crate::design::scroll::WINDOW_R)))
+        .child(div().flex_1().min_h_0().w_full().flex().flex_col().overflow_hidden()
+            .child(props_box)
+            .child(crate::design::Separator::new())
+            .child(inline_body))
         .child(notes::grip(v, cx))
         .children(menu)
         .into_any_element()
@@ -245,5 +467,18 @@ fn value(base: &Base, f: &Field, v: &Value) -> AnyElement {
         Value::Bool(b) => checkbox(*b).into_any_element(),
         Value::Number(n) if !matches!(f.ty, FieldType::Rating | FieldType::Progress) => div().w_full().line_height(px(20.)).child(ui_text(field::format_number(*n, f))).into_any_element(),
         _ => cell::value_view(base, f, v, true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_persist_body;
+
+    #[core::prelude::v1::test]
+    fn lazy_body_persistence_skips_unchanged_and_blank_noops() {
+        assert!(!should_persist_body(&None, &None));
+        assert!(should_persist_body(&None, &Some("<title></title><p>Hello</p>".into())));
+        assert!(!should_persist_body(&Some("<title></title><p>Hello</p>".into()), &Some("<title></title><p>Hello</p>".into())));
+        assert!(should_persist_body(&Some("<title></title><p>Hello</p>".into()), &None));
     }
 }

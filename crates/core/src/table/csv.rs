@@ -142,7 +142,12 @@ pub fn markdown_grid(rows: &[Vec<String>]) -> String {
 pub fn plain_text(base: &Base, t: &Table) -> String {
     let mut out = String::new();
     for r in &t.records {
-        let line = t.fields.iter().map(|f| field::display_in(base, f, r.get(f.id))).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        let mut parts: Vec<String> = t.fields.iter().map(|f| field::display_in(base, f, r.get(f.id))).filter(|s| !s.is_empty()).collect();
+        if let Some(body) = r.body_text() {
+            let txt = body_plain_text(body);
+            if !txt.trim().is_empty() { parts.push(txt); }
+        }
+        let line = parts.join(" ");
         if line.is_empty() { continue; }
         out.push_str(&line.replace(['\n', '\r'], " "));
         out.push('\n');

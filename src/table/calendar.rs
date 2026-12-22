@@ -289,12 +289,14 @@ fn render_bar(ctx: &CalCtx<'_>, w_idx: usize, bar: &query::CalendarBar, span_day
     let top = DAY_HEAD_H + bar.lane as f32 * BAR_STEP;
     let bar_id = (rid as usize) << 6 | (w_idx << 3) | bar.col_start;
     let draggable = can_drag_record(r, ctx.start_fid, ctx.end_fid, ctx.editable_start, ctx.editable_end);
+    let has_body = ctx.v.record_has_body(r, cx);
     let pill = div().id(("tb-cal-bar", bar_id)).w_full().h_full().px(px(space::S2))
-        .bg(bg).text_color(fg).flex().items_center().cursor_control().overflow_hidden()
+        .bg(bg).text_color(fg).flex().items_center().gap(px(4.)).cursor_control().overflow_hidden()
         .when(bar.starts_here, |d| d.rounded_l(px(4.)))
         .when(bar.ends_here, |d| d.rounded_r(px(4.)))
         .when(opacity < 0.999, |d| d.opacity(opacity))
-        .child(div().w_full().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(text_xs())).child(ui_text(shown).optical()))
+        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(text_xs())).child(ui_text(shown).optical()))
+        .when(has_body, |d| d.child(div().flex_none().opacity(0.8).child(icon("file-text", 11., fg))))
         .on_click(cx.listener(move |v, _, window, cx| v.open_record(rid, window, cx)))
         .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| v.open_cell_menu(rid, ev.position, cx)))
         .when(draggable, |d| d.on_drag(CalDrag { rec_id: rid, title, orig_start_day: span_days.0, orig_end_day: span_days.1, bg, fg }, |d, _, _, cx| cx.new(|_| d.clone())));
@@ -347,11 +349,13 @@ fn unscheduled_popover(ctx: &CalCtx<'_>, unscheduled: &[usize], cx: &Context<Tab
         let rid = r.id;
         let title = ctx.t.title(r);
         let (bg, _) = bar_colors(ctx.base, ctx.t, r, ctx.view, ctx.today_ms, true);
+        let has_body = ctx.v.record_has_body(r, cx);
         list = list.child(list_row(("tb-cal-u", rid as usize))
             .child(div().flex_none().size(px(8.)).rounded_full().bg(bg))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
                 .text_color(if title.is_empty() { Theme::text_placeholder() } else { Theme::text() })
                 .child(ui_text(if title.is_empty() { style::label("未命名记录") } else { title }).optical()))
+            .when(has_body, |d| d.child(icon("file-text", 12., Theme::text_placeholder())))
             .on_click(cx.listener(move |v, _, window, cx| { v.calendar.unscheduled_open = false; v.open_record(rid, window, cx); })));
     }
     Some(deferred(anchored().anchor(corner).position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(list)).with_priority(5).into_any_element())
@@ -369,11 +373,13 @@ fn day_overflow_popover(ctx: &CalCtx<'_>, cx: &Context<TableView>) -> Option<Any
         let rid = r.id;
         let title = ctx.t.title(r);
         let (bg, _) = bar_colors(ctx.base, ctx.t, r, ctx.view, ctx.today_ms, true);
+        let has_body = ctx.v.record_has_body(r, cx);
         list = list.child(list_row(("tb-cal-o", rid as usize))
             .child(div().flex_none().size(px(8.)).rounded_full().bg(bg))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
                 .text_color(if title.is_empty() { Theme::text_placeholder() } else { Theme::text() })
                 .child(ui_text(if title.is_empty() { style::label("未命名记录") } else { title }).optical()))
+            .when(has_body, |d| d.child(icon("file-text", 12., Theme::text_placeholder())))
             .on_click(cx.listener(move |v, _, window, cx| { v.calendar.overflow_day = None; v.open_record(rid, window, cx); })));
     }
     Some(deferred(anchored().position(pos).snap_to_window_with_margin(crate::design::menu::margin()).child(list)).with_priority(5).into_any_element())

@@ -98,7 +98,89 @@ pub fn diff_text(path: &std::path::Path) -> String {
     let Ok(base) = sqlite::load(path) else { return String::new() };
     let base = Doc::new(base).base;
     let Some((t, v)) = base.tables.first().and_then(|t| Some((t, t.views.first()?))) else { return String::new() };
-    csv::export(&base, t, v, &query::run(&base, t, v).records).iter().map(|r| r.join("\t")).collect::<Vec<_>>().join("\n")
+    let recs = query::run(&base, t, v).records;
+    let mut out = csv::export(&base, t, v, &recs).iter().map(|r| r.join("\t")).collect::<Vec<_>>().join("\n");
+    for &i in &recs {
+        if let Some(r) = t.records.get(i) && let Some(body) = r.body_text() {
+            let txt = body_plain_text(body);
+            if !txt.trim().is_empty() {
+                if !out.is_empty() { out.push('\n'); }
+                out.push_str(&format!("[#{}]\n{txt}", r.id));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BodyMerge {
+    Clean(Option<String>),
+    Conflict { merged: Option<String>, theirs: Option<String>, regions: Vec<crate::merge::Conflict> },
+}
+
+pub fn merge_body_xml(base: Option<&str>, ours: Option<&str>, theirs: Option<&str>) -> BodyMerge {
+    let base = base.and_then(normalize_body);
+    let ours = ours.and_then(normalize_body);
+    let theirs = theirs.and_then(normalize_body);
+    if ours == theirs || base == ours { return BodyMerge::Clean(theirs); }
+    if base == theirs { return BodyMerge::Clean(ours); }
+    match (base.as_deref(), ours.as_deref(), theirs.as_deref()) {
+        (Some(b), Some(o), Some(t)) => {
+            let (bd, od, td) = (parse_body_doc(b), parse_body_doc(o), parse_body_doc(t));
+            match crate::merge::merge3(&bd, &od, &td) {
+                crate::merge::Merge::Clean(d) => BodyMerge::Clean(serialize_body_doc(&d)),
+                crate::merge::Merge::Conflicts { merged, regions } => BodyMerge::Conflict {
+                    merged: serialize_body_doc(&merged),
+                    theirs,
+                    regions,
+                },
+            }
+        }
+        (None, Some(o), Some(t)) => {
+            let bd = crate::model::Document::default();
+            let (od, td) = (parse_body_doc(o), parse_body_doc(t));
+            match crate::merge::merge3(&bd, &od, &td) {
+                crate::merge::Merge::Clean(d) => BodyMerge::Clean(serialize_body_doc(&d)),
+                crate::merge::Merge::Conflicts { merged, regions } => BodyMerge::Conflict {
+                    merged: serialize_body_doc(&merged),
+                    theirs,
+                    regions,
+                },
+            }
+        }
+        _ => BodyMerge::Conflict { merged: ours, theirs, regions: vec![] },
+    }
+}
+
+pub fn merge_record_bodies(base: &Base, ours: &mut Base, theirs: &Base) -> Vec<(TableId, RecId, Vec<crate::merge::Conflict>)> {
+    let mut conflicts = vec![];
+    for ot in &mut ours.tables {
+        let bt = base.table(ot.id);
+        let tt = theirs.table(ot.id);
+        for rec in &mut ot.records {
+            let b_body = bt.and_then(|t| t.record(rec.id)).and_then(Record::body_text);
+            let o_body = rec.body_text().map(str::to_string);
+            let t_rec = tt.and_then(|t| t.record(rec.id));
+            let t_body = t_rec.and_then(Record::body_text);
+            if b_body == o_body.as_deref() && b_body == t_body { continue; }
+            match merge_body_xml(b_body, o_body.as_deref(), t_body) {
+                BodyMerge::Clean(next) => {
+                    if rec.body != next {
+                        rec.body = next.clone();
+                        rec.body_updated = next.as_ref().map(|_| {
+                            t_rec.and_then(|r| r.body_updated).unwrap_or_else(field::now).max(rec.body_updated.unwrap_or(0))
+                        });
+                    }
+                }
+                BodyMerge::Conflict { merged, regions, .. } => {
+                    rec.body = merged.clone();
+                    rec.body_updated = merged.as_ref().map(|_| field::now());
+                    conflicts.push((ot.id, rec.id, regions));
+                }
+            }
+        }
+    }
+    conflicts
 }
 
 pub fn block_grid(root: &std::path::Path, r: &TableRef) -> Vec<Vec<String>> {

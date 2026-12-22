@@ -272,6 +272,7 @@ fn changed(v: &mut TableView, cx: &mut Context<TableView>) {
 }
 
 pub(crate) fn save(v: &mut TableView, cx: &mut Context<TableView>) {
+    record::flush_body(v, cx);
     let Some(o) = v.notes.open.as_mut().filter(|o| o.dirty) else { return };
     o.save = None;
     let (id, cell, editor) = (o.id.clone(), o.cell, o.editor.clone());
@@ -475,7 +476,7 @@ pub(crate) fn remove_records(v: &mut TableView, ids: Vec<RecId>, window: &mut Wi
     if v.state.read(cx).folder.is_some() {
         let (tid, n) = (v.table, ids.len());
         let body = crate::localized_format!("{} 篇文档会移进回收站，可以在回收站里恢复。", "{} documents go to the Trash; they can be restored from there.", n);
-        if v.expanded.is_some_and(|r| ids.contains(&r)) { v.expanded = None; }
+        if v.expanded.is_some_and(|r| ids.contains(&r)) { record::drop_body_for_records(v, &ids); v.expanded = None; }
         v.rows_sel.clear();
         v.sel = None;
         return v.ask_then(crate::settings::tr("删除文档", "Delete documents"), body, cx, move |d| { d.remove_records(tid, &ids); });
@@ -501,6 +502,7 @@ fn finish(v: &mut TableView, records: Vec<RecId>, fields: Vec<FieldId>, notes: b
     if notes && let Some(a) = &ask { trash(v, a.notes.iter().map(|n| n.0.clone()).collect(), cx); }
     let tid = v.table;
     if !records.is_empty() {
+        record::drop_body_for_records(v, &records);
         if v.expanded.is_some_and(|r| records.contains(&r)) { v.expanded = None; }
         v.edit(cx, |d| d.remove_records(tid, &records));
         for r in &records { v.rows_sel.remove(r); }

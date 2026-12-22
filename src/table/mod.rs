@@ -36,6 +36,21 @@ use style::*;
 struct Hub(HashMap<PathBuf, WeakEntity<BaseState>>);
 impl Global for Hub {}
 
+pub(crate) fn hub_key(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() { return PathBuf::new(); }
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for c in path.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => { out.pop(); }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    })
+}
+
 pub struct BaseState {
     pub doc: Doc,
     pub path: PathBuf,
@@ -64,7 +79,8 @@ impl EventEmitter<FolderEvent> for BaseState {}
 
 impl BaseState {
     pub fn open(path: &Path, cx: &mut App) -> Entity<BaseState> {
-        if let Some(s) = cx.default_global::<Hub>().0.get(path).and_then(|w| w.upgrade()) { return s; }
+        let key = hub_key(path);
+        if let Some(s) = cx.default_global::<Hub>().0.get(&key).and_then(|w| w.upgrade()) { return s; }
         let path = path.to_path_buf();
         let s = cx.new(|cx| {
             let read_only = path.components().any(|c| c.as_os_str() == ".ohmynote") && path.components().any(|c| c.as_os_str() == "history");
@@ -75,12 +91,12 @@ impl BaseState {
         });
         let hub = cx.default_global::<Hub>();
         hub.0.retain(|_, w| w.upgrade().is_some());
-        hub.0.insert(path, s.downgrade());
+        hub.0.insert(key, s.downgrade());
         s
     }
 
     pub fn open_folder(dir: &Path, name: &str, views: Option<String>, key: Option<&Path>, cx: &mut App) -> Entity<BaseState> {
-        let key = key.unwrap_or(dir).to_path_buf();
+        let key = hub_key(key.unwrap_or(dir));
         if let Some(s) = cx.default_global::<Hub>().0.get(&key).and_then(|w| w.upgrade()) { return s; }
         let dir = dir.to_path_buf();
         let store = cx.try_global::<crate::shared_store::SharedStore>().cloned();
@@ -159,7 +175,7 @@ impl BaseState {
 
     pub fn folder_created(&mut self, rec: RecId, file: &str, title: &str, cx: &mut Context<Self>) {
         let Some(src) = self.folder.as_mut() else { return };
-        src.map.rows.insert(rec, folder::Row { file: file.to_string(), title: title.trim().to_string(), props: HashMap::new() });
+        src.map.rows.insert(rec, folder::Row { file: file.to_string(), title: title.trim().to_string(), props: HashMap::new(), has_body: false });
         let t = src.map.table;
         self.doc.dirty.row(t, rec);
         self.stamp = Self::folder_stamp(&self.path);
@@ -185,6 +201,29 @@ impl BaseState {
     pub fn folder_page(&self, rec: RecId) -> Option<PathBuf> {
         let src = self.folder.as_ref()?;
         src.map.rows.get(&rec).map(|r| self.path.join(&r.file))
+    }
+
+    pub fn folder_row_has_body(&self, rec: RecId) -> bool {
+        self.folder.as_ref().and_then(|s| s.map.rows.get(&rec)).is_some_and(|r| r.has_body)
+    }
+
+    pub fn write_folder_body(&mut self, rec: RecId, body: &crate::model::Document) -> bool {
+        if self.read_only { return false; }
+        let Some(file) = self.folder_page(rec) else { return false };
+        let store = self.folder.as_ref().and_then(|s| s.store.clone());
+        match write_folder_body_file(store.as_ref(), &file, body) {
+            Ok(wrote) => {
+                if let Some(src) = self.folder.as_mut() && let Some(row) = src.map.rows.get_mut(&rec) {
+                    row.has_body = !blocks_are_empty(&body.blocks);
+                }
+                if wrote { self.stamp = Self::folder_stamp(&self.path); }
+                wrote
+            }
+            Err(e) => {
+                log::error!("记录正文写入失败 {}: {e:#}", file.display());
+                false
+            }
+        }
     }
 
     fn read(&mut self) {
@@ -231,9 +270,14 @@ impl BaseState {
             self.save = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let _ = this.update(cx, |s, cx| {
-                    let wrote = s.folder.is_some() && !s.read_only && !s.doc.dirty.is_clean();
+                    let dirty = !s.read_only && !s.doc.dirty.is_clean();
+                    let is_folder = s.folder.is_some();
                     s.write();
-                    if wrote { let (me, dir) = (cx.entity_id(), s.path.clone()); cx.defer(move |cx| others_follow(me, &dir, cx)); }
+                    if dirty {
+                        let (me, path) = (cx.entity_id(), s.path.clone());
+                        if is_folder { cx.defer(move |cx| others_follow(me, &path, cx)); }
+                        else { cx.defer(move |cx| others_reload_sqlite(me, &path, cx)); }
+                    }
                 });
             }));
         }
@@ -244,14 +288,39 @@ impl BaseState {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if !sqlite::available() || self.path.as_os_str().is_empty() || !self.doc.dirty.is_clean() || self.folder.is_some() { return; }
         let now = sqlite::stamp(&self.path);
-        if now.is_some() && now != self.stamp { self.read(); cx.notify(); }
+        if now.is_some() && (now != self.stamp || self.error.is_some()) { self.read(); cx.notify(); }
     }
 
     pub fn moved(&mut self, to: &Path, cx: &mut App) {
         if self.path == to || self.read_only { return; }
+        let old_key = hub_key(&self.path);
+        let new_key = hub_key(to);
         let hub = cx.default_global::<Hub>();
-        if let Some(w) = hub.0.remove(&self.path) { hub.0.insert(to.to_path_buf(), w); }
+        if let Some(w) = hub.0.remove(&old_key).or_else(|| hub.0.remove(&self.path)) { hub.0.insert(new_key, w); }
         self.path = to.to_path_buf();
+        if self.error.is_some() && self.folder.is_none() { self.read(); }
+    }
+}
+
+fn write_folder_body_file(store: Option<&crate::shared_store::SharedStore>, file: &Path, body: &crate::model::Document) -> anyhow::Result<bool> {
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+    let parent = file.parent().map(Path::to_path_buf);
+    let id = store.and_then(|st| {
+        let key = st.folder_of_path(file)?;
+        let rel = file.strip_prefix(st.top_path(&key)?).ok()?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        st.listed(|tops| tops.iter().filter(|r| r.0 == key).flat_map(|r| &r.1).find(|e| e.meta.rel == rel && e.meta.folder.is_none()).map(|e| e.id.clone()))
+    });
+    match (store, id) {
+        (Some(st), Some(id)) => {
+            let mut changed = false;
+            st.with(Some(&id), |s| s.rewrite_text(&id, |t| {
+                let next = folder::edit_page_body(&name, t, parent.as_deref(), body).ok().flatten();
+                if next.is_some() { changed = true; }
+                next
+            }))?;
+            Ok(changed)
+        }
+        _ => Ok(folder::write_body_doc(file, body)?),
     }
 }
 
@@ -287,8 +356,24 @@ fn others_follow(me: EntityId, dir: &Path, cx: &mut App) {
     for s in open { if s.read(cx).folder.is_some() && real(&s.read(cx).path) == dir { s.update(cx, |s, cx| s.follow_folder(cx)); } }
 }
 
+fn others_reload_sqlite(me: EntityId, path: &Path, cx: &mut App) {
+    let target = hub_key(path);
+    let open: Vec<Entity<BaseState>> = cx.default_global::<Hub>().0.values().filter_map(|w| w.upgrade()).filter(|s| s.entity_id() != me).collect();
+    for s in open {
+        if s.read(cx).folder.is_none() && hub_key(&s.read(cx).path) == target {
+            s.update(cx, |s, cx| s.refresh(cx));
+        }
+    }
+}
+
 pub fn reload(path: &Path, cx: &mut App) {
-    if let Some(s) = cx.default_global::<Hub>().0.get(path).and_then(|w| w.upgrade()) { s.update(cx, |s, cx| s.refresh(cx)); }
+    let key = hub_key(path);
+    let open: Vec<Entity<BaseState>> = cx.default_global::<Hub>().0.values().filter_map(|w| w.upgrade()).collect();
+    for s in open {
+        if hub_key(&s.read(cx).path) == key {
+            s.update(cx, |s, cx| s.refresh(cx));
+        }
+    }
 }
 
 pub fn flush_all(cx: &mut App) {
@@ -299,6 +384,8 @@ pub fn flush_all(cx: &mut App) {
 pub enum TableEvent {
     Close,
     Expand,
+    OpenSource,
+    TurnIntoLink,
     Shown,
     OpenNote(String),
     OpenPage(PathBuf),
@@ -396,6 +483,9 @@ pub struct TableView {
     pub full: bool,
     pub standalone: bool,
     pub height: f32,
+    pub custom_height: Option<f32>,
+    pub linked_doc_id: Option<String>,
+    pub linked_title: Option<String>,
     pub(crate) result: Rc<query::ViewResult>,
     pub(crate) tops: Rc<Vec<f32>>,
     pub(crate) order: Rc<HashMap<RecId, usize>>,
@@ -496,8 +586,10 @@ impl TableView {
             let base = &state.read(cx).doc.base;
             fdl_core::table::shown(base, shown).map(|(t, v)| (t.id, v.id)).unwrap_or((0, 0))
         };
+        let custom_height = (!standalone && (shown.height - DEFAULT_HEIGHT).abs() > 1. && shown.height >= INLINE_MIN_H)
+            .then(|| shown.height.clamp(INLINE_MIN_H, INLINE_MAX_H));
         TableView {
-            state, focus: cx.focus_handle(), table, view, full, standalone, height: shown.height,
+            state, focus: cx.focus_handle(), table, view, full, standalone, height: shown.height, custom_height, linked_doc_id: shown.doc_id.clone(), linked_title: None,
             result: Default::default(), tops: Default::default(), order: Default::default(), row_of: Default::default(), result_key: (u64::MAX, 0, 0, 0, 0),
             sel: None, rows_sel: HashSet::new(), col_sel: vec![], editing: None, input, aux, scroll: point(0., 0.),
             body: Rc::new(Cell::new(Bounds::default())), lanes: Cell::new((0., 0.)), drag: None, filled: None, popup: None, dropdown: None, rename: None,
@@ -507,6 +599,15 @@ impl TableView {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) { window.focus(&self.focus, cx); }
+
+    pub fn set_custom_height(&mut self, height: Option<f32>, cx: &mut Context<Self>) {
+        self.custom_height = height.map(|h| h.clamp(INLINE_MIN_H, INLINE_MAX_H));
+        cx.notify();
+    }
+
+    pub(crate) fn record_has_body(&self, r: &Record, cx: &App) -> bool {
+        r.has_body() || self.state.read(cx).folder_row_has_body(r.id)
+    }
 
     pub fn shown(&self, cx: &App) -> (Option<String>, Option<String>) {
         let base = &self.state.read(cx).doc.base;
@@ -760,6 +861,10 @@ impl TableView {
             self.col_sel.retain(|f| t.field(*f).is_some());
             if self.expanded.is_some_and(|r| t.record(r).is_none()) { self.expanded = None; }
         }
+        match self.expanded {
+            Some(rid) => record::sync_body_external(self, rid, cx),
+            None => record::clear_body_state(self),
+        }
         if before != (self.table, self.view) {
             self.reset_view_ui();
             self.clear_selection();
@@ -840,6 +945,7 @@ impl TableView {
 
     pub fn commit_pending(&mut self, cx: &mut Context<Self>) {
         notes::save(self, cx);
+        record::flush_body(self, cx);
         if let Some(cell) = self.editing.take() {
             let text = self.input.read(cx).query().into_owned();
             let tid = self.table;
@@ -854,6 +960,7 @@ impl TableView {
 
     pub fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit(true, window, cx);
+        record::flush_body(self, cx);
         self.state.update(cx, |s, _| s.write());
     }
 
@@ -1003,7 +1110,10 @@ impl Render for TableView {
         };
         if !self.full && is_grid {
             let rows = self.tops.last().copied().unwrap_or(0.) + add_row_h();
-            self.scroll.y = self.scroll.y.min((rows - rows.min(INLINE_MAX_ROWS_H)).max(0.));
+            let cap = self.custom_height
+                .map(|h| (h - INLINE_HEAD_H - header_h() - 2. - self.lanes.get().1).max(add_row_h()))
+                .unwrap_or(INLINE_AUTO_GRID_MAX_H);
+            self.scroll.y = self.scroll.y.min((rows - rows.min(cap)).max(0.));
         }
         let main = match v.kind {
             ViewKind::Grid => grid::render(self, base, t, v, window, cx),
@@ -1036,10 +1146,9 @@ impl Render for TableView {
                 .child(crate::ui::squircle_outline(RADIUS, 0.5, crate::theme::Theme::line_sheet())))
         } else {
             let rows = self.tops.last().copied().unwrap_or(0.) + add_row_h();
-            let grid_h = header_h() + rows.min(INLINE_MAX_ROWS_H) + 2. + self.lanes.get().1;
-            let h = INLINE_HEAD_H + inline_body_h(v.kind, grid_h, self.result.records.len());
+            let h = inline_height(v.kind, self.custom_height, rows, self.lanes.get().1, self.result.records.len());
             self.height = h;
-            root.group("tb-block").h(px(h))
+            root.group("tb-block").h(px(h)).overflow_hidden()
                 .child(menus::inline_header(self, t, v, cx))
                 .child(body)
         };
@@ -1047,5 +1156,27 @@ impl Render for TableView {
             .children(menus::popup(self, base, t, v, window, cx))
             .children(menus::dropdown(self, cx))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hub_key;
+    use std::path::Path;
+
+    #[core::prelude::v1::test]
+    fn hub_key_normalizes_relative_and_canonical_sqlite_paths() {
+        let dir = std::env::temp_dir().join(format!("omn-hub-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let db = dir.join("Tasks.sqlite");
+        std::fs::write(&db, b"").unwrap();
+        let via_dot = dir.join(".").join("Tasks.sqlite");
+        let via_parent = sub.join("..").join("Tasks.sqlite");
+        assert_eq!(hub_key(&db), hub_key(&via_dot));
+        assert_eq!(hub_key(&db), hub_key(&via_parent));
+        assert_eq!(hub_key(Path::new("/a/b/../c/./x.sqlite")), Path::new("/a/c/x.sqlite"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

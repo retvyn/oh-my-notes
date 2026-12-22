@@ -249,13 +249,87 @@ pub struct Record {
     pub updated_by: Option<String>,
     pub auto: u64,
     pub ord: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_updated: Option<i64>,
 }
 
 pub static EMPTY: Value = Value::Empty;
 
+pub fn blocks_are_empty(blocks: &[crate::model::Block]) -> bool {
+    blocks.iter().all(|b| {
+        matches!(b.kind, crate::model::BlockKind::Text)
+            && b.text.text.trim().is_empty()
+            && b.text.runs.iter().all(|r| r.marks.inline.is_none())
+            && b.children.is_empty()
+    })
+}
+
+pub fn doc_body_is_empty(doc: &crate::model::Document) -> bool {
+    doc.title.text.trim().is_empty()
+        && doc.icon.is_none()
+        && doc.cover.is_none()
+        && blocks_are_empty(&doc.blocks)
+}
+
+pub fn is_blank_body(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return true; }
+    if trimmed.starts_with('<') && let Ok(doc) = crate::docxml::parse(trimmed) {
+        return doc_body_is_empty(&doc);
+    }
+    false
+}
+
+pub fn normalize_body(raw: &str) -> Option<String> {
+    if is_blank_body(raw) { None } else { Some(raw.to_string()) }
+}
+
+pub fn parse_body_doc(raw: &str) -> crate::model::Document {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return crate::model::Document::default(); }
+    if trimmed.starts_with('<') && let Ok(mut doc) = crate::docxml::parse(trimmed) {
+        doc.title = crate::model::RichText::default();
+        doc.icon = None;
+        doc.cover = None;
+        doc.props = None;
+        if doc.blocks.is_empty() { doc.blocks.push(crate::model::Block::text("")); }
+        return doc;
+    }
+    let mut doc = crate::markdown::parse_file(raw, "", None);
+    doc.title = crate::model::RichText::default();
+    doc.props = None;
+    doc
+}
+
+pub fn serialize_body_doc(doc: &crate::model::Document) -> Option<String> {
+    if blocks_are_empty(&doc.blocks) { return None; }
+    let clean = crate::model::Document {
+        title: crate::model::RichText::default(),
+        icon: None,
+        cover: None,
+        blocks: doc.blocks.clone(),
+        props: None,
+        comments: doc.comments.clone(),
+    };
+    Some(crate::docxml::serialize(&clean))
+}
+
+pub fn body_plain_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return String::new(); }
+    if trimmed.starts_with('<') && let Ok(doc) = crate::docxml::parse(trimmed) {
+        return doc.plain_text();
+    }
+    trimmed.to_string()
+}
+
 impl Record {
     pub fn get(&self, f: FieldId) -> &Value { self.cells.get(&f).unwrap_or(&EMPTY) }
     pub fn set(&mut self, f: FieldId, v: Value) { if v.is_empty() { self.cells.remove(&f); } else { self.cells.insert(f, v); } }
+    pub fn has_body(&self) -> bool { self.body.as_deref().is_some_and(|b| !is_blank_body(b)) }
+    pub fn body_text(&self) -> Option<&str> { self.body.as_deref().filter(|b| !is_blank_body(b)) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]

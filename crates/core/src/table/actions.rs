@@ -70,6 +70,10 @@ impl Doc {
         for (i, r) in t.records.iter().enumerate().filter(|(_, r)| ids.contains(&r.id)) {
             let mut c = self.blank_record(t, new[n as usize], n);
             c.cells = r.cells.iter().filter(|(f, _)| t.field(**f).is_some_and(|f| f.ty.copies())).map(|(f, v)| (*f, v.clone())).collect();
+            if let Some(b) = r.body_text() {
+                c.body = Some(b.to_string());
+                c.body_updated = Some(c.modified);
+            }
             n += 1;
             recs.push((i + n as usize, c));
         }
@@ -135,6 +139,19 @@ impl Doc {
     }
 
     pub fn set_cells(&mut self, tid: TableId, cells: Vec<(RecId, FieldId, Value)>) -> bool { let ops = self.cell_ops(tid, cells); self.run(ops) }
+
+    pub fn get_record_body(&self, tid: TableId, rid: RecId) -> Option<&str> {
+        self.base.table(tid)?.record(rid)?.body_text()
+    }
+
+    pub fn has_record_body(&self, tid: TableId, rid: RecId) -> bool {
+        self.get_record_body(tid, rid).is_some()
+    }
+
+    pub fn set_record_body(&mut self, tid: TableId, rid: RecId, body_xml: Option<&str>) -> bool {
+        let norm = body_xml.and_then(normalize_body);
+        self.run_in(tid, vec![Op::SetBodies(vec![(rid, norm, None)])])
+    }
 
     fn cell_ops(&self, tid: TableId, cells: Vec<(RecId, FieldId, Value)>) -> Vec<BaseOp> {
         let Some(t) = self.base.table(tid) else { return vec![] };

@@ -296,6 +296,110 @@ fn write_meta(conn: &Connection, base: &Base, names: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn write_bodies_whole(conn: &Connection, base: &Base) -> Result<()> {
+    conn.execute_batch("
+        DROP TABLE IF EXISTS _record_bodies;
+        CREATE TABLE _record_bodies (table_id INTEGER NOT NULL, rec_id INTEGER NOT NULL, body_xml TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (table_id, rec_id));")?;
+    let mut rows: Vec<(i64, i64, &str, i64)> = vec![];
+    for t in &base.tables {
+        for r in &t.records {
+            if let Some(body) = r.body_text() {
+                rows.push((t.id as i64, r.id as i64, body, r.body_updated.unwrap_or(r.modified)));
+            }
+        }
+    }
+    rows.sort_by_key(|(tid, rid, ..)| (*tid, *rid));
+    let mut stmt = conn.prepare("INSERT OR REPLACE INTO _record_bodies (table_id, rec_id, body_xml, updated_at) VALUES (?, ?, ?, ?)")?;
+    for (tid, rid, body, updated) in rows {
+        stmt.execute(params![tid, rid, body, updated])?;
+    }
+    Ok(())
+}
+
+fn write_bodies(conn: &Connection, base: &Base, file: &[String], dirty: Option<&Dirty>) -> Result<()> {
+    let any_bodies = base.tables.iter().any(|t| t.records.iter().any(Record::has_body));
+    let has_table = file.iter().any(|n| n == "_record_bodies");
+    if !any_bodies {
+        if has_table { conn.execute_batch("DROP TABLE IF EXISTS _record_bodies;")?; }
+        return Ok(());
+    }
+    let Some(d) = dirty.filter(|d| !d.meta && has_table) else {
+        return write_bodies_whole(conn, base);
+    };
+    let cols: Vec<String> = grid(conn, "PRAGMA table_info(_record_bodies)").iter().map(|r| text(&r[1])).collect();
+    if cols.iter().map(String::as_str).ne(["table_id", "rec_id", "body_xml", "updated_at"]) {
+        return write_bodies_whole(conn, base);
+    }
+    if !d.dropped.is_empty() {
+        let alive: HashSet<i64> = base.tables.iter().map(|t| t.id as i64).collect();
+        let existing: Vec<i64> = grid(conn, "SELECT DISTINCT table_id FROM _record_bodies").iter().filter_map(|r| int(&r[0])).collect();
+        let mut del_t = conn.prepare("DELETE FROM _record_bodies WHERE table_id = ?")?;
+        for tid in existing {
+            if !alive.contains(&tid) { del_t.execute([tid])?; }
+        }
+    }
+    let mut del = conn.prepare("DELETE FROM _record_bodies WHERE table_id = ? AND rec_id = ?")?;
+    for (&tid, gone) in &d.removed {
+        for &rid in gone { del.execute(params![tid as i64, rid as i64])?; }
+    }
+    let mut put_body = conn.prepare("INSERT OR REPLACE INTO _record_bodies (table_id, rec_id, body_xml, updated_at) VALUES (?, ?, ?, ?)")?;
+    for (&tid, changed) in &d.bodies {
+        let Some(t) = base.table(tid) else { continue };
+        for &rid in changed {
+            match t.record(rid).and_then(|r| r.body_text().map(|b| (b, r.body_updated.unwrap_or(r.modified)))) {
+                Some((body, updated)) => { put_body.execute(params![tid as i64, rid as i64, body, updated])?; }
+                None => { del.execute(params![tid as i64, rid as i64])?; }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_bodies(conn: &Connection, base: &mut Base, moved: &HashMap<u64, u64>, renamed: &HashMap<TableId, HashMap<RecId, RecId>>) {
+    let cols: Vec<String> = grid(conn, "PRAGMA table_info(_record_bodies)").iter().map(|r| text(&r[1])).collect();
+    let has_table_id = cols.iter().any(|c| c == "table_id");
+    let has_rec_id = cols.iter().any(|c| c == "rec_id");
+    let has_xml = cols.iter().any(|c| c == "body_xml");
+    if !has_rec_id || !has_xml { return; }
+    let has_updated = cols.iter().any(|c| c == "updated_at");
+    if has_table_id {
+        let sql = if has_updated {
+            "SELECT table_id, rec_id, body_xml, updated_at FROM _record_bodies"
+        } else {
+            "SELECT table_id, rec_id, body_xml, 0 FROM _record_bodies"
+        };
+        for row in grid(conn, sql) {
+            let Some(raw_tid) = int(&row[0]).and_then(|i| u64::try_from(i).ok()) else { continue };
+            let tid = moved.get(&raw_tid).copied().unwrap_or(raw_tid);
+            let Some(raw_rid) = int(&row[1]).and_then(|i| u64::try_from(i).ok()) else { continue };
+            let rid = renamed.get(&tid).and_then(|m| m.get(&raw_rid)).copied().unwrap_or(raw_rid);
+            let Some(body) = normalize_body(&text(&row[2])) else { continue };
+            let updated = int(&row[3]).filter(|&u| u > 0);
+            if let Some(r) = base.table_mut(tid).and_then(|t| t.record_mut(rid)) {
+                r.body = Some(body);
+                r.body_updated = updated.or(Some(r.modified));
+            }
+        }
+    } else if let Some(t) = base.tables.first_mut() {
+        let tid = t.id;
+        let sql = if has_updated {
+            "SELECT rec_id, body_xml, updated_at FROM _record_bodies"
+        } else {
+            "SELECT rec_id, body_xml, 0 FROM _record_bodies"
+        };
+        for row in grid(conn, sql) {
+            let Some(raw_rid) = int(&row[0]).and_then(|i| u64::try_from(i).ok()) else { continue };
+            let rid = renamed.get(&tid).and_then(|m| m.get(&raw_rid)).copied().unwrap_or(raw_rid);
+            let Some(body) = normalize_body(&text(&row[1])) else { continue };
+            let updated = int(&row[2]).filter(|&u| u > 0);
+            if let Some(r) = t.record_mut(rid) {
+                r.body = Some(body);
+                r.body_updated = updated.or(Some(r.modified));
+            }
+        }
+    }
+}
+
 fn write(conn: &Connection, base: &Base, dirty: Option<&Dirty>) -> Result<()> {
     let names = table_names(base);
     let file = tables(conn)?;
@@ -318,6 +422,7 @@ fn write(conn: &Connection, base: &Base, dirty: Option<&Dirty>) -> Result<()> {
         };
         if !patched { write_table(conn, t, name)?; }
     }
+    write_bodies(conn, base, &file, dirty)?;
     write_meta(conn, base, &names)
 }
 
@@ -451,6 +556,7 @@ pub fn load_marked(path: &Path) -> Result<(Base, Dirty)> {
             }
         }
     }
+    if has("_record_bodies") { read_bodies(&conn, &mut base, &moved, &renamed); }
     base.ids = ids;
     Ok((base, dirty))
 }
@@ -731,7 +837,7 @@ mod tests {
         let first = lookup(&mut b, "最早开始", start.id, Rollup::Min);
 
         let rec = |id: RecId, cells: Vec<(FieldId, Value)>| Record { id, cells: cells.into_iter().collect(), created: T0 + id as i64 * 1000, modified: T0 + id as i64 * 77_777, auto: id + 10, ord: String::new(),
-            created_by: (!id.is_multiple_of(3)).then(|| "user".into()), updated_by: (!id.is_multiple_of(3)).then(|| format!("agent:读书 {id}")) };
+            created_by: (!id.is_multiple_of(3)).then(|| "user".into()), updated_by: (!id.is_multiple_of(3)).then(|| format!("agent:读书 {id}")), ..Default::default() };
         let pick = |f: &Field, names: &[&str]| Value::Select(names.iter().map(|n| f.option_named(n).unwrap().id).collect());
         let file = |n: &str| super::super::model::Attachment { path: format!(".assets/{n}"), name: n.to_string() };
         let text = |s: &str| Value::Text(s.to_string());
@@ -1672,5 +1778,92 @@ mod tests {
         let compat = load(&path).unwrap();
         let g = compat.tables[0].views.iter().find(|v| v.kind == ViewKind::Grid).unwrap();
         assert_eq!((g.opts.scale, g.opts.required.is_empty(), g.opts.form_desc.is_empty()), (GanttScale::Week, true, true));
+    }
+
+    #[test]
+    fn record_body_lazy_creation_migration_undo_and_shared_reload() {
+        let dir = Tmp::new("bodies");
+        let path = dir.file("legacy.sqlite");
+        let mut doc = Doc::new(library());
+        create(&path, &doc.base).unwrap();
+        let (books, authors) = (doc.base.tables[0].id, doc.base.tables[1].id);
+        let conn = Connection::open(&path).unwrap();
+        assert!(!tables(&conn).unwrap().contains(&"_record_bodies".to_string()));
+        drop(conn);
+
+        assert!(!doc.set_record_body(books, 1, None));
+        assert!(!doc.set_record_body(books, 1, Some("   ")));
+        assert!(!doc.set_record_body(books, 1, Some("<title></title><p>  </p>")));
+        assert!(doc.dirty.is_clean());
+        assert!(!doc.has_record_body(books, 1));
+        assert_eq!(doc.get_record_body(books, 1), None);
+
+        whole();
+        assert!(doc.set_record_body(books, 1, Some("<title></title><p>Book body one</p>")));
+        assert!(doc.set_record_body(authors, 1, Some("<title></title><p>Author bio one</p>")));
+        assert!(doc.has_record_body(books, 1) && doc.has_record_body(authors, 1));
+        sync(&mut doc, &path);
+        assert_eq!(whole(), 0);
+        let conn = Connection::open(&path).unwrap();
+        assert!(tables(&conn).unwrap().contains(&"_record_bodies".to_string()));
+        assert_eq!(grid(&conn, "SELECT count(*) FROM _record_bodies")[0][0], Sql::Integer(2));
+        drop(conn);
+
+        let before_stamp = stamp(&path);
+        let mut other_view = Doc::new(load(&path).unwrap());
+        assert_eq!(other_view.get_record_body(books, 1), Some("<title></title><p>Book body one</p>"));
+        assert_eq!(other_view.get_record_body(authors, 1), Some("<title></title><p>Author bio one</p>"));
+        assert!(other_view.set_record_body(books, 1, Some("<title></title><p>Updated from sidebar</p>")));
+        save(&path, &other_view.base, &other_view.dirty).unwrap();
+        assert_ne!(stamp(&path), before_stamp);
+        let reloaded = load(&path).unwrap();
+        assert_eq!(reloaded.table(books).unwrap().record(1).unwrap().body_text(), Some("<title></title><p>Updated from sidebar</p>"));
+
+        let mut dup_doc = Doc::new(reloaded);
+        let copied = dup_doc.duplicate_records(books, &[1]);
+        assert_eq!(dup_doc.get_record_body(books, copied[0]), Some("<title></title><p>Updated from sidebar</p>"));
+        assert!(dup_doc.remove_records(books, &[copied[0]]));
+        sync(&mut dup_doc, &path);
+        assert!(dup_doc.undo());
+        assert_eq!(dup_doc.get_record_body(books, copied[0]), Some("<title></title><p>Updated from sidebar</p>"));
+        sync(&mut dup_doc, &path);
+
+        assert!(dup_doc.set_record_body(books, 1, None));
+        assert!(dup_doc.set_record_body(books, copied[0], Some("<title></title><p></p>")));
+        assert!(dup_doc.set_record_body(authors, 1, Some("")));
+        sync(&mut dup_doc, &path);
+        let conn = Connection::open(&path).unwrap();
+        assert!(!tables(&conn).unwrap().contains(&"_record_bodies".to_string()));
+        drop(conn);
+        assert!(dup_doc.undo());
+        assert_eq!(dup_doc.get_record_body(authors, 1), Some("<title></title><p>Author bio one</p>"));
+
+        let legacy_path = dir.file("single-col-bodies.sqlite");
+        let base_only = Base::blank_seeded(T0, 17);
+        let tid = base_only.tables[0].id;
+        let rid = base_only.tables[0].records[0].id;
+        create(&legacy_path, &base_only).unwrap();
+        let conn = Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE _record_bodies (rec_id TEXT PRIMARY KEY, body_xml TEXT, updated_at INTEGER);
+             INSERT INTO _record_bodies VALUES ('{rid}', '<title></title><p>Migrated body</p>', 123456);"
+        )).unwrap();
+        drop(conn);
+        let migrated = load(&legacy_path).unwrap();
+        assert_eq!(migrated.table(tid).unwrap().record(rid).unwrap().body_text(), Some("<title></title><p>Migrated body</p>"));
+        assert_eq!(migrated.table(tid).unwrap().record(rid).unwrap().body_updated, Some(123456));
+
+        let mut base_m = Base::blank_seeded(T0, 31);
+        let mt = base_m.tables[0].id;
+        let mr = base_m.tables[0].records[0].id;
+        base_m.table_mut(mt).unwrap().record_mut(mr).unwrap().body = Some("<title></title>\n<p>Line A</p>\n<p>Line B</p>\n".into());
+        let mut ours = base_m.clone();
+        let mut theirs = base_m.clone();
+        ours.table_mut(mt).unwrap().record_mut(mr).unwrap().body = Some("<title></title>\n<p>Line A ours</p>\n<p>Line B</p>\n".into());
+        theirs.table_mut(mt).unwrap().record_mut(mr).unwrap().body = Some("<title></title>\n<p>Line A</p>\n<p>Line B theirs</p>\n".into());
+        let conflicts = crate::table::merge_record_bodies(&base_m, &mut ours, &theirs);
+        assert!(conflicts.is_empty());
+        let merged_txt = body_plain_text(ours.table(mt).unwrap().record(mr).unwrap().body_text().unwrap());
+        assert!(merged_txt.contains("Line A ours") && merged_txt.contains("Line B theirs"), "{merged_txt}");
     }
 }

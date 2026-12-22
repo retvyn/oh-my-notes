@@ -18,6 +18,7 @@ pub struct Row {
     pub file: String,
     pub title: String,
     pub props: HashMap<FieldId, PV>,
+    pub has_body: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +45,11 @@ fn page_kind(name: &str) -> Option<bool> {
 }
 
 pub fn read_page(path: &Path) -> std::io::Result<(String, String)> {
+    let (title, yaml, _) = read_page_meta(path)?;
+    Ok((title, yaml))
+}
+
+fn read_page_meta(path: &Path) -> std::io::Result<(String, String, bool)> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let text = std::fs::read_to_string(path)?;
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s).to_string();
@@ -51,10 +57,76 @@ pub fn read_page(path: &Path) -> std::io::Result<(String, String)> {
         Some(false) => {
             let doc = crate::docxml::parse(&text).map_err(|e| std::io::Error::other(e.to_string()))?;
             let t = doc.title.text.trim().to_string();
-            (if t.is_empty() { stem } else { t }, doc.props.unwrap_or_default())
+            let has_body = !blocks_are_empty(&doc.blocks);
+            (if t.is_empty() { stem } else { t }, doc.props.unwrap_or_default(), has_body)
         }
-        _ => (stem, crate::markdown::front_yaml(crate::markdown::front_matter(text.trim_start_matches('\u{feff}')).0).to_string()),
+        _ => {
+            let (front, body) = crate::markdown::front_matter(text.trim_start_matches('\u{feff}'));
+            (stem, crate::markdown::front_yaml(front).to_string(), !body.trim().is_empty())
+        }
     })
+}
+
+pub fn read_body_doc(path: &Path) -> std::io::Result<crate::model::Document> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let text = std::fs::read_to_string(path)?;
+    let blocks = match page_kind(name) {
+        Some(false) => crate::docxml::parse(&text).map_err(|e| std::io::Error::other(e.to_string()))?.blocks,
+        _ => crate::markdown::parse_file(&text, "", path.parent()).blocks,
+    };
+    Ok(crate::model::Document {
+        blocks: if blocks.is_empty() { vec![crate::model::Block::text("")] } else { blocks },
+        ..Default::default()
+    })
+}
+
+pub fn read_page_body(path: &Path) -> std::io::Result<Option<String>> {
+    let doc = read_body_doc(path)?;
+    Ok(serialize_body_doc(&doc))
+}
+
+pub fn edit_page_body(name: &str, text: &str, base: Option<&Path>, body: &crate::model::Document) -> std::io::Result<Option<String>> {
+    let empty = blocks_are_empty(&body.blocks);
+    let out = match page_kind(name) {
+        Some(false) => {
+            let mut doc = crate::docxml::parse(text).map_err(|e| std::io::Error::other(e.to_string()))?;
+            let next_blocks = if empty { vec![crate::model::Block::text("")] } else { body.blocks.clone() };
+            if doc.blocks == next_blocks { return Ok(None); }
+            doc.blocks = next_blocks;
+            crate::docxml::serialize(&doc)
+        }
+        _ => {
+            let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
+            let rest = &text[bom.len()..];
+            let (front, _) = crate::markdown::front_matter(rest);
+            let written = if empty {
+                front.to_string()
+            } else {
+                let clean = crate::model::Document { blocks: body.blocks.clone(), ..Default::default() };
+                crate::markdown::write_file_with(&clean, front, &crate::markdown::Options { original: Some(rest), base, ..Default::default() }).text
+            };
+            format!("{bom}{written}")
+        }
+    };
+    if out == text { Ok(None) } else { Ok(Some(out)) }
+}
+
+pub fn write_body_doc(path: &Path, body: &crate::model::Document) -> std::io::Result<bool> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let text = std::fs::read_to_string(path)?;
+    let Some(out) = edit_page_body(name, &text, path.parent(), body)? else { return Ok(false) };
+    let tmp = path.with_file_name(format!(".{name}.omn-tmp"));
+    std::fs::write(&tmp, out.as_bytes())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(true)
+}
+
+pub fn write_page_body(path: &Path, body_xml: Option<&str>) -> std::io::Result<bool> {
+    let doc = match body_xml.and_then(normalize_body) {
+        Some(xml) => parse_body_doc(&xml),
+        None => crate::model::Document::default(),
+    };
+    write_body_doc(path, &doc)
 }
 
 fn col_id(key: &str, taken: &HashSet<u64>) -> FieldId { stable_id(IdKind::Field, hash(key), 0, 0, |x| taken.contains(&x)) }
@@ -84,7 +156,7 @@ fn fits(ty: FieldType, v: &PV) -> bool {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Cache(HashMap<String, (u64, String, String)>);
+pub struct Cache(HashMap<String, (u64, String, String, bool)>);
 
 pub fn file_stamp(path: &Path) -> Option<u64> {
     let m = std::fs::metadata(path).ok()?;
@@ -106,16 +178,16 @@ pub fn load_with(dir: &Path, name: &str, views: Option<&str>, cache: &mut Cache,
         let recent = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .is_none_or(|t| now.saturating_sub(t) < std::time::Duration::from_secs(2));
         let stamp = if recent { 0 } else { file_stamp(&path).unwrap_or(0) };
-        let read = match cache.0.get(f) { Some((s, t, y)) if *s == stamp && stamp != 0 => Some((t.clone(), y.clone())), _ => read_page(&path).ok() };
+        let read = match cache.0.get(f) { Some((s, t, y, hb)) if *s == stamp && stamp != 0 => Some((t.clone(), y.clone(), *hb)), _ => read_page_meta(&path).ok() };
         done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some((title, yaml)) = read else { continue };
-        cache.0.insert(f.clone(), (stamp, title.clone(), yaml.clone()));
-        pages.push((f.clone(), title, props::parse(&yaml), yaml));
+        let Some((title, yaml, has_body)) = read else { continue };
+        cache.0.insert(f.clone(), (stamp, title.clone(), yaml.clone(), has_body));
+        pages.push((f.clone(), title, props::parse(&yaml), yaml, has_body));
     }
     cache.0.retain(|f, _| files.contains(f));
     let mut keys: Vec<String> = vec![];
     let mut values: HashMap<String, Vec<&PV>> = HashMap::new();
-    for (_, _, ps, _) in &pages {
+    for (_, _, ps, _, _) in &pages {
         for p in ps {
             if !keys.contains(&p.key) { keys.push(p.key.clone()) }
             if !(matches!(p.value, PV::Text(ref t) if t.is_empty())) { values.entry(p.key.clone()).or_default().push(&p.value) }
@@ -134,7 +206,7 @@ pub fn load_with(dir: &Path, name: &str, views: Option<&str>, cache: &mut Cache,
         let mut opts = FieldOpts { time, ..Default::default() };
         if ty == FieldType::MultiSelect {
             let mut names: Vec<String> = vec![];
-            for (_, _, ps, _) in &pages { for p in ps.iter().filter(|p| &p.key == k && matches!(p.value, PV::List(_))) { for i in p.value.items() { if !names.contains(&i) { names.push(i) } } } }
+            for (_, _, ps, _, _) in &pages { for p in ps.iter().filter(|p| &p.key == k && matches!(p.value, PV::List(_))) { for i in p.value.items() { if !names.contains(&i) { names.push(i) } } } }
             for (n, nm) in names.into_iter().enumerate() {
                 let oid = take(opt_id(id, &nm, &taken), &mut taken);
                 opts.options.push(SelectOption { id: oid, name: nm, color: (n % 10) as u8 });
@@ -145,7 +217,7 @@ pub fn load_with(dir: &Path, name: &str, views: Option<&str>, cache: &mut Cache,
     }
     let mut locked = HashSet::new();
     let ords = order::keys_between(None, None, pages.len());
-    for ((file, ttl, ps, yaml), ord) in pages.into_iter().zip(ords) {
+    for ((file, ttl, ps, yaml, has_body), ord) in pages.into_iter().zip(ords) {
         let id = take(rec_id(&file, &taken), &mut taken);
         let modified = std::fs::metadata(dir.join(&file)).and_then(|m| m.modified()).ok()
             .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64 + crate::time::local_offset() * 1000);
@@ -163,7 +235,7 @@ pub fn load_with(dir: &Path, name: &str, views: Option<&str>, cache: &mut Cache,
             if !v.is_empty() || locked.contains(&(id, f.id)) { r.cells.insert(f.id, v); }
         }
         let props = written(&t, &locked, &folder.raw, &r);
-        folder.rows.insert(id, Row { file, title: ttl, props });
+        folder.rows.insert(id, Row { file, title: ttl, props, has_body });
         t.records.push(r);
     }
     let by_key: HashMap<&str, FieldId> = t.fields.iter().skip(1).map(|f| (f.name.as_str(), f.id)).collect();
@@ -311,12 +383,13 @@ impl Folder {
     pub fn adopt(&mut self, base: &Base, rec: RecId, file: &str, title: &str) {
         let Some(r) = base.table(self.table).and_then(|t| t.record(rec)) else { return };
         let props = written(base.table(self.table).unwrap_or(&Table::default()), &base.locked, &self.raw, r);
-        self.rows.insert(rec, Row { file: file.to_string(), title: title.trim().to_string(), props });
+        let has_body = read_page_meta(&self.dir.join(file)).is_ok_and(|(_, _, hb)| hb);
+        self.rows.insert(rec, Row { file: file.to_string(), title: title.trim().to_string(), props, has_body });
     }
 
     pub fn settle(&mut self, base: &Base, created: &[(RecId, String)], renamed: &[(String, String)]) {
         let Some(t) = base.table(self.table) else { return };
-        for (rec, file) in created { self.rows.insert(*rec, Row { file: file.clone(), title: String::new(), props: HashMap::new() }); }
+        for (rec, file) in created { self.rows.insert(*rec, Row { file: file.clone(), title: String::new(), props: HashMap::new(), has_body: false }); }
         for (from, to) in renamed { for r in self.rows.values_mut() { if r.file == *from { r.file = to.clone() } } }
         self.rows.retain(|id, _| t.record(*id).is_some());
         for (id, row) in self.rows.iter_mut() {
@@ -509,5 +582,54 @@ mod tests {
         std::fs::write(d2.path().join("三.md"), "---\n新增: 某\n评分: 3\n---\n").unwrap();
         let (more, _) = load(d2.path(), "库", Some(&j)).unwrap();
         assert_eq!((more.tables[0].views[0].opts.sorts.as_slice(), more.tables[0].views[0].opts.widths.get(&col(&more, "评分"))), (&[SortBy { field: col(&more, "评分"), desc: true }][..], Some(&180.5)));
+    }
+
+    #[test]
+    fn folder_db_body_round_trip_preserves_props_and_lazy_emptiness() {
+        let d = dir(&[
+            ("note.md", "\u{feff}---\ntags: [rust]\nrating: 5\n---\n\nInitial body.\n"),
+            ("blank.md", "---\nstatus: todo\n---\n"),
+            ("doc.xml", "<title>Spec</title>\n<properties>\n  <property name=\"owner\">Alice</property>\n</properties>\n<p></p>\n"),
+        ]);
+        let (base, f) = load(d.path(), "Docs", None).unwrap();
+        let note_id = rec(&base, &f, "note.md");
+        let blank_id = rec(&base, &f, "blank.md");
+        let xml_id = rec(&base, &f, "doc.xml");
+        assert!(f.rows[&note_id].has_body);
+        assert!(!f.rows[&blank_id].has_body);
+        assert!(!f.rows[&xml_id].has_body);
+
+        let md_path = d.path().join("note.md");
+        let blank_path = d.path().join("blank.md");
+        let xml_path = d.path().join("doc.xml");
+
+        assert!(read_page_body(&blank_path).unwrap().is_none());
+        assert!(!write_page_body(&blank_path, None).unwrap());
+        assert_eq!(std::fs::read_to_string(&blank_path).unwrap(), "---\nstatus: todo\n---\n");
+
+        let before_md = read_page_body(&md_path).unwrap().unwrap();
+        assert!(body_plain_text(&before_md).contains("Initial body."));
+        assert!(write_page_body(&md_path, Some("<title></title><p>Updated <b>markdown</b> body</p>")).unwrap());
+        let saved_md = std::fs::read_to_string(&md_path).unwrap();
+        assert!(saved_md.starts_with("\u{feff}---\ntags: [rust]\nrating: 5\n---\n"));
+        assert!(saved_md.contains("Updated **markdown** body"));
+        assert!(write_page_body(&md_path, Some("   ")).unwrap());
+        let cleared_md = std::fs::read_to_string(&md_path).unwrap();
+        assert!(cleared_md.starts_with("\u{feff}---\ntags: [rust]\nrating: 5\n---\n"));
+        assert!(read_page_body(&md_path).unwrap().is_none());
+
+        assert!(read_page_body(&xml_path).unwrap().is_none());
+        assert!(write_page_body(&xml_path, Some("<title></title><p>XML body line</p>")).unwrap());
+        let parsed_xml = crate::docxml::parse(&std::fs::read_to_string(&xml_path).unwrap()).unwrap();
+        assert_eq!(parsed_xml.title.text, "Spec");
+        assert_eq!(parsed_xml.props.as_deref(), Some("owner: Alice\n"));
+        assert_eq!(parsed_xml.plain_text(), "XML body line");
+        let read_back = read_page_body(&xml_path).unwrap().unwrap();
+        assert_eq!(body_plain_text(&read_back), "XML body line");
+        assert!(write_page_body(&xml_path, None).unwrap());
+        assert!(read_page_body(&xml_path).unwrap().is_none());
+        let cleared_xml = crate::docxml::parse(&std::fs::read_to_string(&xml_path).unwrap()).unwrap();
+        assert_eq!(cleared_xml.title.text, "Spec");
+        assert_eq!(cleared_xml.props.as_deref(), Some("owner: Alice\n"));
     }
 }

@@ -150,9 +150,24 @@ pub(crate) fn bar(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>
 pub(crate) fn inline_header(v: &TableView, t: &Table, view: &View, cx: &Context<TableView>) -> AnyElement {
     let o = &view.opts;
     let tid = t.id;
-    let (name, own) = { let p = &v.state.read(cx).path; if p.components().any(|c| c.as_os_str() == ".assets") { (t.name.clone(), true) } else { (p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), false) } };
+    let (name, own, linked) = {
+        let st = v.state.read(cx);
+        let p = &st.path;
+        let is_assets = st.folder.is_none() && p.components().any(|c| c.as_os_str() == ".assets");
+        let linked = !is_assets && (v.linked_doc_id.is_some() || st.folder.is_some() || !p.as_os_str().is_empty());
+        let title = if is_assets {
+            t.name.clone()
+        } else if let Some(lt) = v.linked_title.as_deref().filter(|s| !s.is_empty()) {
+            lt.to_string()
+        } else {
+            p.file_stem().or_else(|| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t.name.clone())
+        };
+        (title, is_assets, linked)
+    };
+    let can_link = linked && v.linked_doc_id.is_some();
     let renaming = matches!(v.rename, Some(Rename::Table(id)) if id == tid);
     let view_ids: Vec<(ViewId, String, ViewKind)> = t.views.iter().map(|vw| (vw.id, vw.name.clone(), vw.kind)).collect();
+    let missing_kinds: Vec<ViewKind> = ViewKind::ALL.iter().copied().filter(|k| !t.views.iter().any(|vw| vw.kind == *k)).collect();
     let cur_vid = view.id;
     let (in_mk, in_at) = TableView::mark();
     let view_pill = crate::design::Button::ghost("tb-in-view").sized(crate::design::ButtonSize::Xs).has_popup()
@@ -160,11 +175,17 @@ pub(crate) fn inline_header(v: &TableView, t: &Table, view: &View, cx: &Context<
         .overlay_child(in_mk).overlay_child(v.anchor("tb-in-view"))
         .on_click(cx.listener(move |v, _, window, cx| {
             let mut items: Vec<DropItem> = view_ids.iter().map(|(id, n, k)| DropItem::new(n.clone()).glyph(view_glyph(*k)).on(*id == cur_vid)).collect();
-            let count = items.len();
+            let existing_count = items.len();
+            for &k in &missing_kinds {
+                items.push(DropItem::new(format!("+ {}", label(k.short()))).glyph(view_glyph(k)));
+            }
+            let quick_end = items.len();
             items.push(DropItem::new(label("新建视图")).glyph("plus"));
             let ids: Vec<ViewId> = view_ids.iter().map(|(id, ..)| *id).collect();
-            v.open_dropdown(in_at.get(), 200., items, move |v, k, window, cx| {
-                if k < count { if let Some(&vid) = ids.get(k) { v.switch_view(vid, window, cx); } }
+            let extra = missing_kinds.clone();
+            v.open_dropdown(in_at.get(), 210., items, move |v, k, window, cx| {
+                if k < existing_count { if let Some(&vid) = ids.get(k) { v.switch_view(vid, window, cx); } }
+                else if k < quick_end { if let Some(&kind) = extra.get(k - existing_count) { v.add_view(kind, window, cx); } }
                 else { v.hang_popup("tb-in-view", crate::design::Align::Start, |v, pos| v.open_popup(pos, Popup::ViewAdd, cx)); window.focus(&v.focus, cx); }
             }, cx);
             window.focus(&v.focus, cx);
@@ -174,6 +195,7 @@ pub(crate) fn inline_header(v: &TableView, t: &Table, view: &View, cx: &Context<
         .child(if renaming { rename_box(v, cx).into_any_element() } else {
             div().id("tb-in-name").max_w(px(260.)).h(px(28.)).flex().items_center().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(ui_text(name))
                 .when(own, |d| d.cursor_text().on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| if ev.click_count() >= 2 { v.begin_rename(Rename::Table(tid), window, cx); })))
+                .when(linked, |d| d.cursor_control().hover(|s| s.text_color(crate::theme::Theme::primary_500())).on_click(cx.listener(|_, _, _, cx| cx.emit(TableEvent::OpenSource))))
                 .into_any_element() })
         .when(own && !renaming, |d| d.child(div().id("tb-in-rename").flex_none().size(px(24.)).rounded(px(4.)).flex().items_center().justify_center().cursor_control()
             .invisible().group_hover("tb-in-name", |s| s.visible()).hover(|s| s.bg(Theme::fill_hover()))
@@ -184,6 +206,8 @@ pub(crate) fn inline_header(v: &TableView, t: &Table, view: &View, cx: &Context<
     let right = div().flex_none().flex().items_center().gap(px(crate::design::space::S1)).when(!open, |d| d.invisible().group_hover("tb-block", |s| s.visible()))
         .child(tool_icons(v, t, view, false, cx))
         .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(crate::design::space::S1)).bg(line()))
+        .when(can_link, |d| d.child(icon_button("tb-in-to-link", "link", false).tip_above(pick("Turn into Link", "转为链接"), None).on_click(cx.listener(|_, _, _, cx| cx.emit(TableEvent::TurnIntoLink)))))
+        .when(linked, |d| d.child(icon_button("tb-in-open-source", "expand", false).tip_above(pick("Open Full Page", "在新标签页打开"), None).on_click(cx.listener(|_, _, _, cx| cx.emit(TableEvent::OpenSource)))))
         .child(icon_button("tb-in-full", "maximize", false).tip_above(crate::settings::text("全屏"), None).on_click(cx.listener(|_, _, _, cx| cx.emit(TableEvent::Expand))));
     let hint = (!open && (!o.filter.conds.is_empty() || !o.sorts.is_empty() || !o.groups.is_empty())).then(|| div().flex_none().group_hover("tb-block", |s| s.invisible())
         .size(px(6.)).rounded_full().bg(crate::design::color::foreground()));
@@ -482,5 +506,13 @@ mod tests {
         assert!(tabs_fit_inline(&five, 1020., false));
         assert!(!tabs_fit_inline(&five, 720., false));
         assert!(tabs_fit_inline(&five[..1], 500., false));
+    }
+
+    #[test]
+    fn inline_view_switcher_offers_missing_view_kinds() {
+        let b = Base::blank_seeded(0, 7);
+        let t = &b.tables[0];
+        let missing: Vec<ViewKind> = ViewKind::ALL.iter().copied().filter(|k| !t.views.iter().any(|vw| vw.kind == *k)).collect();
+        assert_eq!(missing, [ViewKind::Kanban, ViewKind::Calendar, ViewKind::Gantt, ViewKind::Form]);
     }
 }

@@ -32,6 +32,9 @@ pub const ADD_FIELD_W: f32 = 145.;
 pub fn cell_pad_x() -> f32 { geo().cell_px }
 pub const INLINE_HEAD_H: f32 = 40.;
 pub const INLINE_MAX_ROWS_H: f32 = 1120.;
+pub const INLINE_MIN_H: f32 = 220.;
+pub const INLINE_MAX_H: f32 = INLINE_MAX_ROWS_H;
+pub const INLINE_AUTO_GRID_MAX_H: f32 = 480.;
 pub const INLINE_KANBAN_H: f32 = 460.;
 pub const INLINE_CALENDAR_H: f32 = 600.;
 pub const INLINE_GANTT_MIN_H: f32 = 188.;
@@ -86,6 +89,14 @@ pub fn person(name: &str, slot: u8) -> Div {
 pub fn link_chip(title: &str) -> Badge { Badge::new(title.to_string()) }
 
 pub fn label(s: &str) -> String { crate::settings::label(s) }
+
+pub fn pick(en: &'static str, zh: &'static str) -> &'static str {
+    match crate::settings::lang() {
+        crate::settings::Lang::Zh => zh,
+        crate::settings::Lang::En => en,
+        other => crate::l10n::get(other, zh).unwrap_or(en),
+    }
+}
 
 pub fn view_glyph(kind: ViewKind) -> &'static str {
     match kind {
@@ -142,6 +153,12 @@ pub fn inline_body_h(kind: ViewKind, grid_h: f32, record_count: usize) -> f32 {
         ViewKind::Gantt => (80. + (record_count.max(3) as f32) * 36.).clamp(INLINE_GANTT_MIN_H, INLINE_GANTT_MAX_H),
         ViewKind::Form => INLINE_FORM_H,
     }
+}
+
+pub fn inline_height(kind: ViewKind, custom: Option<f32>, rows_h: f32, lanes_y: f32, record_count: usize) -> f32 {
+    if let Some(h) = custom { return h.clamp(INLINE_MIN_H, INLINE_MAX_H); }
+    let grid_h = header_h() + rows_h.min(INLINE_AUTO_GRID_MAX_H) + 2. + lanes_y;
+    INLINE_HEAD_H + inline_body_h(kind, grid_h, record_count)
 }
 
 pub fn field_glyph(ty: FieldType) -> &'static str {
@@ -236,6 +253,12 @@ mod tests {
         assert_eq!(inline_body_h(ViewKind::Gantt, 320., 0), 188.);
         assert_eq!(inline_body_h(ViewKind::Gantt, 320., 5), 260.);
         assert_eq!(inline_body_h(ViewKind::Gantt, 320., 100), 584.);
+        assert_eq!(super::inline_height(ViewKind::Grid, Some(100.), 300., 0., 5), super::INLINE_MIN_H);
+        assert_eq!(super::inline_height(ViewKind::Grid, Some(1500.), 300., 0., 5), super::INLINE_MAX_H);
+        assert_eq!(super::inline_height(ViewKind::Kanban, Some(380.), 300., 0., 5), 380.);
+        let capped = super::inline_height(ViewKind::Grid, None, 2000., 0., 50);
+        assert_eq!(capped, super::INLINE_HEAD_H + super::header_h() + super::INLINE_AUTO_GRID_MAX_H + 2.);
+        assert!(!super::pick("Body", "正文").is_empty());
         let _ = super::day_civil(i64::MAX);
         let _ = super::day_civil(i64::MIN);
     }

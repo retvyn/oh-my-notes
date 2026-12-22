@@ -639,14 +639,27 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, window:
                     let wrap = row_h > one_line_h() && !view.opts.nowrap.contains(&f.id);
                     let cut = (!editing && !wrap && matches!(r.get(f.id), Value::Text(_) | Value::Date(_) | Value::List(_) | Value::Error(_))).then(|| Rc::new(std::cell::Cell::new(false)));
                     let content: AnyElement = if editing && f.ty.textual() { div().into_any_element() } else if editing { div().w_full().child(v.input.clone()).into_any_element() } else { cell::content(v, base, t, f, r, wrap, cut.clone(), cx) };
+                    let show_body_badge = !editing && ci == 0 && v.record_has_body(r, cx);
                     div().id(("tb-cell", (rid as usize) << 12 | (f.id as usize & 0xfff))).relative().flex_none().w(px(cols.w[ci])).h_full().flex().items_start().px(px(cell_pad_x())).overflow_hidden()
                         .border_b_1().border_r_1().border_color(line())
                         .when(v.col_sel.contains(&f.id), |d| d.bg(sel_bg()))
                         .when(found, |d| d.bg(if hit_now == Some(id) { found_current() } else { found_bg() }))
                         .when(in_sel && multi && sel_anchor != Some(id), |d| d.bg(range_bg()))
                         .when(editing, |d| d.bg(Theme::bg_body()))
-                        .child(div().w_full().h(px(row_h.min(one_line_h()) - 1.)).flex().items_center().when(row_h > one_line_h(), |d| d.h_full().items_start().py(px(10.)))
-                            .child(div().w_full().when(row_h > one_line_h(), |d| d.max_h(px(((row_h - 20.) / 20.).floor() * 20.)).overflow_hidden()).child(content)))
+                        .child(div().w_full().h(px(row_h.min(one_line_h()) - 1.)).flex().items_center().gap(px(4.)).when(row_h > one_line_h(), |d| d.h_full().items_start().py(px(10.)))
+                            .child(div().flex_1().min_w_0().when(row_h > one_line_h(), |d| d.max_h(px(((row_h - 20.) / 20.).floor() * 20.)).overflow_hidden()).child(content))
+                            .when(show_body_badge, |d| {
+                                use crate::ui::TipExt;
+                                d.child(div().id(("tb-body-ind", rid as usize)).flex_none().size(px(18.)).rounded(px(4.)).flex().items_center().justify_center().cursor_control()
+                                    .hover(|s| s.bg(Theme::fill_hover_strong()))
+                                    .child(icon("file-text", 12., Theme::text_placeholder()))
+                                    .tip(pick("Has body content", "包含正文内容"), None)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
+                                        cx.stop_propagation();
+                                        v.commit_edit(true, window, cx);
+                                        record::open(v, rid, window, cx);
+                                    })))
+                            }))
                         .when(link.is_some(), |d| { use crate::ui::TipExt; d.tip("打开链接", Some(crate::shortcuts::keys(crate::settings::text("⌘ + 点击")))) })
                         .when_some(cut.filter(|_| link.is_none()), |d, cut| crate::ui::tip_cut_text(d, match r.get(f.id) { Value::Text(s) | Value::Error(s) => s.clone(), v => field::display_in(base, f, v) }.into(), move || cut.get()))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {

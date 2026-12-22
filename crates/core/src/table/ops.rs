@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     SetCells(Vec<(RecId, FieldId, Value)>),
+    SetBodies(Vec<(RecId, Option<String>, Option<i64>)>),
     Stamp(Vec<(RecId, i64, Option<String>)>),
     InsertRecords(Vec<(usize, Record)>),
     RemoveRecords(Vec<RecId>),
@@ -34,6 +35,8 @@ pub struct Dirty {
     pub schema: HashSet<TableId>,
     pub rows: HashMap<TableId, HashSet<RecId>>,
     pub removed: HashMap<TableId, HashSet<RecId>>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub bodies: HashMap<TableId, HashSet<RecId>>,
     pub meta: bool,
     pub dropped: Vec<String>,
 }
@@ -41,6 +44,7 @@ pub struct Dirty {
 impl Dirty {
     pub fn is_clean(&self) -> bool { *self == Dirty::default() }
     pub fn row(&mut self, t: TableId, r: RecId) { self.rows.entry(t).or_default().insert(r); }
+    pub fn body(&mut self, t: TableId, r: RecId) { self.bodies.entry(t).or_default().insert(r); }
 }
 
 impl Base {
@@ -54,6 +58,9 @@ impl Base {
             BaseOp::InsertTable { at, table } => {
                 let id = table.id;
                 if self.table(id).is_some() { return vec![]; }
+                for r in &table.records {
+                    if r.has_body() { dirty.body(id, r.id); }
+                }
                 self.tables.insert(at.min(self.tables.len()), *table);
                 dirty.schema.insert(id);
                 dirty.meta = true;
@@ -66,6 +73,7 @@ impl Base {
                 dirty.schema.remove(&id);
                 dirty.rows.remove(&id);
                 dirty.removed.remove(&id);
+                dirty.bodies.remove(&id);
                 dirty.meta = true;
                 vec![BaseOp::InsertTable { at, table: Box::new(table) }]
             }
@@ -106,6 +114,29 @@ impl Table {
                 old.reverse();
                 vec![Op::SetCells(old), Op::Stamp(stamps)]
             }
+            Op::SetBodies(bodies) => {
+                let now = field::now();
+                let index: HashMap<RecId, usize> = self.records.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+                let mut old = Vec::with_capacity(bodies.len());
+                let mut stamps = vec![];
+                let mut stamped = HashSet::new();
+                for (rid, raw, updated) in bodies {
+                    let Some(&i) = index.get(&rid) else { continue };
+                    let r = &mut self.records[i];
+                    let norm = raw.and_then(|b| normalize_body(&b));
+                    if r.body == norm && (norm.is_none() || updated.is_none() || r.body_updated == updated) { continue; }
+                    let next_updated = norm.as_ref().map(|_| updated.unwrap_or(now));
+                    old.push((rid, std::mem::replace(&mut r.body, norm), std::mem::replace(&mut r.body_updated, next_updated)));
+                    if stamped.insert(rid) { stamps.push((rid, r.modified, r.updated_by.clone())); }
+                    r.modified = now;
+                    r.updated_by = Some(writer.to_string());
+                    dirty.body(tid, rid);
+                    dirty.row(tid, rid);
+                }
+                if old.is_empty() { return vec![]; }
+                old.reverse();
+                vec![Op::SetBodies(old), Op::Stamp(stamps)]
+            }
             Op::Stamp(stamps) => {
                 let mut old = vec![];
                 for (rid, at, by) in stamps {
@@ -124,6 +155,7 @@ impl Table {
                     self.next_auto = self.next_auto.max(r.auto + 1);
                     ids.push(r.id);
                     dirty.row(tid, r.id);
+                    if r.has_body() { dirty.body(tid, r.id); }
                     if let Some(gone) = dirty.removed.get_mut(&tid) { gone.remove(&r.id); }
                     self.records.insert(at.min(self.records.len()), r);
                 }
@@ -140,6 +172,7 @@ impl Table {
                     if ids.contains(&self.records[i].id) {
                         let r = self.records.remove(i);
                         if let Some(rows) = dirty.rows.get_mut(&tid) { rows.remove(&r.id); }
+                        if let Some(bodies) = dirty.bodies.get_mut(&tid) { bodies.remove(&r.id); }
                         dirty.removed.entry(tid).or_default().insert(r.id);
                         gone.push((row, r));
                     } else { i += 1; }

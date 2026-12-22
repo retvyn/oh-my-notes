@@ -309,6 +309,7 @@ fn left_column(v: &TableView, t: &Table, spans: &HashMap<usize, query::DateSpan>
         let empty = title.is_empty();
         let active = v.expanded == Some(rid);
         let bar_start = spans.get(&rec_idx).map(|s| s.start_day);
+        let has_body = v.record_has_body(rec, cx);
         rows = rows.child(div().id(("tb-gantt-row", rid)).absolute().left_0().right_0().top(px(top)).h(px(ROW_H))
             .px(px(space::S3)).flex().items_center().gap(px(space::S2))
             .border_b_1().border_color(line()).cursor_control()
@@ -318,6 +319,7 @@ fn left_column(v: &TableView, t: &Table, spans: &HashMap<usize, query::DateSpan>
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
                 .text_color(if empty { Theme::text_placeholder() } else { Theme::text() })
                 .child(ui_text(if empty { label("未命名记录") } else { title }).optical()))
+            .when(has_body, |d| d.child(div().flex_none().child(icon("file-text", 12., Theme::text_placeholder()))))
             .on_click(cx.listener(move |v, _, window, cx| {
                 v.open_record(rid, window, cx);
                 if let Some(d) = bar_start {

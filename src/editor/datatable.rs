@@ -1,16 +1,43 @@
+use super::core::{Core, EditKind, Pos, Selection};
 use super::render::R;
 use super::view::{Editor, EditorEvent};
 use crate::editor_theme::Theme;
-use crate::model::{Block, BlockId, BlockKind};
-use crate::table::{BaseState, TableEvent, TableRef, TableView};
+use crate::model::{Block, BlockId, BlockKind, InlineDocLink, RichText};
+use crate::shared_store::SharedStore;
+use crate::table::style::{INLINE_MAX_H, INLINE_MIN_H};
+use crate::table::{BaseState, DEFAULT_HEIGHT, TableEvent, TableRef, TableView};
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ResizeDrag {
+    Width { id: BlockId, x0: f32, w0: f32, dir: f32, w: f32 },
+    Height { id: BlockId, y0: f32, h0: f32, h: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedKind {
+    Sqlite,
+    BaseFile,
+    Folder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedTarget {
+    path: PathBuf,
+    kind: ResolvedKind,
+    doc_id: Option<String>,
+    title: Option<String>,
+}
 
 #[derive(Default)]
 pub struct DataTablesUi {
     views: HashMap<BlockId, (Entity<TableView>, Subscription)>,
+    targets: HashMap<BlockId, ResolvedTarget>,
     open: Option<BlockId>,
-    resize: Option<(BlockId, f32, f32, f32, f32)>,
+    resize: Option<ResizeDrag>,
     reopen: bool,
     reading: std::collections::HashSet<BlockId>,
     folder_subs: HashMap<BlockId, Subscription>,
@@ -18,6 +45,155 @@ pub struct DataTablesUi {
 }
 
 const MIN_W: f32 = 320.;
+
+fn clamp_inline_height(h: f32) -> f32 {
+    h.clamp(INLINE_MIN_H, INLINE_MAX_H)
+}
+
+fn is_assets_src(src: &str) -> bool {
+    Path::new(src).components().any(|c| c.as_os_str() == ".assets")
+}
+
+fn resolve_path_candidates(src: &str, doc_dir: Option<&Path>, space_root: &Path, fallback_root: &Path) -> PathBuf {
+    let raw = Path::new(src);
+    if raw.is_absolute() { return raw.to_path_buf(); }
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(dir) = doc_dir { candidates.push(dir.join(raw)); }
+    candidates.push(space_root.join(raw));
+    if fallback_root != space_root { candidates.push(fallback_root.join(raw)); }
+    for p in &candidates {
+        if p.exists() { return p.clone(); }
+    }
+    space_root.join(raw)
+}
+
+fn store_opt(cx: &App) -> Option<SharedStore> {
+    cx.try_global::<SharedStore>().cloned()
+}
+
+fn space_root_for(doc_id: &str, doc_dir: Option<&Path>, fallback: &Path, store: Option<&SharedStore>) -> PathBuf {
+    let Some(st) = store else { return fallback.to_path_buf() };
+    if !doc_id.is_empty() && let Some(p) = st.file_path(doc_id) && let Some(k) = st.folder_of_path(&p) && let Some(top) = st.top_path(&k) {
+        return top;
+    }
+    if let Some(dir) = doc_dir && let Some(k) = st.folder_of_path(dir) && let Some(top) = st.top_path(&k) {
+        return top;
+    }
+    fallback.to_path_buf()
+}
+
+fn resolve_by_doc_id(id: &str, store: &SharedStore) -> Option<ResolvedTarget> {
+    let info = store.listed(|tops| {
+        tops.iter().flat_map(|r| &r.1).find(|e| e.id == id).map(|e| (e.title.clone(), e.meta.folder.is_some(), e.meta.kind, e.meta.obsidian_base()))
+    })?;
+    let (title, is_folder, doc_kind, is_base) = info;
+    if is_folder {
+        let dir = store.folder_dir(Some(id))?;
+        if !dir.is_dir() { return None; }
+        let label = if title.trim().is_empty() {
+            dir.file_name().map(|n| n.to_string_lossy().into_owned())
+        } else {
+            Some(title)
+        };
+        return Some(ResolvedTarget { path: dir, kind: ResolvedKind::Folder, doc_id: Some(id.to_string()), title: label });
+    }
+    if doc_kind != crate::store::DocKind::Table && !is_base { return None; }
+    let path = store.file_path(id)?;
+    if !path.is_file() { return None; }
+    let kind = if is_base || fdl_core::table::obsidian_base::is_base_name(&path.to_string_lossy()) { ResolvedKind::BaseFile } else { ResolvedKind::Sqlite };
+    let label = if title.trim().is_empty() {
+        path.file_stem().map(|n| n.to_string_lossy().into_owned())
+    } else {
+        Some(title)
+    };
+    Some(ResolvedTarget { path, kind, doc_id: Some(id.to_string()), title: label })
+}
+
+fn lookup_store_entry_for_path(path: &Path, store: &SharedStore) -> Option<(String, String, bool)> {
+    let key = store.folder_of_path(path)?;
+    let top = store.top_path(&key)?;
+    let rel = path.strip_prefix(&top).ok()?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    store.listed(|tops| {
+        tops.iter().filter(|r| r.0 == key).flat_map(|r| &r.1).find(|e| {
+            e.meta.rel == rel && (e.meta.folder.is_some() || e.meta.kind == crate::store::DocKind::Table || e.meta.obsidian_base())
+        }).map(|e| (e.id.clone(), e.title.clone(), e.meta.folder.is_some()))
+    })
+}
+
+fn resolve_table_target(t: &TableRef, owner_doc_id: &str, doc_dir: Option<&Path>, fallback_root: &Path, store: Option<&SharedStore>) -> ResolvedTarget {
+    if let (Some(id), Some(st)) = (t.doc_id.as_deref(), store) && let Some(found) = resolve_by_doc_id(id, st) {
+        return found;
+    }
+    let space_root = space_root_for(owner_doc_id, doc_dir, fallback_root, store);
+    let path = resolve_path_candidates(&t.src, doc_dir, &space_root, fallback_root);
+    let assets = is_assets_src(&t.src);
+    let (doc_id, title, store_folder) = if !assets && let Some(st) = store && let Some((id, title, is_dir)) = lookup_store_entry_for_path(&path, st) {
+        let title = if title.trim().is_empty() { None } else { Some(title) };
+        (Some(id), title, is_dir)
+    } else {
+        (t.doc_id.clone().filter(|_| !assets), None, false)
+    };
+    let kind = if fdl_core::table::obsidian_base::is_base_name(&t.src) || fdl_core::table::obsidian_base::is_base_name(&path.to_string_lossy()) {
+        ResolvedKind::BaseFile
+    } else if store_folder || (!assets && path.is_dir()) {
+        ResolvedKind::Folder
+    } else {
+        ResolvedKind::Sqlite
+    };
+    let title = title.or_else(|| {
+        (!assets).then(|| path.file_stem().or_else(|| path.file_name()).map(|n| n.to_string_lossy().into_owned())).flatten()
+    });
+    ResolvedTarget { path, kind, doc_id, title }
+}
+
+#[allow(dead_code)]
+pub fn embeddable_table_ref(doc_id: &str, cx: &App) -> Option<TableRef> {
+    let st = store_opt(cx)?;
+    let target = resolve_by_doc_id(doc_id, &st)?;
+    let key = st.folder_of_path(&target.path)?;
+    let top = st.top_path(&key)?;
+    let rel = target.path.strip_prefix(&top).ok()?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    Some(TableRef { doc_id: Some(doc_id.to_string()), src: rel, ..TableRef::new("") })
+}
+
+fn datatable_to_link_in_core(core: &mut Core, id: BlockId, doc_id: String, title: String) -> bool {
+    if !matches!(core.block(id).map(|b| &b.kind), Some(BlockKind::DataTable(_))) { return false; }
+    core.begin_group();
+    let pid = core.insert_paragraph_after(id);
+    core.sel = Selection::caret(Pos::new(pid, 0));
+    let _ = core.insert_doc_link(&InlineDocLink { id: doc_id, title });
+    core.delete_block(id);
+    core.sel = Selection::caret(Pos::new(pid, super::core::EQUATION.len()));
+    core.end_group();
+    true
+}
+
+#[allow(dead_code)]
+fn link_to_datatable_in_core(core: &mut Core, pos: Pos, tref: TableRef) -> Option<BlockId> {
+    core.doc_link_at(pos)?;
+    let obj_len = super::core::EQUATION.len();
+    let only_link = core.text_of(pos.block).is_some_and(|rt| {
+        let mut s = rt.text.clone();
+        if pos.offset + obj_len <= s.len() { s.replace_range(pos.offset..pos.offset + obj_len, ""); }
+        s.trim().is_empty()
+    });
+    let block = Block::new(BlockKind::DataTable(tref), RichText::default());
+    let nid = block.id;
+    core.begin_group();
+    core.checkpoint(EditKind::Other);
+    if only_link {
+        core.insert_after(pos.block, block);
+        core.delete_block(pos.block);
+    } else {
+        core.sel = Selection { anchor: pos, head: Pos::new(pos.block, pos.offset + obj_len) };
+        core.delete_selection();
+        core.insert_after(pos.block, block);
+    }
+    let after = core.ensure_paragraph_after(nid);
+    core.sel = Selection::caret(Pos::new(after, 0));
+    core.end_group();
+    Some(nid)
+}
 
 impl R<'_> {
     pub(super) fn datatable_block(&self, b: &Block, t: &TableRef, cx: &mut Context<Editor>) -> AnyElement {
@@ -29,44 +205,85 @@ impl R<'_> {
                 .child(crate::settings::label("数据库")).into_any_element();
         };
         let covered = self.ed.datatables.open == Some(id);
-        let h = view.read(cx).height;
+        let h_drag = match self.ed.datatables.resize { Some(ResizeDrag::Height { id: rid, h, .. }) if rid == id => Some(h), _ => None };
+        let h = h_drag.unwrap_or_else(|| view.read(cx).height);
         let content = self.ed.content_width();
         let (bl, br) = self.ed.bleed();
         let max = content + 2. * bl.min(br);
-        let dragging = self.ed.datatables.resize.filter(|r| r.0 == id).map(|r| r.4);
-        let w = dragging.or(t.width).map(|w| w.clamp(MIN_W.min(content), max.max(content))).unwrap_or(content);
-        let side = |dir: f32| { let g = if dir < 0. { "dt-side-l" } else { "dt-side-r" }; div().id(("datatable-side", (id.0 as usize) * 2 + (dir > 0.) as usize)).absolute().top_0().bottom_0().w(px(12.)).flex().justify_center()
-            .when(dir < 0., |d| d.left(px(-14.))).when(dir > 0., |d| d.right(px(-14.)))
-            .group(g).cursor(CursorStyle::ResizeLeftRight)
-            .child(div().w(px(3.)).h_full().rounded_full().when(dragging.is_some(), |d| d.bg(Theme::primary())).when(dragging.is_none(), |d| d.group_hover(g, |s| s.bg(Theme::primary()))))
+        let dragging_w = match self.ed.datatables.resize { Some(ResizeDrag::Width { id: rid, w, .. }) if rid == id => Some(w), _ => None };
+        let dragging_any = matches!(self.ed.datatables.resize, Some(ResizeDrag::Width { id: rid, .. } | ResizeDrag::Height { id: rid, .. }) if rid == id);
+        let w = dragging_w.or(t.width).map(|w| w.clamp(MIN_W.min(content), max.max(content))).unwrap_or(content);
+        let side = |dir: f32| {
+            let g = if dir < 0. { "dt-side-l" } else { "dt-side-r" };
+            div().id(("datatable-side", (id.0 as usize) * 2 + (dir > 0.) as usize)).absolute().top_0().bottom_0().w(px(12.)).flex().justify_center()
+                .when(dir < 0., |d| d.left(px(-14.))).when(dir > 0., |d| d.right(px(-14.)))
+                .group(g).cursor(CursorStyle::ResizeLeftRight)
+                .child(div().w(px(3.)).h_full().rounded_full().when(dragging_w.is_some(), |d| d.bg(Theme::primary())).when(dragging_w.is_none(), |d| d.group_hover(g, |s| s.bg(Theme::primary()))))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 { e.set_table_width(id, None, window, cx); return; }
+                    e.datatables.resize = Some(ResizeDrag::Width { id, x0: f32::from(ev.position.x), w0: w, dir, w });
+                    cx.notify();
+                }))
+        };
+        let bottom = div().id(("datatable-bottom", id.0 as usize)).absolute().left_0().right_0().bottom(px(-10.)).h(px(12.)).flex().items_center().justify_center()
+            .group("dt-bot").cursor(CursorStyle::ResizeUpDown)
+            .child(div().w(px(56.)).h(px(3.)).rounded_full().when(h_drag.is_some(), |d| d.bg(Theme::primary())).when(h_drag.is_none(), |d| d.group_hover("dt-bot", |s| s.bg(Theme::primary()))))
             .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                if ev.click_count >= 2 { e.set_table_width(id, None, window, cx); return; }
-                e.datatables.resize = Some((id, f32::from(ev.position.x), w, dir, w));
+                if ev.click_count >= 2 { e.set_table_height(id, None, window, cx); return; }
+                e.datatables.resize = Some(ResizeDrag::Height { id, y0: f32::from(ev.position.y), h0: h, h });
                 cx.notify();
-            })) };
+            }));
         frame()
             .w(px(w)).ml(px((content - w) / 2.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .when(covered, |d| d.h(px(h)))
-            .when(!covered, |d| d.child(view).child(side(-1.)).child(side(1.)))
-            .when(dragging.is_some(), |d| {
+            .when(!covered, |d| d.child(view).child(side(-1.)).child(side(1.)).child(bottom))
+            .when(dragging_any, |d| {
                 let (a, b) = (cx.weak_entity(), cx.weak_entity());
                 d.child(canvas(|_, _, _| {}, move |_, _, window, _| {
-                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| if phase == DispatchPhase::Capture { let _ = a.update(cx, |e, cx| e.drag_table_width(f32::from(ev.position.x), (MIN_W.min(content), max.max(content)), cx)); });
-                    window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| if phase == DispatchPhase::Capture { let _ = b.update(cx, |e, cx| e.end_table_width(content, window, cx)); });
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| if phase == DispatchPhase::Capture {
+                        let _ = a.update(cx, |e, cx| e.drag_table_resize(ev.position, (MIN_W.min(content), max.max(content)), cx));
+                    });
+                    window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| if phase == DispatchPhase::Capture {
+                        let _ = b.update(cx, |e, cx| e.end_table_resize(content, window, cx));
+                    });
                 }).absolute().size_full())
             })
             .into_any_element()
     }
 }
 
-use gpui::prelude::FluentBuilder;
-
 impl Editor {
+    fn rebind_moved_targets(&mut self, cx: &mut Context<Self>) {
+        if self.datatables.targets.is_empty() { return; }
+        let Some(store) = store_opt(cx) else { return };
+        let ids: Vec<BlockId> = self.datatables.targets.keys().copied().collect();
+        for id in ids {
+            let Some(prev) = self.datatables.targets.get(&id).cloned() else { continue };
+            let Some(did) = prev.doc_id.as_deref() else { continue };
+            let Some(next) = resolve_by_doc_id(did, &store) else { continue };
+            if next.path == prev.path && next.title == prev.title { continue; }
+            if let Some(view) = self.datatables.views.get(&id).map(|v| v.0.clone()) {
+                if next.path != prev.path && next.kind == ResolvedKind::Sqlite {
+                    let state = view.read(cx).state.clone();
+                    state.update(cx, |s, cx| s.moved(&next.path, cx));
+                }
+                view.update(cx, |v, cx| {
+                    v.linked_doc_id = next.doc_id.clone();
+                    v.linked_title = next.title.clone();
+                    cx.notify();
+                });
+            }
+            self.datatables.targets.insert(id, next);
+        }
+    }
+
     pub(super) fn sync_tables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.datatables.synced_gen == Some(self.core.struct_gen) && !self.datatables.reopen {
+            self.rebind_moved_targets(cx);
             return;
         }
         self.datatables.synced_gen = Some(self.core.struct_gen);
@@ -74,38 +291,138 @@ impl Editor {
         self.core.doc.for_each_block(|b| if let BlockKind::DataTable(t) = &b.kind { blocks.push((b.id, t.clone())) });
         if blocks.is_empty() && self.datatables.views.is_empty() { return; }
         self.datatables.views.retain(|id, _| blocks.iter().any(|b| b.0 == *id));
+        self.datatables.targets.retain(|id, _| blocks.iter().any(|b| b.0 == *id));
         self.datatables.folder_subs.retain(|id, _| blocks.iter().any(|b| b.0 == *id));
         let lost = self.datatables.open.is_some_and(|id| !self.datatables.views.contains_key(&id) && !blocks.iter().any(|b| b.0 == id)) || std::mem::take(&mut self.datatables.reopen);
         if lost { self.datatables.open = None; }
         if lost && self.table_file && let Some(&(id, _)) = blocks.first() { cx.defer_in(window, move |e, window, cx| e.open_table(id, window, cx)); }
         let root = crate::store::Store::active_dir();
+        let store = store_opt(cx);
         for (id, t) in blocks {
             if self.datatables.views.contains_key(&id) { continue; }
-            if fdl_core::table::obsidian_base::is_base_name(&t.src) { self.read_base(id, root.join(&t.src), window, cx); continue; }
-            let state = BaseState::open(&root.join(&t.src), cx);
-            let standalone = self.table_file;
-            let view = cx.new(|cx| TableView::new(state, &t, standalone, standalone, window, cx));
-            let sub = cx.subscribe_in(&view, window, move |e, view, ev: &TableEvent, window, cx| match ev {
-                TableEvent::Expand => e.open_table(id, window, cx),
-                TableEvent::Close => e.close_table(window, cx),
-                TableEvent::Shown => {
-                    let Some(BlockKind::DataTable(old)) = e.core.block(id).map(|b| b.kind.clone()) else { return };
-                    let (table, shown) = view.read(cx).shown(cx);
-                    let new = TableRef { table, view: shown, height: view.read(cx).height, ..old };
-                    if !e.table_file && e.core.set_table_ref(id, new) { e.changed_preserving_viewport(window, cx); }
+            let target = resolve_table_target(&t, &self.doc_id, self.doc_dir.as_deref(), &root, store.as_ref());
+            self.datatables.targets.insert(id, target.clone());
+            match target.kind {
+                ResolvedKind::BaseFile => {
+                    self.read_base(id, target, window, cx);
                 }
-                TableEvent::OpenNote(doc) => cx.emit(EditorEvent::OpenDoc(doc.clone())),
-                TableEvent::OpenPage(_) => {}
-                TableEvent::LibraryChanged => cx.emit(EditorEvent::LibraryChanged),
-                TableEvent::NoteSaved(n) => cx.emit(EditorEvent::NoteSaved(n.clone())),
-                TableEvent::Toast(msg) => e.toast_kind(crate::ui::ToastKind::Info, msg, cx),
-            });
-            self.datatables.views.insert(id, (view, sub));
+                ResolvedKind::Folder => {
+                    self.open_folder_target(id, &t, target, window, cx);
+                }
+                ResolvedKind::Sqlite => {
+                    let state = BaseState::open(&target.path, cx);
+                    let standalone = self.table_file;
+                    let view = cx.new(|cx| {
+                        let mut v = TableView::new(state, &t, standalone, standalone, window, cx);
+                        v.linked_doc_id = target.doc_id.clone();
+                        v.linked_title = target.title.clone();
+                        v
+                    });
+                    let sub = self.subscribe_table_view(id, &view, window, cx);
+                    self.datatables.views.insert(id, (view, sub));
+                }
+            }
         }
     }
 
-    fn read_base(&mut self, id: BlockId, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn subscribe_table_view(&self, id: BlockId, view: &Entity<TableView>, window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe_in(view, window, move |e, view, ev: &TableEvent, window, cx| match ev {
+            TableEvent::Expand => e.open_table(id, window, cx),
+            TableEvent::Close => e.close_table(window, cx),
+            TableEvent::OpenSource => e.open_table_source(id, cx),
+            TableEvent::TurnIntoLink => { e.turn_datatable_into_link(id, window, cx); }
+            TableEvent::Shown => {
+                let Some(BlockKind::DataTable(old)) = e.core.block(id).map(|b| b.kind.clone()) else { return };
+                let (table, shown) = view.read(cx).shown(cx);
+                let h = view.read(cx).custom_height.unwrap_or(old.height);
+                let new = TableRef { table, view: shown, height: h, ..old };
+                if !e.table_file && e.core.set_table_ref(id, new) { e.changed_preserving_viewport(window, cx); }
+            }
+            TableEvent::OpenNote(doc) => cx.emit(EditorEvent::OpenDoc(doc.clone())),
+            TableEvent::OpenPage(p) => cx.emit(EditorEvent::OpenPath(p.clone())),
+            TableEvent::LibraryChanged => cx.emit(EditorEvent::LibraryChanged),
+            TableEvent::NoteSaved(n) => cx.emit(EditorEvent::NoteSaved(n.clone())),
+            TableEvent::Toast(msg) => e.toast_kind(crate::ui::ToastKind::Info, msg, cx),
+        })
+    }
+
+    fn open_table_source(&mut self, id: BlockId, cx: &mut Context<Self>) {
+        if let Some(target) = self.datatables.targets.get(&id).cloned() {
+            if let Some(did) = target.doc_id {
+                cx.emit(EditorEvent::OpenDoc(did));
+                return;
+            }
+            cx.emit(EditorEvent::OpenPath(target.path));
+            return;
+        }
+        if let Some(BlockKind::DataTable(t)) = self.core.block(id).map(|b| b.kind.clone()) {
+            let root = crate::store::Store::active_dir();
+            let store = store_opt(cx);
+            let target = resolve_table_target(&t, &self.doc_id, self.doc_dir.as_deref(), &root, store.as_ref());
+            if let Some(did) = target.doc_id { cx.emit(EditorEvent::OpenDoc(did)); }
+            else { cx.emit(EditorEvent::OpenPath(target.path)); }
+        }
+    }
+
+    pub fn turn_datatable_into_link(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(BlockKind::DataTable(t)) = self.core.block(id).map(|b| b.kind.clone()) else { return false };
+        let root = crate::store::Store::active_dir();
+        let store = store_opt(cx);
+        let target = self.datatables.targets.get(&id).cloned()
+            .unwrap_or_else(|| resolve_table_target(&t, &self.doc_id, self.doc_dir.as_deref(), &root, store.as_ref()));
+        let Some(doc_id) = target.doc_id else { return false };
+        let title = target.title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| crate::settings::label("数据库"));
+        self.close_open_table(window, cx);
+        if !datatable_to_link_in_core(&mut self.core, id, doc_id, title) { return false; }
+        self.changed(window, cx);
+        true
+    }
+
+    #[allow(dead_code)]
+    pub fn turn_link_into_datatable(&mut self, pos: Pos, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
+        let link = self.core.doc_link_at(pos)?;
+        let tref = embeddable_table_ref(&link.id, cx)?;
+        let nid = link_to_datatable_in_core(&mut self.core, pos, tref)?;
+        self.changed(window, cx);
+        Some(nid)
+    }
+
+    #[allow(dead_code)]
+    pub fn embed_database_doc(&mut self, doc_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
+        let tref = embeddable_table_ref(doc_id, cx)?;
+        let nid = self.core.insert_block(Block::new(BlockKind::DataTable(tref), RichText::default()));
+        let p = self.core.ensure_paragraph_after(nid);
+        self.core.sel = Selection::caret(Pos::new(p, 0));
+        self.changed(window, cx);
+        Some(nid)
+    }
+
+    fn open_folder_target(&mut self, id: BlockId, t: &TableRef, target: ResolvedTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let name = target.title.clone()
+            .or_else(|| target.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let state = BaseState::open_folder(&target.path, &name, None, Some(&target.path), cx);
+        let standalone = self.table_file;
+        let view = cx.new(|cx| {
+            let mut v = TableView::new(state.clone(), t, standalone, standalone, window, cx);
+            v.linked_doc_id = target.doc_id.clone();
+            v.linked_title = target.title.clone();
+            v
+        });
+        let d = target.path.clone();
+        let folder_sub = cx.subscribe_in(&state, window, move |_, state, ev: &crate::table::FolderEvent, _, cx| match ev {
+            crate::table::FolderEvent::Ops(ops) => cx.emit(EditorEvent::FolderOps(d.clone(), state.clone(), ops.clone())),
+            crate::table::FolderEvent::Views(_) => {}
+        });
+        let sub = self.subscribe_table_view(id, &view, window, cx);
+        self.datatables.folder_subs.insert(id, folder_sub);
+        self.datatables.views.insert(id, (view, sub));
+        if self.table_file { self.open_table(id, window, cx); }
+    }
+
+    fn read_base(&mut self, id: BlockId, target: ResolvedTarget, window: &mut Window, cx: &mut Context<Self>) {
         if !self.datatables.reading.insert(id) { return }
+        let path = target.path.clone();
         cx.spawn_in(window, async move |e, cx| {
             let p = path.clone();
             let r = cx.background_spawn(async move { fdl_core::table::obsidian_base::views_for(&p) }).await;
@@ -113,7 +430,7 @@ impl Editor {
                 e.datatables.reading.remove(&id);
                 let still = e.core.block(id).is_some_and(|b| matches!(&b.kind, BlockKind::DataTable(_)));
                 match r {
-                    Ok((dir, views, skipped)) if still => e.open_base(id, &path, &dir, views, &skipped, window, cx),
+                    Ok((dir, views, skipped)) if still => e.open_base(id, &target, &dir, views, &skipped, window, cx),
                     Ok(_) => {}
                     Err(err) => e.toast_kind(crate::ui::ToastKind::Error, &crate::localized_format!("无法读取 .base：{}", "Could not read the .base: {}", crate::settings::diagnostic(&err.to_string())), cx),
                 }
@@ -121,26 +438,26 @@ impl Editor {
         }).detach();
     }
 
-    fn open_base(&mut self, id: BlockId, path: &std::path::Path, dir: &std::path::Path, views: String, skipped: &[String], window: &mut Window, cx: &mut Context<Self>) {
-        let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let state = BaseState::open_folder(dir, &name, Some(views), Some(path), cx);
+    fn open_base(&mut self, id: BlockId, target: &ResolvedTarget, dir: &Path, views: String, skipped: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let name = target.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let state = BaseState::open_folder(dir, &name, Some(views), Some(&target.path), cx);
         let standalone = self.table_file;
-        let view = cx.new(|cx| TableView::new(state.clone(), &TableRef::new(""), standalone, standalone, window, cx));
+        let tref = match self.core.block(id).map(|b| &b.kind) {
+            Some(BlockKind::DataTable(t)) => t.clone(),
+            _ => TableRef::new(""),
+        };
+        let view = cx.new(|cx| {
+            let mut v = TableView::new(state.clone(), &tref, standalone, standalone, window, cx);
+            v.linked_doc_id = target.doc_id.clone();
+            v.linked_title = target.title.clone();
+            v
+        });
         let d = dir.to_path_buf();
         let folder_sub = cx.subscribe_in(&state, window, move |_, state, ev: &crate::table::FolderEvent, _, cx| match ev {
             crate::table::FolderEvent::Ops(ops) => cx.emit(EditorEvent::FolderOps(d.clone(), state.clone(), ops.clone())),
             crate::table::FolderEvent::Views(_) => {}
         });
-        let sub = cx.subscribe_in(&view, window, move |e, _, ev: &TableEvent, window, cx| match ev {
-            TableEvent::Close => e.close_table(window, cx),
-            TableEvent::Expand => e.open_table(id, window, cx),
-            TableEvent::OpenPage(p) => cx.emit(EditorEvent::OpenPath(p.clone())),
-            TableEvent::OpenNote(doc) => cx.emit(EditorEvent::OpenDoc(doc.clone())),
-            TableEvent::LibraryChanged => cx.emit(EditorEvent::LibraryChanged),
-            TableEvent::NoteSaved(n) => cx.emit(EditorEvent::NoteSaved(n.clone())),
-            TableEvent::Toast(msg) => e.toast_kind(crate::ui::ToastKind::Info, msg, cx),
-            TableEvent::Shown => {}
-        });
+        let sub = self.subscribe_table_view(id, &view, window, cx);
         self.datatables.folder_subs.insert(id, folder_sub);
         self.datatables.views.insert(id, (view, sub));
         if !skipped.is_empty() {
@@ -152,21 +469,53 @@ impl Editor {
         cx.notify();
     }
 
-    fn drag_table_width(&mut self, x: f32, (lo, hi): (f32, f32), cx: &mut Context<Self>) {
-        let Some(r) = self.datatables.resize.as_mut() else { return };
-        r.4 = (r.2 + 2. * r.3 * (x - r.1)).clamp(lo, hi);
-        cx.notify();
+    fn drag_table_resize(&mut self, pos: Point<Pixels>, (lo, hi): (f32, f32), cx: &mut Context<Self>) {
+        match self.datatables.resize.as_mut() {
+            Some(ResizeDrag::Width { x0, w0, dir, w, .. }) => {
+                *w = (*w0 + 2. * *dir * (f32::from(pos.x) - *x0)).clamp(lo, hi);
+                cx.notify();
+            }
+            Some(ResizeDrag::Height { id, y0, h0, h }) => {
+                let next = clamp_inline_height(*h0 + (f32::from(pos.y) - *y0));
+                *h = next;
+                let id = *id;
+                if let Some(view) = self.datatables.views.get(&id).map(|v| v.0.clone()) {
+                    view.update(cx, |v, cx| v.set_custom_height(Some(next), cx));
+                }
+                cx.notify();
+            }
+            None => {}
+        }
     }
 
-    fn end_table_width(&mut self, content: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, _, w0, _, w)) = self.datatables.resize.take() else { return };
-        if (w - w0).abs() < 1. { cx.notify(); return; }
-        self.set_table_width(id, ((w - content).abs() > 4.).then_some(w.round()), window, cx);
+    fn end_table_resize(&mut self, content: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.datatables.resize.take() else { return };
+        match drag {
+            ResizeDrag::Width { id, w0, w, .. } => {
+                if (w - w0).abs() < 1. { cx.notify(); return; }
+                self.set_table_width(id, ((w - content).abs() > 4.).then_some(w.round()), window, cx);
+            }
+            ResizeDrag::Height { id, h0, h, .. } => {
+                if (h - h0).abs() < 1. { cx.notify(); return; }
+                self.set_table_height(id, Some(h.round()), window, cx);
+            }
+        }
     }
 
     fn set_table_width(&mut self, id: BlockId, width: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(BlockKind::DataTable(old)) = self.core.block(id).map(|b| b.kind.clone()) else { return };
         if self.core.set_table_ref(id, TableRef { width, ..old }) { self.changed(window, cx); }
+        cx.notify();
+    }
+
+    fn set_table_height(&mut self, id: BlockId, height: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = height.map(clamp_inline_height);
+        if let Some(view) = self.datatables.views.get(&id).map(|v| v.0.clone()) {
+            view.update(cx, |v, cx| v.set_custom_height(clamped, cx));
+        }
+        let Some(BlockKind::DataTable(old)) = self.core.block(id).map(|b| b.kind.clone()) else { return };
+        let next = clamped.unwrap_or(DEFAULT_HEIGHT);
+        if self.core.set_table_ref(id, TableRef { height: next, ..old }) { self.changed_preserving_viewport(window, cx); }
         cx.notify();
     }
 
@@ -254,13 +603,83 @@ impl Editor {
 
     pub fn reset_tables(&mut self) {
         self.datatables.views.clear();
+        self.datatables.targets.clear();
         self.datatables.synced_gen = None;
         if self.datatables.open.take().is_some() { self.datatables.reopen = true; }
     }
 
-    pub fn table_file_at(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+    pub fn table_file_at(&mut self, path: &Path, cx: &mut Context<Self>) {
         if !self.table_file { return }
-        for (view, _) in self.datatables.views.values() { let state = view.read(cx).state.clone(); if state.read(cx).folder.is_none() { state.update(cx, |s, cx| s.moved(path, cx)); } }
+        for (view, _) in self.datatables.views.values() {
+            let state = view.read(cx).state.clone();
+            if state.read(cx).folder.is_none() { state.update(cx, |s, cx| s.moved(path, cx)); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Document;
+
+    #[core::prelude::v1::test]
+    fn datatable_to_link_and_back_round_trip_with_undo() {
+        let tref = TableRef { doc_id: Some("db-1".into()), src: "Tasks.sqlite".into(), ..TableRef::new("") };
+        let dt = Block::new(BlockKind::DataTable(tref.clone()), RichText::default());
+        let dt_id = dt.id;
+        let doc = Document { blocks: vec![Block::text("Intro"), dt, Block::text("Outro")], ..Default::default() };
+        let mut core = Core::new(doc);
+
+        assert!(datatable_to_link_in_core(&mut core, dt_id, "db-1".into(), "Tasks".into()));
+        assert_eq!(core.doc.blocks.len(), 3);
+        let link_block = core.doc.blocks[1].id;
+        let link = core.doc_link_at(Pos::new(link_block, 0)).unwrap();
+        assert_eq!((link.id.as_str(), link.title.as_str()), ("db-1", "Tasks"));
+
+        assert!(core.undo());
+        assert!(matches!(&core.doc.blocks[1].kind, BlockKind::DataTable(t) if t.doc_id.as_deref() == Some("db-1")));
+        assert!(core.redo());
+        let link_block2 = core.doc.blocks[1].id;
+        assert!(core.doc_link_at(Pos::new(link_block2, 0)).is_some());
+
+        let embedded_id = link_to_datatable_in_core(&mut core, Pos::new(link_block2, 0), tref.clone()).unwrap();
+        assert!(matches!(core.block(embedded_id).map(|b| &b.kind), Some(BlockKind::DataTable(t)) if t == &tref));
+        assert!(core.undo());
+        assert!(core.doc.blocks.iter().any(|b| core.doc_link_at(Pos::new(b.id, 0)).is_some()));
     }
 
+    #[core::prelude::v1::test]
+    fn link_inside_sentence_splits_cleanly_to_datatable() {
+        let mut core = Core::new(Document { blocks: vec![Block::text("See  for details")], ..Default::default() });
+        let bid = core.doc.blocks[0].id;
+        core.sel = Selection::caret(Pos::new(bid, 4));
+        let pos = core.insert_doc_link(&InlineDocLink { id: "db-2".into(), title: "Roadmap".into() }).unwrap();
+        let tref = TableRef { doc_id: Some("db-2".into()), src: "Roadmap.sqlite".into(), ..TableRef::new("") };
+        let nid = link_to_datatable_in_core(&mut core, pos, tref.clone()).unwrap();
+        assert!(core.doc.blocks[0].text.text.contains("See") && core.doc.blocks[0].text.text.contains("for details"));
+        assert!(matches!(core.block(nid).map(|b| &b.kind), Some(BlockKind::DataTable(t)) if t == &tref));
+    }
+
+    #[core::prelude::v1::test]
+    fn resolve_path_candidates_and_height_clamp() {
+        let dir = std::env::temp_dir().join(format!("omn-dt-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("project");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sibling = sub.join("Child.sqlite");
+        std::fs::write(&sibling, b"").unwrap();
+        let root_db = dir.join("Root.sqlite");
+        std::fs::write(&root_db, b"").unwrap();
+
+        assert_eq!(resolve_path_candidates("Child.sqlite", Some(&sub), &dir, &dir), sibling);
+        assert_eq!(resolve_path_candidates("Root.sqlite", Some(&sub), &dir, &dir), root_db);
+        assert_eq!(resolve_path_candidates("Missing.sqlite", Some(&sub), &dir, &dir), dir.join("Missing.sqlite"));
+        assert!(is_assets_src(".assets/local.sqlite"));
+        assert!(!is_assets_src("Tasks.sqlite"));
+        assert_eq!(clamp_inline_height(50.), INLINE_MIN_H);
+        assert_eq!(clamp_inline_height(2000.), INLINE_MAX_H);
+        assert_eq!(clamp_inline_height(500.), 500.);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

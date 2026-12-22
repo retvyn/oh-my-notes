@@ -254,11 +254,14 @@ fn render_card(ctx: &BoardCtx<'_>, opt: Option<OptId>, pos: (usize, usize), r: &
     let drop_slot = ctx.v.kanban.drop_target.as_ref().filter(|d| d.col == opt).and_then(|d| d.slot);
     let line_top = drop_slot == Some(pos_in_col);
     let line_bot = pos_in_col + 1 == total_in_col && drop_slot == Some(total_in_col);
+    let has_body = ctx.v.record_has_body(r, cx);
     let mut body = div().w_full().p(px(space::S3)).when(accent.is_some(), |d| d.pl(px(space::S4)))
         .flex().flex_col().gap(px(space::S2))
-        .child(div().w_full().max_h(px(40.)).line_height(px(20.)).overflow_hidden().font_weight(FontWeight::MEDIUM)
-            .text_color(if title.is_empty() { Theme::text_placeholder() } else { Theme::text() })
-            .child(SharedString::from(if title.is_empty() { style::label("未命名记录") } else { title.clone() })));
+        .child(div().w_full().flex().items_start().gap(px(space::S1))
+            .child(div().flex_1().min_w_0().max_h(px(40.)).line_height(px(20.)).overflow_hidden().font_weight(FontWeight::MEDIUM)
+                .text_color(if title.is_empty() { Theme::text_placeholder() } else { Theme::text() })
+                .child(SharedString::from(if title.is_empty() { style::label("未命名记录") } else { title.clone() })))
+            .when(has_body, |d| d.child(div().flex_none().h(px(20.)).flex().items_center().child(icon("file-text", 12., Theme::text_placeholder())))));
     for f in &ctx.card_fields {
         let val = r.get(f.id);
         if val.is_empty() { continue; }

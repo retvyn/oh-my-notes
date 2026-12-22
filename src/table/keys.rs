@@ -36,7 +36,7 @@ pub(crate) fn key_down(v: &mut TableView, ev: &KeyDownEvent, window: &mut Window
     let m = &ev.keystroke.modifiers;
     let key = ev.keystroke.key.as_str();
     let cmd = crate::shortcuts::secondary(m);
-    if notes::typing(v, window, cx) { return; }
+    if notes::typing(v, window, cx) || record::typing(v, window, cx) { return; }
     if (v.notes.ask.is_some() || v.pages_ask.is_some()) && !cmd {
         if key == "escape" { v.notes.ask = None; v.pages_ask = None; cx.notify(); }
         cx.stop_propagation();
