@@ -135,6 +135,27 @@ fn commands(me: &BoardView) -> Vec<Cmd> {
     }
     add(Cat::Tools, ("绘制后保持所选的工具栏状态", "Keep selected tool active after drawing"), Some("Q"), &[], act(B::ToggleToolLock), true);
     add(Cat::Tools, ("Mermaid 至 Excalidraw...", "Mermaid to Excalidraw..."), None, &[], Do::Mermaid, true);
+    let nc_pick = crate::board::note_card::pick;
+    let mut add_nc = |cat: Cat, en: &'static str, zh: &'static str, k: Option<&str>, keywords: &[&str], run: Do, available: bool| {
+        let label = nc_pick(en, zh);
+        let mut words: Vec<&str> = keywords.to_vec();
+        let en_l = en.to_lowercase();
+        if label != en { words.insert(0, &en_l); }
+        v.push(Cmd { label: label.into(), hay: haystack(label, &words), cat, shortcut: k.map(shortcut), run, available });
+    };
+    let single_card = sel.len() == 1 && fdl_core::board::note_card::is_note_card(sel[0]);
+    let multi_cards = sel.iter().filter(|e| fdl_core::board::note_card::is_note_card(e)).count() >= 2
+        || els.iter().filter(|e| !e.is_deleted && fdl_core::board::note_card::is_note_card(e)).count() >= 2;
+    use fdl_core::board::note_card::CardLayoutMode;
+    add_nc(Cat::Tools, "Add Note Card", "添加笔记卡片", Some("C"), &["card", "note", "whiteboard", "heptabase"], act(B::AddNoteCard(None)), !a.view_mode_enabled);
+    add_nc(Cat::Elements, "Edit Note Card", "编辑笔记卡片", Some("Enter"), &["card", "drawer", "note"], act(B::EditNoteCard), single_card);
+    add_nc(Cat::Elements, "Add Linked Note Card", "新建关联子卡片", Some("CtrlOrCmd+Enter"), &["card", "child", "mindmap"], act(B::CreateLinkedNoteCard), single_card && !a.view_mode_enabled);
+    add_nc(Cat::Elements, "Toggle Note Card Collapse", "折叠或展开笔记卡片", None, &["card", "collapse", "expand"], act(B::ToggleNoteCardCollapse), single_card && !a.view_mode_enabled);
+    add_nc(Cat::Elements, "Open Note Card in Tab", "在新标签页打开笔记", None, &["card", "open", "tab"], act(B::OpenNoteCardInTab), single_card);
+    add_nc(Cat::Elements, "Tidy Note Cards (Grid)", "网格整理笔记卡片", None, &["card", "layout", "grid", "tidy"], act(B::AutoLayoutCards(CardLayoutMode::Grid { columns: 0 })), multi_cards && !a.view_mode_enabled);
+    add_nc(Cat::Elements, "Tidy Note Cards (Columns)", "按列整理笔记卡片", None, &["card", "layout", "columns"], act(B::AutoLayoutCards(CardLayoutMode::Columns)), multi_cards && !a.view_mode_enabled);
+    add_nc(Cat::Elements, "Mind-Map Layout for Cards", "思维导图排布卡片", None, &["card", "mindmap", "tree"], act(B::AutoLayoutCards(CardLayoutMode::MindMap)), multi_cards && !a.view_mode_enabled);
+    add_nc(Cat::Editor, "Refresh Note Card Previews", "刷新笔记卡片预览", None, &["card", "sync", "refresh"], act(B::RefreshNoteCards), els.iter().any(|e| !e.is_deleted && fdl_core::board::note_card::is_note_card(e)));
     if a.view_mode_enabled { v.retain(|c| matches!(&c.run, Do::Act(b) if b.in_view_mode()) || c.run == Do::Search); }
     v
 }

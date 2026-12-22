@@ -214,6 +214,7 @@ impl Element {
     pub fn is_iframe_like(&self) -> bool { matches!(self.kind, Kind::Iframe | Kind::Embeddable) }
     pub fn is_text(&self) -> bool { matches!(self.kind, Kind::Text(_)) }
     pub fn is_sticky_note(&self) -> bool { matches!(self.kind, Kind::StickyNote { .. }) }
+    pub fn is_note_card(&self) -> bool { super::note_card::is_note_card(self) }
     pub fn is_frame(&self) -> bool { matches!(self.kind, Kind::Frame { .. }) }
     pub fn is_magic_frame(&self) -> bool { matches!(self.kind, Kind::MagicFrame { .. }) }
     pub fn is_frame_like(&self) -> bool { matches!(self.kind, Kind::Frame { .. } | Kind::MagicFrame { .. }) }
@@ -248,7 +249,7 @@ impl Element {
             | Kind::Frame { .. } | Kind::MagicFrame { .. } | Kind::FreeDraw(_))
     }
     pub fn is_text_bindable_container(&self, include_locked: bool) -> bool {
-        (!self.locked || include_locked) && matches!(self.kind, Kind::Rectangle | Kind::StickyNote { .. } | Kind::Diamond | Kind::Ellipse | Kind::Arrow { .. })
+        (!self.locked || include_locked) && !self.is_note_card() && matches!(self.kind, Kind::Rectangle | Kind::StickyNote { .. } | Kind::Diamond | Kind::Ellipse | Kind::Arrow { .. })
     }
     pub fn is_flowchart_node(&self) -> bool { matches!(self.kind, Kind::Rectangle | Kind::StickyNote { .. } | Kind::Ellipse | Kind::Diamond) }
     pub fn has_bound_text(&self) -> bool {

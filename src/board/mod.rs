@@ -9,6 +9,7 @@ pub mod frame_name;
 pub mod keys;
 pub mod library;
 pub mod links;
+pub mod note_card;
 pub mod overlay;
 pub mod prefs;
 pub mod render;
@@ -108,6 +109,7 @@ pub struct BoardView {
     pub(crate) wrap: actions::WrapMemory,
     pub(crate) convert: Option<chrome::convert::Open>,
     pub(crate) links: links::Links,
+    pub(crate) note_cards: note_card::NoteCardsUi,
     pub(crate) laser: laser::LaserTrails,
     pub(crate) laser_paths: Vec<Vec<[f64; 2]>>,
     pub(crate) eye_dropper: Option<eye_dropper::EyeDropper>,
@@ -181,7 +183,7 @@ impl BoardView {
             linear: None, multi: None, suggested: None, snap_lines: vec![], origin_snap_offset: None, text: None, text_tool_hover: None, frame_name: None, frame_labels: vec![], font_cache: None, font_previewing: false, refocus: false, hover_cursor: CursorStyle::Arrow, pointer: point(px(0.), px(0.)),
             menu: None, help: false, copied_styles: vec![], flowchart: FlowChartCreator::default(), navigator: FlowChartNavigator::default(),
             faded: FxHashMap::default(), saved: 0, slider: false, aabbs: RefCell::default(), hits: RefCell::default(), content: RefCell::default(), scrolled_outside: false, chrome: None, font_hint: None, chrome_quiet: Cell::new(false), cursor_hint: None, cursor_hint_at: None,
-            wrap: Default::default(), convert: None, links: Default::default(), laser: Default::default(), laser_paths: vec![], eye_dropper: None, pressure: None, search: None, search_query: String::new(), search_pending: None, palette: None, palette_focus: None, library: None, charts: None, charts_focus: None, mermaid: None, mermaid_focus: None,
+            wrap: Default::default(), convert: None, links: Default::default(), note_cards: Default::default(), laser: Default::default(), laser_paths: vec![], eye_dropper: None, pressure: None, search: None, search_query: String::new(), search_pending: None, palette: None, palette_focus: None, library: None, charts: None, charts_focus: None, mermaid: None, mermaid_focus: None,
             export: None, export_focus: None, loading: None, loading_focus: None, title: None, read_only_locked: false, pre_read_only_view_mode: None,
             theme_sig: (crate::theme::dark(), crate::settings::lang(), crate::theme::ui_font().to_bits(), crate::theme::ui_family()),
         };
@@ -209,7 +211,7 @@ impl BoardView {
         if stale.is_empty() { cx.notify(); } else { self.commit(Some(CaptureUpdateAction::Never), cx); }
     }
 
-    pub fn busy(&self) -> bool { self.gesture.is_some() || self.text.is_some() || self.frame_name.is_some() || self.multi.is_some() || self.slider }
+    pub fn busy(&self) -> bool { self.gesture.is_some() || self.text.is_some() || self.frame_name.is_some() || self.multi.is_some() || self.slider || self.note_cards.picker.is_some() || self.note_cards.drawer.as_ref().is_some_and(|d| d.dirty) }
 
     pub fn reload(&mut self, board: &Board, cx: &mut Context<Self>) {
         if *self.board() == (Board { height: self.height, ..board.clone() }) { return }
@@ -232,6 +234,7 @@ impl BoardView {
         self.store.schedule_action(CaptureUpdateAction::Never);
         let _ = self.store.commit(Some(self.scene.elements_including_deleted()), Some(&self.app));
         self.saved = self.scene_version();
+        note_card::follow_scene(self, cx);
         cx.notify();
     }
 
@@ -383,6 +386,7 @@ impl BoardView {
             cx.emit(BoardEvent::Changed);
         }
         links::follow_selection(self, cx);
+        note_card::follow_scene(self, cx);
         cx.notify();
     }
 
@@ -411,6 +415,7 @@ impl BoardView {
         if self.text.is_some() { text_editor::submit(self, false, window, cx); }
         if self.frame_name.is_some() { frame_name::end(self, cx); }
         if self.multi.is_some() { tools::linear::finalize(self, cx); }
+        note_card::save_drawer(self, cx);
     }
 
     pub fn zoom_to_fit(&mut self, cx: &mut Context<Self>) {
@@ -438,6 +443,11 @@ impl BoardView {
         apply_read_only_view_mode(&mut self.read_only_locked, &mut self.pre_read_only_view_mode, &mut self.app.view_mode_enabled, on);
         if on {
             text_editor::close(self, cx);
+            note_card::close_picker(self, cx);
+            note_card::save_drawer(self, cx);
+            if let Some(d) = &self.note_cards.drawer {
+                d.editor.update(cx, |e, cx| { e.read_only = true; cx.notify(); });
+            }
             if self.frame_name.is_some() { frame_name::end(self, cx); }
             if self.multi.is_some() { tools::linear::finalize(self, cx); }
             tools::crop::finish(self, cx);
@@ -456,6 +466,9 @@ impl BoardView {
                 self.app.active_tool = actions::update_active_tool(&self.app, self.app.preferred_selection_tool.ty);
             }
             self.refocus = true;
+        } else if let Some(d) = &self.note_cards.drawer {
+            let ro = self.app.view_mode_enabled;
+            d.editor.update(cx, |e, cx| { e.read_only = ro; cx.notify(); });
         }
         self.chrome_quiet.set(false);
         if let Some(c) = &self.chrome { c.update(cx, |_, cx| cx.notify()); }
@@ -477,6 +490,7 @@ impl BoardView {
 
     pub(crate) fn first_view(&mut self, cx: &mut Context<Self>) {
         self.fitted = true;
+        note_card::refresh_card_previews(self, cx);
         match self.links.pending.take() {
             Some(id) if links::go_to(self, &id, cx) => {}
             _ => self.zoom_to_fit(cx),
@@ -488,6 +502,7 @@ impl BoardView {
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_pending(window, cx);
+        note_card::close_drawer(self, cx);
         cx.emit(BoardEvent::Close);
     }
 }
@@ -502,8 +517,12 @@ impl Render for BoardView {
         let mermaid = chrome::mermaid::render(self, window, cx);
         let export = chrome::export::render(self, window, cx);
         let loading = chrome::export::render_confirm(self, window, cx);
+        note_card::grab_picker(self, window, cx);
+        let note_picker = note_card::picker_modal(self, window, cx);
+        let note_drawer = note_card::drawer_panel(self, window, cx);
+        let note_bar = note_card::card_toolbar(self, cx);
         let refocus = std::mem::take(&mut self.refocus) || window.focused(cx).is_none();
-        if refocus && self.text.is_none() && self.frame_name.is_none() { self.focus(window, cx); }
+        if refocus && self.text.is_none() && self.frame_name.is_none() && self.note_cards.picker.is_none() && !note_card::is_drawer_focused(self, window, cx) { self.focus(window, cx); }
         let canvas_el = canvas::canvas_element(self, cx).into_any_element();
         let editor = text_editor::element(self, window, cx);
         let labels = frame_name::labels(self, window);
@@ -543,10 +562,12 @@ impl Render for BoardView {
             .child(div().absolute().top_0().left_0().size_full().overflow_hidden().children(labels).children(frame_name).children(unlock).children(convert))
             .children(editor)
             .child(AnyView::from(chrome).cached(StyleRefinement::default().absolute().top_0().left_0().size_full()))
-            .child(div().absolute().top_0().left_0().size_full().overflow_hidden().children(link_tip).children(link_popup))
+            .child(div().absolute().top_0().left_0().size_full().overflow_hidden().children(link_tip).children(link_popup).children(note_bar))
             .children(link_dialog)
             .children(search)
             .children(library)
+            .children(note_drawer)
+            .children(note_picker)
             .children(palette)
             .children(charts)
             .children(mermaid)

@@ -12,6 +12,7 @@ pub enum Paint {
     Color(Rgba),
     CanvasBackground,
     Neutral(Neutral),
+    Shadow(f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,14 +352,18 @@ fn card_items(e: &Element, w: f64, h: f64, m: &dyn Measure) -> Vec<DisplayItem> 
 }
 
 pub fn element_display(e: &Element, map: &dyn ElementsMap, m: &dyn Measure, o: &RenderOpts) -> Option<ElementDisplay> {
-    let items = match e.ty() {
-        ElementType::Selection => return None,
-        ElementType::Rectangle | ElementType::Diamond | ElementType::Ellipse | ElementType::Line | ElementType::Arrow | ElementType::FreeDraw => rough_items(e),
-        ElementType::Iframe | ElementType::Embeddable => iframe_like_items(e, m),
-        ElementType::Text => text_items(e),
-        ElementType::Image => image_items(e),
-        ElementType::Frame | ElementType::MagicFrame => frame_items(e, m, o),
-        ElementType::StickyNote => sticky_items(e),
+    let items = if e.is_note_card() {
+        super::note_card::note_card_display_items(e, m)
+    } else {
+        match e.ty() {
+            ElementType::Selection => return None,
+            ElementType::Rectangle | ElementType::Diamond | ElementType::Ellipse | ElementType::Line | ElementType::Arrow | ElementType::FreeDraw => rough_items(e),
+            ElementType::Iframe | ElementType::Embeddable => iframe_like_items(e, m),
+            ElementType::Text => text_items(e),
+            ElementType::Image => image_items(e),
+            ElementType::Frame | ElementType::MagicFrame => frame_items(e, m, o),
+            ElementType::StickyNote => sticky_items(e),
+        }
     };
     let [x1, y1, x2, y2, ..] = get_element_absolute_coords(e, map, false);
     let mut origin = [e.x, e.y];

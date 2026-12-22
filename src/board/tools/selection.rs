@@ -159,6 +159,7 @@ pub fn down(me: &mut BoardView, p: [f64; 2], mods: Mods, window: &mut Window, cx
             }
         }
     }
+    if crate::board::note_card::down(me, p, cx) { return; }
     if crate::board::links::press(me, p) { return; }
     let all = me.elements_at(p, false, true);
     let unlocked: Vec<String> = all.iter().filter(|e| !e.locked).map(|e| e.id.clone()).collect();
@@ -647,6 +648,7 @@ pub fn double_click(me: &mut BoardView, p: [f64; 2], mods: Mods, window: &mut Wi
         return;
     }
     if me.linear.as_ref().is_some_and(|l| l.is_editing) { return; }
+    if crate::board::note_card::double_click(me, p, window, cx) { return; }
     if me.element_at(p, false, false).is_some_and(|e| e.is_iframe_like()) { return; }
     let container = if mods.ctrl_or_cmd() { None } else if sel.len() == 1 {
         sel[0].is_text_bindable_container(false).then(|| sel[0].id.clone())
@@ -686,6 +688,7 @@ pub fn hover(me: &mut BoardView, p: [f64; 2], mods: Mods, cx: &mut Context<Board
         let e = el.and_then(|id| me.scene.get_element(&id).cloned());
         return css_cursor(&get_cursor_for_resizing_element(e.as_ref(), Some(h)));
     }
+    if let Some(c) = crate::board::note_card::hover(me, p, cx) { return c; }
     if let Some(c) = crate::board::links::hover(me, p, cx) { return c; }
     if embed_center(me, p, mods).is_some() { return CursorStyle::PointingHand; }
     if mods.ctrl_or_cmd() { return CursorStyle::Arrow; }

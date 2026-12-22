@@ -279,6 +279,22 @@ pub fn build(me: &BoardView) -> Overlay {
             handles(&mut o, &v, &hs);
         }
     }
+    if let Some(card) = super::note_card::active_port_card(me) {
+        let hovered_port = me.note_cards.hovered_port.as_ref().filter(|(id, _)| id == &card.id).map(|(_, p)| *p);
+        let col = accent();
+        for port in fdl_core::board::note_card::CardPort::ALL {
+            let c = v.to_screen(fdl_core::board::note_card::card_port_center(card, port, z));
+            let active = hovered_port == Some(port);
+            let r = if active { 7. } else { 5. };
+            let fill = if active { col } else { handle_fill() };
+            o.circle(c, r, Some(fill), Some((col, 1.5)));
+            if active {
+                let plus = handle_fill();
+                o.line(vec![point(c.x - px(3.), c.y), point(c.x + px(3.), c.y)], false, plus, 1.5, None);
+                o.line(vec![point(c.x, c.y - px(3.)), point(c.x, c.y + px(3.))], false, plus, 1.5, None);
+            }
+        }
+    }
     if let Some(s) = &me.search {
         let focused = s.focus.and_then(|f| usize::try_from(f).ok());
         let dark = crate::theme::dark();

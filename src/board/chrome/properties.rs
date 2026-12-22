@@ -11,7 +11,7 @@ use crate::board::sticky::{get_base_font_size, get_color_target_element, ColorPr
 use crate::board::text::{should_allow_vertical_align, supports_horizontal_align};
 use crate::board::types::{Arrowhead, Element, ElementType, FillStyle, StrokeStyle, StrokeVariability, TextAlign, VerticalAlign};
 use crate::board::utils::*;
-use crate::design::{self, Badge, Button, ButtonGroup, ButtonSize, MenuItem, MenuLabel, Toggle, ToggleGroup};
+use crate::design::{self, Badge, Button, ButtonGroup, ButtonSize, MenuItem, MenuLabel, Pointer as _, Toggle, ToggleGroup};
 use crate::input::{TextField, TextFieldEvent};
 use crate::settings::tr;
 use std::rc::Rc;
@@ -548,6 +548,55 @@ pub(crate) fn render(me: &BoardView, window: &mut Window, cx: &mut Context<Board
 
     let mut body = div().w(px(W)).flex().flex_col().gap(px(gap()));
     let fg = design::color::foreground();
+    let sel_cards: Vec<&Element> = me
+        .selected_elements()
+        .into_iter()
+        .filter(|e| fdl_core::board::note_card::is_note_card(e))
+        .collect();
+    if !sel_cards.is_empty() {
+        let nc_pick = crate::board::note_card::pick;
+        let current = sel_cards
+            .first()
+            .and_then(|e| fdl_core::board::note_card::note_card_data(e))
+            .map(|d| d.color.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut swatches = div().flex().items_center().justify_between().gap(px(4.));
+        for (i, tint) in fdl_core::board::note_card::NOTE_CARD_PALETTE.iter().enumerate() {
+            let on = current == tint.bg || current == tint.id;
+            let fill = crate::board::render::color(crate::board::color::color_or_black(tint.bg), 1.);
+            let ring = crate::board::render::color(crate::board::color::color_or_black(tint.accent), 1.);
+            let hex = tint.bg.to_string();
+            swatches = swatches.child(
+                div()
+                    .id(("board-prop-nc-tint", i))
+                    .size(px(22.))
+                    .rounded(px(design::geo().button_r))
+                    .bg(fill)
+                    .border(px(if on { 2. } else { 1. }))
+                    .border_color(ring)
+                    .cursor_control()
+                    .ex_tip(nc_pick(tint.name_en, tint.name_zh), None)
+                    .on_click(run(BoardAction::NoteCardColor(hex), cx)),
+            );
+        }
+        body = body.child(fieldset(nc_pick("Card Tint", "卡片色调")).child(swatches));
+        if sel_cards.len() == 1 {
+            let collapsed = fdl_core::board::note_card::note_card_data(sel_cards[0]).is_some_and(|d| d.collapsed);
+            body = body.child(fieldset(nc_pick("Note Card", "笔记卡片")).child(options([
+                act("board-prop-nc-edit", design::icon("pen-line", 15., fg), nc_pick("Edit Note", "编辑笔记"), Some("Enter"), BoardAction::EditNoteCard, cx),
+                act("board-prop-nc-collapse", design::icon(if collapsed { "chevrons-up-down" } else { "chevrons-down-up" }, 15., fg), if collapsed { nc_pick("Expand", "展开") } else { nc_pick("Collapse", "折叠") }, None, BoardAction::ToggleNoteCardCollapse, cx),
+                act("board-prop-nc-child", design::icon("plus", 15., fg), nc_pick("Linked Card", "关联卡片"), Some(&shortcut("CtrlOrCmd+Enter")), BoardAction::CreateLinkedNoteCard, cx),
+                act("board-prop-nc-open", design::icon("expand", 15., fg), nc_pick("Open in Tab", "新标签打开"), None, BoardAction::OpenNoteCardInTab, cx),
+            ])));
+        } else {
+            use fdl_core::board::note_card::CardLayoutMode;
+            body = body.child(fieldset(nc_pick("Tidy Cards", "整理卡片")).child(options([
+                act("board-prop-nc-grid", design::icon("view-grid", 15., fg), nc_pick("Grid Layout", "网格排布"), None, BoardAction::AutoLayoutCards(CardLayoutMode::Grid { columns: 0 }), cx),
+                act("board-prop-nc-cols", design::icon("view-masonry", 15., fg), nc_pick("Column Layout", "按列排布"), None, BoardAction::AutoLayoutCards(CardLayoutMode::Columns), cx),
+                act("board-prop-nc-map", design::icon("workflow", 15., fg), nc_pick("Mind-Map Layout", "思维导图排布"), None, BoardAction::AutoLayoutCards(CardLayoutMode::MindMap), cx),
+            ])));
+        }
+    }
     if s.stroke_color {
         let title = if stroke_kind == ColorTargetKind::Sticky { tr("文字颜色", "Text color") } else { tr("描边", "Stroke") };
         body = body.child(color_picker("board-stroke", Some(title), Pop::Stroke, stroke, colors::STROKE_PICKS, BoardAction::StrokeColor, me.elements(), window, cx));

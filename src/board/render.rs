@@ -86,6 +86,10 @@ pub fn paint_color(p: Paint, d: &ElementDisplay, canvas: Hsla) -> Hsla {
             h.a *= d.opacity as f32;
             h
         }
+        Paint::Shadow(a) => {
+            let alpha = if crate::theme::dark() { (a * 2.5).min(0.45) } else { a };
+            hsla(BRgba::BLACK.with_alpha(alpha), d.opacity)
+        }
     }
 }
 

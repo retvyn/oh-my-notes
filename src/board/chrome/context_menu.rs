@@ -40,7 +40,12 @@ pub(crate) fn render(me: &BoardView, _window: &mut Window, cx: &mut Context<Boar
         if !on_element { v.push(grid()); v.extend(modes()); }
         v
     } else if !on_element {
-        let mut v = vec![row(tr("粘贴", "Paste"), Some("CtrlOrCmd+V"), BoardAction::Paste), Item::Sep];
+        let mut v = vec![
+            row(crate::board::note_card::pick("Add Note Card", "添加笔记卡片"), Some("C"), BoardAction::AddNoteCard(Some(me.scene_point(pos)))),
+            Item::Sep,
+            row(tr("粘贴", "Paste"), Some("CtrlOrCmd+V"), BoardAction::Paste),
+            Item::Sep,
+        ];
         if elements.iter().any(|e| !e.is_deleted) { v.extend(pictures(has_text)); }
         v.extend([Item::Sep, row(tr("全部选中", "Select all"), Some("CtrlOrCmd+A"), BoardAction::SelectAll)]);
         if can_unlock_all_elements(elements, a) { v.push(row(tr("全部解锁", "Unlock all"), None, BoardAction::UnlockAll)); }
@@ -55,11 +60,29 @@ pub(crate) fn render(me: &BoardView, _window: &mut Window, cx: &mut Context<Boar
         let editing_line = a.selected_linear_element.as_ref().is_some_and(|l| l.is_editing);
         let line_label = if selected.first().is_some_and(|e| e.is_arrow()) { tr("编辑箭头", "Edit arrow") } else { tr("编辑线条", "Edit line") };
         let lock = should_lock(&selected);
-        let mut v = vec![Item::Sep,
+        let mut v = vec![];
+        let nc_pick = crate::board::note_card::pick;
+        if selected.len() == 1 && fdl_core::board::note_card::is_note_card(selected[0]) {
+            let collapsed = fdl_core::board::note_card::note_card_data(selected[0]).is_some_and(|d| d.collapsed);
+            v.extend([
+                row(nc_pick("Edit Note Card", "编辑笔记卡片"), Some("Enter"), BoardAction::EditNoteCard),
+                row(nc_pick("Add Linked Note Card", "新建关联子卡片"), Some("CtrlOrCmd+Enter"), BoardAction::CreateLinkedNoteCard),
+                row(if collapsed { nc_pick("Expand Note Card", "展开卡片") } else { nc_pick("Collapse Note Card", "折叠卡片") }, None, BoardAction::ToggleNoteCardCollapse),
+                row(nc_pick("Open Note in Tab", "在新标签页打开"), None, BoardAction::OpenNoteCardInTab),
+            ]);
+        } else if selected.iter().filter(|e| fdl_core::board::note_card::is_note_card(e)).count() >= 2 {
+            use fdl_core::board::note_card::CardLayoutMode;
+            v.extend([
+                row(nc_pick("Tidy Cards (Grid)", "网格整理卡片"), None, BoardAction::AutoLayoutCards(CardLayoutMode::Grid { columns: 0 })),
+                row(nc_pick("Tidy Cards (Columns)", "按列整理卡片"), None, BoardAction::AutoLayoutCards(CardLayoutMode::Columns)),
+                row(nc_pick("Mind-Map Layout", "思维导图排布"), None, BoardAction::AutoLayoutCards(CardLayoutMode::MindMap)),
+            ]);
+        }
+        v.extend([Item::Sep,
             row(tr("剪切", "Cut"), Some("CtrlOrCmd+X"), BoardAction::Cut),
             row(tr("拷贝", "Copy"), Some("CtrlOrCmd+C"), BoardAction::Copy),
             row(tr("粘贴", "Paste"), Some("CtrlOrCmd+V"), BoardAction::Paste),
-            Item::Sep];
+            Item::Sep]);
         if is_single_frame_selected(elements, a) {
             v.push(row(tr("选择画框中的所有元素", "Select all elements in frame"), None, BoardAction::SelectAllInFrame));
             v.push(row(tr("分离出画框中的所有元素", "Remove all elements from frame"), None, BoardAction::RemoveFromFrame));

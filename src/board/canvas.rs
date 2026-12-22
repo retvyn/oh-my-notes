@@ -26,6 +26,7 @@ pub enum Gesture {
     Stats(Box<super::chrome::stats::StatsDrag>),
     Laser,
     Bucket([f64; 2]),
+    CardPort,
 }
 
 pub(crate) const MOVE: CursorStyle = CursorStyle::Move;
@@ -345,6 +346,7 @@ fn moved(me: &mut BoardView, ev: &MouseMoveEvent, window: &mut Window, cx: &mut 
         Gesture::Stats(mut d) => { super::chrome::stats::drag(me, &mut d, ev.position, mods.shift, cx); Some(Gesture::Stats(d)) }
         Gesture::Laser => tools::laser::drag(me, p, cx),
         Gesture::Bucket(at) => Some(Gesture::Bucket(at)),
+        Gesture::CardPort => super::note_card::drag_port(me, p, ev.position, mods, cx),
         Gesture::ScrollBar { horizontal, last } => {
             let d = if horizontal { f32::from(ev.position.x - last.x) } else { f32::from(ev.position.y - last.y) } as f64;
             let next = super::scrollbars::drag_scroll_bar(me.viewport(), &me.scroll_bars(), horizontal, d);
@@ -366,7 +368,7 @@ pub(crate) fn end_quiet(cx: &mut Context<BoardView>) {
 
 fn up(me: &mut BoardView, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<BoardView>) {
     me.pointer = ev.position;
-    if ev.button == MouseButton::Left && me.gesture.is_none() && super::links::release(me, ev.position, window, cx) { return; }
+    if ev.button == MouseButton::Left && me.gesture.is_none() && (super::note_card::release_control(me, ev.position, cx) || super::links::release(me, ev.position, window, cx)) { return; }
     let ends = match &me.gesture { Some(Gesture::Pan { button, .. }) => *button == ev.button, Some(_) => ev.button == MouseButton::Left, None => true };
     if !ends { return; }
     finish(me, ev.position, Mods::of(&ev.modifiers), window, cx);
@@ -396,6 +398,7 @@ fn finish(me: &mut BoardView, pos: Point<Pixels>, mods: Mods, window: &mut Windo
         Gesture::Stats(d) => super::chrome::stats::drag_end(me, &d, cx),
         Gesture::Laser => tools::laser::up(me, pos, window, cx),
         Gesture::Bucket(at) => tools::bucket::up(me, at, cx),
+        Gesture::CardPort => super::note_card::up_port(me, window, cx),
     }
     hover(me, pos, mods, window, cx);
     cx.notify();
@@ -415,6 +418,13 @@ pub fn hover(me: &mut BoardView, pos: Point<Pixels>, mods: Mods, _: &mut Window,
     let ty = me.app.active_tool.ty;
     if ty != ToolType::Text && me.text_tool_hover.take().is_some() { cx.notify(); }
     if !matches!(ty, ToolType::Selection | ToolType::Lasso | ToolType::Laser) && me.links.hover.take().is_some() { cx.notify(); }
+    if !matches!(ty, ToolType::Selection | ToolType::Lasso)
+        && (me.note_cards.hovered_card.take().is_some()
+            | me.note_cards.hovered_port.take().is_some()
+            | me.note_cards.hovered_control.take().is_some())
+    {
+        cx.notify();
+    }
     if matches!(ty, ToolType::Selection | ToolType::Lasso | ToolType::Text | ToolType::Eraser) && me.gesture.is_none() && tools::text::hits_auto_resize_handle(me, p) {
         if me.text_tool_hover.take().is_some() { cx.notify(); }
         if me.hover_cursor != CursorStyle::PointingHand { me.hover_cursor = CursorStyle::PointingHand; cx.notify(); }

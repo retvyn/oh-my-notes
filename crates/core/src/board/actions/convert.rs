@@ -42,6 +42,7 @@ pub fn get_linear_element_sub_type(e: &Element) -> ConvertibleType {
 }
 
 fn get_convertible_type(e: &Element) -> Option<ConvertibleType> {
+    if e.is_note_card() { return None; }
     if e.is_linear() { Some(get_linear_element_sub_type(e)) } else { ConvertibleType::generic(e.ty()) }
 }
 
@@ -50,6 +51,7 @@ fn is_eligible_linear_element(e: &Element) -> bool { e.is_linear() && (!e.is_arr
 pub fn get_conversion_type_from_elements(elements: &[&Element]) -> Option<ConversionType> {
     let mut linear = false;
     for e in elements {
+        if e.is_note_card() { continue; }
         if ConvertibleType::generic(e.ty()).is_some() { return Some(ConversionType::Generic); }
         if is_eligible_linear_element(e) { linear = true; }
     }
@@ -57,7 +59,7 @@ pub fn get_conversion_type_from_elements(elements: &[&Element]) -> Option<Conver
 }
 
 fn convertible<'a>(elements: &[&'a Element], t: ConversionType) -> Vec<&'a Element> {
-    elements.iter().filter(|e| match t { ConversionType::Generic => ConvertibleType::generic(e.ty()).is_some(), ConversionType::Linear => is_eligible_linear_element(e) }).copied().collect()
+    elements.iter().filter(|e| !e.is_note_card() && match t { ConversionType::Generic => ConvertibleType::generic(e.ty()).is_some(), ConversionType::Linear => is_eligible_linear_element(e) }).copied().collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]

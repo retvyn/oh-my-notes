@@ -45,6 +45,7 @@ pub mod math;
 pub mod mermaid;
 pub mod mutate;
 pub mod new_element;
+pub mod note_card;
 pub mod random;
 pub mod rough;
 pub mod resize;

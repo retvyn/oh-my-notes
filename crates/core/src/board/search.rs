@@ -139,12 +139,13 @@ pub fn get_match_in_frame(f: &Element, query_len: usize, index: usize, zoom: f64
 
 pub fn handle_search<'a>(elements: impl IntoIterator<Item = &'a Element>, query: &str, zoom: f64, m: &dyn Measure, visible: impl Fn(&Element) -> bool) -> (Vec<SearchMatch>, Option<isize>) {
     if query.is_empty() { return (vec![], None); }
-    let (mut texts, mut frames): (Vec<&Element>, Vec<&Element>) = (vec![], vec![]);
+    let (mut texts, mut frames, mut cards): (Vec<&Element>, Vec<&Element>, Vec<&Element>) = (vec![], vec![], vec![]);
     for e in elements {
-        if e.is_text() { texts.push(e) } else if e.is_frame_like() { frames.push(e) }
+        if e.is_text() { texts.push(e) } else if e.is_frame_like() { frames.push(e) } else if e.is_note_card() { cards.push(e) }
     }
     texts.sort_by(|a, b| a.y.total_cmp(&b.y));
     frames.sort_by(|a, b| a.y.total_cmp(&b.y));
+    cards.sort_by(|a, b| a.y.total_cmp(&b.y));
     let n = query.chars().count();
     let mut items = vec![];
     for f in &frames {
@@ -161,7 +162,15 @@ pub fn handle_search<'a>(elements: impl IntoIterator<Item = &'a Element>, query:
             if !lines.is_empty() { items.push(SearchMatch { id: t.id.clone(), frame: false, index: i, preview: get_match_preview(text, i, query), matched_lines: lines }); }
         }
     }
-    let ids: Vec<&Element> = frames.iter().chain(texts.iter()).copied().collect();
+    for c in &cards {
+        let Some(data) = super::note_card::note_card_data(c) else { continue };
+        let combined = if data.excerpt.is_empty() { data.title.clone() } else { format!("{}\n{}", data.title, data.excerpt) };
+        for i in find_all(&combined, query) {
+            let line = MatchedLine { offset_x: 12., offset_y: 10., width: (c.width - 24.).max(20.), height: 22., show_on_canvas: true };
+            items.push(SearchMatch { id: c.id.clone(), frame: false, index: i, preview: get_match_preview(&combined, i, query), matched_lines: vec![line] });
+        }
+    }
+    let ids: Vec<&Element> = frames.iter().chain(texts.iter()).chain(cards.iter()).copied().collect();
     let focus = items.iter().position(|it| ids.iter().find(|e| e.id == it.id).is_some_and(|e| visible(e))).map_or(-1, |i| i as isize);
     (items, Some(focus))
 }

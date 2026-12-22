@@ -20,11 +20,11 @@ actions!(board, [
 
 pub fn bind_keys(cx: &mut App) {
     super::text_editor::watch_keys(cx);
-    let c = Some("Board && !TextField && !Menu && !Dialog");
-    let nav = Some("Board && !TextField && !Menu && !Dialog && !Button && !Slider && !ColorPicker && !IconPicker");
-    let pick = Some("Board && !TextField && !Menu && !Dialog && !ColorPicker");
-    let e = Some("Board && !TextField && !Menu && !Dialog && !ViewMode");
-    let nav_e = Some("Board && !TextField && !Menu && !Dialog && !Button && !Slider && !ColorPicker && !IconPicker && !ViewMode");
+    let c = Some("Board && !TextField && !Menu && !Dialog && !BoardDrawer");
+    let nav = Some("Board && !TextField && !Menu && !Dialog && !Button && !Slider && !ColorPicker && !IconPicker && !BoardDrawer");
+    let pick = Some("Board && !TextField && !Menu && !Dialog && !ColorPicker && !BoardDrawer");
+    let e = Some("Board && !TextField && !Menu && !Dialog && !ViewMode && !BoardDrawer");
+    let nav_e = Some("Board && !TextField && !Menu && !Dialog && !Button && !Slider && !ColorPicker && !IconPicker && !ViewMode && !BoardDrawer");
     cx.bind_keys([
         KeyBinding::new("escape", Escape, nav),
         KeyBinding::new("enter", Enter, nav_e),
@@ -122,9 +122,9 @@ pub fn bind_keys(cx: &mut App) {
 
 pub fn bind_late_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-f", FindOnCanvas, Some("Board && !BoardText && !Dialog")),
-        KeyBinding::new("cmd-/", CommandPalette, Some("Board && !BoardText")),
-        KeyBinding::new("cmd-shift-p", CommandPalette, Some("Board && !BoardText")),
+        KeyBinding::new("cmd-f", FindOnCanvas, Some("Board && !BoardText && !Dialog && !BoardDrawer")),
+        KeyBinding::new("cmd-/", CommandPalette, Some("Board && !BoardText && !BoardDrawer")),
+        KeyBinding::new("cmd-shift-p", CommandPalette, Some("Board && !BoardText && !BoardDrawer")),
     ]);
 }
 
@@ -223,9 +223,9 @@ pub fn listeners(d: Stateful<Div>, cx: &mut Context<BoardView>) -> Stateful<Div>
 }
 
 fn key_down(me: &mut BoardView, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<BoardView>) {
-    let chrome = || !window.context_stack().iter().any(|c| ["TextField", "Menu", "Dialog", "ColorPicker", "IconPicker"].iter().any(|k| c.contains(k)));
+    let chrome = || !window.context_stack().iter().any(|c| ["TextField", "Menu", "Dialog", "ColorPicker", "IconPicker", "BoardDrawer"].iter().any(|k| c.contains(k)));
     let in_convert = super::chrome::convert::has_keys(window);
-    if !(me.focus.is_focused(window) || chrome() || in_convert) || me.text.is_some() { return; }
+    if !(me.focus.is_focused(window) || chrome() || in_convert) || me.text.is_some() || super::note_card::is_drawer_focused(me, window, cx) || super::note_card::is_modal_open(me) { return; }
     if super::chrome::color_picker::hotkey(me, ev, window, cx) { cx.stop_propagation(); return; }
     let m = &ev.keystroke.modifiers;
     let key = ev.keystroke.key.as_str();
@@ -264,6 +264,7 @@ fn key_down(me: &mut BoardView, ev: &KeyDownEvent, window: &mut Window, cx: &mut
     if m.platform || m.control || m.alt || m.shift || ev.is_held { return; }
     if me.gesture.as_ref().is_some_and(|g| !matches!(g, super::canvas::Gesture::Pan { .. })) { return; }
     if key == "q" { me.run(BoardAction::ToggleToolLock, window, cx); cx.stop_propagation(); return; }
+    if key == "c" { me.run(BoardAction::AddNoteCard(None), window, cx); cx.stop_propagation(); return; }
     if key == "w" {
         if super::actions::can_toggle_wrap(me.elements(), &me.app) { me.run(BoardAction::ToggleWrap, window, cx); cx.stop_propagation(); }
         return;
@@ -294,6 +295,8 @@ fn key_down(me: &mut BoardView, ev: &KeyDownEvent, window: &mut Window, cx: &mut
 }
 
 pub(crate) fn dismiss_transient(me: &mut BoardView, window: &mut Window, cx: &mut Context<BoardView>) -> bool {
+    if me.note_cards.picker.is_some() { super::note_card::close_picker(me, cx); return true; }
+    if me.note_cards.drawer.is_some() { super::note_card::close_drawer(me, cx); return true; }
     if me.eye_dropper.is_some() { super::eye_dropper::close(me, cx); return true; }
     super::chrome::convert::close(me, cx);
     if super::tools::flowchart::cancel(me, cx) { return true; }
@@ -340,6 +343,14 @@ fn enter(me: &mut BoardView, window: &mut Window, cx: &mut Context<BoardView>) {
     if e.is_image() { super::tools::crop::start(me, &e.id, cx); return; }
     let mods = window.modifiers();
     let cmd = crate::shortcuts::secondary(&mods);
+    if fdl_core::board::note_card::is_note_card(e) {
+        if cmd {
+            super::note_card::create_linked_child_note(me, &e.id, super::flowchart::LinkDirection::Right, window, cx);
+        } else {
+            super::note_card::open_drawer(me, &e.id, window, cx);
+        }
+        return;
+    }
     if cmd || e.is_line() {
         if e.is_linear() && !me.linear.as_ref().is_some_and(|l| l.is_editing && l.element_id == e.id) && !e.is_elbow_arrow() {
             me.store.schedule_capture();

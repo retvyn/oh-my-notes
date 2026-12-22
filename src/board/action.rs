@@ -138,6 +138,14 @@ pub enum BoardAction {
     ExportImage,
     SaveToDisk,
     LoadScene,
+    AddNoteCard(Option<[f64; 2]>),
+    EditNoteCard,
+    ToggleNoteCardCollapse,
+    OpenNoteCardInTab,
+    CreateLinkedNoteCard,
+    NoteCardColor(String),
+    AutoLayoutCards(fdl_core::board::note_card::CardLayoutMode),
+    RefreshNoteCards,
 }
 
 impl BoardAction {
@@ -145,6 +153,7 @@ impl BoardAction {
         use BoardAction::*;
         matches!(self, ZoomIn | ZoomOut | ResetZoom | ZoomToFit | ZoomToSelection | ZoomToFitSelection | ToggleGrid | ToggleSnap | ToggleArrowBinding
             | ToggleMidpointSnapping | ToggleToolLock | ToggleShowHints | ToggleZenMode | ToggleViewMode | ToggleStats | ToggleStatsPanel(_) | BoxSelection(_)
-            | InputDevice(_) | ToggleAppearance | ShowHelp | Copy | CopyAsPng | CopyAsSvg | CopyText | Deselect | ExportImage | SaveToDisk)
+            | InputDevice(_) | ToggleAppearance | ShowHelp | Copy | CopyAsPng | CopyAsSvg | CopyText | Deselect | ExportImage | SaveToDisk
+            | EditNoteCard | OpenNoteCardInTab | RefreshNoteCards)
     }
 }

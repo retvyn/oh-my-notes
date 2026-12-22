@@ -43,6 +43,7 @@ pub fn run(me: &mut BoardView, a: BoardAction, window: &mut Window, cx: &mut Con
         BoardAction::SaveToDisk => return super::chrome::export::save_scene(me, window, cx),
         BoardAction::LoadScene => return super::chrome::export::pick_scene(me, window, cx),
         BoardAction::ToggleAppearance => { window.dispatch_action(Box::new(crate::app::ToggleDarkMode), cx); return; }
+        _ if super::note_card::run_action(me, &a, window, cx) => return,
         _ => {}
     }
     let m = me.m.clone();
@@ -130,7 +131,9 @@ pub fn run(me: &mut BoardView, a: BoardAction, window: &mut Window, cx: &mut Con
         BoardAction::ArrowType(t) => action_change_arrow_type(&els, &app, t),
         BoardAction::ZoomIn | BoardAction::ZoomOut | BoardAction::ResetZoom | BoardAction::ZoomToFit | BoardAction::ZoomToSelection | BoardAction::ZoomToFitSelection | BoardAction::ShowHelp
             | BoardAction::Link | BoardAction::CopyElementLink | BoardAction::LinkToElement | BoardAction::AddToLibrary | BoardAction::ToggleLibrary
-            | BoardAction::ExportImage | BoardAction::SaveToDisk | BoardAction::LoadScene => unreachable!(),
+            | BoardAction::ExportImage | BoardAction::SaveToDisk | BoardAction::LoadScene
+            | BoardAction::AddNoteCard(_) | BoardAction::EditNoteCard | BoardAction::ToggleNoteCardCollapse | BoardAction::OpenNoteCardInTab
+            | BoardAction::CreateLinkedNoteCard | BoardAction::NoteCardColor(_) | BoardAction::AutoLayoutCards(_) | BoardAction::RefreshNoteCards => unreachable!(),
         BoardAction::ToggleGrid => {
             let mut a = app.clone();
             a.grid_mode_enabled = !a.grid_mode_enabled;
@@ -212,6 +215,13 @@ fn view_mode(me: &mut BoardView, cx: &mut Context<BoardView>) -> ActionResult {
     if me.read_only_locked { return ActionResult::new(None, None, CaptureUpdateAction::Never) }
     let on = !me.app.view_mode_enabled;
     super::tools::crop::finish(me, cx);
+    if on {
+        super::note_card::close_picker(me, cx);
+        super::note_card::save_drawer(me, cx);
+    }
+    if let Some(d) = &me.note_cards.drawer {
+        d.editor.update(cx, |e, cx| { e.read_only = on; cx.notify(); });
+    }
     me.menu = None;
     me.help = false;
     me.convert = None;

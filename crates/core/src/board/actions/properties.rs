@@ -85,6 +85,11 @@ pub fn apply_color_target_defaults(a: &mut AppState, t: &ColorTarget, color: &st
 }
 
 fn set_color(e: &Element, p: ColorProperty, color: &str, map: &dyn crate::board::utils::ElementsMap) -> Element {
+    if p == ColorProperty::Background && e.is_note_card() {
+        let mut next = e.clone();
+        crate::board::note_card::set_note_card_color(&mut next, color);
+        return next;
+    }
     let (prop, c) = get_color_update(e, p, color, map);
     new_element_with(e, |n| if prop == ColorProperty::Stroke { n.stroke_color = c } else { n.background_color = c }, false)
 }

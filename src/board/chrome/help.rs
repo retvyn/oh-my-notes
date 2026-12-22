@@ -120,7 +120,7 @@ fn island_rows(caption: &'static str, rows: Vec<Row>) -> Div {
     div().flex().flex_col().gap(px(g.label_gap)).child(div().text_color(design::color::muted_foreground()).child(caption)).child(list)
 }
 
-pub(super) fn modal(id: &'static str, dialog: Dialog, outside: bool, on_close: impl Fn(&mut BoardView, &mut Context<BoardView>) + 'static, cx: &mut Context<BoardView>) -> impl IntoElement {
+pub(crate) fn modal(id: &'static str, dialog: Dialog, outside: bool, on_close: impl Fn(&mut BoardView, &mut Context<BoardView>) + 'static, cx: &mut Context<BoardView>) -> impl IntoElement {
     deferred(design::scrim().id((id, 1usize)).occlude().p(px(40.))
         .on_mouse_down(MouseButton::Left, cx.listener(move |me, _, _, cx| { if outside { on_close(me, cx) } else { cx.stop_propagation() } }))
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

@@ -106,12 +106,19 @@ pub(crate) fn render(me: &BoardView, cx: &mut Context<BoardView>) -> Option<Div>
     let lock = Toggle::new("board-tool-lock").icon(if locked { "lock" } else { "lock-open" }).pressed(locked)
         .ex_tip(&format!("{} — Q", tr("绘制后保持所选的工具栏状态", "Keep selected tool active after drawing")), None)
         .on_click(cx.listener(|me, _, window, cx| me.run(BoardAction::ToggleToolLock, window, cx)));
+    let note_card = Toggle::new("board-tool-note-card")
+        .icon("file-text")
+        .pressed(me.note_cards.picker.is_some())
+        .relative()
+        .when(!me.app.zen_mode_enabled, |d| d.child(keybinding("C")))
+        .ex_tip(crate::board::note_card::pick("Add Note Card", "添加笔记卡片"), Some("C"))
+        .on_click(cx.listener(|me, _, window, cx| me.run(BoardAction::AddNoteCard(None), window, cx)));
     let (more, menu) = extra_tools(me, cx);
     let board = cx.entity().downgrade();
     let tools = ToggleGroup::new("board-tools").children(MAIN.iter().map(|&t| tool_button(me, t, cx)))
         .on_move(move |i, window, cx| { let _ = board.update(cx, |me, cx| me.pick_tool(MAIN[i], window, cx)); });
     let tb = bar("board-toolbar").child(lock).child(ButtonGroupSeparator::new())
-        .child(tools).child(ButtonGroupSeparator::new()).child(more).overlays(menu)
+        .child(tools).child(ButtonGroupSeparator::new()).child(note_card).child(more).overlays(menu)
         .when(me.app.zen_mode_enabled, |d| d.bg(transparent_black()).shadow(vec![]));
     Some(div().absolute().top(px(style::TOP_PADDING)).left_0().right_0().flex().justify_center().child(tb))
 }

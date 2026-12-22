@@ -61,7 +61,12 @@ struct Ctx<'a> { background: Rgba, opacity: f64, dark: bool, ty: super::types::E
 
 impl Ctx<'_> {
     fn rgba(&self, p: Paint) -> Rgba {
-        match p { Paint::Color(c) => theme_color(c, self.ty, self.dark), Paint::CanvasBackground => self.background, Paint::Neutral(n) => n.light() }
+        match p {
+            Paint::Color(c) => theme_color(c, self.ty, self.dark),
+            Paint::CanvasBackground => self.background,
+            Paint::Neutral(n) => n.light(),
+            Paint::Shadow(a) => Rgba::BLACK.with_alpha(if self.dark { (a * 2.5).min(0.45) } else { a }),
+        }
     }
     fn paint_attrs(&self, out: &mut String, kind: &str, p: Paint) {
         let c = self.rgba(p);
