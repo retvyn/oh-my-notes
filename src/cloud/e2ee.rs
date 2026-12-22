@@ -376,7 +376,9 @@ pub fn revoke(w: With, device: String) {
 }
 
 pub fn look_for_joins(w: With) {
-    background("cloud-e2ee-joins", move || { let api = w.api(); let _ = w.tx.send(Event::E2ee(News::Joins(joins(&w.home, &api)))); });
+    static BUSY: std::sync::LazyLock<Arc<AtomicBool>> = std::sync::LazyLock::new(Default::default);
+    if super::runtime::net_waiting() { return }
+    super::runtime::background_once(&BUSY, "cloud-e2ee-joins", move || { let api = w.api(); let _ = w.tx.send(Event::E2ee(News::Joins(joins(&w.home, &api)))); });
 }
 
 #[cfg(test)]

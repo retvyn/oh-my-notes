@@ -5,6 +5,9 @@ use std::time::Duration;
 
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
+#[cfg(any(test, target_os = "macos"))]
+mod pdf_links;
+
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
@@ -176,13 +179,29 @@ pub(crate) mod native {
         fn CGContextRelease(c: Cg);
     }
 
+    #[cfg(test)]
     pub(super) fn number_pages(src: &std::path::Path, dst: &std::path::Path) -> Option<usize> {
+        finish_pdf(src, dst, true, &Default::default())
+    }
+
+    fn finish_pdf(src: &std::path::Path, dst: &std::path::Path, numbers: bool, anchors: &pdf_links::Anchors) -> Option<usize> {
         unsafe {
             let pool: *mut Object = msg_send![class!(NSAutoreleasePool), new];
             let url = |p: &std::path::Path| -> *mut Object { msg_send![class!(NSURL), fileURLWithPath: ns_string(&p.to_string_lossy())] };
             let doc: *mut Object = msg_send![class!(PDFDocument), alloc];
             let doc: *mut Object = msg_send![doc, initWithURL: url(src)];
             let pages: usize = if doc.is_null() { 0 } else { msg_send![doc, pageCount] };
+            let missing = pdf_links::missing(doc, pages, anchors);
+            if !numbers && pages > 0 {
+                let ok = if missing.iter().all(Vec::is_empty) {
+                    std::fs::copy(src, dst).is_ok()
+                } else {
+                    pdf_links::save(doc, &missing, url(dst))
+                };
+                let _: () = msg_send![doc, release];
+                let _: () = msg_send![pool, drain];
+                return ok.then_some(pages);
+            }
             let c = if pages == 0 { std::ptr::null_mut() } else { CGPDFContextCreateWithURL(url(dst), std::ptr::null(), std::ptr::null_mut()) };
             if !c.is_null() {
                 let font: *mut Object = msg_send![class!(NSFont), systemFontOfSize: 9f64];
@@ -191,7 +210,7 @@ pub(crate) mod native {
                 let _: () = msg_send![look, setObject: font forKey: ns_string("NSFont")];
                 let _: () = msg_send![look, setObject: ink forKey: ns_string("NSColor")];
                 let graphics: *mut Object = msg_send![class!(NSGraphicsContext), graphicsContextWithCGContext: c flipped: NO];
-                for i in 0..pages {
+                for (i, add) in missing.iter().enumerate() {
                     let page: *mut Object = msg_send![doc, pageAtIndex: i];
                     let sheet: CGRect = msg_send![page, boundsForBox: 0isize];
                     let data: *mut Object = msg_send![class!(NSData), dataWithBytes: &sheet as *const CGRect length: std::mem::size_of::<CGRect>()];
@@ -203,10 +222,11 @@ pub(crate) mod native {
                     let n: usize = msg_send![notes, count];
                     for k in 0..n {
                         let note: *mut Object = msg_send![notes, objectAtIndex: k];
-                        let link: *mut Object = msg_send![note, URL];
+                        let link = pdf_links::link(note);
                         let at: CGRect = msg_send![note, bounds];
                         if !link.is_null() { CGPDFContextSetURLForRect(c, link, at) }
                     }
+                    for &(at, url) in add { CGPDFContextSetURLForRect(c, url, at); }
                     let _: () = msg_send![class!(NSGraphicsContext), saveGraphicsState];
                     let _: () = msg_send![class!(NSGraphicsContext), setCurrentContext: graphics];
                     let text = ns_string(&(i + 1).to_string());
@@ -230,8 +250,7 @@ pub(crate) mod native {
     const MARGIN_Y: f64 = 40.;
     const PX_PER_PT: f64 = 96. / 72.;
     const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
-    const PDF_TIMEOUT: Duration = Duration::from_secs(60);
-    const PRINT_TIMEOUT: Duration = Duration::from_secs(60);
+    const PDF_TIMEOUT: Duration = Duration::from_secs(120);
 
     struct ObjcHandle(usize);
 
@@ -345,15 +364,27 @@ pub(crate) mod native {
 
     pub(super) async fn run(html: String, title: String, job: Job, numbers: bool, ns_view: usize, guard: ExportGuard, cx: &mut AsyncApp) -> Result<bool, String> {
         let mut guard = Some(guard);
-        if !numbers { return lay_out(html, title, job, ns_view, &mut guard, cx).await }
+        let links = matches!(job, Job::Pdf(_)) && html.contains("<a href=");
+        if !numbers && !links { return lay_out(html, title, job, ns_view, &mut guard, cx).await }
+        let (html, anchors) = if links {
+            cx.background_executor().spawn(async move {
+                let anchors = pdf_links::Anchors::read(&html);
+                (html, anchors)
+            }).await
+        } else {
+            (html, Default::default())
+        };
         let print = matches!(job, Job::Print);
         let fail = || crate::settings::text(if print { "打印失败，请重试" } else { "导出失败，请重试" }).to_string();
         let (bare, numbered) = (unique_temp_path("bare", "pdf"), unique_temp_path("numbered", "pdf"));
         let _temps = TempFiles(vec![bare.clone(), numbered.clone()]);
         let to = match &job { Job::Pdf(path) => path.clone(), Job::Print => numbered.clone() };
         match lay_out(html, title.clone(), Job::Pdf(bare.clone()), ns_view, &mut guard, cx).await {
-            Ok(true) if number_pages(&bare, &to).is_none() => Err(fail()),
-            Ok(true) if print => print_pdf(&to, &title, ns_view, &mut guard, cx).await,
+            Ok(true) => {
+                let (src, dst) = (bare.clone(), to.clone());
+                let pages = cx.background_executor().spawn(async move { finish_pdf(&src, &dst, numbers, &anchors) }).await;
+                if pages.is_none() { Err(fail()) } else if print { print_pdf(&to, &title, ns_view, &mut guard, cx).await } else { Ok(true) }
+            }
             other => other,
         }
     }
@@ -400,12 +431,18 @@ pub(crate) mod native {
             let _: () = msg_send![op, setJobTitle: ns_string(&title)];
             let view: *mut Object = msg_send![op, view];
             let _: () = msg_send![view, setFrame: rect(0., 0., width_px, 1000.)];
-            let parent = if ns_view != 0 { msg_send![ns_view as *mut Object, window] } else { web_view.holder() };
+            let parent = if print && ns_view != 0 { msg_send![ns_view as *mut Object, window] } else { web_view.holder() };
             (op, parent)
         };
-        let timeout = if print { PRINT_TIMEOUT } else { PDF_TIMEOUT };
-        let outcome = unsafe { operate(op, parent, Some(timeout), Some(web_view), None, guard, cx).await };
-        outcome.ok_or_else(|| crate::settings::text("打印超时，请稍后重试").into())
+        let timeout = (!print).then_some(PDF_TIMEOUT);
+        let outcome = unsafe { operate(op, parent, timeout, Some(web_view), None, guard, cx).await };
+        outcome.ok_or_else(|| {
+            if print {
+                crate::settings::text("打印超时，请稍后重试").into()
+            } else {
+                crate::settings::tr("导出超时，请稍后重试", "Export timed out. Please try again.").into()
+            }
+        })
     }
 
     async fn print_pdf(path: &std::path::Path, title: &str, ns_view: usize, guard: &mut Option<ExportGuard>, cx: &mut AsyncApp) -> Result<bool, String> {
@@ -437,7 +474,7 @@ pub(crate) mod native {
             let parent: *mut Object = msg_send![ns_view as *mut Object, window];
             (op, parent, doc_handle)
         };
-        let outcome = unsafe { operate(op, parent, Some(PRINT_TIMEOUT), None, Some(doc), guard, cx).await };
+        let outcome = unsafe { operate(op, parent, None, None, Some(doc), guard, cx).await };
         outcome.ok_or_else(|| crate::settings::text("打印超时，请稍后重试").into())
     }
 
@@ -450,6 +487,9 @@ pub(crate) mod native {
         guard: &mut Option<ExportGuard>,
         cx: &mut AsyncApp,
     ) -> Option<bool> {
+        if op.is_null() || parent.is_null() {
+            return Some(false);
+        }
         let completion = DeferredOp::<OpResources>::new();
         let delegate: *mut Object = unsafe { msg_send![delegate_class(), new] };
         let resources = OpResources {
@@ -460,6 +500,12 @@ pub(crate) mod native {
         };
         let mut lease = OpLease::new(std::sync::Arc::clone(&completion), resources);
         unsafe {
+            unsafe extern "C" {
+                fn objc_setAssociatedObject(object: *mut Object, key: *const u8, value: *mut Object, policy: usize);
+            }
+            static DELEGATE: u8 = 0;
+            const OBJC_ASSOCIATION_RETAIN_NONATOMIC: usize = 1;
+            objc_setAssociatedObject(op, &DELEGATE, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             let ctx = std::sync::Arc::into_raw(std::sync::Arc::clone(&completion)) as *mut std::ffi::c_void;
             let _: () = msg_send![op,
                 runOperationModalForWindow: parent
@@ -578,6 +624,54 @@ pub(crate) mod native {
             std::fs::write(&bare, "words").unwrap();
             assert_eq!(number_pages(&bare, &dir.join("c.pdf")), None);
             assert!(!dir.join("c.pdf").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn finish_pdf_attaches_clickable_links_without_rerendering_and_with_page_numbers() {
+            let dir = std::env::temp_dir().join(format!("omn-pdf-links-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (bare, unnumbered, numbered) = (dir.join("bare.pdf"), dir.join("unnumbered.pdf"), dir.join("numbered.pdf"));
+            let sheet = rect(0., 0., PAPER.0, PAPER.1);
+            unsafe {
+                let pool: *mut Object = msg_send![class!(NSAutoreleasePool), new];
+                let file: *mut Object = msg_send![class!(NSURL), fileURLWithPath: ns_string(&bare.to_string_lossy())];
+                let c = CGPDFContextCreateWithURL(file, &sheet, std::ptr::null_mut());
+                let font: *mut Object = msg_send![class!(NSFont), systemFontOfSize: 14f64];
+                let look: *mut Object = msg_send![class!(NSDictionary), dictionaryWithObject: font forKey: ns_string("NSFont")];
+                let graphics: *mut Object = msg_send![class!(NSGraphicsContext), graphicsContextWithCGContext: c flipped: objc::runtime::NO];
+                CGPDFContextBeginPage(c, std::ptr::null_mut());
+                let _: () = msg_send![class!(NSGraphicsContext), saveGraphicsState];
+                let _: () = msg_send![class!(NSGraphicsContext), setCurrentContext: graphics];
+                let _: () = msg_send![ns_string("Visit OhMyNotes today"), drawAtPoint: core_graphics::geometry::CGPoint::new(50., 700.) withAttributes: look];
+                let _: () = msg_send![class!(NSGraphicsContext), restoreGraphicsState];
+                CGPDFContextEndPage(c);
+                CGPDFContextClose(c);
+                CGContextRelease(c);
+
+                let anchors = super::pdf_links::Anchors::read(
+                    r#"<!DOCTYPE html><html><body>Visit <a href="https://example.com/notes">OhMyNotes</a> today</body></html>"#,
+                );
+                assert_eq!(super::finish_pdf(&bare, &unnumbered, false, &anchors), Some(1));
+                assert_eq!(super::finish_pdf(&bare, &numbered, true, &anchors), Some(1));
+
+                for out_path in [&unnumbered, &numbered] {
+                    let doc = pdf(out_path);
+                    let page: *mut Object = msg_send![doc, pageAtIndex: 0usize];
+                    assert!(words(page).contains("OhMyNotes"));
+                    let notes: *mut Object = msg_send![page, annotations];
+                    let count: usize = msg_send![notes, count];
+                    assert_eq!(count, 1, "expected 1 link annotation in {}", out_path.display());
+                    let note: *mut Object = msg_send![notes, objectAtIndex: 0usize];
+                    let link_url = super::pdf_links::link(note);
+                    assert!(!link_url.is_null());
+                    let abs: *mut Object = msg_send![link_url, absoluteString];
+                    let raw: *const std::ffi::c_char = msg_send![abs, UTF8String];
+                    assert_eq!(std::ffi::CStr::from_ptr(raw).to_string_lossy(), "https://example.com/notes");
+                    let _: () = msg_send![doc, release];
+                }
+                let _: () = msg_send![pool, drain];
+            }
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

@@ -157,8 +157,10 @@ impl Objects {
 
     fn save_head(&self, h: &HeadFile) -> Result<()> {
         let p = self.head_path(&self.device);
+        let bytes = serde_json::to_vec_pretty(h)?;
+        if crate::vfs::read(&p).is_ok_and(|b| b == bytes) { return Ok(()) }
         crate::vfs::create_dir_all(p.parent().unwrap())?;
-        crate::store::write_atomic(&p, &serde_json::to_vec_pretty(h)?)
+        crate::store::write_atomic(&p, &bytes)
     }
 
     pub fn head(&self) -> Option<Sha> { self.head_file(None).head }
@@ -262,8 +264,16 @@ impl Objects {
         let mut trees = vec![];
         let tree = node.write(&mut trees);
         for (_, b) in &trees { self.put(Kind::Tree, b)?; }
-        for (rel, _) in changes { h.pending.remove(rel); }
-        if head.as_ref().is_some_and(|(_, c)| c.tree == tree) { h.moves.clear(); self.save_head(&h)?; return Ok(None) }
+        let mut pending_changed = false;
+        for (rel, _) in changes { pending_changed |= h.pending.remove(rel); }
+        if head.as_ref().is_some_and(|(_, c)| c.tree == tree) {
+            let moves_changed = !h.moves.is_empty();
+            h.moves.clear();
+            if pending_changed || moves_changed {
+                self.save_head(&h)?;
+            }
+            return Ok(None);
+        }
         let changed = |from: Option<&str>| -> Result<Vec<String>> {
             let mut out = vec![];
             crate::remote::cloud::object::diff(from, Some(&tree), "", &fetch, &mut out).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -795,6 +805,43 @@ mod past {
             Ok(self.versions_of(path).into_iter().map(|v| FileVersion { commit: v.commit, sha: v.sha, size: v.size, time: v.time, device_name: v.device_name }).collect())
         }
         fn blob(&self, sha: &str) -> Result<Option<Vec<u8>>> { Ok(Objects::blob(self, sha, None)) }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod head_write_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_changed_nothing_leaves_the_head_file_alone() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = crate::vfs::TestDir::new("omn-objects-idle");
+        let root = dir.to_path_buf();
+        let omn = root.join(crate::store::INTERNAL);
+        let o = Objects::at(&root, &omn, "a", "Mac");
+        std::fs::write(root.join("a.md"), "one").unwrap();
+        o.baseline(&[], 0).unwrap();
+        o.note(["a.md"]).unwrap();
+        o.commit_pending(&|_| String::new(), 1000).unwrap().unwrap();
+        let head = o.head_path("a");
+        let ino = std::fs::metadata(&head).unwrap().ino();
+
+        assert_eq!(o.record(&[("a.md".into(), Some(b"one".to_vec()))], &|_| String::new(), 2000).unwrap(), None);
+        assert_eq!(std::fs::metadata(&head).unwrap().ino(), ino, "the head file was written over");
+
+        o.note(["a.md"]).unwrap();
+        let ino_pending = std::fs::metadata(&head).unwrap().ino();
+        assert_ne!(ino_pending, ino);
+        assert_eq!(o.record(&[("a.md".into(), Some(b"one".to_vec()))], &|_| String::new(), 2500).unwrap(), None);
+        let ino_cleared = std::fs::metadata(&head).unwrap().ino();
+        assert_ne!(ino_cleared, ino_pending, "clearing pending must update head file");
+        assert!(o.head_file(None).pending.is_empty());
+
+        std::fs::write(root.join("a.md"), "two").unwrap();
+        o.note(["a.md"]).unwrap();
+        assert!(o.commit_pending(&|_| String::new(), 3000).unwrap().is_some());
+        assert_ne!(std::fs::metadata(&head).unwrap().ino(), ino_cleared);
     }
 }
 

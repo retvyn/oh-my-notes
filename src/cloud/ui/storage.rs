@@ -29,6 +29,303 @@ const AUTO_SYNC_MINS: [u32; 5] = [0, 5, 15, 30, 60];
 const SAVE_DELAY_SECS: [u64; 4] = [3, 5, 10, 30];
 const PROTECT_PRESETS: [u8; 4] = [20, 50, 75, 100];
 const QR_MAX_BYTES: usize = 2200;
+const SPACE_BINDINGS_FILE: &str = "storage-sync-spaces.json";
+const SPACE_BINDINGS_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct RemoteSpaceBinding {
+    remote_folder: String,
+    original_name: String,
+    connection_key: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SpaceBinding {
+    space_id: String,
+    local_path: String,
+    state_key: String,
+    #[serde(default)]
+    remote_folders: BTreeMap<BackendId, RemoteSpaceBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SpaceBindings {
+    version: u32,
+    spaces: BTreeMap<String, SpaceBinding>,
+}
+
+impl Default for SpaceBindings {
+    fn default() -> Self {
+        Self { version: SPACE_BINDINGS_VERSION, spaces: BTreeMap::new() }
+    }
+}
+
+fn backend_connection_key(backend: &BackendConfig) -> String {
+    match backend {
+        BackendConfig::S3(c) => format!("s3|{}|{}", c.endpoint.trim().trim_end_matches('/'), c.bucket.trim()),
+        BackendConfig::WebDav(c) => format!("webdav|{}", c.url.trim().trim_end_matches('/')),
+        BackendConfig::GoogleDrive(c) => format!("gdrive|{}|{}|{}", c.account_email.trim(), c.drive_id.trim(), c.use_app_data),
+        BackendConfig::OneDrive(c) => format!("onedrive|{}|{}|{}", c.account_email.trim(), c.effective_tenant(), c.use_app_folder),
+        BackendConfig::Dropbox(c) => format!("dropbox|{}", c.account_email.trim()),
+    }
+}
+
+fn backend_remote_folder(backend: &BackendConfig) -> String {
+    match backend {
+        BackendConfig::S3(c) => c.prefix.trim().trim_matches('/').to_string(),
+        BackendConfig::WebDav(c) => c.remote_path.trim().trim_matches('/').to_string(),
+        BackendConfig::GoogleDrive(c) => {
+            if c.use_app_data {
+                "appDataFolder".to_string()
+            } else if !c.root_folder_id.trim().is_empty() {
+                let sub = c.remote_path.trim().trim_matches('/');
+                if sub.is_empty() { format!("id:{}", c.root_folder_id.trim()) } else { format!("id:{}/{}", c.root_folder_id.trim(), sub) }
+            } else {
+                c.normalized_remote_path()
+            }
+        }
+        BackendConfig::OneDrive(c) => c.normalized_remote_path(),
+        BackendConfig::Dropbox(c) => c.remote_path.trim().trim_matches('/').to_string(),
+    }
+}
+
+fn apply_backend_remote_folder(backend: &mut BackendConfig, folder: &str) {
+    let trimmed = folder.trim().trim_matches('/');
+    match backend {
+        BackendConfig::S3(c) => {
+            if c.prefix.trim().trim_matches('/').is_empty() && !trimmed.is_empty() {
+                c.prefix = format!("{trimmed}/");
+            }
+        }
+        BackendConfig::WebDav(c) => {
+            if c.remote_path.trim().trim_matches('/').is_empty() && !trimmed.is_empty() {
+                c.remote_path = trimmed.to_string();
+            }
+        }
+        BackendConfig::GoogleDrive(c) => {
+            if !c.use_app_data && c.root_folder_id.trim().is_empty() && c.remote_path.trim().is_empty() && !trimmed.is_empty() && !trimmed.starts_with("id:") {
+                c.remote_path = trimmed.to_string();
+            }
+        }
+        BackendConfig::OneDrive(c) => {
+            if c.remote_path.trim().is_empty() && !trimmed.is_empty() {
+                c.remote_path = trimmed.to_string();
+            }
+        }
+        BackendConfig::Dropbox(c) => {
+            if c.remote_path.trim().is_empty() && !trimmed.is_empty() {
+                c.remote_path = trimmed.to_string();
+            }
+        }
+    }
+}
+
+fn same_vault_path(a: &str, b: &Path) -> bool {
+    let a = a.trim();
+    !a.is_empty() && fdl_core::vault::canonical(Path::new(a)) == fdl_core::vault::canonical(b)
+}
+
+fn short_space_suffix(space_id: &str) -> String {
+    let clean: String = space_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
+    if clean.is_empty() { "space".to_string() } else { clean }
+}
+
+impl SpaceBindings {
+    fn file_path() -> PathBuf {
+        fdl_core::store::Store::settings_dir().join(SPACE_BINDINGS_FILE)
+    }
+
+    fn load() -> Self {
+        Self::load_from(&Self::file_path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<SpaceBindings>(&b).ok())
+            .map(|mut b| { b.version = SPACE_BINDINGS_VERSION; b })
+            .unwrap_or_default()
+    }
+
+    fn save(&self) -> Result<(), String> {
+        self.save_to(&Self::file_path())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create space bindings dir: {e}"))?;
+        }
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("serialize space bindings: {e}"))?;
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("write space bindings: {e}"))?;
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("save space bindings: {e}")
+        })
+    }
+
+    fn reconcile_space(&mut self, cfg: &mut MultiSyncConfig, space_id: &str, dir: &Path) -> (String, bool, bool) {
+        let dir_str = dir.display().to_string();
+        if let Some(existing) = self.spaces.get_mut(space_id) {
+            let mut bindings_changed = false;
+            let mut cfg_changed = false;
+            if existing.state_key.trim().is_empty() {
+                existing.state_key = fdl_core::store::library_key(dir);
+                bindings_changed = true;
+            }
+            if !same_vault_path(&existing.local_path, dir) {
+                if !existing.local_path.is_empty() && same_vault_path(&cfg.vault_path, Path::new(&existing.local_path)) {
+                    cfg.vault_path = dir_str.clone();
+                    cfg_changed = true;
+                }
+                existing.local_path = dir_str;
+                bindings_changed = true;
+            }
+            return (existing.state_key.clone(), bindings_changed, cfg_changed);
+        }
+        let state_key = fdl_core::store::library_key(dir);
+        self.spaces.insert(space_id.to_string(), SpaceBinding {
+            space_id: space_id.to_string(),
+            local_path: dir_str,
+            state_key: state_key.clone(),
+            remote_folders: BTreeMap::new(),
+        });
+        (state_key, true, false)
+    }
+
+    fn sync_profile_bindings(&mut self, space_id: &str, space_name: &str, dir: &Path, profiles: &[SyncProfile]) -> bool {
+        let mut changed = false;
+        let active_ids: BTreeSet<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        let reserved: BTreeMap<BackendId, BTreeSet<String>> = {
+            let mut map: BTreeMap<BackendId, BTreeSet<String>> = BTreeMap::new();
+            for (sid, b) in &self.spaces {
+                if sid == space_id { continue }
+                for (bid, rb) in &b.remote_folders {
+                    if !rb.remote_folder.is_empty() {
+                        map.entry(bid.clone()).or_default().insert(rb.remote_folder.clone());
+                    }
+                }
+            }
+            map
+        };
+        let entry = self.spaces.entry(space_id.to_string()).or_insert_with(|| {
+            changed = true;
+            SpaceBinding {
+                space_id: space_id.to_string(),
+                local_path: dir.display().to_string(),
+                state_key: fdl_core::store::library_key(dir),
+                remote_folders: BTreeMap::new(),
+            }
+        });
+        let before_len = entry.remote_folders.len();
+        entry.remote_folders.retain(|bid, _| active_ids.contains(bid.as_str()));
+        changed |= entry.remote_folders.len() != before_len;
+
+        for p in profiles {
+            let conn = backend_connection_key(&p.backend);
+            let configured = backend_remote_folder(&p.backend);
+            let existing = entry.remote_folders.get(&p.id).cloned();
+            match existing {
+                Some(prev) if prev.connection_key == conn => {
+                    if !configured.is_empty() && configured != prev.remote_folder {
+                        entry.remote_folders.insert(p.id.clone(), RemoteSpaceBinding {
+                            remote_folder: configured,
+                            original_name: space_name.to_string(),
+                            connection_key: conn,
+                        });
+                        changed = true;
+                    }
+                }
+                _ => {
+                    let candidate = if !configured.is_empty() {
+                        configured
+                    } else {
+                        let base = space_name.trim();
+                        if base.is_empty() {
+                            String::new()
+                        } else if reserved.get(&p.id).is_some_and(|set| set.contains(base)) {
+                            format!("{base}-{}", short_space_suffix(space_id))
+                        } else {
+                            base.to_string()
+                        }
+                    };
+                    if !candidate.is_empty() {
+                        entry.remote_folders.insert(p.id.clone(), RemoteSpaceBinding {
+                            remote_folder: candidate,
+                            original_name: space_name.to_string(),
+                            connection_key: conn,
+                        });
+                        changed = true;
+                    } else if existing.is_some() {
+                        entry.remote_folders.remove(&p.id);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn effective_remote_folder(&self, space_id: &str, current_name: &str, profile: &SyncProfile) -> String {
+        let conn = backend_connection_key(&profile.backend);
+        let configured = backend_remote_folder(&profile.backend);
+        if let Some(prev) = self.spaces.get(space_id).and_then(|s| s.remote_folders.get(&profile.id))
+            && prev.connection_key == conn
+            && !prev.remote_folder.is_empty()
+        {
+            if !configured.is_empty() && configured != prev.remote_folder {
+                return configured;
+            }
+            return prev.remote_folder.clone();
+        }
+        if !configured.is_empty() {
+            return configured;
+        }
+        let base = current_name.trim();
+        if base.is_empty() {
+            return String::new();
+        }
+        let taken = self.spaces.iter().any(|(sid, s)| {
+            sid != space_id
+                && s.remote_folders
+                    .get(&profile.id)
+                    .is_some_and(|rb| rb.connection_key == conn && rb.remote_folder == base)
+        });
+        if taken { format!("{base}-{}", short_space_suffix(space_id)) } else { base.to_string() }
+    }
+
+    fn apply_to_run_config(&self, space_id: &str, current_name: &str, run_cfg: &mut MultiSyncConfig) {
+        for p in &mut run_cfg.profiles {
+            let folder = self.effective_remote_folder(space_id, current_name, p);
+            if !folder.is_empty() {
+                apply_backend_remote_folder(&mut p.backend, &folder);
+            }
+        }
+    }
+
+    fn retained_remote_label(&self, space_id: &str, current_name: &str, profile: &SyncProfile) -> Option<String> {
+        let conn = backend_connection_key(&profile.backend);
+        let rb = self.spaces.get(space_id)?.remote_folders.get(&profile.id)?;
+        if rb.connection_key != conn || rb.remote_folder.is_empty() { return None }
+        let renamed = !rb.original_name.is_empty() && rb.original_name != current_name;
+        renamed.then(|| rb.remote_folder.clone())
+    }
+
+    fn state_dir(&self, space_id: Option<&str>, dir: &Path) -> PathBuf {
+        if let Some(sid) = space_id
+            && let Some(b) = self.spaces.get(sid)
+            && !b.state_key.trim().is_empty()
+        {
+            return fdl_core::store::local_data_dir().join("storage-sync").join(&b.state_key);
+        }
+        storage_sync::vault_state_dir(dir)
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 enum Feedback { Ok(String), Err(String) }
@@ -221,6 +518,7 @@ impl Default for TransferState {
 #[derive(Default)]
 struct State {
     config: MultiSyncConfig,
+    bindings: SpaceBindings,
     global_passphrase: String,
     saved_passphrase: String,
     global_fields: Option<(Entity<TextField>, Entity<TextField>)>,
@@ -248,8 +546,17 @@ impl Global for State {}
 
 fn secrets() -> SecretStore { SecretStore::system() }
 
+fn active_space(cx: &App) -> (Option<String>, String, PathBuf) {
+    if let Some((key, name, dir)) = cx.try_global::<SharedStore>().and_then(|s| s.primary_top()) {
+        return (Some(key), name, dir);
+    }
+    let dir = crate::store::Store::active_dir();
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    (None, name, dir)
+}
+
 fn library_dir(cx: &App) -> PathBuf {
-    cx.try_global::<SharedStore>().and_then(|s| s.primary_top().map(|p| p.2)).unwrap_or_else(crate::store::Store::active_dir)
+    active_space(cx).2
 }
 
 fn update_state(cx: &mut App, f: impl FnOnce(&mut State)) {
@@ -284,12 +591,40 @@ fn set_account_email(backend: &mut BackendConfig, email: Option<String>) {
 
 pub fn init(cx: &mut App) {
     let test_mode = cfg!(test) || crate::selftest::active();
-    let config = if test_mode { MultiSyncConfig::default() } else { MultiSyncConfig::load() };
+    let mut config = if test_mode { MultiSyncConfig::default() } else { MultiSyncConfig::load() };
+    let mut bindings = if test_mode { SpaceBindings::default() } else { SpaceBindings::load() };
     let saved_passphrase = if test_mode { String::new() } else { secrets().get_global_passphrase().ok().flatten().unwrap_or_default() };
-    let dir = library_dir(cx);
-    let states = if test_mode { BTreeMap::new() } else { storage_sync::load_all_backend_states(&storage_sync::vault_state_dir(&dir), &dir, &config) };
-    cx.set_global(State { config, global_passphrase: saved_passphrase.clone(), saved_passphrase, states, ..Default::default() });
+    let (space_id, space_name, dir) = active_space(cx);
+    if !test_mode && let Some(sid) = space_id.as_deref() {
+        let (_, mut b_changed, cfg_changed) = bindings.reconcile_space(&mut config, sid, &dir);
+        b_changed |= bindings.sync_profile_bindings(sid, &space_name, &dir, &config.profiles);
+        if cfg_changed { let _ = config.save(); }
+        if b_changed { let _ = bindings.save(); }
+    }
+    let state_root = bindings.state_dir(space_id.as_deref(), &dir);
+    let states = if test_mode { BTreeMap::new() } else { storage_sync::load_all_backend_states(&state_root, &dir, &config) };
+    cx.set_global(State { config, bindings, global_passphrase: saved_passphrase.clone(), saved_passphrase, states, ..Default::default() });
     reschedule_auto_sync(cx);
+}
+
+pub fn notify_space_moved(key: &str, new_path: &Path, cx: &mut App) {
+    if !cx.has_global::<State>() { return }
+    let test_mode = cfg!(test) || crate::selftest::active();
+    let (cfg_to_save, bindings_to_save, reload) = cx.update_global::<State, _>(|s, _| {
+        let (_, b_changed, cfg_changed) = s.bindings.reconcile_space(&mut s.config, key, new_path);
+        let state_root = s.bindings.state_dir(Some(key), new_path);
+        let reload = (!test_mode && (b_changed || cfg_changed)).then(|| (state_root, new_path.to_path_buf(), s.config.clone()));
+        (cfg_changed.then(|| s.config.clone()), b_changed.then(|| s.bindings.clone()), reload)
+    });
+    if !test_mode {
+        if let Some(cfg) = cfg_to_save { let _ = cfg.save(); }
+        if let Some(b) = bindings_to_save { let _ = b.save(); }
+        if let Some((state_root, dir, cfg)) = reload {
+            let states = storage_sync::load_all_backend_states(&state_root, &dir, &cfg);
+            cx.update_global::<State, _>(|s, _| s.states = states);
+        }
+    }
+    cx.refresh_windows();
 }
 
 fn ensure_state(cx: &mut App) { if !cx.has_global::<State>() { init(cx); } }
@@ -476,8 +811,23 @@ fn start_sync(active_window: Option<&mut Window>, only_backends: Option<Vec<Back
     ensure_state(cx);
     if cx.global::<State>().busy_sync { return }
     flush_global_passphrase_if_needed(cx);
-    let dir = library_dir(cx);
+    let (space_id, space_name, dir) = active_space(cx);
     let mut cfg = cx.global::<State>().config.clone();
+    let mut bindings = cx.global::<State>().bindings.clone();
+    if let Some(sid) = space_id.as_deref() {
+        let (_, mut b_changed, cfg_changed) = bindings.reconcile_space(&mut cfg, sid, &dir);
+        b_changed |= bindings.sync_profile_bindings(sid, &space_name, &dir, &cfg.profiles);
+        if cfg_changed || b_changed {
+            cx.update_global::<State, _>(|s, _| {
+                if cfg_changed { s.config.vault_path = cfg.vault_path.clone(); }
+                s.bindings = bindings.clone();
+            });
+            if !cfg!(test) && !crate::selftest::active() {
+                if cfg_changed { let _ = cfg.save(); }
+                if b_changed { let _ = bindings.save(); }
+            }
+        }
+    }
     let targets: Vec<BackendId> = match &only_backends {
         Some(ids) => cfg.profiles.iter().filter(|p| ids.contains(&p.id) && (p.enabled || !background)).map(|p| p.id.clone()).collect(),
         None => cfg.enabled_profiles().into_iter().map(|p| p.id.clone()).collect(),
@@ -498,6 +848,9 @@ fn start_sync(active_window: Option<&mut Window>, only_backends: Option<Vec<Back
         None => None,
     };
     let mut run_cfg = cfg.clone();
+    if let Some(sid) = space_id.as_deref() {
+        bindings.apply_to_run_config(sid, &space_name, &mut run_cfg);
+    }
     if let Some(ids) = &only_backends { for p in &mut run_cfg.profiles { if ids.contains(&p.id) { p.enabled = true; } } }
     let now_secs = crate::time::now();
     update_state(cx, |s| {
@@ -509,7 +862,7 @@ fn start_sync(active_window: Option<&mut Window>, only_backends: Option<Vec<Back
         }
         for id in &targets { s.last_auto_tick_at.insert(id.clone(), now_secs); }
     });
-    let (sec, state_root) = (secrets(), storage_sync::vault_state_dir(&dir));
+    let (sec, state_root) = (secrets(), bindings.state_dir(space_id.as_deref(), &dir));
     let opts = SyncRunOptions { override_protect, only_backends: Some(targets), max_passes: 2 };
     spawn_bg(
         cx,
@@ -562,12 +915,21 @@ fn apply_multi_report(report: MultiSyncReport, states: BTreeMap<BackendId, Backe
 }
 
 fn persist_config(cx: &mut App) -> Result<(), String> {
-    let dir = library_dir(cx);
+    let (space_id, space_name, dir) = active_space(cx);
     let mut cfg = cx.global::<State>().config.clone();
+    let mut bindings = cx.global::<State>().bindings.clone();
     if cfg.vault_path.trim().is_empty() { cfg.vault_path = dir.display().to_string(); }
+    if let Some(sid) = space_id.as_deref() {
+        let (_, mut b_changed, _) = bindings.reconcile_space(&mut cfg, sid, &dir);
+        b_changed |= bindings.sync_profile_bindings(sid, &space_name, &dir, &cfg.profiles);
+        if b_changed && !cfg!(test) && !crate::selftest::active() {
+            let _ = bindings.save();
+        }
+    }
     cfg.save()?;
-    let states = storage_sync::load_all_backend_states(&storage_sync::vault_state_dir(&dir), &dir, &cfg);
-    cx.update_global::<State, _>(|s, _| { s.config = cfg; s.states = states; });
+    let state_root = bindings.state_dir(space_id.as_deref(), &dir);
+    let states = storage_sync::load_all_backend_states(&state_root, &dir, &cfg);
+    cx.update_global::<State, _>(|s, _| { s.config = cfg; s.bindings = bindings; s.states = states; });
     reschedule_auto_sync(cx);
     Ok(())
 }
@@ -646,7 +1008,9 @@ fn sync_global_fields_from_state(cx: &mut App) {
 fn delete_profile(id: &str, cx: &mut App) {
     ensure_state(cx);
     let sec = secrets();
-    let _ = std::fs::remove_file(storage_sync::backend_state_path(&storage_sync::vault_state_dir(&library_dir(cx)), id));
+    let (space_id, _, dir) = active_space(cx);
+    let state_root = cx.global::<State>().bindings.state_dir(space_id.as_deref(), &dir);
+    let _ = std::fs::remove_file(storage_sync::backend_state_path(&state_root, id));
     cx.update_global::<State, _>(|s, _| {
         let _ = s.config.remove_profile(id, &sec);
         s.states.remove(id); s.last_outcomes.remove(id); s.backoff_until.remove(id);
@@ -1388,13 +1752,14 @@ pub(crate) fn format_sync_time_at(secs: u64, now_secs: u64) -> String {
     if (y, mo, d) == (ny, nmo, nd) { format!("{h:02}:{mi:02}") } else { format!("{mo:02}-{d:02} {h:02}:{mi:02}") }
 }
 
-fn render_profile_row(idx: usize, profile: &SyncProfile, state: Option<&BackendState>, last_outcome: Option<&Result<SyncOutcome, SyncError>>, syncing: bool, testing: bool, any_syncing: bool) -> AnyElement {
+fn render_profile_row(idx: usize, profile: &SyncProfile, state: Option<&BackendState>, last_outcome: Option<&Result<SyncOutcome, SyncError>>, retained_remote: Option<String>, syncing: bool, testing: bool, any_syncing: bool) -> AnyElement {
     let id = profile.id.clone();
     let sub_badge = match &profile.backend {
         BackendConfig::GoogleDrive(c) if c.use_app_data => Some(tr("隐藏应用区", "App Data").to_string()),
         BackendConfig::GoogleDrive(c) if c.is_shared_drive() => Some(if c.drive_name.trim().is_empty() { tr("共享盘", "Shared Drive").to_string() } else { format!("{} · {}", tr("共享盘", "Shared Drive"), c.drive_name.trim()) }),
         _ => None,
     };
+    let retained_badge = retained_remote.map(|f| crate::localized_format!("原远端目录：{}", "Remote: {}", f));
     let protect_aborted = matches!(last_outcome, Some(Err(SyncError::ProtectAborted { .. })));
     let (lead, status_text, is_err): (AnyElement, String, bool) = if syncing {
         (Spinner::new(12.).id(("storage-row-spin", idx)).into_any_element(), tr("正在同步…", "Syncing…").to_string(), false)
@@ -1428,7 +1793,8 @@ fn render_profile_row(idx: usize, profile: &SyncProfile, state: Option<&BackendS
                             div().w_full().flex().flex_wrap().items_center().gap(px(6.))
                                 .child(div().min_w_0().truncate().text_size(px(settings_primary_px())).line_height(px(settings_primary_lh())).font_weight(FontWeight::MEDIUM).text_color(color::foreground()).child(crate::ui::ui_text(display_profile_name(profile))))
                                 .child(Badge::new(provider_badge_label(&profile.backend)))
-                                .when_some(sub_badge, |d, sb| d.child(Badge::outline(sb))),
+                                .when_some(sub_badge, |d, sb| d.child(Badge::outline(sb)))
+                                .when_some(retained_badge, |d, rb| d.child(Badge::outline(rb))),
                         )
                         .child(
                             div().w_full().flex().items_start().gap(px(6.)).text_size(px(settings_secondary_px())).line_height(px(sec_lh))
@@ -1897,10 +2263,10 @@ fn render_transfer(cx: &mut Context<Workspace>) -> Div {
 pub fn render_storage_page(cx: &mut Context<Workspace>) -> Div {
     ensure_state(cx);
     let g = geo();
-    let dir = library_dir(cx);
-    let (config, states, last_outcomes, busy_sync, busy_backends, busy_test, notice) = {
+    let (space_id, space_name, dir) = active_space(cx);
+    let (config, bindings, states, last_outcomes, busy_sync, busy_backends, busy_test, notice) = {
         let s = cx.global::<State>();
-        (s.config.clone(), s.states.clone(), s.last_outcomes.clone(), s.busy_sync, s.busy_backends.clone(), s.busy_test.clone(), s.notice.clone())
+        (s.config.clone(), s.bindings.clone(), s.states.clone(), s.last_outcomes.clone(), s.busy_sync, s.busy_backends.clone(), s.busy_test.clone(), s.notice.clone())
     };
     let enabled_count = config.enabled_profiles().len();
     let vault_mismatch = enabled_count > 0 && !config.matches_vault(&dir);
@@ -1927,7 +2293,8 @@ pub fn render_storage_page(cx: &mut Context<Workspace>) -> Div {
         list_rows.push(item_col(0.).child(muted_para(tr("尚未添加存储后端。可同时启用 S3、WebDAV、Google Drive、OneDrive 与 Dropbox 多个后端同步同一文档库，并可与下方自建 Cloudflare 同步并存。", "No storage backends configured yet. Enable multiple S3, WebDAV, Google Drive, OneDrive, and Dropbox backends simultaneously alongside self-hosted Cloudflare sync below."))).into_any_element());
     } else {
         for (i, p) in config.profiles.iter().enumerate() {
-            list_rows.push(render_profile_row(i, p, states.get(&p.id), last_outcomes.get(&p.id), busy_backends.contains(&p.id), busy_test.as_deref() == Some(p.id.as_str()), busy_sync));
+            let retained = space_id.as_deref().and_then(|sid| bindings.retained_remote_label(sid, &space_name, p));
+            list_rows.push(render_profile_row(i, p, states.get(&p.id), last_outcomes.get(&p.id), retained, busy_backends.contains(&p.id), busy_test.as_deref() == Some(p.id.as_str()), busy_sync));
         }
     }
     let (editor, global_settings, transfer) = (render_editor(cx), render_global_settings(cx), render_transfer(cx));
@@ -2032,5 +2399,68 @@ mod tests {
         assert!(!gdrive_needs_reauth(GoogleDriveSpace::SharedDrive, true, "https://www.googleapis.com/auth/drive"));
         assert!(gdrive_needs_reauth(GoogleDriveSpace::AppData, true, "https://www.googleapis.com/auth/drive"));
         assert!(!gdrive_needs_reauth(GoogleDriveSpace::AppData, true, "https://www.googleapis.com/auth/drive.appdata"));
+    }
+
+    #[test]
+    fn renamed_space_retains_stable_state_key_vault_path_and_remote_folder_binding() {
+        use super::SpaceBindings;
+        let dir = fdl_core::vfs::TestDir::new("omn-space-bindings");
+        let old_dir = dir.join("Notes");
+        let renamed_dir = dir.join("Research");
+        let other_dir = dir.join("Other");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&renamed_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let mut cfg = MultiSyncConfig {
+            version: MULTI_CONFIG_VERSION,
+            vault_path: old_dir.display().to_string(),
+            profiles: vec![
+                SyncProfile {
+                    id: "s3-1".into(),
+                    name: "R2".into(),
+                    enabled: true,
+                    backend: BackendConfig::S3(S3Config { endpoint: "https://r2.example.com".into(), bucket: "vault".into(), ..Default::default() }),
+                },
+                SyncProfile {
+                    id: "dav-1".into(),
+                    name: "DAV".into(),
+                    enabled: true,
+                    backend: BackendConfig::WebDav(WebDavConfig { url: "https://dav.example.com/dav".into(), ..Default::default() }),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut bindings = SpaceBindings::default();
+        let (key_before, _, _) = bindings.reconcile_space(&mut cfg, "sp-alpha123", &old_dir);
+        assert!(bindings.sync_profile_bindings("sp-alpha123", "Notes", &old_dir, &cfg.profiles));
+        assert_eq!(bindings.effective_remote_folder("sp-alpha123", "Notes", &cfg.profiles[0]), "Notes");
+        assert_eq!(bindings.effective_remote_folder("sp-alpha123", "Notes", &cfg.profiles[1]), "Notes");
+
+        let file = dir.join("bindings.json");
+        bindings.save_to(&file).unwrap();
+        let mut reloaded = SpaceBindings::load_from(&file);
+
+        let (key_after, b_changed, cfg_changed) = reloaded.reconcile_space(&mut cfg, "sp-alpha123", &renamed_dir);
+        assert!(b_changed && cfg_changed);
+        assert_eq!(key_after, key_before, "state_key must stay stable across local folder rename");
+        assert!(cfg.matches_vault(&renamed_dir), "vault_path must follow the renamed space automatically");
+
+        assert_eq!(reloaded.effective_remote_folder("sp-alpha123", "Research", &cfg.profiles[0]), "Notes");
+        assert_eq!(reloaded.retained_remote_label("sp-alpha123", "Research", &cfg.profiles[0]).as_deref(), Some("Notes"));
+        let mut run_cfg = cfg.clone();
+        reloaded.apply_to_run_config("sp-alpha123", "Research", &mut run_cfg);
+        assert!(matches!(&run_cfg.profiles[0].backend, BackendConfig::S3(c) if c.prefix == "Notes/"));
+        assert!(matches!(&run_cfg.profiles[1].backend, BackendConfig::WebDav(c) if c.remote_path == "Notes"));
+
+        assert_eq!(reloaded.effective_remote_folder("sp-beta999", "Notes", &cfg.profiles[0]), "Notes-spbeta");
+
+        if let BackendConfig::WebDav(c) = &mut cfg.profiles[1].backend { c.remote_path = "CustomArchive".into(); }
+        assert_eq!(reloaded.effective_remote_folder("sp-alpha123", "Research", &cfg.profiles[1]), "CustomArchive");
+
+        if let BackendConfig::S3(c) = &mut cfg.profiles[0].backend { c.bucket = "other-bucket".into(); }
+        assert_eq!(reloaded.effective_remote_folder("sp-alpha123", "Research", &cfg.profiles[0]), "Research");
+        assert_eq!(reloaded.retained_remote_label("sp-alpha123", "Research", &cfg.profiles[0]), None);
     }
 }

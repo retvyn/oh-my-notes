@@ -93,6 +93,7 @@ pub struct Runtime {
     pub linking: std::collections::HashSet<String>,
     last_account: Option<Instant>,
     account_retry: Option<(Instant, u32)>,
+    account_busy: Arc<AtomicBool>,
     last_focus_pull: Option<Instant>,
     pub server: Option<api::ServerInfo>,
     pub setup: Option<fdl_core::remote::cloud::status::Setup>,
@@ -117,7 +118,7 @@ impl Runtime {
         let (tx, rx) = channel();
         let rt = Runtime {
             http, home, events: tx, token: None, device: None, workers: HashMap::new(), states: HashMap::new(),
-            usage: None, libraries: vec![], sessions: vec![], deleted: vec![], export: None, space: None, sign_ins: vec![], joining: vec![], linking: Default::default(), last_account: None, account_retry: None, last_focus_pull: None, e2ee: Default::default(), off: false, wanting: false,
+            usage: None, libraries: vec![], sessions: vec![], deleted: vec![], export: None, space: None, sign_ins: vec![], joining: vec![], linking: Default::default(), last_account: None, account_retry: None, account_busy: Default::default(), last_focus_pull: None, e2ee: Default::default(), off: false, wanting: false,
             server: None, setup: None, known: vec![], cloudflare: false,
         };
         (rt, rx)
@@ -192,11 +193,17 @@ impl Runtime {
         let Some(token) = self.token.clone() else { return };
         self.last_account = Some(Instant::now());
         let (home, http, tx) = (self.home.clone(), self.http.clone(), self.events.clone());
-        background("cloud-account", move || {
+        background_once(&self.account_busy, "cloud-account", move || {
             let mut api = home.api(http, local::platform());
-            api.token = Some(token);
+            api.token = Some(token.clone());
             let me = api.me();
             if matches!(me, Err(Error::Auth(_))) { let _ = tx.send(Event::Expired); return }
+            if matches!(me, Err(Error::Offline(_))) {
+                net_failed();
+                let _ = tx.send(Event::Account { token: Some(token), usage: None, sign_ins: None, libraries: None, sessions: None, deleted: None, export: None });
+                return
+            }
+            net_ok();
             if let Some(url) = home.load().user.and_then(|u| u.picture) { fetch_avatar(&home, &*api.http, &url) }
             if let Some(l) = super::e2ee::look(&home, &api) { let _ = tx.send(Event::E2ee(super::e2ee::News::Look(l))); }
             let (usage, sign_ins) = me.ok().map(|m| (m.usage, m.sign_ins)).unzip();
@@ -212,7 +219,11 @@ impl Runtime {
         if token.is_some() {
             self.account_retry = match (&libraries, self.account_retry) {
                 (Some(_), _) => None,
-                (None, n) => { let n = n.map_or(0, |(_, n)| n + 1); Some((Instant::now() + ACCOUNT_RETRY[(n as usize).min(ACCOUNT_RETRY.len() - 1)], n)) }
+                (None, n) => {
+                    let n = n.map_or(0, |(_, n)| n + 1);
+                    let wait = if usage.is_none() { net_backoff(n + 1) } else { ACCOUNT_RETRY[(n as usize).min(ACCOUNT_RETRY.len() - 1)] };
+                    Some((Instant::now() + wait, n))
+                }
             };
         }
         if usage.is_some() && self.home.load().expired {
@@ -292,6 +303,29 @@ const ACCOUNT_RETRY: [Duration; 5] = if cfg!(test) {
 };
 
 pub fn background(name: &str, f: impl FnOnce() + Send + 'static) { let _ = std::thread::Builder::new().name(name.into()).spawn(f); }
+
+pub fn background_once(busy: &Arc<AtomicBool>, name: &str, f: impl FnOnce() + Send + 'static) {
+    if busy.swap(true, Ordering::SeqCst) { return }
+    struct Done(Arc<AtomicBool>);
+    impl Drop for Done { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst) } }
+    let done = Done(busy.clone());
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || { let _done = done; f() });
+    if spawned.is_err() { busy.store(false, Ordering::SeqCst) }
+}
+
+static NET: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+
+pub fn net_backoff(n: u32) -> Duration { Duration::from_secs((5u64 << n.saturating_sub(1).min(6)).min(300)) }
+
+pub fn net_failed() {
+    let mut n = NET.lock().unwrap_or_else(|e| e.into_inner());
+    n.0 = n.0.saturating_add(1);
+    n.1 = Some(Instant::now() + net_backoff(n.0));
+}
+
+pub fn net_ok() { *NET.lock().unwrap_or_else(|e| e.into_inner()) = (0, None) }
+
+pub fn net_waiting() -> bool { NET.lock().unwrap_or_else(|e| e.into_inner()).1.is_some_and(|t| Instant::now() < t) }
 
 pub fn log(s: &str) { crate::logging::write(s) }
 
@@ -380,7 +414,7 @@ fn live_loop(ctx: &Ctx, library: &str, tx: &Sender<Cmd>, stop: &AtomicBool, othe
         let until = Instant::now() + backoff;
         while Instant::now() < until && !stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(250));
-            if polled.elapsed() >= POLL { let _ = tx.send(Cmd::Pull); polled = Instant::now() }
+            if polled.elapsed() >= POLL { if !net_waiting() { let _ = tx.send(Cmd::Pull); } polled = Instant::now() }
         }
         backoff = (backoff * 2).min(LIVE_MAX_BACKOFF);
     }
@@ -399,6 +433,7 @@ fn sync_loop(ctx: Ctx, link: Link, rx: Receiver<Cmd>, busy: Arc<AtomicBool>, pau
     let mut retry: Option<Instant> = None;
     let mut failures = 0u32;
     let mut blocked = false;
+    let mut down = false;
     let mut scanned = Instant::now();
     let mut state = ctx.home.last_state(&key).unwrap_or_default();
     let mut own: HashMap<String, (Instant, Option<(std::time::SystemTime, u64)>)> = HashMap::new();
@@ -442,7 +477,7 @@ fn sync_loop(ctx: Ctx, link: Link, rx: Receiver<Cmd>, busy: Arc<AtomicBool>, pau
         let now = Instant::now();
         let settled = last_change.is_some_and(|t| now >= t + IDLE_WAIT) || first_change.is_some_and(|t| now >= t + MOST);
         let go = due || saved_now || settled || retry.is_some_and(|t| now >= t) || now >= scanned + FULL_SCAN;
-        if !go && editing && now >= warmed + WARM && !blocked {
+        if !go && editing && now >= warmed + WARM && !blocked && !down {
             let _ = ctx.http.send(fdl_core::remote::Request { method: "GET".into(), url: format!("{}/v1/status", ctx.home.base), headers: vec![], body: None });
             warmed = Instant::now();
             continue
@@ -477,6 +512,8 @@ fn sync_loop(ctx: Ctx, link: Link, rx: Receiver<Cmd>, busy: Arc<AtomicBool>, pau
             log(&format!("cloud: {} synced: {} down, {} up, {} merged, {} conflicts, {} not downloaded", link.path.display(), o.downloaded.len(), o.uploaded.len(), o.merged.len(), o.conflicts.len(), o.missing.len()));
             for (p, w) in &o.missing { log(&format!("cloud: {} not downloaded: {p} ({w:?})", link.path.display())) }
         }
+        down = matches!(r, Err(Error::Offline(_)));
+        if down { net_failed() } else if r.is_ok() { net_ok() }
         match &r {
             Ok(_) => { failures = 0; blocked = false }
             Err(e) => {

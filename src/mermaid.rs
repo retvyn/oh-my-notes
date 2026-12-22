@@ -11,7 +11,12 @@ use fdl_core::diagram::{PIXELS, one_glyph_emoji, pixel_scale, sized};
 pub const LANG: &str = "Mermaid";
 const VERSION: &str = "pele-rs 0.6.0 06674734";
 const MEMORY: usize = 256;
+const UNSEEN_MS: u64 = 30_000;
+const SWEEP: std::time::Duration = std::time::Duration::from_secs(10);
 const WIDTH_STEP: f32 = 40.;
+
+static START: std::sync::LazyLock<web_time::Instant> = std::sync::LazyLock::new(web_time::Instant::now);
+fn ms() -> u64 { START.elapsed().as_millis() as u64 }
 
 #[derive(Clone)]
 pub struct Diagram {
@@ -20,6 +25,35 @@ pub struct Diagram {
 }
 
 impl Diagram {
+    #[allow(dead_code)]
+    pub fn viewer(&self, window: &mut Window, cx: &mut App) -> Option<Task<Option<Arc<RenderImage>>>> {
+        let (w, h) = (f64::from(self.size.0), f64::from(self.size.1));
+        let scale = fdl_core::diagram::pixel_scale((w, h), w).min(8192. / w.max(h));
+        let target = size(DevicePixels((w * scale) as i32), DevicePixels((h * scale) as i32));
+        if target.width.0 < 1 || target.height.0 < 1 { return None; }
+        let preview = self.image.clone().get_render_image(window, cx)?;
+        let actual = preview.size(0);
+        if actual.width >= target.width || actual.height >= target.height { return None; }
+        let image = self.image.clone();
+        let renderer = cx.svg_renderer();
+        Some(cx.background_executor().spawn(async move {
+            let tree = renderer.parse_svg(image.bytes()).ok()?;
+            renderer.render_parsed(&tree, SvgSize::ExactSize(target)).ok()
+        }))
+    }
+
+    #[allow(dead_code)]
+    pub fn png(&self, renderer: SvgRenderer) -> Option<Image> {
+        let data = renderer.render_single_frame(self.image.bytes(), 1. / SMOOTH_SVG_SCALE_FACTOR).ok()?;
+        let size = data.size(0);
+        let mut pixels = data.as_bytes(0)?.to_vec();
+        for p in pixels.as_chunks_mut::<4>().0 { p.swap(0, 2); }
+        let img = image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, pixels)?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).ok()?;
+        Some(Image::from_bytes(ImageFormat::Png, png.into_inner()))
+    }
+
     pub fn source(&self) -> ImageSource {
         ImageSource::Image(self.image.clone())
     }
@@ -63,15 +97,42 @@ fn hex(c: Hsla, under: Hsla) -> String {
     format!("#{:02x}{:02x}{:02x}", ch(c.r, u.r), ch(c.g, u.g), ch(c.b, u.b))
 }
 
+fn font_stack(candidates: &[&str], own: &str, generic: &str) -> String {
+    let mut families = Vec::new();
+    for &f in candidates {
+        let f = f.trim();
+        if f.is_empty() || f == crate::theme::SYSTEM_FONT || f.starts_with('.') { continue }
+        let family = format!("\"{}\"", f.replace('"', ""));
+        if !families.contains(&family) { families.push(family); }
+    }
+    families.push(format!("{own}, {generic}"));
+    families.join(", ")
+}
+
 fn font() -> String {
+    let custom = fdl_core::app_dirs::env_var("OH_MY_NOTES_MERMAID_FONT", "OH_MY_NOTE_MERMAID_FONT");
+    let body = crate::editor_theme::body_font();
     let ui = crate::theme::ui_family();
-    let own = if cfg!(target_os = "macos") { "\"Helvetica Neue\", \"PingFang SC\"" } else { "\"Segoe UI\", \"Microsoft YaHei\"" };
-    if ui == crate::theme::SYSTEM_FONT || ui.starts_with('.') { format!("{own}, sans-serif") } else { format!("\"{}\", {own}, sans-serif", ui.replace('"', "")) }
+    let own = if cfg!(target_os = "macos") {
+        "\"Helvetica Neue\", \"PingFang SC\""
+    } else if cfg!(target_os = "windows") {
+        "\"Segoe UI\", \"Microsoft YaHei\""
+    } else {
+        "\"Noto Sans\", \"Noto Sans CJK SC\""
+    };
+    font_stack(&[custom.as_deref().unwrap_or(""), body, ui], own, "sans-serif")
 }
 
 fn mono() -> String {
-    let own = if cfg!(target_os = "macos") { "Menlo, \"PingFang SC\"" } else { "Consolas, \"Microsoft YaHei\"" };
-    format!("{own}, monospace")
+    let body_mono = crate::editor_theme::mono_font();
+    let own = if cfg!(target_os = "macos") {
+        "Menlo, \"PingFang SC\""
+    } else if cfg!(target_os = "windows") {
+        "Consolas, \"Microsoft YaHei\""
+    } else {
+        "\"Noto Sans Mono\", \"Noto Sans CJK SC\""
+    };
+    font_stack(&[body_mono], own, "monospace")
 }
 
 pub fn style() -> Style {
@@ -117,6 +178,8 @@ struct State {
     order: VecDeque<u64>,
     last: FxHashMap<u64, Diagram>,
     drawing: FxHashMap<u64, u64>,
+    shown: FxHashMap<u64, (Diagram, u64)>,
+    sweeping: bool,
 }
 
 thread_local! {
@@ -127,6 +190,29 @@ static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 pub fn generation() -> u64 { GENERATION.load(std::sync::atomic::Ordering::Relaxed) }
 
 impl State {
+    fn remember(&mut self, block: u64, diagram: &Diagram, cx: &mut App) {
+        if self.last.get(&block).is_some_and(|old| Arc::ptr_eq(&old.image, &diagram.image)) { return; }
+        let Some(old) = self.last.insert(block, diagram.clone()) else { return };
+        cx.defer(move |cx| {
+            let shared = STATE.with_borrow_mut(|s| {
+                if s.last.values().any(|d| d.image.id() == old.image.id()) { return true; }
+                s.shown.remove(&old.image.id());
+                false
+            });
+            if !shared { release(old, cx); }
+        });
+    }
+
+    fn showing(&mut self, d: &Diagram, cx: &mut App) {
+        self.shown.insert(d.image.id(), (d.clone(), ms()));
+        if std::mem::replace(&mut self.sweeping, true) { return; }
+        cx.spawn(async move |cx| loop {
+            cx.background_executor().timer(SWEEP).await;
+            if !cx.update(sweep) { break }
+        })
+        .detach();
+    }
+
     fn insert(&mut self, key: u64, d: Done) {
         if self.done.insert(key, d).is_none() {
             self.order.push_back(key);
@@ -139,6 +225,37 @@ impl State {
     }
 }
 
+fn sweep(cx: &mut App) -> bool {
+    let now = ms();
+    let frames: Vec<u64> = cx
+        .windows()
+        .into_iter()
+        .filter_map(|w| w.update(cx, |_, window, _| window.last_frame_elapsed()).ok().flatten())
+        .map(|elapsed| now.saturating_sub(elapsed.as_millis() as u64))
+        .collect();
+    let gone: Vec<Diagram> = STATE.with_borrow_mut(|s| {
+        let cold_ids: Vec<u64> = s.shown.iter().filter(|(_, (_, seen))| cold(*seen, &frames, now)).map(|(id, _)| *id).collect();
+        let gone = cold_ids.iter().filter_map(|id| s.shown.remove(id)).map(|(d, _)| d).collect();
+        s.sweeping = !s.shown.is_empty();
+        gone
+    });
+    for d in gone { release(d, cx); }
+    STATE.with_borrow(|s| s.sweeping)
+}
+
+fn cold(seen: u64, frames: &[u64], now: u64) -> bool {
+    !frames.iter().any(|f| seen >= *f) && now.saturating_sub(seen) >= UNSEEN_MS
+}
+
+fn release(d: Diagram, cx: &mut App) {
+    if let Some(w) = cx.windows().first()
+        && let Ok(Some(im)) = w.update(cx, |_, window, cx| d.image.clone().get_render_image(window, cx))
+    {
+        cx.drop_image(im, None);
+    }
+    d.image.remove_asset(cx);
+}
+
 pub fn look(block: u64, source: &str, width: f32, cx: &mut App) -> Look {
     let style = style();
     let frame = Frame::new(width);
@@ -146,10 +263,12 @@ pub fn look(block: u64, source: &str, width: f32, cx: &mut App) -> Look {
     let start = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let last = s.last.get(&block).cloned();
+        if let Some(d) = &last { s.showing(d, cx); }
         match s.done.get(&key) {
             Some(Done::Ready(d)) => {
                 let d = d.clone();
-                s.last.insert(block, d.clone());
+                s.remember(block, &d, cx);
+                s.showing(&d, cx);
                 return Err(Look::Ready(d));
             }
             Some(Done::Failed(m)) => return Err(Look::Failed(m.clone(), last)),
@@ -171,16 +290,17 @@ pub fn look(block: u64, source: &str, width: f32, cx: &mut App) -> Look {
                     Ok(d) => Done::Ready(d),
                     Err(m) => Done::Failed(m),
                 };
-                STATE.with(|s| {
-                    let mut s = s.borrow_mut();
-                    s.drawing.remove(&block);
-                    if let Done::Ready(d) = &done {
-                        s.last.insert(block, d.clone());
-                    }
-                    s.insert(key, done);
+                cx.update(|cx| {
+                    STATE.with_borrow_mut(|s| {
+                        s.drawing.remove(&block);
+                        if let Done::Ready(d) = &done {
+                            s.remember(block, d, cx);
+                        }
+                        s.insert(key, done);
+                    });
+                    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    cx.refresh_windows();
                 });
-                GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                cx.update(|cx| cx.refresh_windows());
             })
             .detach();
             Look::Pending(last)
@@ -244,7 +364,30 @@ fn plain_syntax(m: &str, snippet: &str, column: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, key, pixel_scale, sized};
+    use super::{Frame, cold, font_stack, key, pixel_scale, sized};
+
+    #[test]
+    fn pixels_go_once_no_window_has_drawn_them_for_a_while() {
+        assert!(!cold(1_000, &[900, 50_000], 200_000));
+        assert!(!cold(1_000, &[1_000], 200_000), "drawn in the frame that began the same millisecond");
+        assert!(!cold(1_000, &[5_000], 30_999));
+        assert!(cold(1_000, &[5_000], 31_000));
+        assert!(cold(1_000, &[], 31_000));
+    }
+
+    #[test]
+    fn png_export_and_cjk_font_fallback() {
+        let stack = font_stack(&["", ".SystemUIFont", "LXGW WenKai", "LXGW WenKai"], "\"Helvetica Neue\", \"PingFang SC\"", "sans-serif");
+        assert_eq!(stack, "\"LXGW WenKai\", \"Helvetica Neue\", \"PingFang SC\", sans-serif");
+        let r = renderer();
+        let style = crate::theme::with_dark(false, super::style);
+        let d = super::draw("flowchart LR\n  A[开始] --> B[结束]", &style, frame(), &r).unwrap();
+        let png = d.png(r).expect("diagram renders to PNG");
+        assert_eq!(png.format, gpui::ImageFormat::Png);
+        assert!(png.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png.bytes).unwrap();
+        assert!(decoded.width() > 20 && decoded.height() > 20);
+    }
 
     fn renderer() -> gpui::SvgRenderer { gpui::SvgRenderer::new(std::sync::Arc::new(crate::assets::Assets)) }
     fn frame() -> Frame { Frame { width: 680., today: 1_780_000_000_000. } }

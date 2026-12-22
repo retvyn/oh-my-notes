@@ -120,7 +120,7 @@ impl<'a> Cloudflare<'a> {
     fn database(&self, acc: &str, name: &str, region: &str) -> Result<String> {
         let found = self.call("GET", &format!("/accounts/{acc}/d1/database?name={}", query(name)), None)?;
         if let Some(db) = found.as_array().and_then(|l| l.iter().find(|d| d["name"] == name)) { return Ok(db["uuid"].as_str().unwrap_or_default().into()) }
-        let v = self.call("POST", &format!("/accounts/{acc}/d1/database"), Some(json!({ "name": name, "primary_location_hint": region })))?;
+        let v = self.call("POST", &format!("/accounts/{acc}/d1/database"), Some(json!({ "name": name, "primary_location_hint": storage_region(region).to_uppercase() })))?;
         v["uuid"].as_str().map(String::from).ok_or_else(|| Error::Other("Cloudflare made the database but didn't say its id".into()))
     }
 
@@ -135,7 +135,7 @@ impl<'a> Cloudflare<'a> {
     }
 
     fn bucket(&self, acc: &str, name: &str, region: &str) -> Result<()> {
-        match self.raw("POST", &format!("/accounts/{acc}/r2/buckets"), Some((json!({ "name": name, "locationHint": region }).to_string().into_bytes(), "application/json".into())))? {
+        match self.raw("POST", &format!("/accounts/{acc}/r2/buckets"), Some((json!({ "name": name, "locationHint": storage_region(region) }).to_string().into_bytes(), "application/json".into())))? {
             Ok(_) | Err(Failed { code: 10004, .. }) => Ok(()),
             Err(f) => Err(self.error("r2/buckets", f)),
         }
@@ -199,6 +199,8 @@ pub fn country_here(http: &dyn Http) -> Option<String> {
     http.send(Request { method: "GET".into(), url: "https://www.cloudflare.com/cdn-cgi/trace".into(), headers: vec![], body: None }).ok()
         .and_then(|r| String::from_utf8(r.body).ok()).and_then(|t| t.lines().find_map(|l| l.strip_prefix("loc=").map(str::to_string)))
 }
+
+fn storage_region(region: &str) -> &str { match region { "sam" => "enam", "afr" => "weur", "me" => "eeur", r => r } }
 
 pub fn region_here(http: &dyn Http) -> String { country_here(http).map_or_else(|| "weur".into(), |c| region_of(&c).into()) }
 
@@ -385,14 +387,18 @@ mod tests {
                 ("GET", p) if p.starts_with("/accounts/acc1/d1/database?name=") => ok(json!(self.dbs.lock().unwrap().iter().map(|n| json!({ "name": n, "uuid": format!("db-{n}") })).collect::<Vec<_>>())),
                 ("POST", "/accounts/acc1/d1/database") => {
                     let b: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
-                    assert!(b["primary_location_hint"].is_string());
+                    assert!(["WNAM", "ENAM", "WEUR", "EEUR", "APAC", "OC"].contains(&b["primary_location_hint"].as_str().unwrap()));
                     let n = b["name"].as_str().unwrap().to_string();
                     self.dbs.lock().unwrap().push(n.clone());
                     ok(json!({ "uuid": format!("db-{n}") }))
                 }
                 ("POST", p) if p.ends_with("/query") => { self.sql.lock().unwrap().push(serde_json::from_slice::<Value>(req.body.as_deref().unwrap()).unwrap()["sql"].as_str().unwrap().to_string()); ok(json!([])) }
                 ("GET", "/accounts/acc1/r2/buckets?per_page=1") => if self.r2 { ok(json!({ "buckets": [] })) } else { fail(403, 10042) },
-                ("POST", "/accounts/acc1/r2/buckets") => ok(json!({})),
+                ("POST", "/accounts/acc1/r2/buckets") => {
+                    let b: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                    assert!(["wnam", "enam", "weur", "eeur", "apac", "oc"].contains(&b["locationHint"].as_str().unwrap()));
+                    ok(json!({}))
+                }
                 ("GET", "/accounts/acc1/workers/scripts") => ok(json!(self.scripts.lock().unwrap().iter().map(|(n, t, _)| json!({ "id": n, "migration_tag": t })).collect::<Vec<_>>())),
                 ("GET", p) if p.ends_with("/settings") => ok(json!({ "bindings": self.scripts.lock().unwrap()[0].2["bindings"].as_array().unwrap().iter().map(|b| if b["type"] == "secret_text" { json!({ "type": "secret_text", "name": b["name"] }) } else { b.clone() }).collect::<Vec<_>>() })),
                 ("PUT", p) if p.starts_with("/accounts/acc1/workers/scripts/") => {
@@ -471,6 +477,20 @@ mod tests {
         assert_eq!(region_of("CN"), "apac");
         assert_eq!(region_of("DE"), "weur");
         assert_eq!(region_of("US"), "enam");
+        assert_eq!(
+            [storage_region("afr"), storage_region("sam"), storage_region("me"), storage_region("apac"), storage_region("oc")],
+            ["weur", "enam", "eeur", "apac", "oc"]
+        );
+        for region in ["afr", "sam", "me"] {
+            let cf = FakeCf { r2: true, ..Default::default() };
+            let mut o = Options::new("0.2.4");
+            o.region = Some(region.into());
+            let d = deploy(&cf, "tok", &o, &|_| {}).unwrap();
+            assert_eq!(d.region, region);
+            let scripts = cf.scripts.lock().unwrap();
+            let b = scripts[0].2["bindings"].as_array().unwrap();
+            assert_eq!(b.iter().find(|x| x["name"] == "LOCATION_HINT").unwrap()["text"], region);
+        }
         assert!(older("0.2.3", "0.2.4") && !older("0.2.4", "0.2.4") && !older("0.3.0", "0.2.4") && older("button", "0.2.4"));
         assert_eq!(worker_name("https://ohmynotes-sync.example.workers.dev").as_deref(), Some("ohmynotes-sync"));
         assert_eq!(worker_name("https://sync.example.com"), None);

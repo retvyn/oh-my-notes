@@ -1,0 +1,43 @@
+Expose Window::last_frame_elapsed() so Mermaid diagram pixel sweep can tell whether any live window still drew a diagram in its last frame.
+
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index b974af1..2ca2cde 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -1523,6 +1523,8 @@ pub struct Window {
+     sprite_atlas: Arc<dyn PlatformAtlas>,
+     image_atlas_cache: WindowImageAtlasCache,
+     last_atlas_scale_factor: f32,
++    /// oh-my-note: when the window last started drawing a frame (`last_frame_elapsed`).
++    last_frame_started: Option<Instant>,
+     /// oh-my-note: hollow images painted without a tile since the last take.
+     missing_images: Vec<crate::ImageId>,
+     text_system: Rc<WindowTextSystem>,
+@@ -2743,6 +2745,7 @@ impl Window {
+             sprite_atlas,
+             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
+             last_atlas_scale_factor: scale_factor,
++            last_frame_started: None,
+             missing_images: Vec::new(),
+             text_system,
+             glyph_cache: WindowGlyphCache::new(),
+@@ -3599,6 +3602,11 @@ impl Window {
+             .render_to_image(&self.rendered_frame.scene)
+     }
+ 
++    /// oh-my-note: how long since this window last started drawing a frame.
++    pub fn last_frame_elapsed(&self) -> Option<std::time::Duration> {
++        self.last_frame_started.map(|t| t.elapsed())
++    }
++
+     /// oh-my-note: runs pending next-frame callbacks, as the platform does before it draws a frame;
+     /// for scripts that draw frames themselves (the display link may be asleep).
+     pub fn run_next_frame_callbacks(&mut self, cx: &mut App) {
+@@ -4330,6 +4338,7 @@ impl Window {
+             } else if self.sprite_atlas.take_glyphs_invalidated() {
+                 self.glyph_cache.clear();
+             }
++            self.last_frame_started = Some(Instant::now());
+             self.draw_roots(cx);
+             #[cfg(feature = "profiler")]
+             {

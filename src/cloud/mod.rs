@@ -185,7 +185,10 @@ impl Cloud {
         real!(cx, backend::remove_from_cloud(key, cx));
     }
     pub fn merge_first(key: &str, cx: &mut App) { real!(cx, backend::merge_first(key, cx)); }
-    pub fn moved(key: &str, path: &std::path::Path, cx: &mut App) { real!(cx, backend::moved(key, path, cx)); }
+    pub fn moved(key: &str, path: &std::path::Path, cx: &mut App) {
+        real!(cx, backend::moved(key, path, cx));
+        real!(cx, ui::storage::notify_space_moved(key, path, cx));
+    }
     pub fn focused(cx: &mut App) { real!(cx, backend::focused(cx)); }
     pub fn check_joins(cx: &mut App) { real!(cx, backend::check_joins(cx)); }
     pub fn saved(file: &Path, cx: &mut App) {

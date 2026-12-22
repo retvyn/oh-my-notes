@@ -7,7 +7,12 @@ use fdl_core::remote::cloud::status::*;
 use fdl_core::remote::{Error, SyncRemote};
 use gpui::{App, AppContext as _, BorrowAppContext as _, Global, Task};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+
+const TURN: Duration = Duration::from_millis(200);
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+const BEAT: Duration = Duration::from_secs(2);
 
 struct Rt(Runtime);
 impl Global for Rt {}
@@ -18,8 +23,25 @@ fn cloud_configured(home: &Home) -> bool {
     home.self_hosted() || !local::known_servers(&home.data).is_empty()
 }
 
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
 fn should_poll_tick(has_events: bool, ticks: u32) -> bool {
     has_events || ticks.is_multiple_of(10)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn spawn_event_relay<T: Send + 'static>(rx: std::sync::mpsc::Receiver<T>, beat: Duration) -> (Arc<async_lock::Semaphore>, std::sync::mpsc::Receiver<T>) {
+    let sem = Arc::new(async_lock::Semaphore::new(0));
+    let (tx, events) = std::sync::mpsc::channel::<T>();
+    let wake = sem.clone();
+    let _ = std::thread::Builder::new().name("cloud-events".into()).spawn(move || loop {
+        match rx.recv_timeout(beat) {
+            Ok(e) => if tx.send(e).is_err() { break },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        wake.add_permits(1);
+    });
+    (sem, events)
 }
 
 pub fn init(cx: &mut App) {
@@ -38,18 +60,38 @@ fn ensure_started(cx: &mut App) {
     cx.set_global(Rt(rt));
     if cx.has_global::<crate::shared_store::SharedStore>() { rebuild(cx) }
     cx.background_spawn(async { fdl_core::remote::proxy::route() }).detach();
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let woken: Option<Arc<async_lock::Semaphore>> = None;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let (woken, rx) = {
+        let (sem, events) = spawn_event_relay(rx, BEAT);
+        (Some(sem), events)
+    };
     cx.spawn(async move |cx| {
-        let mut ticks = 0u32;
+        let (mut ticks, mut beats) = (0u32, 0u32);
+        let (mut beat_at, mut last) = (web_time::Instant::now(), web_time::Instant::now());
         loop {
-            cx.background_executor().timer(Duration::from_millis(200)).await;
+            match &woken {
+                Some(sem) => {
+                    sem.acquire().await.forget();
+                    while let Some(g) = sem.try_acquire() { g.forget() }
+                    let since = last.elapsed();
+                    if since < TURN { cx.background_executor().timer(TURN - since).await; }
+                }
+                None => cx.background_executor().timer(TURN).await,
+            }
+            last = web_time::Instant::now();
             let events: Vec<Event> = rx.try_iter().collect();
             ticks = ticks.wrapping_add(1);
+            let beat = if woken.is_some() { beat_at.elapsed() >= BEAT } else { ticks.is_multiple_of(10) };
+            if beat { beat_at = last; beats = beats.wrapping_add(1); }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             if !should_poll_tick(!events.is_empty(), ticks) { continue }
             cx.update(|cx| {
                 if !cx.has_global::<Rt>() { return }
                 let changed = !events.is_empty();
                 for e in events { apply(e, cx) }
-                if ticks.is_multiple_of(10) { adopt_downloads(cx); rebuild(cx); twins(cx) } else if changed { rebuild(cx) }
+                if beat { adopt_downloads(cx); rebuild(cx); twins(cx) } else if changed { rebuild(cx) }
                 if let Some(rt) = the(cx) { rt.retry_account() }
                 if let Some(rt) = the(cx) && rt.e2ee.due_reask() && let Some(w) = rt.e2ee_with() {
                     rt.e2ee.start(super::e2ee::Start::Ask, w);
@@ -58,8 +100,8 @@ fn ensure_started(cx: &mut App) {
                     rt.e2ee.last_joins = Some(std::time::Instant::now());
                     super::e2ee::look_for_joins(w);
                 }
-                if ticks.is_multiple_of(3000) && let Some(rt) = the(cx) { rt.refresh_account(true) }
-                else if ticks.is_multiple_of(20) && let Some(rt) = the(cx) && rt.export.as_ref().is_some_and(|x| x.status == "running") { rt.refresh_account(true) }
+                if beat && beats.is_multiple_of(300) && let Some(rt) = the(cx) { rt.refresh_account(true) }
+                else if beat && beats.is_multiple_of(2) && let Some(rt) = the(cx) && rt.export.as_ref().is_some_and(|x| x.status == "running") { rt.refresh_account(true) }
             });
         }
     }).detach();
@@ -1076,5 +1118,32 @@ mod tests {
         assert!(!should_poll_tick(false, 9));
         assert!(should_poll_tick(false, 10));
         assert!(should_poll_tick(true, 1));
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn event_relay_wakes_immediately_on_event_and_on_beat_when_idle() {
+        use std::time::{Duration, Instant};
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let (sem, out) = super::spawn_event_relay(rx, Duration::from_millis(200));
+        let start = Instant::now();
+        tx.send(42).unwrap();
+        let wake_deadline = start + Duration::from_millis(150);
+        loop {
+            if let Some(g) = sem.try_acquire() { g.forget(); break }
+            assert!(Instant::now() < wake_deadline, "semaphore permit not signaled on event");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(out.try_recv(), Ok(42), "event must be queued before permit wakes consumer");
+        assert!(start.elapsed() < Duration::from_millis(150));
+        let idle_start = Instant::now();
+        let deadline = idle_start + Duration::from_secs(2);
+        loop {
+            if let Some(g) = sem.try_acquire() { g.forget(); break }
+            assert!(Instant::now() < deadline, "beat never signaled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(idle_start.elapsed() >= Duration::from_millis(150), "beat fired too early: {:?}", idle_start.elapsed());
+        drop(tx);
     }
 }

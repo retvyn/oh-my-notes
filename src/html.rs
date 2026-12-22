@@ -78,7 +78,7 @@ a { color: $a.color|inherit:#0f5492$; text-decoration: $a.underline:underline$; 
 .bgb { border-radius: 3px; margin: 0 -7px; padding: 9px 7px; }
 "#;
 
-pub fn to_html(doc: &Document, opts: &Options) -> String { crate::theme::light(|| page(doc, opts)) }
+pub fn to_html(doc: &Document, opts: &Options) -> String { crate::theme::light(|| page(doc, opts, &Default::default())) }
 
 fn html_lang(lang: crate::settings::Lang) -> &'static str {
     match lang { crate::settings::Lang::Zh => "zh-CN", l => l.code() }
@@ -92,7 +92,40 @@ fn container_rtl(children: &[Block]) -> bool {
     children.first().is_some_and(|c| first_line_rtl(&c.text.text))
 }
 
-fn page(doc: &Document, opts: &Options) -> String {
+type Diagrams = rustc_hash::FxHashMap<BlockId, crate::mermaid::Diagram>;
+
+#[allow(dead_code)]
+pub async fn print_html(doc: &Document, opts: &Options<'_>, cx: &mut gpui::AsyncApp) -> String {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut sources = Vec::new();
+        doc.for_each_block(|b| {
+            if matches!(&b.kind, BlockKind::Code { lang, show_code: false, .. } if lang == crate::mermaid::LANG) {
+                sources.push((b.id, b.text.text.clone()));
+            }
+        });
+        if !sources.is_empty() {
+            let renderer = cx.update(|cx| cx.svg_renderer());
+            let style = crate::theme::light(crate::mermaid::style);
+            let frame = crate::mermaid::Frame::new(640.);
+            let diagrams: Diagrams = cx
+                .background_executor()
+                .spawn(async move {
+                    sources
+                        .into_iter()
+                        .filter_map(|(id, src)| crate::mermaid::draw(&src, &style, frame, &renderer).ok().map(|d| (id, d)))
+                        .collect()
+                })
+                .await;
+            return crate::theme::light(|| page(doc, opts, &diagrams));
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = cx;
+    to_html(doc, opts)
+}
+
+fn page(doc: &Document, opts: &Options, diagrams: &Diagrams) -> String {
     let title = crate::settings::display_title(&doc.title.text);
     let sheet = sheet(opts.style);
     let lang = html_lang(crate::settings::lang());
@@ -107,7 +140,7 @@ fn page(doc: &Document, opts: &Options) -> String {
         let _ = write!(out, "<div class=\"icon\">{}</div>", esc(i));
     }
     let _ = write!(out, "<h1 class=\"title\" dir=\"auto\">{}</h1>", esc(&title));
-    let w = Writer { opts, headings: crate::editor::core::heading_orders(&doc.blocks), toc: crate::editor::catalogue::entries(doc) };
+    let w = Writer { opts, diagrams, headings: crate::editor::core::heading_orders(&doc.blocks), toc: crate::editor::catalogue::entries(doc) };
     w.blocks(&doc.blocks, 0, &mut out);
     out.push_str("</body></html>\n");
     out
@@ -219,6 +252,7 @@ fn font_stack(f: &str, mono: bool) -> String {
 
 struct Writer<'a> {
     opts: &'a Options<'a>,
+    diagrams: &'a Diagrams,
     headings: rustc_hash::FxHashMap<BlockId, String>,
     toc: Vec<crate::editor::catalogue::CatEntry>,
 }
@@ -289,12 +323,18 @@ impl Writer<'_> {
                 out.push_str("</div></div>");
             }
             BlockKind::Code { lang, caption, .. } => {
-                out.push_str("<pre dir=\"ltr\">");
-                if lang != "Plain Text" {
-                    let _ = write!(out, "<div class=\"lang\">{}</div>", esc(lang));
+                if let Some(d) = self.diagrams.get(&b.id) {
+                    use base64::Engine as _;
+                    let svg = base64::engine::general_purpose::STANDARD.encode(&d.image.bytes);
+                    let _ = write!(out, r#"<div class="img" style="text-align:center;break-inside:avoid"><img alt="Mermaid" style="width:{}px;max-height:240mm;object-fit:contain" src="data:image/svg+xml;base64,{svg}"></div>"#, d.size.0);
+                } else {
+                    out.push_str("<pre dir=\"ltr\">");
+                    if lang != "Plain Text" {
+                        let _ = write!(out, "<div class=\"lang\">{}</div>", esc(lang));
+                    }
+                    out.push_str(&code(lang, &b.text.text));
+                    out.push_str("</pre>");
                 }
-                out.push_str(&code(lang, &b.text.text));
-                out.push_str("</pre>");
                 if let Some(c) = caption.as_ref().filter(|c| !c.is_empty()) {
                     let _ = write!(out, "<div class=\"cap\" dir=\"auto\">{}</div>", esc(c));
                 }
@@ -739,5 +779,24 @@ mod tests {
         assert!(inline(&text, &notion).contains("color:#d44c47;"));
         let fcss = crate::theme::light(|| sheet(&Style::plain(true)));
         assert!(fcss.contains(".box.on { background: transparent;") && fcss.contains("h1.title { font-size: 34px;") && fcss.contains(".h1 { font-size: 26px;") && fcss.contains("hr{height:0;background:none;border-top:1px solid"));
+    }
+
+    #[test]
+    fn html_export_embeds_light_mermaid_svg_and_falls_back_to_code_when_shown() {
+        let diag = Block::new(BlockKind::code(crate::mermaid::LANG), RichText::plain("flowchart LR\n  A[开始] --> B[结束]"));
+        let mut shown = Block::new(BlockKind::code(crate::mermaid::LANG), RichText::plain("flowchart LR\n  C --> D"));
+        if let BlockKind::Code { show_code, .. } = &mut shown.kind { *show_code = true; }
+        let doc = Document { title: RichText::plain("Mermaid"), blocks: vec![diag.clone(), shown], ..Default::default() };
+
+        let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(crate::assets::Assets));
+        let style = crate::theme::light(crate::mermaid::style);
+        let frame = crate::mermaid::Frame::new(640.);
+        let mut diagrams = Diagrams::default();
+        diagrams.insert(diag.id, crate::mermaid::draw(&diag.text.text, &style, frame, &renderer).unwrap());
+        let html = crate::theme::light(|| page(&doc, &Options { sub_pages: &[], style: crate::themes::active() }, &diagrams));
+
+        assert!(html.contains(r#"<img alt="Mermaid""#), "{html}");
+        assert!(html.contains("src=\"data:image/svg+xml;base64,"), "{html}");
+        assert!(html.contains("<div class=\"lang\">Mermaid</div>"), "show_code=true keeps code block");
     }
 }

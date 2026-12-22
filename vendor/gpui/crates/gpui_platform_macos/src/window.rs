@@ -58,7 +58,7 @@ use parking_lot::Mutex;
 use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
@@ -76,12 +76,14 @@ use std::{
 mod native_views;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
+const A11Y_HOST_IVAR: &CStr = c"a11yHost";
 
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
 static mut WINDOW_CLASS: *const AnyClass = ptr::null();
 static mut PANEL_CLASS: *const AnyClass = ptr::null();
 static mut VIEW_CLASS: *const AnyClass = ptr::null();
+static mut CONTENT_VIEW_CLASS: *const AnyClass = ptr::null();
 static mut BLURRED_VIEW_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_ARCHIVER_DELEGATE_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_UNARCHIVER_CLASS: *const AnyClass = ptr::null();
@@ -105,6 +107,31 @@ unsafe fn build_classes() {
     unsafe {
         WINDOW_CLASS = build_window_class(c"GPUIWindow", class!(NSWindow));
         PANEL_CLASS = build_window_class(c"GPUIPanel", class!(NSPanel));
+        // oh-my-note: static `NSView` subclass for `NSWindow.contentView` hosting
+        // `accesskit_macos::Adapter` directly without `SubclassingAdapter`'s runtime
+        // `object_setClass`. Calling `object_setClass` on a responder clobbers
+        // Foundation's `NSKVONotifying_` isa while `_NSTouchBarFinderObservation`
+        // observes `"nextResponder"`, causing fatal `NSRangeException` on ⌘W (#876).
+        CONTENT_VIEW_CLASS = {
+            let mut decl = ClassBuilder::new(c"GPUIContentView", class!(NSView)).unwrap();
+            decl.add_ivar::<*mut c_void>(A11Y_HOST_IVAR);
+            decl.add_method(sel!(dealloc), dealloc_content_view as extern "C" fn(_, Sel));
+            decl.add_method(
+                sel!(accessibilityChildren),
+                content_view_accessibility_children as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityFocusedUIElement),
+                content_view_accessibility_focused_ui_element
+                    as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityHitTest:),
+                content_view_accessibility_hit_test
+                    as extern "C" fn(_, Sel, NSPoint) -> *mut AnyObject,
+            );
+            decl.register()
+        };
         VIEW_CLASS = {
             let mut decl = ClassBuilder::new(c"GPUIView", class!(NSView)).unwrap();
             decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
@@ -711,7 +738,7 @@ struct MacWindowState {
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
-    accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
+    accesskit_adapter: Option<AccessKitHandle>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
     native_views: native_views::NativeViews,
@@ -1135,7 +1162,25 @@ impl MacWindow {
                 setReleasedWhenClosed: Bool::NO
             ];
 
-            let content_view: *mut AnyObject = msg_send![native_window, contentView];
+            let default_content_view: *mut AnyObject = msg_send![native_window, contentView];
+            let content_frame: NSRect = msg_send![default_content_view, frame];
+            let content_view: *mut AnyObject = msg_send![CONTENT_VIEW_CLASS, alloc];
+            let content_view: *mut AnyObject = msg_send![content_view, initWithFrame: content_frame];
+            assert!(!content_view.is_null());
+            let _: () = msg_send![
+                content_view,
+                setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable
+            ];
+            let a11y_slot: AccessKitSlot = Rc::new(RefCell::new(None));
+            (*CONTENT_VIEW_CLASS)
+                .instance_variable(A11Y_HOST_IVAR)
+                .expect("GPUI content view a11y host ivar")
+                .load_ptr::<*mut c_void>(&*content_view)
+                .write(Rc::into_raw(a11y_slot).cast_mut().cast());
+            let _: () = msg_send![native_window, setContentView: content_view];
+            let _: () = msg_send![content_view, release];
+
             let native_view: *mut AnyObject = msg_send![VIEW_CLASS, alloc];
             let content_bounds: NSRect = msg_send![content_view, bounds];
             let native_view: *mut AnyObject = msg_send![native_view, initWithFrame: content_bounds];
@@ -2670,15 +2715,27 @@ impl PlatformWindow for MacWindow {
         };
         let action_handler = A11yActionHandler(callbacks.action);
 
+        let content_view: *mut AnyObject = unsafe { msg_send![lock.native_window, contentView] };
+        let Some(slot) = (unsafe { a11y_host_slot(content_view) }) else {
+            return;
+        };
+        let is_focused = unsafe {
+            let is_key: Bool = msg_send![lock.native_window, isKeyWindow];
+            is_key.as_bool() && native_views::gpui_view_is_focused(&lock)
+        };
         let adapter = unsafe {
-            accesskit_macos::SubclassingAdapter::for_window(
-                lock.native_window as *mut c_void,
-                activation_handler,
+            accesskit_macos::Adapter::new(
+                content_view as *mut c_void,
+                is_focused,
                 action_handler,
             )
         };
-
-        lock.accesskit_adapter = Some(adapter);
+        lock.accesskit_adapter = None;
+        *slot.borrow_mut() = Some(AccessKitHost {
+            adapter,
+            activation_handler,
+        });
+        lock.accesskit_adapter = Some(AccessKitHandle(slot));
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
@@ -2714,6 +2771,149 @@ impl accesskit::ActionHandler for A11yActionHandler {
     fn do_action(&mut self, request: accesskit::ActionRequest) {
         (self.0)(request);
     }
+}
+
+struct AccessKitHost {
+    adapter: accesskit_macos::Adapter,
+    activation_handler: A11yActivationHandler,
+}
+
+type AccessKitSlot = Rc<RefCell<Option<AccessKitHost>>>;
+
+pub(super) struct AccessKitHandle(AccessKitSlot);
+
+impl AccessKitHandle {
+    fn update_if_active(
+        &mut self,
+        update_factory: impl FnOnce() -> accesskit::TreeUpdate,
+    ) -> Option<accesskit_macos::QueuedEvents> {
+        let mut slot = self.0.try_borrow_mut().ok()?;
+        slot.as_mut()?.adapter.update_if_active(update_factory)
+    }
+
+    pub(super) fn update_view_focus_state(
+        &mut self,
+        is_focused: bool,
+    ) -> Option<accesskit_macos::QueuedEvents> {
+        let mut slot = self.0.try_borrow_mut().ok()?;
+        slot.as_mut()?.adapter.update_view_focus_state(is_focused)
+    }
+}
+
+impl Drop for AccessKitHandle {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.try_borrow_mut() {
+            slot.take();
+        }
+    }
+}
+
+unsafe fn a11y_host_slot(object: *const AnyObject) -> Option<AccessKitSlot> {
+    if object.is_null() {
+        return None;
+    }
+    unsafe {
+        let is_content: Bool = msg_send![object, isKindOfClass: CONTENT_VIEW_CLASS];
+        if !is_content.as_bool() {
+            return None;
+        }
+        let raw = *(*CONTENT_VIEW_CLASS)
+            .instance_variable(A11Y_HOST_IVAR)
+            .expect("GPUI content view a11y host ivar")
+            .load::<*mut c_void>(&*object);
+        if raw.is_null() {
+            return None;
+        }
+        let rc1 = Rc::from_raw(raw as *const RefCell<Option<AccessKitHost>>);
+        let rc2 = rc1.clone();
+        mem::forget(rc1);
+        Some(rc2)
+    }
+}
+
+extern "C" fn dealloc_content_view(this: &AnyObject, _: Sel) {
+    unsafe {
+        let ivar = (*CONTENT_VIEW_CLASS)
+            .instance_variable(A11Y_HOST_IVAR)
+            .expect("GPUI content view a11y host ivar");
+        let raw = *ivar.load::<*mut c_void>(this);
+        *ivar.load_ptr::<*mut c_void>(this) = ptr::null_mut();
+        if !raw.is_null() {
+            drop(Rc::from_raw(raw as *const RefCell<Option<AccessKitHost>>));
+        }
+        let _: () = msg_send![super(this, class!(NSView)), dealloc];
+    }
+}
+
+fn guarded_ptr(what: &str, f: impl FnOnce() -> *mut AnyObject) -> *mut AnyObject {
+    let body = std::panic::AssertUnwindSafe(f);
+    match std::panic::catch_unwind(|| objc2::exception::catch(body)) {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(e)) => {
+            log::error!("{what}: Objective-C exception, dropped: {e:?}");
+            ptr::null_mut()
+        }
+        Err(_) => {
+            log::error!("{what}: panicked, dropped");
+            ptr::null_mut()
+        }
+    }
+}
+
+extern "C" fn content_view_accessibility_children(this: &AnyObject, _: Sel) -> *mut AnyObject {
+    guarded_ptr("accessibilityChildren", || unsafe {
+        if let Some(slot) = a11y_host_slot(this)
+            && let Ok(mut host_ref) = slot.try_borrow_mut()
+            && let Some(host) = host_ref.as_mut()
+        {
+            return host
+                .adapter
+                .view_children(&mut host.activation_handler)
+                .cast::<AnyObject>();
+        }
+        msg_send![super(this, class!(NSView)), accessibilityChildren]
+    })
+}
+
+extern "C" fn content_view_accessibility_focused_ui_element(
+    this: &AnyObject,
+    _: Sel,
+) -> *mut AnyObject {
+    guarded_ptr("accessibilityFocusedUIElement", || unsafe {
+        if let Some(slot) = a11y_host_slot(this)
+            && let Ok(mut host_ref) = slot.try_borrow_mut()
+            && let Some(host) = host_ref.as_mut()
+        {
+            return host
+                .adapter
+                .focus(&mut host.activation_handler)
+                .cast::<AnyObject>();
+        }
+        msg_send![super(this, class!(NSView)), accessibilityFocusedUIElement]
+    })
+}
+
+extern "C" fn content_view_accessibility_hit_test(
+    this: &AnyObject,
+    _: Sel,
+    point: NSPoint,
+) -> *mut AnyObject {
+    guarded_ptr("accessibilityHitTest", || unsafe {
+        if let Some(slot) = a11y_host_slot(this)
+            && let Ok(mut host_ref) = slot.try_borrow_mut()
+            && let Some(host) = host_ref.as_mut()
+        {
+            let pt = accesskit_macos::NSPoint {
+                x: point.x,
+                y: point.y,
+            };
+            return host
+                .adapter
+                .hit_test(pt, &mut host.activation_handler)
+                .cast::<AnyObject>();
+        }
+        msg_send![super(this, class!(NSView)), accessibilityHitTest: point]
+    })
 }
 
 impl rwh::HasWindowHandle for MacWindow {
@@ -4694,5 +4894,103 @@ mod tests {
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
         }
+    }
+
+    extern "C" fn test_kvo_observe(
+        _: &AnyObject,
+        _: Sel,
+        _: *mut AnyObject,
+        _: *mut AnyObject,
+        _: *mut AnyObject,
+        _: *mut c_void,
+    ) {
+    }
+
+    /// Regression test for #876 / gpui-kit #3192: Foundation attaches a KVO subclass
+    /// (`NSKVONotifying_*`) to a window's contentView when `_NSTouchBarFinderObservation`
+    /// observes `"nextResponder"`. Because `GPUIContentView` hosts `accesskit_macos::Adapter`
+    /// statically instead of calling `object_setClass` via `SubclassingAdapter`, initializing
+    /// and dropping the adapter never strips the KVO class or throws `NSRangeException`.
+    #[test]
+    fn content_view_kvo_next_responder_survives_a11y_init_and_drop() {
+        autoreleasepool(|_| unsafe {
+            let observer_class = AnyClass::get(c"GPUITestKvoObserver").unwrap_or_else(|| {
+                let mut builder = ClassBuilder::new(c"GPUITestKvoObserver", class!(NSObject))
+                    .expect("test kvo observer class");
+                builder.add_method(
+                    sel!(observeValueForKeyPath:ofObject:change:context:),
+                    test_kvo_observe
+                        as extern "C" fn(
+                            _,
+                            Sel,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                            *mut c_void,
+                        ),
+                );
+                builder.register()
+            });
+            let observer: Retained<AnyObject> = msg_send![observer_class, new];
+            let view: *mut AnyObject = msg_send![CONTENT_VIEW_CLASS, alloc];
+            let view: *mut AnyObject = msg_send![view, initWithFrame: NSRect::ZERO];
+            assert!(!view.is_null());
+
+            let slot: AccessKitSlot = Rc::new(RefCell::new(None));
+            (*CONTENT_VIEW_CLASS)
+                .instance_variable(A11Y_HOST_IVAR)
+                .expect("GPUI content view a11y host ivar")
+                .load_ptr::<*mut c_void>(&*view)
+                .write(Rc::into_raw(slot.clone()).cast_mut().cast());
+
+            let key_path = ns_string("nextResponder");
+            let _: () = msg_send![
+                view,
+                addObserver: &*observer,
+                forKeyPath: key_path,
+                options: 0usize,
+                context: ptr::null_mut::<c_void>()
+            ];
+            let kvo_class_name = (*view).class().name().to_string_lossy().into_owned();
+            assert!(
+                kvo_class_name.starts_with("NSKVONotifying_"),
+                "expected KVO subclass before a11y teardown, got {kvo_class_name}"
+            );
+
+            // Simulate a11y_init on main thread if we are on main thread, plus adapter drop.
+            if MainThreadMarker::new().is_some() {
+                let adapter = accesskit_macos::Adapter::new(
+                    view as *mut c_void,
+                    false,
+                    A11yActionHandler(Box::new(|_| {})),
+                );
+                *slot.borrow_mut() = Some(AccessKitHost {
+                    adapter,
+                    activation_handler: A11yActivationHandler {
+                        callback: Box::new(|| None),
+                    },
+                });
+                let handle = AccessKitHandle(slot.clone());
+                let _: *mut AnyObject = msg_send![view, accessibilityChildren];
+                drop(handle);
+            } else {
+                drop(AccessKitHandle(slot.clone()));
+            }
+
+            let after_class_name = (*view).class().name().to_string_lossy().into_owned();
+            assert_eq!(after_class_name, kvo_class_name);
+
+            let removed = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+                let _: () = msg_send![
+                    view,
+                    removeObserver: &*observer,
+                    forKeyPath: key_path,
+                    context: ptr::null_mut::<c_void>()
+                ];
+            }));
+            assert!(removed.is_ok(), "removeObserver threw Objective-C exception: {removed:?}");
+
+            let _: () = msg_send![view, release];
+        });
     }
 }
