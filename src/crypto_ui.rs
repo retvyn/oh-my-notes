@@ -429,7 +429,7 @@ impl CryptoDialog {
         res
     }
 
-    pub fn render(&self, window: &Window, cx: &App, callbacks: CryptoDialogCallbacks) -> AnyElement {
+    pub fn render(&self, window: &Window, cx: &App, dialog_focus: &crate::design::DialogFocus, callbacks: CryptoDialogCallbacks) -> AnyElement {
         let g = geo();
         let name = self.target.display_name();
         let is_folder = self.target.is_folder();
@@ -513,6 +513,7 @@ impl CryptoDialog {
                             f.child(
                                 Button::ghost((id, 1usize))
                                     .sized(ButtonSize::Xs)
+                                    .skip_tab()
                                     .icon(if reveal { "eye" } else { "eye-open" })
                                     .tip_label(
                                         if reveal {
@@ -612,6 +613,7 @@ impl CryptoDialog {
         }
 
         let on_cancel_close = callbacks.on_cancel.clone();
+        let on_cancel_esc = callbacks.on_cancel.clone();
         let on_cancel_btn = callbacks.on_cancel.clone();
         let on_submit_btn = callbacks.on_submit.clone();
         let submit_button = if self.kind == CryptoDialogKind::RemovePassword {
@@ -624,6 +626,7 @@ impl CryptoDialog {
         .on_click(move |_, window, cx| on_submit_btn(window, cx));
 
         let dialog = Dialog::new("crypto-password-dialog")
+            .keys(dialog_focus, move |window, cx| on_cancel_esc(window, cx), None::<fn(&mut Window, &mut App)>)
             .w(px(460.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .closable(move |_, window, cx| on_cancel_close(window, cx))
@@ -829,6 +832,7 @@ impl LockedDocScreen {
                                     .child(
                                         Button::ghost("locked-doc-pw-eye")
                                             .sized(ButtonSize::Xs)
+                                            .skip_tab()
                                             .icon(if reveal { "eye" } else { "eye-open" })
                                             .tip_label(
                                                 if reveal {

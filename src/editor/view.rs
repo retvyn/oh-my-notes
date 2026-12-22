@@ -1,7 +1,7 @@
 use super::core::{self, Core, Pos, Selection, TITLE};
 use super::keymap as k;
 use super::menus::{self, SlashKind};
-use super::text::{LayoutCache, hit_test};
+use super::text::{LayoutCache, hit_test, hit_test_clipped};
 use crate::docxml;
 use crate::input::{TextField, TextFieldEvent, clamp_range, from16, live_marked, to16};
 use crate::model::*;
@@ -19,6 +19,7 @@ const BLINK_FOR: Duration = Duration::from_secs(10);
 pub enum EditorEvent {
     Changed,
     FolderOps(std::path::PathBuf, Entity<crate::table::BaseState>, Vec<fdl_core::table::folder::Change>),
+    FolderViews(std::path::PathBuf, String),
     OpenPath(std::path::PathBuf),
     Save,
     Search(String),
@@ -39,6 +40,7 @@ pub enum EditorEvent {
     NoteSaved(Box<crate::table::NoteSaved>),
     CloudPick(std::path::PathBuf, crate::cloud::Keep),
     OpenAiSettings,
+    LockedEdit,
 }
 
 #[derive(Clone, Debug, PartialEq, Hash)]
@@ -188,6 +190,7 @@ pub struct Editor {
     pub caret_visible: bool,
     blink: Option<Task<()>>,
     pub goal_x: Option<Pixels>,
+    goal_x_local: Option<(BlockId, Pixels)>,
     pub(super) caret_row_end: Option<(BlockId, usize)>,
     pub slash: Option<Slash>,
     pub menu: Option<Menu>,
@@ -285,6 +288,9 @@ pub struct Editor {
     pub modified: u64,
     pub created: u64,
     pub read_only: bool,
+    pub locked: bool,
+    pub embedded: bool,
+    pub(super) embed_scroll_y: Rc<Cell<f32>>,
     pub markdown: bool,
     pub board_file: bool,
     pub doc_id: String,
@@ -421,6 +427,10 @@ impl Editor {
                     crate::ai_rewrite::AiRewriteEvent::Accept { .. }
                         | crate::ai_rewrite::AiRewriteEvent::InsertBelow { .. }
                 ) {
+                    if this.read_only {
+                        this.read_only_toast(cx);
+                        return;
+                    }
                     this.core.clear_extra_cursors();
                 }
                 if crate::ai_rewrite::apply_event_to_core(&mut this.core, ev) {
@@ -569,6 +579,7 @@ impl Editor {
             caret_visible: true,
             blink: None,
             goal_x: None,
+            goal_x_local: None,
             caret_row_end: None,
             slash: None,
             menu: None,
@@ -656,6 +667,9 @@ impl Editor {
             modified,
             created: modified,
             read_only: false,
+            locked: false,
+            embedded: false,
+            embed_scroll_y: Rc::new(Cell::new(0.)),
             markdown: false,
             board_file: false,
             doc_id: String::new(),
@@ -687,6 +701,7 @@ impl Editor {
             _subs: subs,
         };
         e.cat_seen.1 = e.core.sel.head.block;
+        cx.on_release(|e: &mut Self, cx| e.release_lightbox_images(cx)).detach();
         e.restart_blink(window, cx);
         e
     }
@@ -964,6 +979,7 @@ impl Editor {
 
     pub(super) fn set_caret(&mut self, p: Pos, extend: bool) {
         self.md_preview_hold = None;
+        self.goal_x_local = None;
         if self.core.is_composing() {
             self.core.finish_composition();
         }
@@ -1879,8 +1895,9 @@ impl Editor {
     pub(super) fn move_v_vim(&mut self, down: bool, extend: bool) { self.move_v_in(down, extend, true) }
 
     fn move_v_in(&mut self, down: bool, extend: bool, vim: bool) {
-        if !vim && self.core.has_extra_cursors() {
+        if (!vim || self.vim.mode == fdl_core::editor::vim::VimMode::Insert) && self.core.has_extra_cursors() {
             self.caret_row_end = None;
+            self.goal_x_local = None;
             if down {
                 self.core.move_down(extend);
             } else {
@@ -1891,6 +1908,7 @@ impl Editor {
         let h = self.core.sel.head;
         let us = self.core.units();
         let Some(i) = us.iter().position(|u| u.id == h.block) else { return };
+        let unwrapped_code = matches!(self.core.kind_of(h.block), Some(BlockKind::Code { wrap: false, .. }));
         let cache = self.cache.clone();
         let cache = cache.borrow();
         let goal = self
@@ -1909,11 +1927,29 @@ impl Editor {
             let ri = l.row_index_for_caret(h.offset, self.caret_row_end == Some((h.block, h.offset)));
             let target = if down { (ri + 1 < l.rows.len()).then_some(ri + 1) } else { ri.checked_sub(1) };
             if let Some(t) = target {
-                let (o, at_row_end) = l.caret_in_row(t, goal);
+                let (target_x, local_goal) = if unwrapped_code {
+                    let local = self
+                        .goal_x_local
+                        .filter(|(b, _)| *b == h.block)
+                        .map(|(_, x)| x)
+                        .unwrap_or_else(|| {
+                            let cx_x = if self.caret_row_end == Some((h.block, h.offset)) {
+                                l.position_at_row_end(h.offset).x
+                            } else {
+                                l.position_for(h.offset).x
+                            };
+                            cx_x - l.bounds.left()
+                        });
+                    (l.bounds.left() + local, Some((h.block, local)))
+                } else {
+                    (goal, None)
+                };
+                let (o, at_row_end) = l.caret_in_row(t, target_x);
                 drop(cache);
                 self.set_caret(Pos::new(h.block, o), extend);
                 self.caret_row_end = at_row_end.then_some((h.block, o));
-                self.goal_x = Some(goal);
+                self.goal_x = Some(target_x);
+                self.goal_x_local = local_goal;
                 return;
             }
         }
@@ -2368,18 +2404,8 @@ impl Editor {
         }
         if self.core.in_block_mode() {
             self.core.delete_selected_blocks();
-        } else if self.core.sel.is_collapsed() {
-            let h = self.core.sel.head;
-            let text = self.core.text_of(h.block).map(|t| t.text.clone()).unwrap_or_default();
-            if h.offset < text.len() {
-                let e = core::next_word(&text, h.offset);
-                self.core.sel = Selection { anchor: h, head: Pos::new(h.block, e) };
-                self.core.delete_selection();
-            } else {
-                self.core.delete_forward();
-            }
         } else {
-            self.core.delete_selection();
+            self.core.delete_word_forward();
         }
         self.changed(window, cx);
     }
@@ -3608,7 +3634,19 @@ impl Editor {
             Some(t) => super::table::first_row_text(t),
             None => us.iter().filter(|u| u.text).map(|u| u.id).collect(),
         };
-        let (mut pos, mut at_row_end) = hit_test(&self.cache, p, &ids)?;
+        let clips: HashMap<BlockId, Bounds<Pixels>> = self
+            .code_hscroll
+            .borrow()
+            .iter()
+            .filter_map(|(&id, (scroll, _))| {
+                if !matches!(self.core.kind_of(id), Some(BlockKind::Code { wrap: false, .. })) {
+                    return None;
+                }
+                let b = scroll.bounds();
+                (b.size.width > px(0.)).then_some((id, b))
+            })
+            .collect();
+        let (mut pos, mut at_row_end) = hit_test_clipped(&self.cache, p, &ids, &clips)?;
         if let Some((table, _, _)) = self.core.cell_of(pos.block)
             && let Some((r, c)) = self.slot_at(table, if pinned == Some(table) {
                 self.tables.geo.borrow().get(&(table, false, 0)).map(|b| point(p.x, b.center().y)).unwrap_or(p)
@@ -3677,7 +3715,8 @@ impl Editor {
             return cx.notify();
         }
         let Some((pos, at_row_end)) = self.pos_at(ev.position) else { return };
-        if ev.click_count == 1
+        if self.format_painter.is_none()
+            && ev.click_count == 1
             && !ev.modifiers.shift
             && let Some(s) = self.cell_edge_at(pos.block, ev.position)
         {
@@ -3688,7 +3727,12 @@ impl Editor {
             self.restart_blink(window, cx);
             return cx.notify();
         }
-        if ev.click_count == 1 && ev.modifiers.alt && !self.read_only && self.format_painter.is_none() {
+        if ev.click_count == 1
+            && ev.modifiers.alt
+            && !self.read_only
+            && self.format_painter.is_none()
+            && (!self.vim_enabled() || self.vim.mode == fdl_core::editor::vim::VimMode::Insert)
+        {
             self.core.clear_block_sel();
             self.goal_x = None;
             if ev.modifiers.shift {
@@ -3946,12 +3990,18 @@ impl Editor {
     fn column_drag_to(&mut self, cd: ColumnDrag, p: Point<Pixels>, cx: &mut Context<Self>) {
         let lo_y = cd.anchor_y.min(p.y);
         let hi_y = cd.anchor_y.max(p.y);
+        let anchor_cell = self.core.cell_of(cd.anchor_pos.block);
         let us = self.core.units();
         let mut sels: Vec<Selection> = Vec::new();
         {
             let cache = self.cache.borrow();
             for u in &us {
                 if !u.text {
+                    continue;
+                }
+                if let Some((tid, _, col)) = anchor_cell
+                    && self.core.cell_of(u.id).is_none_or(|(t, _, c)| t != tid || c != col)
+                {
                     continue;
                 }
                 let Some(l) = cache.get(&u.id) else { continue };
@@ -4920,13 +4970,13 @@ impl Editor {
                 .or_else(|| path.strip_prefix(&root).ok())
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|| doc_id.to_string());
-            let wiki = format!(
-                "![[{}]]",
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(rel.as_str())
-            );
+            let rel_no_ext = rel
+                .strip_suffix(".md")
+                .or_else(|| rel.strip_suffix(".xml"))
+                .or_else(|| rel.strip_suffix(".markdown"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(rel.as_str());
+            let wiki = format!("![[{rel_no_ext}]]");
             let mut embed = EmbedBlock::new(rel, view).with_raw_wiki(wiki);
             if !title.trim().is_empty() {
                 embed = embed.with_title(title);
@@ -4941,6 +4991,14 @@ impl Editor {
     }
 
     pub(super) fn sync_embeds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.embeds.ancestors.is_empty()
+            && !self.doc_id.is_empty()
+            && let Some(p) = cx
+                .try_global::<crate::shared_store::SharedStore>()
+                .and_then(|s| s.file_path(&self.doc_id))
+        {
+            self.embeds.set_self_path(&p);
+        }
         let entries_gen = cx
             .try_global::<crate::shared_store::SharedStore>()
             .map_or(0, |s| s.entries_gen());

@@ -973,11 +973,14 @@ impl AiSettingsState {
         }
     }
 
-    fn apply_fields_to_selected(&mut self, cx: &App) {
+    fn apply_fields_to_selected(&mut self, cx: &App) -> Result<(), String> {
         let name = self.name_field.read(cx).text.trim().to_string();
         let base_url = self.base_url_field.read(cx).text.trim().to_string();
         let model = self.model_field.read(cx).text.trim().to_string();
         let api_key = self.api_key_field.read(cx).text.trim().to_string();
+        if !base_url.is_empty() {
+            validate_endpoint_url(&base_url).map_err(|e| e.to_string())?;
+        }
         if let Some(profile) = self.config.selected_profile_mut() {
             if !name.is_empty() {
                 profile.name = name;
@@ -986,10 +989,15 @@ impl AiSettingsState {
             profile.model = model;
             profile.api_key = api_key;
         }
+        Ok(())
     }
 
     pub fn toggle_enabled(&mut self, cx: &mut Context<Self>) {
-        self.apply_fields_to_selected(cx);
+        if let Err(e) = self.apply_fields_to_selected(cx) {
+            self.status = Some((false, e));
+            cx.notify();
+            return;
+        }
         self.config.enabled = !self.config.enabled;
         match self.store.save(&self.config) {
             Ok(()) => self.status = None,
@@ -999,7 +1007,7 @@ impl AiSettingsState {
     }
 
     pub fn select_profile(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.apply_fields_to_selected(cx);
+        let _ = self.apply_fields_to_selected(cx);
         self.config.active_profile_id = Some(id.to_string());
         self.sync_fields_from_selected(cx);
         let _ = self.store.save(&self.config);
@@ -1008,7 +1016,7 @@ impl AiSettingsState {
     }
 
     pub fn add_preset(&mut self, preset: AiProfile, cx: &mut Context<Self>) {
-        self.apply_fields_to_selected(cx);
+        let _ = self.apply_fields_to_selected(cx);
         self.config.add_profile(preset);
         self.sync_fields_from_selected(cx);
         let _ = self.store.save(&self.config);
@@ -1029,7 +1037,7 @@ impl AiSettingsState {
     }
 
     pub fn set_protocol(&mut self, protocol: AiProtocol, cx: &mut Context<Self>) {
-        self.apply_fields_to_selected(cx);
+        let _ = self.apply_fields_to_selected(cx);
         if let Some(profile) = self.config.selected_profile_mut() {
             let old_url_default = profile.protocol.default_base_url();
             let old_model_default = profile.protocol.default_model();
@@ -1057,7 +1065,11 @@ impl AiSettingsState {
     }
 
     pub fn save_current(&mut self, cx: &mut Context<Self>) {
-        self.apply_fields_to_selected(cx);
+        if let Err(err) = self.apply_fields_to_selected(cx) {
+            self.status = Some((false, err));
+            cx.notify();
+            return;
+        }
         if let Some(profile) = self.config.selected_profile()
             && let Err(err) = validate_endpoint_url(&profile.base_url)
         {
@@ -1081,7 +1093,11 @@ impl AiSettingsState {
 
     pub fn test_connection(&mut self, cx: &mut Context<Self>) {
         self.abort_test();
-        self.apply_fields_to_selected(cx);
+        if let Err(err) = self.apply_fields_to_selected(cx) {
+            self.status = Some((false, err));
+            cx.notify();
+            return;
+        }
         let Some(profile) = self.config.selected_profile().cloned() else {
             self.status = Some((
                 false,

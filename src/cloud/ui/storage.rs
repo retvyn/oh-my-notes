@@ -200,6 +200,7 @@ impl SpaceBindings {
 
     fn sync_profile_bindings(&mut self, space_id: &str, space_name: &str, dir: &Path, profiles: &[SyncProfile]) -> bool {
         let mut changed = false;
+        let had_spaces = !self.spaces.is_empty();
         let active_ids: BTreeSet<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
         let reserved: BTreeMap<BackendId, BTreeSet<String>> = {
             let mut map: BTreeMap<BackendId, BTreeSet<String>> = BTreeMap::new();
@@ -232,17 +233,25 @@ impl SpaceBindings {
             let existing = entry.remote_folders.get(&p.id).cloned();
             match existing {
                 Some(prev) if prev.connection_key == conn => {
-                    if !configured.is_empty() && configured != prev.remote_folder {
-                        entry.remote_folders.insert(p.id.clone(), RemoteSpaceBinding {
-                            remote_folder: configured,
-                            original_name: space_name.to_string(),
-                            connection_key: conn,
-                        });
+                    if configured != prev.remote_folder {
+                        if configured.is_empty() {
+                            entry.remote_folders.remove(&p.id);
+                        } else {
+                            entry.remote_folders.insert(p.id.clone(), RemoteSpaceBinding {
+                                remote_folder: configured,
+                                original_name: space_name.to_string(),
+                                connection_key: conn,
+                            });
+                        }
                         changed = true;
                     }
                 }
                 _ => {
-                    let candidate = if !configured.is_empty() {
+                    let has_existing_root_state = configured.is_empty() && had_spaces && {
+                        let root_state_dir = storage_sync::vault_state_dir(dir);
+                        storage_sync::backend_state_path(&root_state_dir, &p.id).is_file()
+                    };
+                    let candidate = if !configured.is_empty() || has_existing_root_state {
                         configured
                     } else {
                         let base = space_name.trim();
@@ -595,9 +604,24 @@ pub fn init(cx: &mut App) {
     let mut bindings = if test_mode { SpaceBindings::default() } else { SpaceBindings::load() };
     let saved_passphrase = if test_mode { String::new() } else { secrets().get_global_passphrase().ok().flatten().unwrap_or_default() };
     let (space_id, space_name, dir) = active_space(cx);
-    if !test_mode && let Some(sid) = space_id.as_deref() {
-        let (_, mut b_changed, cfg_changed) = bindings.reconcile_space(&mut config, sid, &dir);
-        b_changed |= bindings.sync_profile_bindings(sid, &space_name, &dir, &config.profiles);
+    if !test_mode {
+        let mut b_changed = false;
+        let mut cfg_changed = false;
+        if let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() {
+            for (k, _, p, err) in store.top_folders() {
+                if err.is_none() {
+                    let (_, bc, cc) = bindings.reconcile_space(&mut config, &k, &p);
+                    b_changed |= bc;
+                    cfg_changed |= cc;
+                }
+            }
+        }
+        if let Some(sid) = space_id.as_deref() {
+            let (_, bc, cc) = bindings.reconcile_space(&mut config, sid, &dir);
+            b_changed |= bc;
+            cfg_changed |= cc;
+            b_changed |= bindings.sync_profile_bindings(sid, &space_name, &dir, &config.profiles);
+        }
         if cfg_changed { let _ = config.save(); }
         if b_changed { let _ = bindings.save(); }
     }
@@ -610,10 +634,12 @@ pub fn init(cx: &mut App) {
 pub fn notify_space_moved(key: &str, new_path: &Path, cx: &mut App) {
     if !cx.has_global::<State>() { return }
     let test_mode = cfg!(test) || crate::selftest::active();
+    let active_key = active_space(cx).0;
+    let is_active = active_key.as_deref() == Some(key);
     let (cfg_to_save, bindings_to_save, reload) = cx.update_global::<State, _>(|s, _| {
         let (_, b_changed, cfg_changed) = s.bindings.reconcile_space(&mut s.config, key, new_path);
         let state_root = s.bindings.state_dir(Some(key), new_path);
-        let reload = (!test_mode && (b_changed || cfg_changed)).then(|| (state_root, new_path.to_path_buf(), s.config.clone()));
+        let reload = (!test_mode && is_active && (b_changed || cfg_changed)).then(|| (state_root, new_path.to_path_buf(), s.config.clone()));
         (cfg_changed.then(|| s.config.clone()), b_changed.then(|| s.bindings.clone()), reload)
     });
     if !test_mode {

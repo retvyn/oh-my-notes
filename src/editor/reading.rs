@@ -13,6 +13,10 @@ impl Editor {
     }
 
     pub(super) fn read_only_toast(&mut self, cx: &mut Context<Self>) {
+        if self.locked {
+            cx.emit(EditorEvent::LockedEdit);
+            return;
+        }
         let t = if let Some(path) = self.html_file.clone() {
             crate::design::Toast::new(ToastKind::Info, crate::settings::tr("HTML 文件只能阅读", "HTML files are read-only"))
                 .action(crate::settings::tr("在浏览器中打开", "Open in Browser"), move |_, cx| cx.open_with_system(&path))
@@ -46,10 +50,19 @@ impl Editor {
         self.hide_link_card(cx);
         if on {
             self.core.clear_block_sel();
+            self.core.clear_extra_cursors();
             self.core.cell_sel = None;
+            self.format_painter = None;
+            self.ai_rewrite.update(cx, |p, cx| p.close(cx));
+            if let Some(lb) = self.img.lightbox.as_mut() {
+                lb.annotator = None;
+            }
         }
         if let Some(b) = self.board_view() {
             b.update(cx, |v, cx| { v.set_read_only(on, cx); });
+        }
+        for (v, _) in self.datatables.views.values() {
+            v.update(cx, |tv, cx| tv.set_host_read_only(on, cx));
         }
         cx.notify();
     }

@@ -1937,7 +1937,10 @@ impl Workspace {
             View::Folder if self.folder_current.is_some() => View::Folder,
             _ => View::Default,
         };
-        if back == View::Doc && let Some(b) = self.editor.as_ref().and_then(|e| e.read(cx).board_view()) { b.update(cx, |b, cx| { b.refocus = true; cx.notify() }); }
+        if back == View::Doc {
+            if let Some(b) = self.editor.as_ref().and_then(|e| e.read(cx).board_view()) { b.update(cx, |b, cx| { b.refocus = true; cx.notify() }); }
+            self.refocus_editor = true;
+        }
         self.show_view(back, cx);
     }
 

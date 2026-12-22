@@ -2939,6 +2939,9 @@ fn upload_file(root: &Path, backend: &dyn RemoteBackend, rel: &str) -> Result<Op
 
 fn write_local_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let path = rel_to_path(root, rel)?;
+    if crate::lock::lock_flag(&path) {
+        return Err(format!("write {rel}: file is locked"));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     }

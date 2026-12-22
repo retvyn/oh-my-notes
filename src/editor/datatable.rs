@@ -56,7 +56,7 @@ fn rebind_action(prev: &ResolvedTarget, next: &ResolvedTarget) -> RebindAction {
 
 #[derive(Default)]
 pub struct DataTablesUi {
-    views: HashMap<BlockId, (Entity<TableView>, Subscription)>,
+    pub(super) views: HashMap<BlockId, (Entity<TableView>, Subscription)>,
     targets: HashMap<BlockId, ResolvedTarget>,
     open: Option<BlockId>,
     resize: Option<ResizeDrag>,
@@ -262,7 +262,9 @@ impl R<'_> {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .when(covered, |d| d.h(px(h)))
-            .when(!covered, |d| d.child(view).child(side(-1.)).child(side(1.)).child(bottom))
+            .when(!covered, |d| {
+                d.child(view).when(!self.ed.read_only, |d| d.child(side(-1.)).child(side(1.)).child(bottom))
+            })
             .when(dragging_any, |d| {
                 let (a, b) = (cx.weak_entity(), cx.weak_entity());
                 d.child(canvas(|_, _, _| {}, move |_, _, window, _| {
@@ -286,7 +288,36 @@ impl Editor {
         for id in ids {
             let Some(prev) = self.datatables.targets.get(&id).cloned() else { continue };
             let Some(did) = prev.doc_id.as_deref() else { continue };
-            let Some(next) = resolve_by_doc_id(did, &store) else { continue };
+            let Some(next) = resolve_by_doc_id(did, &store) else {
+                if let Some((old_view, _)) = self.datatables.views.remove(&id) {
+                    old_view.update(cx, |v, cx| v.finish(window, cx));
+                }
+                self.datatables.folder_subs.remove(&id);
+                self.datatables.reading.remove(&id);
+                self.datatables.targets.remove(&id);
+                if self.datatables.open == Some(id) {
+                    self.datatables.open = None;
+                }
+                cx.notify();
+                continue;
+            };
+            let update_ref_src = |ed: &mut Editor, next_t: &ResolvedTarget, window: &mut Window, cx: &mut Context<Editor>| {
+                if ed.read_only || ed.table_file {
+                    return;
+                }
+                let Some(BlockKind::DataTable(old)) = ed.core.block(id).map(|b| b.kind.clone()) else { return };
+                let root = crate::store::Store::active_dir();
+                let next_src = ed
+                    .doc_dir
+                    .as_deref()
+                    .and_then(|d| next_t.path.strip_prefix(d).ok())
+                    .or_else(|| next_t.path.strip_prefix(&root).ok())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| next_t.path.to_string_lossy().replace('\\', "/"));
+                if next_src != old.src && ed.core.set_table_ref(id, TableRef { src: next_src, ..old }) {
+                    ed.changed_preserving_viewport(window, cx);
+                }
+            };
             match rebind_action(&prev, &next) {
                 RebindAction::None => continue,
                 RebindAction::UpdateMeta => {
@@ -309,6 +340,7 @@ impl Editor {
                             cx.notify();
                         });
                     }
+                    update_ref_src(self, &next, window, cx);
                     self.datatables.targets.insert(id, next);
                 }
                 RebindAction::Reopen => {
@@ -332,7 +364,9 @@ impl Editor {
                         if table.is_some() { tref.table = table; }
                         if view_name.is_some() { tref.view = view_name; }
                     }
+                    update_ref_src(self, &next, window, cx);
                     self.datatables.targets.insert(id, next.clone());
+                    let host_ro = self.read_only;
                     match next.kind {
                         ResolvedKind::Folder => self.open_folder_target(id, &tref, next, window, cx),
                         ResolvedKind::BaseFile => self.read_base(id, next, window, cx),
@@ -341,6 +375,7 @@ impl Editor {
                             let standalone = self.table_file;
                             let view = cx.new(|cx| {
                                 let mut v = TableView::new(state, &tref, standalone, standalone, window, cx);
+                                v.host_read_only = host_ro;
                                 v.linked_doc_id = next.doc_id.clone();
                                 v.linked_title = next.title.clone();
                                 v
@@ -391,8 +426,10 @@ impl Editor {
                 ResolvedKind::Sqlite => {
                     let state = BaseState::open(&target.path, cx);
                     let standalone = self.table_file;
+                    let host_ro = self.read_only;
                     let view = cx.new(|cx| {
                         let mut v = TableView::new(state, &t, standalone, standalone, window, cx);
+                        v.host_read_only = host_ro;
                         v.linked_doc_id = target.doc_id.clone();
                         v.linked_title = target.title.clone();
                         v
@@ -483,8 +520,10 @@ impl Editor {
             .unwrap_or_default();
         let state = BaseState::open_folder(&target.path, &name, None, Some(&target.path), cx);
         let standalone = self.table_file;
+        let host_ro = self.read_only;
         let view = cx.new(|cx| {
             let mut v = TableView::new(state.clone(), t, standalone, standalone, window, cx);
+            v.host_read_only = host_ro;
             v.linked_doc_id = target.doc_id.clone();
             v.linked_title = target.title.clone();
             v
@@ -492,7 +531,7 @@ impl Editor {
         let d = target.path.clone();
         let folder_sub = cx.subscribe_in(&state, window, move |_, state, ev: &crate::table::FolderEvent, _, cx| match ev {
             crate::table::FolderEvent::Ops(ops) => cx.emit(EditorEvent::FolderOps(d.clone(), state.clone(), ops.clone())),
-            crate::table::FolderEvent::Views(_) => {}
+            crate::table::FolderEvent::Views(j) => cx.emit(EditorEvent::FolderViews(d.clone(), j.clone())),
         });
         let sub = self.subscribe_table_view(id, &view, window, cx);
         self.datatables.folder_subs.insert(id, folder_sub);
@@ -523,12 +562,14 @@ impl Editor {
         let name = target.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let state = BaseState::open_folder(dir, &name, Some(views), Some(&target.path), cx);
         let standalone = self.table_file;
+        let host_ro = self.read_only;
         let tref = match self.core.block(id).map(|b| &b.kind) {
             Some(BlockKind::DataTable(t)) => t.clone(),
             _ => TableRef::new(""),
         };
         let view = cx.new(|cx| {
             let mut v = TableView::new(state.clone(), &tref, standalone, standalone, window, cx);
+            v.host_read_only = host_ro;
             v.linked_doc_id = target.doc_id.clone();
             v.linked_title = target.title.clone();
             v
@@ -536,7 +577,7 @@ impl Editor {
         let d = dir.to_path_buf();
         let folder_sub = cx.subscribe_in(&state, window, move |_, state, ev: &crate::table::FolderEvent, _, cx| match ev {
             crate::table::FolderEvent::Ops(ops) => cx.emit(EditorEvent::FolderOps(d.clone(), state.clone(), ops.clone())),
-            crate::table::FolderEvent::Views(_) => {}
+            crate::table::FolderEvent::Views(j) => cx.emit(EditorEvent::FolderViews(d.clone(), j.clone())),
         });
         let sub = self.subscribe_table_view(id, &view, window, cx);
         self.datatables.folder_subs.insert(id, folder_sub);

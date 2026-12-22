@@ -249,15 +249,21 @@ pub(super) unsafe fn missing(doc: *mut Object, pages: usize, a: &Anchors) -> Lin
             }
         }
         let aligned = text == a.text;
+        let mut cursor = 0usize;
         for (range, href) in &a.links {
             let label = &a.text[range.clone()];
-            let start = if aligned { range.start } else {
-                let mut hits = text.match_indices(label);
-                let Some((pos, _)) = hits.next() else { continue };
-                if hits.next().is_some() || a.text.matches(label).nth(1).is_some() { continue }
+            if label.is_empty() { continue }
+            let start = if aligned {
+                range.start
+            } else if let Some(rel) = text[cursor..].find(label) {
+                let pos = cursor + rel;
+                cursor = pos + label.len();
                 pos
+            } else {
+                continue
             };
-            let url: *mut Object = msg_send![class!(NSURL), URLWithString: ns_string(href)];
+            let encoded = percent_encode_href(href);
+            let url: *mut Object = msg_send![class!(NSURL), URLWithString: ns_string(&encoded)];
             if url.is_null() { continue }
             let first = positions.partition_point(|p| p.0 < start);
             let end = positions.partition_point(|p| p.0 < start + label.len());
@@ -277,6 +283,22 @@ pub(super) unsafe fn missing(doc: *mut Object, pages: usize, a: &Anchors) -> Lin
                     }
                 }
             }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn percent_encode_href(href: &str) -> String {
+    let mut out = String::with_capacity(href.len());
+    for &b in href.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~' | b':' | b'/' | b'?' | b'#' | b'[' | b']' | b'@' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b'%');
+        if keep {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
         }
     }
     out

@@ -177,7 +177,7 @@ struct State {
     order: VecDeque<u64>,
     last: FxHashMap<u64, Diagram>,
     drawing: FxHashMap<u64, u64>,
-    shown: FxHashMap<u64, (Diagram, u64)>,
+    shown: FxHashMap<u64, (Diagram, u64, gpui::WindowId)>,
     sweeping: bool,
 }
 
@@ -202,8 +202,8 @@ impl State {
         });
     }
 
-    fn showing(&mut self, d: &Diagram, cx: &mut App) {
-        self.shown.insert(d.image.id(), (d.clone(), ms()));
+    fn showing(&mut self, d: &Diagram, win: gpui::WindowId, cx: &mut App) {
+        self.shown.insert(d.image.id(), (d.clone(), ms(), win));
         if std::mem::replace(&mut self.sweeping, true) { return; }
         cx.spawn(async move |cx| loop {
             cx.background_executor().timer(SWEEP).await;
@@ -226,15 +226,23 @@ impl State {
 
 fn sweep(cx: &mut App) -> bool {
     let now = ms();
-    let frames: Vec<u64> = cx
+    let frames: FxHashMap<gpui::WindowId, u64> = cx
         .windows()
         .into_iter()
-        .filter_map(|w| w.update(cx, |_, window, _| window.last_frame_elapsed()).ok().flatten())
-        .map(|elapsed| now.saturating_sub(elapsed.as_millis() as u64))
+        .filter_map(|w| {
+            let id = w.window_id();
+            let elapsed = w.update(cx, |_, window, _| window.last_frame_elapsed()).ok().flatten()?;
+            Some((id, now.saturating_sub(elapsed.as_millis() as u64)))
+        })
         .collect();
     let gone: Vec<Diagram> = STATE.with_borrow_mut(|s| {
-        let cold_ids: Vec<u64> = s.shown.iter().filter(|(_, (_, seen))| cold(*seen, &frames, now)).map(|(id, _)| *id).collect();
-        let gone = cold_ids.iter().filter_map(|id| s.shown.remove(id)).map(|(d, _)| d).collect();
+        let cold_ids: Vec<u64> = s
+            .shown
+            .iter()
+            .filter(|(_, (_, seen, win))| cold_for_window(*seen, *win, &frames, now))
+            .map(|(id, _)| *id)
+            .collect();
+        let gone = cold_ids.iter().filter_map(|id| s.shown.remove(id)).map(|(d, ..)| d).collect();
         s.sweeping = !s.shown.is_empty();
         gone
     });
@@ -246,6 +254,13 @@ fn cold(seen: u64, frames: &[u64], now: u64) -> bool {
     !frames.iter().any(|f| seen >= *f) && now.saturating_sub(seen) >= UNSEEN_MS
 }
 
+fn cold_for_window(seen: u64, win: gpui::WindowId, frames: &FxHashMap<gpui::WindowId, u64>, now: u64) -> bool {
+    match frames.get(&win) {
+        Some(&f) => cold(seen, &[f], now),
+        None => cold(seen, &[], now),
+    }
+}
+
 fn release(d: Diagram, cx: &mut App) {
     if let Some(w) = cx.windows().first()
         && let Ok(Some(im)) = w.update(cx, |_, window, cx| d.image.clone().get_render_image(window, cx))
@@ -255,19 +270,19 @@ fn release(d: Diagram, cx: &mut App) {
     d.image.remove_asset(cx);
 }
 
-pub fn look(block: u64, source: &str, width: f32, cx: &mut App) -> Look {
+pub fn look(block: u64, source: &str, width: f32, win: gpui::WindowId, cx: &mut App) -> Look {
     let style = style();
     let frame = Frame::new(width);
     let key = key(source, &style, frame);
     let start = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let last = s.last.get(&block).cloned();
-        if let Some(d) = &last { s.showing(d, cx); }
+        if let Some(d) = &last { s.showing(d, win, cx); }
         match s.done.get(&key) {
             Some(Done::Ready(d)) => {
                 let d = d.clone();
                 s.remember(block, &d, cx);
-                s.showing(&d, cx);
+                s.showing(&d, win, cx);
                 return Err(Look::Ready(d));
             }
             Some(Done::Failed(m)) => return Err(Look::Failed(m.clone(), last)),

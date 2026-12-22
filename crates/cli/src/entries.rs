@@ -19,6 +19,12 @@ impl Session {
         match doc {
             Some(Ok(id)) => {
                 if let Some(f) = self.entries.iter().find(|e| !id.is_empty() && e.note.as_deref() == Some(id.as_str())).cloned() { return Ok(self.item_of(&f)); }
+                if rev.is_none() && !id.is_empty()
+                    && let Some(e) = self.entry_by_id(&id).cloned()
+                    && self.lib(&e.top).ok().is_some_and(|st| st.is_encrypted(&id) && !st.is_unlocked(&id))
+                {
+                    return Ok(self.item_of(&e));
+                }
                 let mut a = json!({ "doc": s });
                 if let Some(r) = rev { a["rev"] = json!(r); }
                 let i = self.doc_arg(&a)?;
@@ -206,6 +212,20 @@ impl Session {
             v["folders"] = json!(inside.iter().filter(|x| x.meta.folder.is_some()).count());
             v["disk"] = json!(self.lib(&it.top)?.folder_dir(Some(&it.id)).map(|p| p.display().to_string()));
             if let Some(n) = &e.note { v["note"] = json!(self.entry_by_id(n).map(|x| self.label(x))); }
+            return Ok(v);
+        }
+        let encrypted = self.lib(&it.top)?.is_encrypted(&it.id);
+        let unlocked = if encrypted { self.lib(&it.top)?.is_unlocked(&it.id) } else { true };
+        if encrypted {
+            v["encrypted"] = json!(true);
+        }
+        if encrypted && !unlocked {
+            let store = self.lib(&it.top)?;
+            let disk = store.file_path(&it.id);
+            let size = disk.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+            v["size"] = json!(size);
+            v["disk"] = json!(disk.map(|p| p.display().to_string()));
+            v["versions"] = json!(store.versions(&it.id).len());
             return Ok(v);
         }
         let i = self.doc_arg(&json!({ "doc": it.id }))?;

@@ -62,6 +62,11 @@ pub fn room(pos: Point<Pixels>, corner: Anchor) -> f32 {
     }.max(ROW_H_MIN)
 }
 
+pub fn viewport_room() -> f32 {
+    let (vh, top) = (viewport(), px(INSETS.with(|i| i.get()).0));
+    (f32::from(vh - top) - 2. * EDGE).max(ROW_H_MIN)
+}
+
 pub fn margin() -> Edges<Pixels> {
     let (top, bottom) = INSETS.with(|i| i.get());
     Edges { top: px(EDGE + top), right: px(EDGE), bottom: px(EDGE + bottom), left: px(EDGE) }

@@ -14,7 +14,11 @@ fn one_line(t: &str, n: usize) -> String {
 fn block_line(b: &Value) -> String {
     let kind = match (s(b, "kind").as_str(), b.get("done").and_then(Value::as_bool)) { ("todo", Some(true)) => "todo[x]".to_string(), ("todo", _) => "todo[ ]".to_string(), (k, _) => k.to_string() };
     let indent = "  ".repeat(b.get("depth").and_then(Value::as_u64).unwrap_or(0) as usize);
-    format!("{:<12} {indent}{kind:<8} {}\n", s(b, "ref"), one_line(&s(b, "text"), 160))
+    let loc = match (b.get("table").and_then(Value::as_str), b.get("row").and_then(Value::as_u64), b.get("col").and_then(Value::as_u64)) {
+        (Some(t), Some(r), Some(c)) => format!("  (in table {t}, row {r}, column {c})"),
+        _ => String::new(),
+    };
+    format!("{:<12} {indent}{kind:<8} {}{loc}\n", s(b, "ref"), one_line(&s(b, "text"), 160))
 }
 
 fn onoff(v: &Value) -> &'static str { if v.as_bool() == Some(true) { "on" } else { "off" } }

@@ -220,7 +220,8 @@ fn view_mode(me: &mut BoardView, cx: &mut Context<BoardView>) -> ActionResult {
         super::note_card::save_drawer(me, cx);
     }
     if let Some(d) = &me.note_cards.drawer {
-        d.editor.update(cx, |e, cx| { e.read_only = on; cx.notify(); });
+        let ro = on || d.target_read_only;
+        d.editor.update(cx, |e, cx| { e.read_only = ro; cx.notify(); });
     }
     me.menu = None;
     me.help = false;

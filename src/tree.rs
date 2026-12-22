@@ -433,7 +433,6 @@ impl Workspace {
         }
         self.sync_sub_pages(cx);
         self.sort();
-        self.show_toast(crate::settings::text("移动成功"), cx);
         cx.notify();
     }
 

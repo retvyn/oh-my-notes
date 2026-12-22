@@ -50,7 +50,7 @@ impl Workspace {
         if !dirs.is_empty() { self.add_folders(&dirs, window, cx); }
         let mut opened = vec![];
         for p in &mdz {
-            if let Some(existing) = self.mdz.doc_id_for_archive(p).map(str::to_string) {
+            if let Some(existing) = self.mdz.doc_id_for_archive(p) {
                 if !opened.contains(&existing) { opened.push(existing); }
             } else if let Some((id, session)) = self.open_mdz_path(p, window, cx) {
                 self.mdz.insert(id.clone(), session);

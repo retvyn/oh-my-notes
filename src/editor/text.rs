@@ -2262,11 +2262,27 @@ pub(crate) fn wrap_spaced(text: &str, layout: &LineLayout, width: Pixels, eqs: &
 }
 
 pub fn hit_test(cache: &LayoutCache, p: Point<Pixels>, candidates: &[BlockId]) -> Option<(Pos, bool)> {
+    hit_test_clipped(cache, p, candidates, &HashMap::new())
+}
+
+pub fn hit_test_clipped(
+    cache: &LayoutCache,
+    p: Point<Pixels>,
+    candidates: &[BlockId],
+    clips: &HashMap<BlockId, Bounds<Pixels>>,
+) -> Option<(Pos, bool)> {
     let cache = cache.borrow();
     let mut best: Option<(f32, f32, BlockId)> = None;
     for id in candidates {
         let Some(l) = cache.get(id) else { continue };
-        let b = l.bounds;
+        let b = match clips.get(id) {
+            Some(c) if c.size.width > px(0.) => {
+                let left = b_left(l.bounds, *c);
+                let right = l.bounds.right().min(c.right()).max(left);
+                Bounds::from_corners(point(left, l.bounds.top()), point(right, l.bounds.bottom()))
+            }
+            _ => l.bounds,
+        };
         let dy = if p.y < b.top() {
             f32::from(b.top() - p.y)
         } else if p.y > b.bottom() {
@@ -2293,6 +2309,10 @@ pub fn hit_test(cache: &LayoutCache, p: Point<Pixels>, candidates: &[BlockId]) -
     let l = cache.get(&id)?;
     let (offset, at_row_end) = l.caret_for(p);
     Some((Pos::new(id, offset), at_row_end))
+}
+
+fn b_left(b: Bounds<Pixels>, clip: Bounds<Pixels>) -> Pixels {
+    b.left().max(clip.left())
 }
 
 fn effective_align(align: Align, mono: bool, text: &str) -> Align {

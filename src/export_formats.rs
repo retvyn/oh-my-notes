@@ -10,6 +10,7 @@ use fdl_core::vfs::PathExt as _;
 use gpui::{App, Context, Window};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub fn is_mdz_path(path: &Path) -> bool {
     mdz::is_mdz_path(path)
@@ -102,52 +103,64 @@ pub fn ensure_extension(mut path: PathBuf, ext: &str) -> (PathBuf, bool) {
     (path, true)
 }
 
-#[derive(Default)]
+static SHARED_MDZ: OnceLock<Arc<Mutex<HashMap<String, MdzSession>>>> = OnceLock::new();
+
+#[derive(Clone)]
 pub struct MdzRegistry {
-    sessions: HashMap<String, MdzSession>,
+    sessions: Arc<Mutex<HashMap<String, MdzSession>>>,
+}
+
+impl Default for MdzRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MdzRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self { sessions: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    pub fn shared() -> Self {
+        Self {
+            sessions: SHARED_MDZ.get_or_init(|| Arc::new(Mutex::new(HashMap::new()))).clone(),
+        }
     }
 
     pub fn insert(&mut self, doc_id: String, session: MdzSession) {
-        self.sessions.insert(doc_id, session);
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(doc_id, session);
     }
 
-    pub fn get(&self, doc_id: &str) -> Option<&MdzSession> {
-        self.sessions.get(doc_id)
+    pub fn get(&self, doc_id: &str) -> Option<()> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).contains_key(doc_id).then_some(())
     }
 
-    #[allow(dead_code)]
-    pub fn get_mut(&mut self, doc_id: &str) -> Option<&mut MdzSession> {
-        self.sessions.get_mut(doc_id)
-    }
-
-    pub fn doc_id_for_archive(&self, archive_path: &Path) -> Option<&str> {
+    pub fn doc_id_for_archive(&self, archive_path: &Path) -> Option<String> {
         let target = archive_path.fs_canonicalize().unwrap_or_else(|_| archive_path.to_path_buf());
-        self.sessions.iter().find_map(|(id, sess)| {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).iter().find_map(|(id, sess)| {
             let p = sess
                 .archive_path()
                 .fs_canonicalize()
                 .unwrap_or_else(|_| sess.archive_path().to_path_buf());
-            (p == target).then_some(id.as_str())
+            (p == target).then(|| id.clone())
         })
     }
 
     pub fn save_doc(&mut self, doc_id: &str, doc: &Document, library_dir: Option<&Path>) -> Option<Result<MdzReport>> {
-        let session = self.sessions.get_mut(doc_id)?;
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = map.get_mut(doc_id)?;
         Some(save_mdz_session(session, doc, library_dir))
     }
 
     pub fn save_doc_force(&mut self, doc_id: &str, doc: &Document, library_dir: Option<&Path>) -> Option<Result<MdzReport>> {
-        let session = self.sessions.get_mut(doc_id)?;
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = map.get_mut(doc_id)?;
         Some(save_mdz_session_force(session, doc, library_dir))
     }
 
     pub fn close_doc(&mut self, doc_id: &str) -> Result<()> {
-        if let Some(session) = self.sessions.remove(doc_id) {
+        let removed = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(doc_id);
+        if let Some(session) = removed {
             session.close()?;
         }
         Ok(())
@@ -218,6 +231,11 @@ impl Workspace {
     fn export_with_format(&mut self, id: &str, fmt: ExportFormat, window: &mut Window, cx: &mut Context<Self>) {
         self.close_doc_menu(cx);
         self.row_menu = None;
+        if self.store.is_encrypted(id) && !self.store.is_unlocked(id) {
+            let msg = crate::crypto_ui::crypto_error_message(&fdl_core::doc_crypto::CryptoError::Locked(id.to_string()));
+            self.show_toast_kind(ToastKind::Error, &msg, cx);
+            return;
+        }
         let Some(doc) = self.doc_of(id, cx) else { return };
         let subs = self.export_sub_pages(id);
         let base_dir = self
@@ -347,11 +365,12 @@ mod tests {
         assert!(is_mdz_path(&mdz_path));
 
         let session = open_mdz_session(&mdz_path).unwrap();
+        let mut edited = session.document().clone();
         let mut reg = MdzRegistry::new();
         reg.insert("doc-1".into(), session);
-        assert_eq!(reg.doc_id_for_archive(&mdz_path), Some("doc-1"));
+        assert_eq!(reg.doc_id_for_archive(&mdz_path).as_deref(), Some("doc-1"));
+        assert!(reg.get("doc-1").is_some());
 
-        let mut edited = reg.get("doc-1").unwrap().document().clone();
         edited.blocks.push(Block::text("Second line"));
         let saved = reg.save_doc("doc-1", &edited, Some(&dir)).unwrap().unwrap();
         assert!(saved.bytes_written > 0);

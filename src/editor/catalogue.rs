@@ -350,6 +350,12 @@ impl Editor {
     }
 
     pub(super) fn update_catalogue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.embedded {
+            let o = f32::from(self.pane_size().width).max(160.);
+            let pad = 16f32.min((o - 120.).max(0.) / 2.);
+            self.layout = PageLayout { ml: pad, mr: pad, content: (o - 2. * pad).max(120.), cat: CatMode::None, right: false, column: 0. };
+            return;
+        }
         let lang = crate::settings::lang();
         let cat_key = (self.core.struct_gen, self.core.toc_gen, lang);
         let unchanged_outline = self.cat_generation.is_some_and(|(_, _, prev_lang)| prev_lang == lang)
@@ -502,6 +508,11 @@ impl Editor {
     }
 
     pub(super) fn render_catalogue(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.embedded {
+            self.cat_rect.set(None);
+            self.cat_pin_rect.set(None);
+            return None;
+        }
         let mode = self.layout.cat;
         self.cat_rect.set(None);
         self.cat_pin_rect.set(None);

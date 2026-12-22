@@ -1709,7 +1709,7 @@ impl Editor {
                         }),
                     ),
             ))
-            .child(self.annotate_split("tb-annotate", matches!(dropdown, Some(Menu::Annotate)), cx))
+            .when(on_item(BarItem::Annotate), |d| d.child(self.annotate_split("tb-annotate", matches!(dropdown, Some(Menu::Annotate)), cx)))
             .child(sep())
             .when(on_item(BarItem::AiRewrite), |d| d.child(
                 Button::ghost("tb-ai")
@@ -1717,7 +1717,7 @@ impl Editor {
                     .icon("sparkles")
                     .tip_above(
                         super::view::pick_loc("AI Rewrite", "AI 改写"),
-                        Some(crate::shortcuts::hint("editor::AiRewrite", "⌘ + Shift + I")),
+                        Some(crate::shortcuts::hint("editor::AiRewrite", "⌘ + Option + I")),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1836,7 +1836,7 @@ impl Editor {
                         MenuItem::new("tm-ai")
                             .icon("sparkles")
                             .label(super::view::pick_loc("AI Rewrite", "AI 改写"))
-                            .shortcut(crate::shortcuts::hint("editor::AiRewrite", "⌘ + Shift + I"))
+                            .shortcut(crate::shortcuts::hint("editor::AiRewrite", "⌘ + Option + I"))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|e, _, window, cx| {

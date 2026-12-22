@@ -129,17 +129,20 @@ impl Pen<'_> {
         f.weight = weight;
         TextRun { len, font: f, color, background_color: None, underline: None, strikethrough: None }
     }
+    fn single_line_text(text: &str) -> SharedString {
+        if text.contains('\n') { text.replace('\n', " ").into() } else { text.to_string().into() }
+    }
     fn shape(&self, text: &str, size: f32, weight: FontWeight, color: Hsla) -> ShapedLine {
-        let text: SharedString = text.replace('\n', " ").into();
+        let text = Self::single_line_text(text);
         self.ts.shape_line(text.clone(), self.s(size), &[Self::run(text.len(), weight, color)], None)
     }
     fn text(&mut self, text: &str, x: Pixels, y_mid: Pixels, max: Pixels, size: f32, weight: FontWeight, color: Hsla) -> Pixels {
         if text.is_empty() || max <= px(0.) { return px(0.) }
-        let mut line = self.shape(text, size, weight, color);
+        let single = Self::single_line_text(text);
+        let run = Self::run(single.len(), weight, color);
+        let mut line = self.ts.shape_line(single.clone(), self.s(size), std::slice::from_ref(&run), None);
         if line.width > max {
-            let text: SharedString = text.replace('\n', " ").into();
-            let run = Self::run(text.len(), weight, color);
-            let (cut, runs) = self.ts.line_wrapper(run.font.clone(), self.s(size)).truncate_line(text, max, "…", std::slice::from_ref(&run), TruncateFrom::End);
+            let (cut, runs) = self.ts.line_wrapper(run.font.clone(), self.s(size)).truncate_line(single, max, "…", std::slice::from_ref(&run), TruncateFrom::End);
             line = self.ts.shape_line(cut, self.s(size), &runs, None);
         }
         let (w, lh) = (line.width, self.s(20.));

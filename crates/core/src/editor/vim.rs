@@ -316,6 +316,7 @@ impl VimState {
             core.sel = Selection::caret(core.sel.head);
         }
         core.end_group();
+        core.clear_extra_cursors();
         core.block_sel = None;
         core.cell_sel = None;
         self.clamp_normal_caret(core);

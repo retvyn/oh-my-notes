@@ -308,6 +308,9 @@ pub fn resize_single_element(mut next_width: f64, mut next_height: f64, id: &str
         if e.is_some() { u.end_binding = Some(None); }
     }
     apply(store, id, &u, hooks);
+    store.update(id, &mut |e| {
+        crate::board::note_card::sync_note_card_collapsed_after_resize(e);
+    });
     if sticky {
         let Some(c) = store.get_element(id).cloned() else { return };
         let intent = get_sticky_note_resize_intent(&c, original, handle, o.maintain_aspect_ratio, o.resize_from_center, false);

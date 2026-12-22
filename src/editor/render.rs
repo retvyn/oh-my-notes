@@ -128,8 +128,19 @@ pub(super) fn flattens(b: &Block) -> bool {
 pub(super) fn hash_block(b: &Block, orders: &rustc_hash::FxHashMap<BlockId, String>, h: &mut impl Hasher) {
     b.id.hash(h);
     std::mem::discriminant(&b.kind).hash(h);
-    b.text.text.len().hash(h);
+    b.text.text.hash(h);
     b.text.runs.len().hash(h);
+    for r in &b.text.runs {
+        (
+            r.len,
+            r.marks.bold,
+            r.marks.italic,
+            r.marks.code,
+            r.marks.inline.is_some(),
+            r.marks.annotation.is_some(),
+        )
+            .hash(h);
+    }
     b.folded.hash(h);
     match &b.kind {
         BlockKind::Heading { level, .. } => (level, orders.get(&b.id)).hash(h),
@@ -1248,6 +1259,17 @@ impl R<'_> {
                                             MouseButton::Left,
                                             cx.listener(move |e, _, window, cx| {
                                                 cx.stop_propagation();
+                                                if e.read_only {
+                                                    if let Some(b) = e.core.block_mut(id)
+                                                        && let BlockKind::Code { wrap, .. } = &mut b.kind
+                                                    {
+                                                        *wrap = !*wrap;
+                                                    }
+                                                    e.keep_read_only_fold();
+                                                    e.core.display_gen = e.core.display_gen.wrapping_add(1);
+                                                    cx.notify();
+                                                    return;
+                                                }
                                                 e.core.checkpoint(core::EditKind::Other);
                                                 let mut next_wrap = None;
                                                 if let Some(b) = e.core.block_mut(id)
@@ -1464,7 +1486,7 @@ impl R<'_> {
         if b.text.text.trim().is_empty() { return None; }
         let id = b.id;
         let avail = (self.ed.content_width() - 2. * side - 2.).max(40.);
-        let (shown, note, code_too) = match crate::mermaid::look(id.0, &b.text.text, avail, cx) {
+        let (shown, note, code_too) = match crate::mermaid::look(id.0, &b.text.text, avail, self.ed.img.window.window_id(), cx) {
             crate::mermaid::Look::Ready(d) => (Some(d), None, false),
             crate::mermaid::Look::Pending(d) => {
                 let note = d.is_none().then(|| crate::settings::tr("正在绘制图表…", "Drawing the diagram…").to_string());
@@ -2047,13 +2069,14 @@ impl Editor {
     fn sync_items(&mut self, focused: bool, cover_h: f32) {
         let mut h = FxHasher::default();
         let (content_bits, col_max_bits) = layout_seed_parts(&self.layout, self.column_max());
-        let seed = (content_bits, col_max_bits, self.img.generation, crate::themes::generation(), &self.sub_pages, self.links.generation, crate::mermaid::generation());
+        let seed = (content_bits, col_max_bits, self.img.generation, crate::themes::generation(), &self.sub_pages, self.links.generation, crate::mermaid::generation(), self.embeds.summary_gen(), self.embedded);
         seed.hash(&mut h);
         let seed = h.finish();
         self.core.doc.title.text.len().hash(&mut h);
         self.core.doc.icon.is_some().hash(&mut h);
         self.core.doc.cover.as_ref().map(|_| cover_h.to_bits()).hash(&mut h);
         (self.info, crate::settings::doc_info(), crate::settings::doc_props()).hash(&mut h);
+        (self.core.doc.props.as_deref(), self.props_ui.folded, self.props_ui.edit.is_some()).hash(&mut h);
         (crate::settings::title_mode(), self.title_hidden()).hash(&mut h);
         let mut header_key = h.finish();
         let links = self.links_key() ^ (self.below_h.to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.page_comments_key().rotate_left(17);
@@ -2154,6 +2177,9 @@ impl Editor {
         let mut cover = None;
         let content = match item {
             Item::Header => {
+                if self.embedded {
+                    div().pt(px(12.)).into_any_element()
+                } else {
                 let mut spec = TextSpec::body();
                 spec.size = theme::title().size;
                 spec.line_height = theme::title().line_height;
@@ -2188,6 +2214,7 @@ impl Editor {
                         .children(self.html_bar_el(cx))
                         .children(self.props_el(cx))
                         .into_any_element()
+                }
                 }
             }
             Item::Block { path, gap } => {
@@ -2427,6 +2454,9 @@ impl Editor {
     }
 
     fn below_height(&self) -> f32 {
+        if self.embedded {
+            return 24.;
+        }
         let half = f32::from(self.list.viewport_bounds().size.height) * TYPEWRITER_LINE;
         if crate::settings::typewriter() && !self.read_only { 200f32.max((half / 8.).ceil() * 8.) } else { 200. }.max(self.cm.room)
     }
@@ -2676,11 +2706,13 @@ impl Editor {
         let origin = self.content_origin.clone();
         let pane0 = self.pane_size();
         let link_rects = self.pointer_rects();
-        let (drawn, pages) = (self.cm.drawn.clone(), self.list.clone());
+        let (drawn, pages, embed_scroll_y) = (self.cm.drawn.clone(), self.list.clone(), self.embed_scroll_y.clone());
         let root_canvas = canvas(
             move |b, window, _| {
                 origin.set(b.origin);
-                drawn.set(pages.scroll_px_offset_for_scrollbar().y.as_f32());
+                let sy = pages.scroll_px_offset_for_scrollbar().y.as_f32();
+                drawn.set(sy);
+                embed_scroll_y.set(sy);
                 link_rects.into_iter().map(|r| window.insert_hitbox(r, HitboxBehavior::Normal)).collect::<Vec<_>>()
             },
             move |bounds, link_hitboxes, window, cx| {
@@ -2864,7 +2896,16 @@ impl Editor {
             .font_family(theme::ui_family())
             .text_color(if crate::theme::note_glass_active() && theme::style().color("page.color").is_none() { crate::theme::Theme::text() } else { Theme::text() })
             .on_mouse_move(cx.listener(Self::on_hover_move))
-            .on_scroll(cx.listener(|ed, _: &ScrollEvent, _, _| ed.wheel_stops_glide()))
+            .on_scroll(cx.listener(|ed, _: &ScrollEvent, _, cx| {
+                ed.wheel_stops_glide();
+                if ed.embedded {
+                    let cur = f32::from(ed.list.scroll_px_offset_for_scrollbar().y);
+                    let prev = ed.embed_scroll_y.replace(cur);
+                    if (cur - prev).abs() > 0.01 {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|ed, ev: &MouseUpEvent, window, cx| {

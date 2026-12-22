@@ -1109,7 +1109,7 @@ impl Workspace {
                     .on_click(cx.listener(move |w, _, _, cx| w.ask_delete(&del, cx))),
             );
         let (origin, corner) = (m.pos, m.corner);
-        let room = crate::design::room(origin, corner);
+        let room = crate::design::viewport_room();
         let scrolled = window.use_keyed_state("row-menu-scroll", cx, |_, _| ScrollHandle::new()).read(cx).clone();
         let mut out = vec![
             deferred(anchored().anchor(corner).position(origin).snap_to_window_with_margin(crate::design::menu::margin()).child(menu.fit(room).scroll(&scrolled)))

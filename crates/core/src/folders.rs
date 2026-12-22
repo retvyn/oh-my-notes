@@ -104,6 +104,10 @@ impl Store {
 
     fn copy_into(&mut self, id: &str, title: Option<&str>, parent: Option<&str>, copies: &mut Vec<(String, String)>, template: Option<(u64, bool)>) -> Result<String> {
         let m = self.index.get(id).cloned().ok_or_else(|| anyhow::anyhow!("文档或文件夹不存在"))?;
+        self.ensure_vault_unlocked_for_parent(parent)?;
+        if self.is_encrypted(id) || self.has_encrypted_in_subtree(id) || self.enclosing_vault(id).is_some() {
+            anyhow::bail!("加密文档或加密文件夹暂不支持直接复制或存为模板，请先取消加密后再操作");
+        }
         let filled = template.filter(|_| title.is_none() && (m.folder.is_some() || m.kind == DocKind::Table)).map(|(now, zh)| {
             crate::template::fill_name(m.folder.as_deref().unwrap_or_else(|| stem_of(base_name(&m.rel))), now, zh)
         });
@@ -159,6 +163,7 @@ impl Store {
                 continue;
             }
             if !m.kind.is_doc() || m.kind == DocKind::Board { continue; }
+            if self.is_encrypted(new) || self.enclosing_vault(new).is_some() { continue; }
             let Ok(text) = crate::vfs::read_to_string(self.path(new)) else { continue };
             let Ok(mut doc) = self.parse_doc(new, &text) else { continue };
             doc.map_links(&mut |h| layout::rebase_link(&was, &dir, h, &moved));

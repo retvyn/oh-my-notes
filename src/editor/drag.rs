@@ -790,25 +790,43 @@ impl Editor {
     }
 
     fn drop_beside(&mut self, ids: &[BlockId], target: BlockId, before: bool) -> bool {
-        if let [dragged] = ids
-            && matches!(self.core.kind_of(*dragged), Some(BlockKind::Image { .. }))
-            && matches!(self.core.kind_of(target), Some(BlockKind::Image { .. }))
-        {
-            if pair_image_drop_in_core(&mut self.core, *dragged, target, before) {
-                return true;
-            }
+        let all_images = !ids.is_empty()
+            && ids.iter().all(|&id| matches!(self.core.kind_of(id), Some(BlockKind::Image { .. })))
+            && matches!(self.core.kind_of(target), Some(BlockKind::Image { .. }));
+        if all_images {
             let same_row = self
                 .core
                 .parent_of(target)
                 .and_then(|c| self.core.parent_of(c.id))
                 .is_some_and(|g| {
-                    self.core
-                        .parent_of(*dragged)
-                        .and_then(|c| self.core.parent_of(c.id))
-                        .is_some_and(|dg| dg.id == g.id)
+                    ids.iter().all(|&id| {
+                        self.core
+                            .parent_of(id)
+                            .and_then(|c| self.core.parent_of(c.id))
+                            .is_some_and(|dg| dg.id == g.id)
+                    })
                 });
-            if !same_row && self.image_row_column_count(target) >= MAX_IMAGE_ROW_COLS {
+            if !same_row && self.image_row_column_count(target) + ids.len() > MAX_IMAGE_ROW_COLS {
                 return false;
+            }
+            if let [dragged] = ids {
+                if pair_image_drop_in_core(&mut self.core, *dragged, target, before) {
+                    return true;
+                }
+            } else {
+                let mut anchor = target;
+                let mut cur_before = before;
+                let mut moved_any = false;
+                for &dragged in ids {
+                    if pair_image_drop_in_core(&mut self.core, dragged, anchor, cur_before) {
+                        anchor = dragged;
+                        cur_before = false;
+                        moved_any = true;
+                    }
+                }
+                if moved_any {
+                    return true;
+                }
             }
         }
         self.core.move_beside(ids, target, before)

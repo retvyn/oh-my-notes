@@ -891,3 +891,45 @@ fn lock_and_unlock_docs_folders_and_library_root() {
     ok(&lib, &["unlock", "."]);
     ok(&lib, &["new", "RootAllowed"]);
 }
+
+#[test]
+fn cli_blocks_lists_table_cell_todos_and_locked_insert_emits_no_stdout() {
+    let lib = TestDir::inside("ohmynotes-cli-test", "lib");
+    let mut store = Store::open_at(lib.to_path_buf()).unwrap();
+    let doc = fdl_core::docxml::parse(
+        "<title>Checklist</title><p>Intro</p><table><tr><td><checkbox done=\"false\">Cell task open</checkbox></td><td><checkbox done=\"true\">Cell task done</checkbox></td></tr></table>",
+    ).unwrap();
+    store.create_from(&doc).unwrap();
+    let undone = json(&lib, &["blocks", "Checklist", "--kind", "todo", "--undone"]);
+    let arr = undone["blocks"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["text"], "Cell task open");
+    assert_eq!(arr[0]["row"], 1);
+    assert_eq!(arr[0]["col"], 1);
+
+    let done = json(&lib, &["blocks", "Checklist", "--kind", "todo", "--done"]);
+    let darr = done["blocks"].as_array().unwrap();
+    assert_eq!(darr.len(), 1);
+    assert_eq!(darr[0]["text"], "Cell task done");
+    assert_eq!(darr[0]["col"], 2);
+
+    ok(&lib, &["lock", "Checklist"]);
+    let res = omn(&lib, &["insert", "Checklist", "--after", "#1", "--md", "Blocked line"]);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(!res.status.success());
+    assert!(res.stdout.is_empty(), "expected empty stdout on locked failure, got: {:?}", String::from_utf8_lossy(&res.stdout));
+    assert!(stderr.starts_with("error[locked]"), "expected error[locked], got: {stderr:?}");
+
+    let secret = store.create_from(&Document {
+        title: RichText::plain("SecretDoc"),
+        blocks: fdl_core::paste::markdown_to_blocks("Top secret text", Default::default()),
+        ..Default::default()
+    }).unwrap();
+    store.encrypt_doc(&secret, "StrongPass#2026", fdl_core::doc_crypto::KdfParams { m_kib: 16 * 1024, t_cost: 2, p_cost: 1 }).unwrap();
+    let info = json(&lib, &["info", "SecretDoc"]);
+    assert_eq!(info["encrypted"], true);
+    assert_eq!(info["title"], "SecretDoc");
+    let read_locked = omn(&lib, &["read", "SecretDoc"]);
+    assert!(!read_locked.status.success());
+    assert!(String::from_utf8_lossy(&read_locked.stderr).starts_with("error[encrypted]"));
+}

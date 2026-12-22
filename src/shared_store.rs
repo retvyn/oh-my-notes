@@ -894,7 +894,7 @@ impl SharedStore {
     }
     pub fn ensure_none_locked_in(&self, id: &str) -> Result<()> {
         if let Some(key) = top_of_row(id) {
-            return self.0.borrow_mut().tops.store(key).ok_or_else(no_folder)?.ensure_open_folder(None);
+            return self.0.borrow_mut().tops.store(key).ok_or_else(no_folder)?.ensure_none_locked_in_root();
         }
         self.on_res(id, |s| s.ensure_none_locked_in(id))
     }

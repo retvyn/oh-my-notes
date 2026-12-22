@@ -467,7 +467,7 @@ impl BoardView {
             }
             self.refocus = true;
         } else if let Some(d) = &self.note_cards.drawer {
-            let ro = self.app.view_mode_enabled;
+            let ro = self.app.view_mode_enabled || d.target_read_only;
             d.editor.update(cx, |e, cx| { e.read_only = ro; cx.notify(); });
         }
         self.chrome_quiet.set(false);
@@ -499,6 +499,22 @@ impl BoardView {
     }
 
     pub fn find_on_open(&mut self, q: &str, cx: &mut Context<Self>) { find::find_on_open(self, q, cx) }
+
+    pub fn flush_note_drawer(&mut self, cx: &mut Context<Self>) { note_card::save_drawer(self, cx); }
+
+    pub fn drawer_editor_for(&self, id: &str, store: &crate::shared_store::SharedStore) -> Option<Entity<crate::editor::view::Editor>> {
+        self.note_cards
+            .drawer
+            .as_ref()
+            .filter(|d| d.persisted && store.same_file(&d.doc_id, id))
+            .map(|d| d.editor.clone())
+    }
+
+    pub fn open_find_in_drawer(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ed) = self.note_cards.drawer.as_ref().map(|d| d.editor.clone()) else { return false };
+        ed.update(cx, |e, cx| e.open_find(replace, window, cx));
+        true
+    }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_pending(window, cx);

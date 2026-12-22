@@ -481,6 +481,7 @@ impl Workspace {
             self.current = None; self.editor = None; self.editor_sub = None; self.view = View::Default;
         }
         if let Some(t) = self.tab_pending.take() { self.open_target(&t, window, cx); }
+        self.sync_active_editor_lock(cx);
         if self.view == View::Doc && let Some(ed) = &self.editor {
             let f = ed.read(cx).focus.clone(); window.focus(&f, cx);
         } else { window.focus(&self.focus, cx); }
@@ -548,7 +549,10 @@ impl Workspace {
     fn drop_tab(&mut self, st: TabState, window: &mut Window, cx: &mut Context<Self>) {
         let id = st.current.clone();
         drop(st);
-        if let Some(id) = id && self.document_peers(&id, window, cx).is_empty() && self.current.as_deref() != Some(id.as_str()) { self.store.forget_loaded(&id); }
+        if let Some(id) = id && self.document_peers(&id, window, cx).is_empty() && self.current.as_deref() != Some(id.as_str()) {
+            self.store.forget_loaded(&id);
+            let _ = self.mdz.close_doc(&id);
+        }
     }
 
     pub(crate) fn close_tabs_but(&mut self, keep: u64, right_only: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -819,7 +823,7 @@ impl Workspace {
 
     pub(crate) fn flush_parked_tab(&mut self, pi: usize, ti: usize, cx: &mut Context<Self>) -> bool {
         let Some(mut st) = self.tabs.panes[pi].tabs[ti].state.take() else { return true };
-        if let Some(ed) = st.editor.clone() { ed.update(cx, |e, cx| { e.commit_tables(cx); e.save_table_notes(cx); e.save_embeds(cx); }); }
+        if let Some(ed) = st.editor.clone() { ed.update(cx, |e, cx| { e.commit_tables(cx); e.save_table_notes(cx); e.save_board_notes(cx); e.save_embeds(cx); }); }
         let ok = if st.unsaved && st.preview.is_none() {
             self.swap_tab(&mut st);
             let saved = self.flush_in_use(cx);
@@ -866,6 +870,7 @@ impl Workspace {
                 }
             }
         }
+        self.flush_folder_tables(cx);
         crate::table::flush_all(cx);
         self.flush_view_state();
         true

@@ -327,6 +327,20 @@ pub fn set_note_card_color(e: &mut Element, color: &str) -> bool {
     true
 }
 
+pub fn sync_note_card_collapsed_after_resize(e: &mut Element) -> bool {
+    let Some(mut data) = note_card_data(e) else {
+        return false;
+    };
+    if !data.collapsed || e.height <= NOTE_CARD_COLLAPSED_HEIGHT + 16. {
+        return false;
+    }
+    data.collapsed = false;
+    data.expanded_height = None;
+    set_note_card_data(e, &data);
+    bump_version(e, None);
+    true
+}
+
 pub fn toggle_note_card_collapsed(e: &mut Element) -> bool {
     let Some(mut data) = note_card_data(e) else {
         return false;

@@ -507,6 +507,12 @@ pub struct FolderPage {
 
 struct Level { key: (u64, u64), parent: Option<String>, order: Order, entries: Rc<Vec<Entry>> }
 
+impl FolderPage {
+    pub(crate) fn clear_thumbs(&self) {
+        self.thumbs.borrow_mut().clear();
+    }
+}
+
 impl Default for FolderPage {
     fn default() -> Self {
         FolderPage {
@@ -1013,6 +1019,10 @@ impl Workspace {
                     w.folder_page.thumb_queue.borrow_mut().retain(|(card, g)| card.id != e.id || *g != generation);
                     if generation != w.entries.generation() { cx.notify(); return }
                     let id = e.note.as_deref().unwrap_or(&e.id);
+                    if w.store.is_encrypted(id) {
+                        cx.notify();
+                        return;
+                    }
                     let doc = match read { Some(r) => r.and_then(|r| w.store.finish_preview(id, r)), None => w.store.load(id) };
                     if let Ok(doc) = doc {
                         let was = w.folder_page.thumb_deferred.replace(false);

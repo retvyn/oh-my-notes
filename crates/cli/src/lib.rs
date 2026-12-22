@@ -561,9 +561,10 @@ pub fn execute(raw: Vec<String>, mut input: Input, out: &mut String) -> R<()> {
     }
     let (calls, write) = to_calls(&cmd, &mut a, &mut input)?;
     let mut results = vec![];
+    let mut step_out = String::new();
     for (op, args) in &calls {
         let v = s.call(op, args)?;
-        if !json_out { *out += &output::text(op, &v); }
+        if !json_out { step_out += &output::text(op, &v); }
         results.push(v);
     }
     let mut v = if results.len() == 1 { results.pop().unwrap() } else { json!(results) };
@@ -573,7 +574,12 @@ pub fn execute(raw: Vec<String>, mut input: Input, out: &mut String) -> R<()> {
             if !v.is_object() { v = json!({ "results": v }); }
             v["changes"] = report;
             v["committed"] = json!(!dry);
-        } else { *out += &output::report(&report, dry); }
+        } else {
+            *out += &step_out;
+            *out += &output::report(&report, dry);
+        }
+    } else if !json_out {
+        *out += &step_out;
     }
     if json_out { *out += &format!("{v}\n"); }
     if cmd == "new" && a.has("open") && !dry && let Some(path) = v.get("path").and_then(Value::as_str) {

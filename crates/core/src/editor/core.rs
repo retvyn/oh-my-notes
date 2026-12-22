@@ -1,6 +1,6 @@
 use crate::model::*;
 use super::json::{self, JsonFormat, JsonFormatError};
-use super::perf_trail::{self, Changes, Copying, DocCopy, EditTrail, Kept, Places, SlowCopy, StructuralHint};
+use super::perf_trail::{self, Changes, Copying, DocCopy, EditTrail, InlinePath, Kept, Places, SlowCopy, StructuralHint};
 use std::cell::{Cell, RefCell};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Range;
@@ -786,9 +786,26 @@ impl Core {
         rs
     }
 
+    fn inline_path(&self, id: BlockId) -> Option<InlinePath> {
+        if let Some(p) = self.places.borrow().find_inline(&self.doc.blocks, id) {
+            self.path_hits.set(self.path_hits.get().saturating_add(1));
+            return Some(p);
+        }
+        let (misses, need) = self.path_misses.get();
+        if misses + 1 < need {
+            self.path_misses.set((misses + 1, need));
+            return find_path(&self.doc.blocks, id).map(InlinePath::Heap);
+        }
+        let need = if self.path_hits.get() < 64 { (need * 2).min(1 << 16) } else { 1 };
+        self.path_misses.set((0, need));
+        self.places.borrow_mut().fill(&self.doc.blocks);
+        self.path_hits.set(0);
+        self.places.borrow().find_inline(&self.doc.blocks, id)
+    }
+
     fn with_path<R>(&self, id: BlockId, f: impl FnOnce(&[Seg]) -> R) -> Option<R> {
-        let p = self.path(id)?;
-        Some(f(&p))
+        let p = self.inline_path(id)?;
+        Some(f(p.as_slice()))
     }
 
     pub fn text_of(&self, id: BlockId) -> Option<&RichText> {
@@ -799,28 +816,15 @@ impl Core {
     }
 
     pub fn path(&self, id: BlockId) -> Option<Path> {
-        if let Some(p) = self.places.borrow().find(&self.doc.blocks, id) {
-            self.path_hits.set(self.path_hits.get().saturating_add(1));
-            return Some(p);
-        }
-        let (misses, need) = self.path_misses.get();
-        if misses + 1 < need {
-            self.path_misses.set((misses + 1, need));
-            return find_path(&self.doc.blocks, id);
-        }
-        let need = if self.path_hits.get() < 64 { (need * 2).min(1 << 16) } else { 1 };
-        self.path_misses.set((0, need));
-        self.places.borrow_mut().fill(&self.doc.blocks);
-        self.path_hits.set(0);
-        self.places.borrow().find(&self.doc.blocks, id)
+        self.inline_path(id).map(InlinePath::into_vec)
     }
 
     pub fn text_mut(&mut self, id: BlockId) -> Option<&mut RichText> {
         if id == TITLE {
             return Some(&mut self.doc.title);
         }
-        let p = self.path(id)?;
-        block_at_mut(&mut self.doc.blocks, &p).filter(|b| b.kind.has_text()).map(|b| &mut b.text)
+        let p = self.inline_path(id)?;
+        block_at_mut(&mut self.doc.blocks, p.as_slice()).filter(|b| b.kind.has_text()).map(|b| &mut b.text)
     }
 
     pub fn block(&self, id: BlockId) -> Option<&Block> {
@@ -829,8 +833,8 @@ impl Core {
 
     pub fn block_mut(&mut self, id: BlockId) -> Option<&mut Block> {
         self.bump_structural();
-        let p = self.path(id)?;
-        block_at_mut(&mut self.doc.blocks, &p)
+        let p = self.inline_path(id)?;
+        block_at_mut(&mut self.doc.blocks, p.as_slice())
     }
 
     fn bump_structural(&mut self) {
@@ -3018,14 +3022,36 @@ impl Core {
         if self.sel.is_collapsed() && p.offset > 0 {
             self.sel.anchor = Pos::new(p.block, 0);
         }
+        for s in &mut self.extra_sels {
+            let ep = s.head;
+            if s.is_collapsed() && ep.offset > 0 {
+                s.anchor = Pos::new(ep.block, 0);
+            }
+        }
         self.backspace();
     }
 
     pub fn delete_word_back(&mut self) {
         let p = self.sel.head;
-        if self.sel.is_collapsed() && p.offset > 0 {
-            let t = &self.text_of(p.block).unwrap().text;
-            self.sel.anchor = Pos::new(p.block, prev_word(t, p.offset));
+        if self.sel.is_collapsed()
+            && p.offset > 0
+            && let Some(t) = self.text_of(p.block)
+        {
+            self.sel.anchor = Pos::new(p.block, prev_word(&t.text, p.offset));
+        }
+        let updates: Vec<(usize, usize)> = self
+            .extra_sels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                (s.is_collapsed() && s.head.offset > 0)
+                    .then(|| self.text_of(s.head.block).map(|t| (i, prev_word(&t.text, s.head.offset))))
+                    .flatten()
+            })
+            .collect();
+        for (i, off) in updates {
+            let b = self.extra_sels[i].head.block;
+            self.extra_sels[i].anchor = Pos::new(b, off);
         }
         self.backspace();
     }
@@ -3688,7 +3714,7 @@ impl Core {
         match self.parent_of(target) {
             None => true,
             Some(col) if matches!(col.kind, BlockKind::Column { .. }) => self.parent_of(col.id)
-                .is_some_and(|grid| matches!(grid.kind, BlockKind::Grid) && grid.children.len() < MAX_COLUMNS),
+                .is_some_and(|grid| matches!(grid.kind, BlockKind::Grid) && grid.children.len() < crate::model::MAX_IMAGE_ROW_COLS),
             _ => false,
         }
     }
@@ -4627,7 +4653,7 @@ impl Core {
         self.select_range(anchor, head);
     }
 
-    fn select_range(&mut self, anchor: BlockId, head: BlockId) {
+    pub(crate) fn select_range(&mut self, anchor: BlockId, head: BlockId) {
         if self.composition.is_some() {
             self.finish_composition();
         }
@@ -6154,7 +6180,8 @@ impl Core {
             .map(|(sel, primary)| {
                 let lo = sel.anchor.offset.min(sel.head.offset);
                 let hi = sel.anchor.offset.max(sel.head.offset);
-                (sel, primary, lo..hi, s.to_string())
+                let text = if sel.head.block == TITLE { s.replace('\n', "") } else { s.to_string() };
+                (sel, primary, lo..hi, text)
             })
             .collect();
         self.apply_multi_edits(EditKind::Typing, specs);
@@ -6182,6 +6209,62 @@ impl Core {
                     let start = prev_grapheme(&t.text, lo);
                     any |= start < lo;
                     start..lo
+                } else {
+                    lo..lo
+                };
+                (sel, primary, r, String::new())
+            })
+            .collect();
+        if any {
+            self.apply_multi_edits(EditKind::Delete, specs);
+        }
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        if self.composition.is_some() {
+            self.finish_composition();
+        }
+        if !self.extra_sels.is_empty() {
+            self.multi_delete_word_forward();
+            return;
+        }
+        if !self.sel.is_collapsed() {
+            self.delete_selection();
+            return;
+        }
+        let h = self.sel.head;
+        let text = self.text_of(h.block).map(|t| t.text.clone()).unwrap_or_default();
+        if h.offset < text.len() {
+            let e = next_word(&text, h.offset);
+            self.sel = Selection { anchor: h, head: Pos::new(h.block, e) };
+            self.delete_selection();
+        } else {
+            self.delete_forward();
+        }
+    }
+
+    fn multi_delete_word_forward(&mut self) {
+        self.normalize_extra_sels();
+        if self.extra_sels.is_empty() {
+            self.delete_word_forward();
+            return;
+        }
+        let mut any = false;
+        let specs: Vec<_> = self
+            .multi_cursors_ordered()
+            .into_iter()
+            .map(|(sel, primary)| {
+                let lo = sel.anchor.offset.min(sel.head.offset);
+                let hi = sel.anchor.offset.max(sel.head.offset);
+                let r = if lo < hi {
+                    any = true;
+                    lo..hi
+                } else if let Some(t) = self.text_of(sel.head.block)
+                    && lo < t.len()
+                {
+                    let end = next_word(&t.text, lo);
+                    any |= end > lo;
+                    lo..end
                 } else {
                     lo..lo
                 };
@@ -10160,5 +10243,32 @@ mod tests {
         }
         assert!(redos > undos);
         assert_eq!(c.doc.blocks.last().unwrap().id, t1_id);
+    }
+
+    #[test]
+    fn multi_cursor_word_deletes_and_title_newline_sanitization() {
+        let mut doc = Document::default();
+        doc.title = RichText::plain("Title");
+        doc.blocks = vec![Block::text("hello world"), Block::text("foo bar")];
+        let (b0, b1) = (doc.blocks[0].id, doc.blocks[1].id);
+        let mut c = Core::new(doc);
+
+        c.sel = Selection::caret(Pos::new(b0, 0));
+        c.add_cursor(Pos::new(b1, 0));
+        c.delete_word_forward();
+        assert_eq!(c.doc.blocks[0].text.text, " world");
+        assert_eq!(c.doc.blocks[1].text.text, " bar");
+
+        c.sel = Selection::caret(Pos::new(b0, c.doc.blocks[0].text.len()));
+        c.add_cursor(Pos::new(b1, c.doc.blocks[1].text.len()));
+        c.delete_word_back();
+        assert_eq!(c.doc.blocks[0].text.text, " ");
+        assert_eq!(c.doc.blocks[1].text.text, " ");
+
+        c.sel = Selection::caret(Pos::new(TITLE, 5));
+        c.add_cursor(Pos::new(b0, 1));
+        c.insert_text("A\nB");
+        assert!(!c.doc.title.text.contains('\n'), "TITLE must never receive newlines: {:?}", c.doc.title.text);
+        assert_eq!(c.doc.title.text, "TitleAB");
     }
 }

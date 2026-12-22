@@ -52,6 +52,7 @@ pub(crate) struct Landed {
     pub ed: Entity<Editor>,
     pub here: bool,
     pub clean: bool,
+    pub retry: bool,
     pub done: Option<(SavedRow, anyhow::Result<(Meta, bool)>)>,
 }
 
@@ -132,10 +133,18 @@ impl Autosave {
 
     pub(crate) fn ready(&mut self, store: &SharedStore, cx: &App) -> Option<Task<()>> {
         let j = self.job.as_ref()?;
-        let Hop::Prepared(mut job) = std::mem::replace(&mut *j.slot.0.lock().unwrap_or_else(|e| e.into_inner()), Hop::Writing) else {
-            return None;
+        let mut job = {
+            let mut guard = j.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(*guard, Hop::Prepared(_)) {
+                return None;
+            }
+            match std::mem::replace(&mut *guard, Hop::Writing) {
+                Hop::Prepared(job) => job,
+                _ => unreachable!(),
+            }
         };
         if !store.with(Some(&j.id), |s| Ok(s.save_job_ready(&mut job))).unwrap_or(false) {
+            set(&j.slot, Hop::Prepared(job));
             self.job = None;
             return None;
         }
@@ -164,6 +173,7 @@ impl Autosave {
             Hop::Prepared(mut job) => store.with(Some(&id), |s| Ok(s.save_job_ready(&mut job))).unwrap_or(false).then(|| job.run()),
             Hop::Preparing | Hop::Writing => None,
         };
+        let mut retry = written.is_none();
         let done = written.and_then(|mut w| {
             let (row, copy) = (w.take_row(), w.take_doc());
             if here {
@@ -172,9 +182,12 @@ impl Autosave {
                 off_thread(copy, cx);
             }
             let r = store.with(Some(&id), |s| s.save_done(w));
+            if matches!(r, Ok(None)) {
+                retry = true;
+            }
             row.zip(r.transpose())
         });
-        Some(Landed { id, ed, here, clean, done })
+        Some(Landed { id, ed, here, clean, retry, done })
     }
 
     pub(crate) fn finish_save_job(&mut self, store: &SharedStore, current: Option<&str>, editor: Option<&Entity<Editor>>, cx: &App) -> Option<Landed> {

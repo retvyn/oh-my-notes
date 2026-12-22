@@ -162,8 +162,13 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
             "delete_forward".into()
         }
         7 => {
-            c.delete_word_back();
-            "delete_word_back".into()
+            if rng.chance(50) {
+                c.delete_word_back();
+                "delete_word_back".into()
+            } else {
+                c.delete_word_forward();
+                "delete_word_forward".into()
+            }
         }
         8 => {
             c.indent();

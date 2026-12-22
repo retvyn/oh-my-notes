@@ -231,6 +231,122 @@ pub(super) fn cw_to_lb_rot(rot: Rotation) -> u8 {
     (4 - rot.quarters()) % 4
 }
 
+pub(super) fn can_overwrite_in_place(source: &Path, base_crop: Option<[f32; 4]>) -> bool {
+    if base_crop.is_some() {
+        return false;
+    }
+    matches!(
+        source.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        Some("png" | "jpg" | "jpeg")
+    )
+}
+
+fn xml_escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn svg_rgba(c: RgbaColor) -> (String, f32) {
+    (format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b), f32::from(c.a) / 255.)
+}
+
+fn render_text_labels_post_transform(buf: &mut RgbaBuffer, doc: &AnnotationDoc) {
+    let labels: Vec<_> = doc
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            AnnotationItem::TextLabel { pos, text, color, bg_color, font_scale } if !text.trim().is_empty() => {
+                Some((*pos, text.trim(), *color, *bg_color, *font_scale))
+            }
+            _ => None,
+        })
+        .collect();
+    if labels.is_empty() || buf.width == 0 || buf.height == 0 {
+        return;
+    }
+    let crop = doc.crop.and_then(CropRect::normalized);
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 {} {}">"#,
+        buf.width, buf.height, buf.width, buf.height
+    );
+    let long = buf.width.max(buf.height) as f32;
+    let family = r#"'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', sans-serif"#;
+    let mut any = false;
+    for (pos, text, color, bg_color, font_scale) in labels {
+        let mapped = match crop {
+            Some(c) => {
+                let cw = (c.right - c.left).max(1e-4);
+                let ch = (c.bottom - c.top).max(1e-4);
+                let nx = (pos.x - c.left) / cw;
+                let ny = (pos.y - c.top) / ch;
+                if !(-0.2..=1.2).contains(&nx) || !(-0.2..=1.2).contains(&ny) {
+                    continue;
+                }
+                NormPoint::new(nx.clamp(0., 1.), ny.clamp(0., 1.))
+            }
+            None => pos,
+        };
+        let rot_pt = doc.rotation.rotate_norm(mapped);
+        let ox = rot_pt.x * buf.width as f32;
+        let oy = rot_pt.y * buf.height as f32;
+        let font_px = (14. * font_scale.clamp(0.5, 4.) * (long / 600.).clamp(0.85, 4.0)).round().max(12.);
+        let pad_x = (font_px * 0.42).round();
+        let pad_y = (font_px * 0.24).round();
+        let box_h = (font_px * 1.35 + pad_y * 2.).round();
+        let est_units: f32 = text
+            .chars()
+            .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
+            .sum();
+        let box_w = (est_units * font_px + pad_x * 2.).max(font_px + pad_x * 2.).round();
+        let escaped = xml_escape_text(text);
+        if let Some(bg) = bg_color {
+            let (hex, op) = svg_rgba(bg);
+            svg.push_str(&format!(
+                r#"<rect x="{ox:.1}" y="{oy:.1}" width="{box_w:.1}" height="{box_h:.1}" rx="4" fill="{hex}" fill-opacity="{op:.3}"/>"#
+            ));
+        }
+        let (fg_hex, fg_op) = svg_rgba(color);
+        let tx = ox + pad_x;
+        let ty = oy + pad_y + font_px * 0.96;
+        svg.push_str(&format!(
+            r#"<text x="{tx:.1}" y="{ty:.1}" font-family="{family}" font-size="{font_px:.1}" fill="{fg_hex}" fill-opacity="{fg_op:.3}" xml:space="preserve">{escaped}</text>"#
+        ));
+        any = true;
+    }
+    svg.push_str("</svg>");
+    if !any {
+        return;
+    }
+    let Some(tree) = super::image::svg_tree(svg.as_bytes()) else { return };
+    let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(buf.width, buf.height) else { return };
+    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+    let data = pixmap.data();
+    for y in 0..buf.height {
+        for x in 0..buf.width {
+            let i = ((y as usize) * (buf.width as usize) + (x as usize)) * 4;
+            let a = data[i + 3];
+            if a == 0 {
+                continue;
+            }
+            let af = f32::from(a) / 255.;
+            let r = (f32::from(data[i]) / af).round().clamp(0., 255.) as u8;
+            let g = (f32::from(data[i + 1]) / af).round().clamp(0., 255.) as u8;
+            let b = (f32::from(data[i + 2]) / af).round().clamp(0., 255.) as u8;
+            buf.blend_pixel(x as i32, y as i32, RgbaColor::rgba(r, g, b, a), 1.);
+        }
+    }
+}
+
 pub(crate) fn bake_annotated_image_file(
     source: &Path,
     base_crop: Option<[f32; 4]>,
@@ -246,7 +362,18 @@ pub(crate) fn bake_annotated_image_file(
         let rect = CropRect { left: c[0], top: c[1], right: c[2], bottom: c[3] };
         base = base.crop(rect);
     }
-    let composited = render_annotated_image(&base, doc);
+    let shapes_only = AnnotationDoc {
+        items: doc
+            .items
+            .iter()
+            .filter(|it| !matches!(it, AnnotationItem::TextLabel { .. }))
+            .cloned()
+            .collect(),
+        crop: doc.crop,
+        rotation: doc.rotation,
+    };
+    let mut composited = render_annotated_image(&base, &shapes_only);
+    render_text_labels_post_transform(&mut composited, doc);
     let fmt = format_from_path(source);
     encode_image(&composited, fmt, 90)
 }
@@ -303,14 +430,25 @@ pub(super) fn execute_save_mode(
                 }
             }
         }
-        SaveMode::AllRefs => match overwrite_all_references(vault_root, source_path, expected_scan, &encoded) {
-            Ok(res) => SaveExecution::OverwroteAll {
-                path: res.overwritten_path,
-                ref_count: res.affected_references.len(),
-            },
-            Err(OverwriteAllError::ConcurrentChange { actual, .. }) => SaveExecution::ConcurrentChange(*actual),
-            Err(OverwriteAllError::Io(msg)) => SaveExecution::Failed(msg),
-        },
+        SaveMode::AllRefs => {
+            if !can_overwrite_in_place(source_path, base_crop) {
+                return SaveExecution::Failed(
+                    pick(
+                        "In-place overwrite is disabled for cropped or non-PNG/JPEG images. Save a copy or overwrite current reference instead.",
+                        "已裁剪或非 PNG/JPEG 图片不支持原地覆盖全部引用，请保存副本或仅覆盖当前引用。",
+                    )
+                    .to_string(),
+                );
+            }
+            match overwrite_all_references(vault_root, source_path, expected_scan, &encoded) {
+                Ok(res) => SaveExecution::OverwroteAll {
+                    path: res.overwritten_path,
+                    ref_count: res.affected_references.len(),
+                },
+                Err(OverwriteAllError::ConcurrentChange { actual, .. }) => SaveExecution::ConcurrentChange(*actual),
+                Err(OverwriteAllError::Io(msg)) => SaveExecution::Failed(msg),
+            }
+        }
     }
 }
 
@@ -960,19 +1098,22 @@ pub(super) fn render_save_modal(state: &AnnotatorState, cx: &mut Context<Editor>
                             }),
                         ),
                 )
-                .child(
+                .child({
+                    let allow_all = can_overwrite_in_place(&state.source_path, state.base_crop);
                     Button::new("ann-save-all", ButtonVariant::Primary)
                         .sized(ButtonSize::Sm)
                         .label(pick("Overwrite All Refs", "覆盖全部引用"))
-                        .disabled(modal.saving)
+                        .disabled(modal.saving || !allow_all)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|e, _, window, cx| {
+                            cx.listener(move |e, _, window, cx| {
                                 cx.stop_propagation();
-                                e.annotate_commit_save(SaveMode::AllRefs, window, cx);
+                                if allow_all {
+                                    e.annotate_commit_save(SaveMode::AllRefs, window, cx);
+                                }
                             }),
-                        ),
-                ),
+                        )
+                }),
         );
 
     Some(

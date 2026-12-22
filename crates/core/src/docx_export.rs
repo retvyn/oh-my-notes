@@ -1637,13 +1637,24 @@ pub(crate) fn resolve_image(
     Some(LoadedImage { bytes, ext, mime, width_px, height_px })
 }
 
+fn path_within_roots(cand: &Path, library_dir: Option<&Path>, base_dir: Option<&Path>) -> bool {
+    let Ok(canon) = cand.fs_canonicalize() else {
+        return false;
+    };
+    let check_root = |root: &Path| root.fs_canonicalize().ok().is_some_and(|r| canon.starts_with(&r));
+    if library_dir.is_none() && base_dir.is_none() {
+        return false;
+    }
+    library_dir.is_some_and(check_root) || base_dir.is_some_and(check_root)
+}
+
 pub(crate) fn locate_local_file(src: &str, library_dir: Option<&Path>, base_dir: Option<&Path>) -> Option<PathBuf> {
     let src = src.trim();
     if src.is_empty() || src.starts_with("data:") || src.starts_with('#') || src.starts_with("mailto:") {
         return None;
     }
     if let Some(p) = crate::markdown::file_url(src) {
-        return p.fs_is_file().then_some(p);
+        return (p.fs_is_file() && path_within_roots(&p, library_dir, base_dir)).then_some(p);
     }
     if src.contains("://") {
         return None;
@@ -1651,33 +1662,36 @@ pub(crate) fn locate_local_file(src: &str, library_dir: Option<&Path>, base_dir:
     let decoded = crate::markdown::percent_decode(src);
     if let Some(base) = base_dir {
         for cand in [crate::paths::resolve(src, base), crate::paths::resolve(&decoded, base)] {
-            if cand.fs_is_file() {
+            if cand.fs_is_file() && path_within_roots(&cand, library_dir, base_dir) {
                 return Some(cand);
             }
         }
     }
     if let Some(lib) = library_dir {
-        if let Some(p) = crate::store::export_path_in(lib, src).or_else(|| crate::store::export_path_in(lib, &decoded)) {
+        if let Some(p) = crate::store::export_path_in(lib, src).or_else(|| crate::store::export_path_in(lib, &decoded))
+            && path_within_roots(&p, library_dir, base_dir)
+        {
             return Some(p);
         }
         if let Some(p) = crate::store::image_path_in(lib, src)
             .filter(|p| p.fs_is_file())
             .or_else(|| crate::store::image_path_in(lib, &decoded).filter(|p| p.fs_is_file()))
+            && path_within_roots(&p, library_dir, base_dir)
         {
             return Some(p);
         }
         for cand in [crate::paths::resolve(src, lib), crate::paths::resolve(&decoded, lib)] {
-            if cand.fs_is_file() {
+            if cand.fs_is_file() && path_within_roots(&cand, library_dir, base_dir) {
                 return Some(cand);
             }
         }
     }
     let direct = PathBuf::from(src);
-    if direct.fs_is_absolute() && direct.fs_is_file() {
+    if direct.fs_is_absolute() && direct.fs_is_file() && path_within_roots(&direct, library_dir, base_dir) {
         return Some(direct);
     }
     let direct_dec = PathBuf::from(&decoded);
-    if direct_dec.fs_is_absolute() && direct_dec.fs_is_file() {
+    if direct_dec.fs_is_absolute() && direct_dec.fs_is_file() && path_within_roots(&direct_dec, library_dir, base_dir) {
         return Some(direct_dec);
     }
     None
@@ -2679,5 +2693,59 @@ mod tests {
         assert_eq!(svg_rep.missing_assets, vec!["vector.svg".to_string()]);
         let svg_arc = ZipArchive::open(std::io::Cursor::new(svg_bytes.as_slice()), svg_bytes.len() as u64).unwrap();
         assert!(!svg_arc.entries.iter().any(|e| e.name.ends_with(".svg")));
+    }
+
+    #[test]
+    fn docx_export_blocks_outside_root_and_file_uri_image_exfiltration() {
+        let secret_dir = crate::vfs::TestDir::new("omn-docx-secret");
+        let vault_dir = crate::vfs::TestDir::new("omn-docx-vault");
+        let secret_png = secret_dir.join("secret.png");
+        let png = tiny_png();
+        std::fs::write(&secret_png, &png).unwrap();
+
+        let file_uri = format!("file://{}", secret_png.display());
+        let traversal = format!("../{}/secret.png", secret_dir.path().file_name().unwrap().to_string_lossy());
+        let doc = Document {
+            title: RichText::plain("Security"),
+            blocks: vec![
+                Block::new(
+                    BlockKind::Image {
+                        src_kind: "src".into(),
+                        src: file_uri.clone(),
+                        width: None,
+                        height: None,
+                        caption: None,
+                        crop: None,
+                        share: None,
+                    },
+                    RichText::default(),
+                ),
+                Block::new(
+                    BlockKind::Image {
+                        src_kind: "src".into(),
+                        src: traversal.clone(),
+                        width: None,
+                        height: None,
+                        caption: None,
+                        crop: None,
+                        share: None,
+                    },
+                    RichText::default(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let (_bytes, rep) = export_docx_bytes(
+            &doc,
+            &DocxOptions {
+                library_dir: Some(vault_dir.path()),
+                base_dir: Some(vault_dir.path()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.embedded_images, 0);
+        assert!(rep.missing_assets.contains(&file_uri));
+        assert!(rep.missing_assets.contains(&traversal));
     }
 }

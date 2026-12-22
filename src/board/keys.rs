@@ -193,9 +193,18 @@ pub fn listeners(d: Stateful<Div>, cx: &mut Context<BoardView>) -> Stateful<Div>
         .on_action(cx.listener(|me, _: &ZoomIn, w, cx| run(BoardAction::ZoomIn)(me, w, cx)))
         .on_action(cx.listener(|me, _: &ZoomOut, w, cx| run(BoardAction::ZoomOut)(me, w, cx)))
         .on_action(cx.listener(|me, _: &ResetZoom, w, cx| run(BoardAction::ResetZoom)(me, w, cx)))
-        .on_action(cx.listener(|me, _: &crate::zoom::ZoomInText, w, cx| run(BoardAction::ZoomIn)(me, w, cx)))
-        .on_action(cx.listener(|me, _: &crate::zoom::ZoomOutText, w, cx| run(BoardAction::ZoomOut)(me, w, cx)))
-        .on_action(cx.listener(|me, _: &crate::zoom::ResetTextZoom, w, cx| run(BoardAction::ResetZoom)(me, w, cx)))
+        .on_action(cx.listener(|me, _: &crate::zoom::ZoomInText, w, cx| {
+            if super::note_card::is_drawer_focused(me, w, cx) { cx.propagate(); return; }
+            run(BoardAction::ZoomIn)(me, w, cx);
+        }))
+        .on_action(cx.listener(|me, _: &crate::zoom::ZoomOutText, w, cx| {
+            if super::note_card::is_drawer_focused(me, w, cx) { cx.propagate(); return; }
+            run(BoardAction::ZoomOut)(me, w, cx);
+        }))
+        .on_action(cx.listener(|me, _: &crate::zoom::ResetTextZoom, w, cx| {
+            if super::note_card::is_drawer_focused(me, w, cx) { cx.propagate(); return; }
+            run(BoardAction::ResetZoom)(me, w, cx);
+        }))
         .on_action(cx.listener(|me, _: &ZoomToFit, w, cx| run(BoardAction::ZoomToFit)(me, w, cx)))
         .on_action(cx.listener(|me, _: &ZoomToSelection, w, cx| run(BoardAction::ZoomToSelection)(me, w, cx)))
         .on_action(cx.listener(|me, _: &ZoomToFitSelection, w, cx| run(BoardAction::ZoomToFitSelection)(me, w, cx)))

@@ -1864,21 +1864,39 @@ pub struct RewriteTarget {
 
 pub fn capture_target(core: &Core) -> Option<RewriteTarget> {
     let block_sel = core.in_block_mode().then(|| core.block_sel_ids());
+    let mut sel = core.sel;
     let original_text = if let Some(ids) = &block_sel {
         let mut parts = Vec::new();
-        for &id in ids {
+        for id in core.text_blocks_in(ids) {
             if let Some(t) = core.text_of(id) {
                 parts.push(t.plain_text());
             }
         }
         parts.join("\n")
+    } else if core.sel.is_collapsed() && core.sel.head.block != TITLE {
+        if let Some(t) = core.text_of(core.sel.head.block) {
+            let plain = t.plain_text();
+            if !plain.trim().is_empty() {
+                sel = Selection {
+                    anchor: Pos::new(core.sel.head.block, 0),
+                    head: Pos::new(core.sel.head.block, t.len()),
+                };
+            }
+            plain
+        } else {
+            String::new()
+        }
     } else {
         core.selected_text()
     };
     if original_text.trim().is_empty() {
         return None;
     }
-    let (s, e) = core.ordered();
+    let (s, e) = if sel == core.sel {
+        core.ordered()
+    } else {
+        (sel.anchor, sel.head)
+    };
     let context_before = core
         .text_of(s.block)
         .map(|t| t.slice(0..s.offset.min(t.len())).plain_text())
@@ -1888,7 +1906,7 @@ pub fn capture_target(core: &Core) -> Option<RewriteTarget> {
         .map(|t| t.slice(e.offset.min(t.len())..t.len()).plain_text())
         .filter(|s| !s.trim().is_empty());
     Some(RewriteTarget {
-        sel: core.sel,
+        sel,
         block_sel,
         original_text,
         context_before,
@@ -1909,12 +1927,8 @@ pub fn apply_replace(core: &mut Core, target: &RewriteTarget, proposal: &str) ->
     if let Some(ids) = &target.block_sel {
         let valid: Vec<BlockId> = ids.iter().copied().filter(|id| core.path(*id).is_some()).collect();
         if let (Some(&first), Some(&last)) = (valid.first(), valid.last()) {
-            let end_off = core.text_of(last).map_or(0, |t| t.len());
-            core.block_sel = None;
-            core.sel = Selection {
-                anchor: Pos::new(first, 0),
-                head: Pos::new(last, end_off),
-            };
+            core.select_range(first, last);
+            core.paste_over_block_sel();
             core.paste_markdown(proposal);
             return true;
         }
@@ -2490,5 +2504,30 @@ mod tests {
         assert_eq!(core.doc.blocks[0].text.plain_text(), "First paragraph.");
         assert_eq!(core.doc.blocks[1].text.plain_text(), "Second paragraph.");
         assert!(!core.undo());
+    }
+
+    #[test]
+    fn collapsed_caret_and_block_sel_capture_and_replace() {
+        let mut doc = Document::default();
+        doc.title = crate::model::RichText::plain("Doc Title");
+        doc.blocks = vec![Block::text("First paragraph."), Block::text("Second paragraph.")];
+        let (b0, b1) = (doc.blocks[0].id, doc.blocks[1].id);
+        let mut core = Core::new(doc);
+
+        core.sel = Selection::caret(Pos::new(crate::editor::core::TITLE, 0));
+        assert!(capture_target(&core).is_none());
+
+        core.sel = Selection::caret(Pos::new(b0, 3));
+        let target = capture_target(&core).expect("collapsed caret in paragraph captures block");
+        assert_eq!(target.original_text, "First paragraph.");
+        assert!(apply_replace(&mut core, &target, "Updated first."));
+        assert_eq!(core.doc.blocks[0].text.plain_text(), "Updated first.");
+
+        core.block_sel = Some(crate::editor::core::BlockSel { anchor: b0, head: b1 });
+        let bs_target = capture_target(&core).expect("block_sel captures all selected text blocks");
+        assert_eq!(bs_target.original_text, "Updated first.\nSecond paragraph.");
+        assert!(apply_replace(&mut core, &bs_target, "Replaced both blocks."));
+        assert_eq!(core.doc.blocks.len(), 1);
+        assert_eq!(core.doc.blocks[0].text.plain_text(), "Replaced both blocks.");
     }
 }

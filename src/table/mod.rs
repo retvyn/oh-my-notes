@@ -82,8 +82,18 @@ impl BaseState {
         let key = hub_key(path);
         if let Some(s) = cx.default_global::<Hub>().0.get(&key).and_then(|w| w.upgrade()) { return s; }
         let path = path.to_path_buf();
+        let store = cx.try_global::<crate::shared_store::SharedStore>().cloned();
         let s = cx.new(|cx| {
-            let read_only = path.components().any(|c| c.as_os_str() == ".ohmynote") && path.components().any(|c| c.as_os_str() == "history");
+            let locked = fdl_core::lock::lock_flag(&path)
+                || store
+                    .as_ref()
+                    .and_then(|st| {
+                        let key = st.folder_of_path(&path)?;
+                        let rel = path.strip_prefix(st.top_path(&key)?).ok()?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+                        st.listed(|tops| tops.iter().filter(|r| r.0 == key).flat_map(|r| &r.1).find(|e| e.meta.rel == rel).map(|e| e.id.clone()))
+                    })
+                    .is_some_and(|id| store.as_ref().is_some_and(|st| st.is_locked(&id)));
+            let read_only = locked || (path.components().any(|c| c.as_os_str() == ".ohmynote") && path.components().any(|c| c.as_os_str() == "history"));
             let mut s = BaseState { doc: Doc::default(), path: path.clone(), error: None, stamp: None, save: None, read_only, folder: None };
             s.read();
             cx.on_release(|s: &mut BaseState, _| s.write()).detach();
@@ -100,9 +110,24 @@ impl BaseState {
         if let Some(s) = cx.default_global::<Hub>().0.get(&key).and_then(|w| w.upgrade()) { return s; }
         let dir = dir.to_path_buf();
         let store = cx.try_global::<crate::shared_store::SharedStore>().cloned();
+        let folder_locked = fdl_core::lock::lock_flag(&dir)
+            || store.as_ref().is_some_and(|st| {
+                let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                let want = real(&dir);
+                if let Some((k, _)) = st.top_keys_dirs().into_iter().find(|(_, p)| real(p) == want) {
+                    return st.is_locked(&crate::shared_store::top_row(&k));
+                }
+                let found = st.listed(|tops| {
+                    tops.iter()
+                        .flat_map(|r| &r.1)
+                        .find(|e| e.meta.folder.is_some() && st.folder_dir(Some(&e.id)).is_some_and(|d| real(&d) == want))
+                        .map(|e| e.id.clone())
+                });
+                found.is_some_and(|id| st.is_locked(&id))
+            });
         let s = cx.new(|cx| {
             let src = FolderSource { map: Default::default(), name: name.to_string(), asked: HashSet::new(), views: views.unwrap_or_default(), cache: Default::default(), loading: None, store };
-            let mut s = BaseState { doc: Doc::default(), path: dir.clone(), error: None, stamp: None, save: None, read_only: false, folder: Some(src) };
+            let mut s = BaseState { doc: Doc::default(), path: dir.clone(), error: None, stamp: None, save: None, read_only: folder_locked, folder: Some(src) };
             s.read_folder(cx);
             cx.on_release(|s: &mut BaseState, _| s.write()).detach();
             s
@@ -207,23 +232,69 @@ impl BaseState {
         self.folder.as_ref().and_then(|s| s.map.rows.get(&rec)).is_some_and(|r| r.has_body)
     }
 
-    pub fn write_folder_body(&mut self, rec: RecId, body: &crate::model::Document) -> bool {
-        if self.read_only { return false; }
-        let Some(file) = self.folder_page(rec) else { return false };
-        let store = self.folder.as_ref().and_then(|s| s.store.clone());
-        match write_folder_body_file(store.as_ref(), &file, body) {
-            Ok(wrote) => {
-                if let Some(src) = self.folder.as_mut() && let Some(row) = src.map.rows.get_mut(&rec) {
-                    row.has_body = !blocks_are_empty(&body.blocks);
-                }
-                if wrote { self.stamp = Self::folder_stamp(&self.path); }
-                wrote
+    pub(crate) fn folder_doc_id(&self, rec: RecId) -> Option<String> {
+        let file = self.folder_page(rec)?;
+        let st = self.folder.as_ref()?.store.as_ref()?;
+        store_doc_id_for_file(st, &file)
+    }
+
+    pub(crate) fn read_folder_body_doc(&self, rec: RecId) -> Result<(crate::model::Document, bool), bool> {
+        let Some(file) = self.folder_page(rec) else {
+            return Ok((crate::model::Document::default(), false));
+        };
+        let store = self.folder.as_ref().and_then(|s| s.store.as_ref());
+        let id = store.and_then(|st| store_doc_id_for_file(st, &file));
+        let locked = fdl_core::lock::lock_flag(&file)
+            || id.as_deref().is_some_and(|id| store.is_some_and(|st| st.is_locked(id)));
+        if let (Some(st), Some(id)) = (store, id.as_deref())
+            && st.is_encrypted(id)
+        {
+            if !st.is_unlocked(id) {
+                return Err(true);
             }
-            Err(e) => {
-                log::error!("记录正文写入失败 {}: {e:#}", file.display());
-                false
-            }
+            return match st.load(id) {
+                Ok(doc) => Ok((doc, locked)),
+                Err(_) => Err(true),
+            };
         }
+        if fdl_core::doc_crypto::is_encrypted_file(&file) {
+            return Err(true);
+        }
+        match folder::read_body_doc(&file) {
+            Ok(doc) => Ok((doc, locked)),
+            Err(_) => Err(false),
+        }
+    }
+
+    pub(crate) fn write_folder_body_result(&mut self, rec: RecId, body: &crate::model::Document) -> anyhow::Result<bool> {
+        if self.read_only { anyhow::bail!("Database is read-only"); }
+        let Some(file) = self.folder_page(rec) else { return Ok(false) };
+        let store = self.folder.as_ref().and_then(|s| s.store.clone());
+        let wrote = write_folder_body_file(store.as_ref(), &file, body)?;
+        if let Some(src) = self.folder.as_mut() && let Some(row) = src.map.rows.get_mut(&rec) {
+            row.has_body = !blocks_are_empty(&body.blocks);
+        }
+        if wrote { self.stamp = Self::folder_stamp(&self.path); }
+        Ok(wrote)
+    }
+
+    pub(crate) fn write_folder_body_in(&mut self, rec: RecId, body: &crate::model::Document, cx: &mut Context<Self>) -> anyhow::Result<bool> {
+        let wrote = self.write_folder_body_result(rec, body)?;
+        if wrote {
+            let (me, path) = (cx.entity_id(), self.path.clone());
+            let doc_id = self.folder_doc_id(rec);
+            let store = self.folder.as_ref().and_then(|s| s.store.clone());
+            cx.defer(move |cx| {
+                others_follow(me, &path, cx);
+                if let (Some(id), Some(st)) = (doc_id, store)
+                    && let Ok(full_doc) = st.load(&id)
+                {
+                    let core = crate::editor::core::Core::new(full_doc);
+                    crate::app::Workspace::mirror_note(&id, &core, cx);
+                }
+            });
+        }
+        Ok(wrote)
     }
 
     fn read(&mut self) {
@@ -302,14 +373,16 @@ impl BaseState {
     }
 }
 
+fn store_doc_id_for_file(st: &crate::shared_store::SharedStore, file: &Path) -> Option<String> {
+    let key = st.folder_of_path(file)?;
+    let rel = file.strip_prefix(st.top_path(&key)?).ok()?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    st.listed(|tops| tops.iter().filter(|r| r.0 == key).flat_map(|r| &r.1).find(|e| e.meta.rel == rel && e.meta.folder.is_none()).map(|e| e.id.clone()))
+}
+
 fn write_folder_body_file(store: Option<&crate::shared_store::SharedStore>, file: &Path, body: &crate::model::Document) -> anyhow::Result<bool> {
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
     let parent = file.parent().map(Path::to_path_buf);
-    let id = store.and_then(|st| {
-        let key = st.folder_of_path(file)?;
-        let rel = file.strip_prefix(st.top_path(&key)?).ok()?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-        st.listed(|tops| tops.iter().filter(|r| r.0 == key).flat_map(|r| &r.1).find(|e| e.meta.rel == rel && e.meta.folder.is_none()).map(|e| e.id.clone()))
-    });
+    let id = store.and_then(|st| store_doc_id_for_file(st, file));
     match (store, id) {
         (Some(st), Some(id)) => {
             let mut changed = false;
@@ -320,7 +393,15 @@ fn write_folder_body_file(store: Option<&crate::shared_store::SharedStore>, file
             }))?;
             Ok(changed)
         }
-        _ => Ok(folder::write_body_doc(file, body)?),
+        _ => {
+            if fdl_core::doc_crypto::is_encrypted_file(file) {
+                anyhow::bail!("Refusing to overwrite encrypted document");
+            }
+            if fdl_core::lock::lock_flag(file) {
+                anyhow::bail!("Refusing to overwrite locked document");
+            }
+            Ok(folder::write_body_doc(file, body)?)
+        }
     }
 }
 
@@ -482,6 +563,7 @@ pub struct TableView {
     pub view: ViewId,
     pub full: bool,
     pub standalone: bool,
+    pub host_read_only: bool,
     pub height: f32,
     pub custom_height: Option<f32>,
     pub linked_doc_id: Option<String>,
@@ -589,7 +671,7 @@ impl TableView {
         let custom_height = (!standalone && (shown.height - DEFAULT_HEIGHT).abs() > 1. && shown.height >= INLINE_MIN_H)
             .then(|| shown.height.clamp(INLINE_MIN_H, INLINE_MAX_H));
         TableView {
-            state, focus: cx.focus_handle(), table, view, full, standalone, height: shown.height, custom_height, linked_doc_id: shown.doc_id.clone(), linked_title: None,
+            state, focus: cx.focus_handle(), table, view, full, standalone, host_read_only: false, height: shown.height, custom_height, linked_doc_id: shown.doc_id.clone(), linked_title: None,
             result: Default::default(), tops: Default::default(), order: Default::default(), row_of: Default::default(), result_key: (u64::MAX, 0, 0, 0, 0),
             sel: None, rows_sel: HashSet::new(), col_sel: vec![], editing: None, input, aux, scroll: point(0., 0.),
             body: Rc::new(Cell::new(Bounds::default())), lanes: Cell::new((0., 0.)), drag: None, filled: None, popup: None, dropdown: None, rename: None,
@@ -599,6 +681,23 @@ impl TableView {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) { window.focus(&self.focus, cx); }
+
+    pub fn set_host_read_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.host_read_only == on {
+            record::sync_body_read_only(self, cx);
+            return;
+        }
+        if on {
+            self.commit_pending(cx);
+        }
+        self.host_read_only = on;
+        record::sync_body_read_only(self, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn is_read_only(&self, cx: &App) -> bool {
+        self.host_read_only || self.state.read(cx).read_only
+    }
 
     pub fn set_custom_height(&mut self, height: Option<f32>, cx: &mut Context<Self>) {
         self.custom_height = height.map(|h| h.clamp(INLINE_MIN_H, INLINE_MAX_H));
@@ -620,6 +719,10 @@ impl TableView {
     }
 
     pub(super) fn commit_doc<R>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Doc) -> R) -> R {
+        if self.host_read_only {
+            let mut scratch = self.state.read(cx).doc.clone();
+            return f(&mut scratch);
+        }
         self.state.update(cx, |s, cx| s.edit(cx, f))
     }
 

@@ -13,6 +13,8 @@ use crate::session::{Session, arg, flag, num};
 
 pub(crate) struct OpenTable {
     pub(crate) src: String,
+    top: String,
+    doc_id: Option<String>,
     path: PathBuf,
     stamp: Option<u64>,
     pub(crate) doc: ops::Doc,
@@ -368,13 +370,15 @@ impl Session {
     pub(crate) fn open_table(&mut self, a: &Value) -> R<(usize, TableId)> {
         let tref = self.table_ref(a)?;
         let i = self.doc_arg(a)?;
-        let path = self.top_dir(&self.docs[i].top).join(&tref.src);
+        let top = self.docs[i].top.clone();
+        let doc_id = self.docs[i].id.clone();
+        let path = self.top_dir(&top).join(&tref.src);
         let k = match self.tables.iter().position(|t| t.path == path) {
             Some(k) => k,
             None => {
                 let stamp = sqlite::stamp(&path);
                 let base = sqlite::load(&path).map_err(|e| fail("io", format!("{}: {e:#}", tref.src)))?;
-                self.tables.push(OpenTable { src: tref.src.clone(), path, stamp, doc: ops::Doc::new(base), log: vec![] });
+                self.tables.push(OpenTable { src: tref.src.clone(), top, doc_id, path, stamp, doc: ops::Doc::new(base), log: vec![] });
                 self.tables.len() - 1
             }
         };
@@ -605,6 +609,18 @@ impl Session {
 
     pub(crate) fn save_tables(&mut self) -> R<Vec<Value>> {
         let mut out = vec![];
+        let dirty_targets: Vec<(String, Option<String>, String, PathBuf)> = self.tables.iter()
+            .filter(|t| t.dirty())
+            .map(|t| (t.top.clone(), t.doc_id.clone(), t.src.clone(), t.path.clone()))
+            .collect();
+        for (top, doc_id, src, path) in dirty_targets {
+            let store = self.lib(&top)?;
+            if let Some(id) = doc_id.as_deref() {
+                store.ensure_unlocked(id).map_err(|e| crate::fail::from_store(e, Some(&src)))?;
+            } else if fdl_core::lock::lock_flag(&path) {
+                return Err(fail("locked", format!("{src} is locked")));
+            }
+        }
         for t in self.tables.iter_mut().filter(|t| t.dirty()) {
             sqlite::save(&t.path, &t.doc.base, &t.doc.dirty).map_err(|e| fail("io", format!("{}: {e:#}", t.src)))?;
             t.doc.dirty = Default::default();

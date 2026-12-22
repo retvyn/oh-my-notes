@@ -51,8 +51,14 @@ pub fn read_page(path: &Path) -> std::io::Result<(String, String)> {
 
 fn read_page_meta(path: &Path) -> std::io::Result<(String, String, bool)> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let text = std::fs::read_to_string(path)?;
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s).to_string();
+    if crate::doc_crypto::is_encrypted_file(path) {
+        return Ok((stem, String::new(), false));
+    }
+    let text = std::fs::read_to_string(path)?;
+    if crate::doc_crypto::is_encrypted_bytes(text.as_bytes()) {
+        return Ok((stem, String::new(), false));
+    }
     Ok(match page_kind(name) {
         Some(false) => {
             let doc = crate::docxml::parse(&text).map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -68,8 +74,14 @@ fn read_page_meta(path: &Path) -> std::io::Result<(String, String, bool)> {
 }
 
 pub fn read_body_doc(path: &Path) -> std::io::Result<crate::model::Document> {
+    if crate::doc_crypto::is_encrypted_file(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "encrypted document"));
+    }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let text = std::fs::read_to_string(path)?;
+    if crate::doc_crypto::is_encrypted_bytes(text.as_bytes()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "encrypted document"));
+    }
     let blocks = match page_kind(name) {
         Some(false) => crate::docxml::parse(&text).map_err(|e| std::io::Error::other(e.to_string()))?.blocks,
         _ => crate::markdown::parse_file(&text, "", path.parent()).blocks,

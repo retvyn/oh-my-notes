@@ -19,7 +19,6 @@ use fdl_core::board::note_card::{
     resolve_card_colors, set_note_card_color, toggle_note_card_collapsed, update_note_card_doc_ref,
     update_note_card_preview,
 };
-use super::random::random_id;
 use super::types::{BindMode, Element, ElementType, Roundness, roundness};
 use super::viewport::{Fit, FitOpts, zoom_to_fit_bounds};
 use super::{BoardEvent, BoardView, FIT_OFFSETS, Hooks};
@@ -74,6 +73,7 @@ pub struct OpenCardDrawer {
     pub doc_id: String,
     pub rel_path: String,
     pub persisted: bool,
+    pub target_read_only: bool,
     pub editor: Entity<Editor>,
     pub dirty: bool,
     pub save: Option<Task<()>>,
@@ -312,18 +312,42 @@ fn resolve_store_note_id(store: &SharedStore, doc_id: &str, rel_path: &str) -> O
     None
 }
 
+enum NoteLookup {
+    Loaded(LoadedStoreNote),
+    LockedEncrypted,
+    Missing,
+}
+
+#[cfg(test)]
+impl NoteLookup {
+    fn expect(self, msg: &str) -> LoadedStoreNote {
+        match self {
+            Self::Loaded(l) => l,
+            _ => panic!("{msg}"),
+        }
+    }
+}
+
 fn load_note_from_store(
     store: &SharedStore,
     doc_id: &str,
     rel_path: &str,
     has_peer: bool,
-) -> Option<LoadedStoreNote> {
-    let (id, rel) = resolve_store_note_id(store, doc_id, rel_path)?;
+) -> NoteLookup {
+    let Some((id, rel)) = resolve_store_note_id(store, doc_id, rel_path) else {
+        return NoteLookup::Missing;
+    };
+    if store.is_encrypted(&id) && !store.is_unlocked(&id) {
+        return NoteLookup::LockedEncrypted;
+    }
     let doc = match store.load_for_edit(&id, has_peer) {
         Ok(d) => d,
         Err(e) => {
             log::error!("note card load failed {id}: {e:#}");
-            return None;
+            if e.downcast_ref::<fdl_core::doc_crypto::CryptoError>().is_some() {
+                return NoteLookup::LockedEncrypted;
+            }
+            return NoteLookup::Missing;
         }
     };
     let meta = store.listed(|tops| {
@@ -335,7 +359,7 @@ fn load_note_from_store(
     let doc_dir = store
         .file_path(&id)
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    Some(LoadedStoreNote {
+    NoteLookup::Loaded(LoadedStoreNote {
         doc_id: id,
         rel_path: if rel.is_empty() { rel_path.to_string() } else { rel },
         doc,
@@ -521,15 +545,15 @@ pub fn create_blank_note_card(
     } else {
         title.trim().to_string()
     };
-    let (doc_id, rel_path, final_title, excerpt) =
-        create_store_note(&default_title, "", false, None, cx).unwrap_or_else(|| {
-            (
-                format!("note-{}", random_id()),
-                String::new(),
-                default_title,
-                String::new(),
-            )
-        });
+    let Some((doc_id, rel_path, final_title, excerpt)) =
+        create_store_note(&default_title, "", false, None, cx)
+    else {
+        cx.emit(BoardEvent::Toast(
+            ToastTone::Error,
+            pick("Could not create note file in library", "无法在文档库中创建笔记文件").to_string(),
+        ));
+        return;
+    };
     let item = LibraryNoteItem {
         id: doc_id,
         rel_path,
@@ -563,15 +587,15 @@ pub fn create_linked_child_note(
     };
     let parent_folder = note_parent_folder(&parent_data.doc_id, cx);
     let title = pick("Untitled Note", "未命名笔记");
-    let (doc_id, rel_path, final_title, excerpt) =
-        create_store_note(title, "", false, parent_folder.as_deref(), cx).unwrap_or_else(|| {
-            (
-                format!("note-{}", random_id()),
-                String::new(),
-                title.to_string(),
-                String::new(),
-            )
-        });
+    let Some((doc_id, rel_path, final_title, excerpt)) =
+        create_store_note(title, "", false, parent_folder.as_deref(), cx)
+    else {
+        cx.emit(BoardEvent::Toast(
+            ToastTone::Error,
+            pick("Could not create note file in library", "无法在文档库中创建笔记文件").to_string(),
+        ));
+        return;
+    };
     let m = me.m.clone();
     let hooks = Hooks(&*m);
     let Some((child, _arrow)) = create_linked_child_card(
@@ -697,17 +721,15 @@ pub fn open_note_in_tab(me: &mut BoardView, card_id: &str, cx: &mut Context<Boar
     else {
         return;
     };
-    let resolved_id = shared_store(cx)
+    let Some((resolved_id, _)) = shared_store(cx)
         .and_then(|s| resolve_store_note_id(&s, &data.doc_id, &data.rel_path))
-        .map(|(id, _)| id)
-        .unwrap_or(data.doc_id);
-    if resolved_id.is_empty() {
+    else {
         cx.emit(BoardEvent::Toast(
             ToastTone::Info,
             pick("No linked note file found", "未找到关联的笔记文件").to_string(),
         ));
         return;
-    }
+    };
     cx.emit(BoardEvent::OpenLink(note_card_doc_url(&resolved_id)));
 }
 
@@ -786,54 +808,47 @@ pub fn open_drawer(
         return;
     };
 
-    let (doc_id, rel_path, doc, meta, doc_dir, persisted, peer) =
-        if let Some(store) = shared_store(cx) {
-            let target_id = resolve_store_note_id(&store, &data.doc_id, &data.rel_path)
-                .map(|(id, _)| id);
-            let peer = target_id.as_deref().and_then(|id| {
-                crate::app::Workspace::showing(id, cx)
-                    .into_iter()
-                    .map(|(_, e)| e)
-                    .next()
-            });
-            if let Some(loaded) =
-                load_note_from_store(&store, &data.doc_id, &data.rel_path, peer.is_some())
-            {
-                (
-                    loaded.doc_id,
-                    loaded.rel_path,
-                    loaded.doc,
-                    loaded.meta,
-                    loaded.doc_dir,
-                    true,
-                    peer,
-                )
-            } else {
-                let d = fdl_core::markdown::parse_file(&data.excerpt, &data.title, None);
-                (
-                    data.doc_id.clone(),
-                    data.rel_path.clone(),
-                    d,
-                    None,
-                    None,
-                    false,
-                    None,
-                )
-            }
-        } else {
-            let d = fdl_core::markdown::parse_file(&data.excerpt, &data.title, None);
-            (
-                data.doc_id.clone(),
-                data.rel_path.clone(),
-                d,
-                None,
-                None,
-                false,
-                None,
-            )
-        };
+    let Some(store) = shared_store(cx) else {
+        cx.emit(BoardEvent::Toast(
+            ToastTone::Info,
+            pick("No linked note file found", "未找到关联的笔记文件").to_string(),
+        ));
+        return;
+    };
+    let target_id = resolve_store_note_id(&store, &data.doc_id, &data.rel_path).map(|(id, _)| id);
+    let peer = target_id.as_deref().and_then(|id| {
+        crate::app::Workspace::showing(id, cx)
+            .into_iter()
+            .map(|(_, e)| e)
+            .next()
+    });
+    let loaded = match load_note_from_store(&store, &data.doc_id, &data.rel_path, peer.is_some()) {
+        NoteLookup::Loaded(l) => l,
+        NoteLookup::LockedEncrypted => {
+            cx.emit(BoardEvent::Toast(
+                ToastTone::Info,
+                crate::crypto_ui::crypto_error_message(&fdl_core::doc_crypto::CryptoError::Locked(data.doc_id.clone())),
+            ));
+            return;
+        }
+        NoteLookup::Missing => {
+            cx.emit(BoardEvent::Toast(
+                ToastTone::Info,
+                pick("No linked note file found", "未找到关联的笔记文件").to_string(),
+            ));
+            return;
+        }
+    };
+    let doc_id = loaded.doc_id;
+    let rel_path = loaded.rel_path;
+    let doc = loaded.doc;
+    let meta = loaded.meta;
+    let doc_dir = loaded.doc_dir;
+    let persisted = true;
+    let target_locked = store.is_locked(&doc_id);
+    let target_read_only = target_locked || meta.as_ref().is_some_and(|m| m.read_only_file() || m.reading);
 
-    let read_only = me.app.view_mode_enabled;
+    let read_only = me.app.view_mode_enabled || target_read_only;
     let editor = cx.new(|cx| {
         let mut e = Editor::new(
             doc,
@@ -850,6 +865,7 @@ pub fn open_drawer(
         e.doc_id = doc_id.clone();
         e.doc_dir = doc_dir;
         e.cat_pinned = false;
+        e.locked = target_locked;
         e.read_only = read_only;
         e
     });
@@ -863,6 +879,12 @@ pub fn open_drawer(
         |me, _, ev: &EditorEvent, window, cx| match ev {
             EditorEvent::Changed => drawer_changed(me, cx),
             EditorEvent::Save => save_drawer(me, cx),
+            EditorEvent::LockedEdit => {
+                cx.emit(BoardEvent::Toast(
+                    ToastTone::Info,
+                    pick("Document is locked — unlock it before editing", "文档已锁定，请先解锁再编辑").to_string(),
+                ));
+            }
             EditorEvent::OpenDoc(target_id) | EditorEvent::OpenDocAt(target_id, _) => {
                 save_drawer(me, cx);
                 let on_board = me
@@ -891,6 +913,7 @@ pub fn open_drawer(
         doc_id,
         rel_path,
         persisted,
+        target_read_only,
         editor,
         dirty: false,
         save: None,
@@ -1021,6 +1044,10 @@ pub fn save_drawer(me: &mut BoardView, cx: &mut Context<BoardView>) {
             }
             Err(e) => {
                 log::error!("note card save failed {doc_id}: {e:#}");
+                cx.emit(BoardEvent::Toast(
+                    ToastTone::Error,
+                    crate::settings::text("保存失败").to_string(),
+                ));
             }
         }
     } else if let Some(d) = me.note_cards.drawer.as_mut() {
@@ -1084,14 +1111,21 @@ pub fn extract_selection_to_card(
     if me.app.view_mode_enabled {
         return;
     }
-    let Some((card_id, doc_id, editor)) = me
+    let Some((card_id, doc_id, target_read_only, editor)) = me
         .note_cards
         .drawer
         .as_ref()
-        .map(|d| (d.card_id.clone(), d.doc_id.clone(), d.editor.clone()))
+        .map(|d| (d.card_id.clone(), d.doc_id.clone(), d.target_read_only, d.editor.clone()))
     else {
         return;
     };
+    if target_read_only {
+        cx.emit(BoardEvent::Toast(
+            ToastTone::Info,
+            pick("Document is locked — unlock it before editing", "文档已锁定，请先解锁再编辑").to_string(),
+        ));
+        return;
+    }
 
     let (selected, source_plain, prefer_markdown) = editor.update(cx, |e, _| {
         let plain = e.core.committed_doc().plain_text();
@@ -1117,17 +1151,20 @@ pub fn extract_selection_to_card(
     };
 
     let parent_folder = note_parent_folder(&doc_id, cx);
-    let created = create_store_note(
+    let Some((new_doc_id, new_rel_path, _, _)) = create_store_note(
         &payload.title,
         &payload.body_markdown,
         prefer_markdown,
         parent_folder.as_deref(),
         cx,
-    );
-    let (new_doc_id, new_rel_path, persisted_new) = match created {
-        Some((id, rel, _, _)) => (id, rel, true),
-        None => (format!("note-{}", random_id()), String::new(), false),
+    ) else {
+        cx.emit(BoardEvent::Toast(
+            ToastTone::Error,
+            pick("Could not create note file in library", "无法在文档库中创建笔记文件").to_string(),
+        ));
+        return;
     };
+    let persisted_new = true;
 
     let backlink_wikilink = payload.backlink_wikilink.clone();
     let link_id = new_doc_id.clone();
@@ -1704,7 +1741,10 @@ pub(crate) fn drawer_panel(
     cx: &mut Context<BoardView>,
 ) -> Option<AnyElement> {
     let d = me.note_cards.drawer.as_ref()?;
-    let w = drawer_width(me).min((f32::from(window.viewport_size().width) - 180.).max(DRAWER_MIN_W));
+    let board_w = f32::from(me.bounds.get().size.width);
+    let avail = if board_w > 1. { board_w } else { f32::from(window.viewport_size().width) };
+    let max_w = (avail - 80.).max(DRAWER_MIN_W).min(avail);
+    let w = drawer_width(me).min(max_w);
     let card_id = d.card_id.clone();
     let card_data = me
         .scene
@@ -1819,7 +1859,7 @@ pub(crate) fn drawer_panel(
                 .text_ellipsis()
                 .child(title),
         )
-        .when(!me.app.view_mode_enabled, |h| {
+        .when(!me.app.view_mode_enabled && !d.target_read_only, |h| {
             h.child(
                 Button::outline("board-nc-extract")
                     .sized(ButtonSize::Sm)

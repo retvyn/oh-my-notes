@@ -1363,6 +1363,9 @@ impl Store {
             }
             if page.to_string_lossy().ends_with(".icloud") { anyhow::bail!("{} is not downloaded from iCloud", page.display()) }
             let bytes = crate::vfs::read(page).with_context(|| format!("reading {}", page.display()))?;
+            if crate::doc_crypto::is_encrypted_bytes(&bytes) {
+                anyhow::bail!("{} is encrypted; unlock or skip asset cleanup to protect encrypted attachments", page.display());
+            }
             let text = if bytes.starts_with(b"SQLite format 3\0") { table_text(page)? } else { String::from_utf8_lossy(&bytes).into_owned() };
             let mut loose: Option<String> = None;
             for name in &needles {
@@ -2929,10 +2932,10 @@ impl Store {
         self.foreign = std::mem::take(&mut self.foreign).into_iter()
             .map(|(k, a)| (dirs.iter().find_map(|(p, to)| k.strip_prefix(p.as_str()).map(|rest| format!("{to}/{rest}"))).unwrap_or(k), a)).collect();
         derive_tree(&mut self.index);
-        self.rebind_moved_crypto(&was_at, &new_rel);
+        self.rebind_moved_crypto(&was_at, &new_rel)?;
         let mut synced: Vec<PathBuf> = vec![];
         for (k, text, mut doc, was, wiki) in docs {
-            if self.is_read_only_file(&k) { continue }
+            if self.is_read_only_file(&k) || self.is_locked(&k) { continue }
             let dir = parent_rel(&self.index[&k].rel).to_string();
             let relinked = doc.map_links(&mut |h| layout::rebase_link(&was, &dir, h, &moved));
             let relinked = (!wiki.is_empty() && crate::markdown::retarget_wiki(&mut doc.blocks, &mut |t| wiki.get(t.trim()).cloned())) | relinked;
@@ -3659,7 +3662,8 @@ impl Store {
         anyhow::ensure!(!self.is_read_only_file(id), "{}只能阅读，不能修改", if self.is_html(id) { "HTML 文件" } else { "这个文件" });
         let refreshed;
         let doc = if doc.comments.is_empty() { doc } else { let mut d = doc.clone(); crate::comments::refresh_quotes(&mut d); refreshed = d; &refreshed };
-        if self.is_markdown(id) && let Err(e) = self.write_comments(id, doc) { self.warnings.push(format!("保存评论失败：{e}")); }
+        let encrypted = self.is_encrypted(id) || self.enclosing_vault(id).is_some();
+        if self.is_markdown(id) && !encrypted && let Err(e) = self.write_comments(id, doc) { self.warnings.push(format!("保存评论失败：{e}")); }
         let (xml, copies) = self.serialize_with_copies(id, doc, disk.as_deref());
         if !overwrite && let Some(previous) = self.loaded.borrow().get(id) {
             let disk = disk.as_deref().ok_or_else(|| anyhow::anyhow!("文档文件已不在原处，可能已被移动或删除"))?;
@@ -3779,6 +3783,7 @@ impl Store {
         let lock = self.begin_write()?;
         self.validate_folder(None, parent)?;
         self.ensure_open_folder(parent)?;
+        self.ensure_vault_unlocked_for_parent(parent)?;
         let t = now();
         let dir = self.folder_rel(parent);
         let rel = join_rel(&dir, &self.free_name(&dir, &file_name_for(title), Some(DocKind::Board.ext(false)), None));
@@ -3798,6 +3803,7 @@ impl Store {
         let lock = self.begin_write()?;
         self.validate_folder(None, parent)?;
         self.ensure_open_folder(parent)?;
+        self.ensure_vault_unlocked_for_parent(parent)?;
         let t = now();
         let dir = self.folder_rel(parent);
         let rel = join_rel(&dir, &self.free_name(&dir, &file_name_for(title), Some(DocKind::Table.ext(false)), None));
@@ -3815,6 +3821,7 @@ impl Store {
         let lock = self.begin_write()?;
         self.validate_folder(None, parent)?;
         self.ensure_open_folder(parent)?;
+        self.ensure_vault_unlocked_for_parent(parent)?;
         let t = now();
         let dir = self.folder_rel(parent);
         let rel = join_rel(&dir, &self.free_name(&dir, &file_name_for(title), Some(DocKind::Table.ext(false)), None));
@@ -3835,6 +3842,7 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         let lock = self.begin_write()?;
         self.ensure_open_folder(parent.as_deref())?;
+        self.ensure_vault_unlocked_for_parent(parent.as_deref())?;
         let t = now();
         let dir = self.folder_rel(parent.as_deref());
         let rel = join_rel(&dir, &self.free_name(&dir, &file_name_for(title), Some(DocKind::Table.ext(false)), None));
@@ -3922,10 +3930,13 @@ impl Store {
     pub fn delete_many(&mut self, list: &[(String, Option<String>)]) -> (Vec<String>, Result<()>) {
         let _lock = match self.begin_write() { Ok(l) => l, Err(e) => return (vec![], Err(e)) };
         for (id, _) in list {
-            if self.index.get(id).is_some_and(|m| !m.local())
-                && let Err(e) = self.ensure_can_delete(id)
-            {
-                return (vec![], Err(e));
+            if self.index.get(id).is_some_and(|m| !m.local()) {
+                if let Err(e) = self.ensure_can_delete(id) {
+                    return (vec![], Err(e));
+                }
+                if let Err(e) = self.ensure_crypto_subtree_unlocked(id) {
+                    return (vec![], Err(e));
+                }
             }
         }
         let mut items: Vec<(String, Option<String>)> = vec![];
@@ -4117,7 +4128,15 @@ impl Store {
                 let doc = if t.meta.named_by_file() || t.meta.folder.is_some() || crate::vfs::is_dataless(&self.trash_path(id)) { Document::default() } else { crate::vfs::read_to_string(self.trash_path(id)).ok().and_then(|x| docxml::parse(&x).ok()).unwrap_or_default() };
                 TrashEntry {
                     id: id.clone(),
-                    title: t.meta.folder.clone().or_else(|| t.meta.name.clone()).unwrap_or_else(|| doc.title.text.clone()),
+                    title: t.meta.folder.clone().or_else(|| t.meta.name.clone()).unwrap_or_else(|| {
+                        if !doc.title.text.is_empty() {
+                            doc.title.text.clone()
+                        } else if !t.meta.rel.is_empty() {
+                            layout::unnumbered(stem_of(base_name(&t.meta.rel))).to_string()
+                        } else {
+                            String::new()
+                        }
+                    }),
                     icon: doc.icon.clone(),
                     deleted: t.deleted,
                     parent: t.meta.parent.clone(),
@@ -4178,10 +4197,37 @@ impl Store {
         }
         let dir = parent.as_ref().and_then(|p| self.index.get(p)).map(|m| m.rel.clone()).unwrap_or_default();
         let (dir, parent) = if self.abs(&dir).fs_is_dir() { (dir, parent) } else { (String::new(), None) };
+        self.ensure_open_folder(parent.as_deref())?;
+        self.ensure_vault_unlocked_for_parent(parent.as_deref())?;
         anyhow::ensure!(self.abs(&dir).fs_canonicalize()?.starts_with(&root), OUTSIDE);
+        let encrypted_info = if t.meta.folder.is_none() && crate::doc_crypto::is_encrypted_file(&src) {
+            crate::doc_crypto::inspect_file(&src)?
+        } else {
+            None
+        };
+        if let Some(info) = &encrypted_info {
+            match info.mode {
+                crate::doc_crypto::EnvelopeMode::Folder => {
+                    let dst_vault = self.enclosing_vault_for_parent(parent.as_deref());
+                    let matches_vault = dst_vault.as_ref().is_some_and(|(_, vfid)| info.folder_id.as_deref() == Some(vfid.as_str()));
+                    if !matches_vault {
+                        anyhow::bail!("加密文件夹中的文档只能恢复回原加密文件夹");
+                    }
+                }
+                crate::doc_crypto::EnvelopeMode::Standalone => {
+                    let unlocked = self.keys.with(|c| {
+                        c.is_unlocked(&crate::doc_crypto::KeyScope::Document(id.to_string()))
+                            || c.is_unlocked(&crate::doc_crypto::KeyScope::Document(info.doc_id.clone()))
+                    });
+                    if !unlocked {
+                        return Err(crate::doc_crypto::CryptoError::Locked(id.to_string()).into());
+                    }
+                }
+            }
+        }
         let mut meta = t.meta.clone();
         meta.path = None;
-        let text = if meta.folder.is_none() && !meta.named_by_file() { crate::vfs::read_to_string(&src).ok() } else { None };
+        let text = if meta.folder.is_none() && !meta.named_by_file() && encrypted_info.is_none() { crate::vfs::read_to_string(&src).ok() } else { None };
         let doc = text.as_deref().filter(|x| x.contains("type=\"doc\"")).and_then(|x| {
             let mut d = docxml::parse(x).ok()?;
             self.links_to_ids(parent_rel(&t.meta.rel), &mut d);
@@ -4200,11 +4246,19 @@ impl Store {
             crate::vfs::rename(&src, self.abs(&rel))?;
             rel
         };
+        let restored_rel = rel.clone();
         meta.rel = rel;
         meta.parent = parent;
         if let Some((order, top_order)) = place { meta.order = order; meta.top_order = top_order; }
         self.index.insert(id.to_string(), meta);
         derive_tree(&mut self.index);
+        if encrypted_info.is_some() && restored_rel != t.meta.rel {
+            let mut was = HashMap::new();
+            let mut now_map = HashMap::new();
+            was.insert(id.to_string(), t.meta.rel.clone());
+            now_map.insert(id.to_string(), restored_rel);
+            self.rebind_moved_crypto(&was, &now_map)?;
+        }
         self.trash.remove(id);
         crate::versions::restore_from_trash(&self.history_base(), id);
         if let Some(doc) = doc {
@@ -4626,7 +4680,8 @@ impl Store {
         let m = self.index.get(id).cloned().ok_or_else(|| anyhow::anyhow!("文档不存在"))?;
         self.ensure_unlocked(id)?;
         self.ensure_open_folder(m.parent.as_deref())?;
-        if (self.is_encrypted(id) || self.enclosing_vault(id).is_some()) && !self.is_unlocked(id) {
+        let encrypted = self.is_encrypted(id) || self.enclosing_vault(id).is_some();
+        if encrypted && !self.is_unlocked(id) {
             return Err(crate::doc_crypto::CryptoError::Locked(id.to_string()).into());
         }
         anyhow::ensure!(!self.flat && m.folder.is_none() && m.kind.is_doc() && !m.local() && !m.rel.is_empty() && !m.read_only_file(), "这篇文档不能转换格式");
@@ -4646,6 +4701,9 @@ impl Store {
         }
         self.loaded.borrow_mut().remove(id);
         self.parsed.remove(id);
+        if encrypted {
+            return Ok(());
+        }
         let s = self.settings();
         if self.recording() {
             self.record_previous_at(&m.rel, text.as_bytes(), true);
@@ -4762,6 +4820,17 @@ impl Store {
 
     pub fn ensure_none_locked_in(&self, id: &str) -> Result<()> {
         self.lock_state(false).ensure_none_locked_in(id)
+    }
+
+    pub fn ensure_none_locked_in_root(&self) -> Result<()> {
+        let state = self.lock_state(false);
+        state.ensure_open_folder(None)?;
+        for (k, m) in &self.index {
+            if !m.local() {
+                state.ensure_unlocked(k)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn ensure_can_move(&self, id: &str, new_parent: Option<&str>) -> Result<()> {
@@ -5009,7 +5078,7 @@ impl Store {
         self.write_file(&path, plaintext)
     }
 
-    fn rebind_moved_crypto(&self, was_at: &HashMap<String, String>, new_rel: &HashMap<String, String>) {
+    fn rebind_moved_crypto(&self, was_at: &HashMap<String, String>, new_rel: &HashMap<String, String>) -> Result<()> {
         for (k, to_rel) in new_rel {
             if self.index.get(k).is_none_or(|m| m.folder.is_some() || m.local()) { continue; }
             if !was_at.contains_key(k) { continue; }
@@ -5026,7 +5095,7 @@ impl Store {
                         let key = crate::doc_crypto::Zeroizing::new(key);
                         let old_ctx = crate::doc_crypto::DocContext::new(&info.doc_id, &info.rel, &info.orig_ext);
                         let new_ctx = crate::doc_crypto::DocContext::new(&info.doc_id, to_rel, &info.orig_ext);
-                        let _ = crate::doc_crypto::rebind_file_context_atomic(&path, &key, &old_ctx, &new_ctx);
+                        crate::doc_crypto::rebind_file_context_atomic(&path, &key, &old_ctx, &new_ctx)?;
                     }
                 }
                 crate::doc_crypto::EnvelopeMode::Folder => {
@@ -5039,11 +5108,12 @@ impl Store {
                         let new_in_vault = path.strip_prefix(&vault_dir).ok().map(|r| crate::doc_crypto::normalize_rel(&r.to_string_lossy())).unwrap_or_else(|| to_rel.clone());
                         let old_ctx = crate::doc_crypto::DocContext::new(&info.doc_id, &info.rel, &info.orig_ext);
                         let new_ctx = crate::doc_crypto::DocContext::new(&info.doc_id, &new_in_vault, &info.orig_ext);
-                        let _ = crate::doc_crypto::rebind_folder_file_context_atomic(&path, fid, &fmk, &old_ctx, &new_ctx);
+                        crate::doc_crypto::rebind_folder_file_context_atomic(&path, fid, &fmk, &old_ctx, &new_ctx)?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     pub fn encrypt_doc(&mut self, id: &str, password: &str, params: crate::doc_crypto::KdfParams) -> Result<()> {
@@ -5127,7 +5197,10 @@ impl Store {
     pub fn encrypt_folder(&mut self, id: Option<&str>, password: &str, params: crate::doc_crypto::KdfParams) -> Result<crate::doc_crypto::FolderOpReport> {
         let _lock = self.begin_write()?;
         self.ensure_open_folder(id)?;
-        if let Some(fid) = id { self.ensure_none_locked_in(fid)?; }
+        match id {
+            Some(fid) => self.ensure_none_locked_in(fid)?,
+            None => self.ensure_none_locked_in_root()?,
+        }
         let dir = self.folder_dir(id).ok_or_else(|| anyhow::anyhow!("找不到文件夹"))?;
         let folder_id = id.map(str::to_string).unwrap_or_else(|| self.key.clone());
         let (report, fmk) = crate::doc_crypto::encrypt_folder_recursive(&dir, &folder_id, password, params)?;
@@ -5168,7 +5241,10 @@ impl Store {
     pub fn remove_folder_password(&mut self, id: Option<&str>, password: &str) -> Result<crate::doc_crypto::FolderOpReport> {
         let _lock = self.begin_write()?;
         self.ensure_open_folder(id)?;
-        if let Some(fid) = id { self.ensure_none_locked_in(fid)?; }
+        match id {
+            Some(fid) => self.ensure_none_locked_in(fid)?,
+            None => self.ensure_none_locked_in_root()?,
+        }
         let dir = self.folder_dir(id).ok_or_else(|| anyhow::anyhow!("找不到文件夹"))?;
         let manifest = crate::doc_crypto::read_folder_manifest(&dir)?;
         let report = crate::doc_crypto::decrypt_folder_recursive_permanently(&dir, password)?;

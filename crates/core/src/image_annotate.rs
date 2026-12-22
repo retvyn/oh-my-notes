@@ -1521,11 +1521,13 @@ fn next_annotated_sibling(original_abs_path: &Path) -> Result<PathBuf> {
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("image");
-    let ext = original_abs_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty())
-        .unwrap_or("png");
+    let ext = match format_from_path(original_abs_path) {
+        OutputFormat::Jpeg => match original_abs_path.extension().and_then(|e| e.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("jpeg") => "jpeg",
+            _ => "jpg",
+        },
+        OutputFormat::Png => "png",
+    };
     let mut n = 1usize;
     loop {
         let name = if n == 1 {

@@ -799,3 +799,20 @@ fn faulty_single_files_quarantine_and_recover_without_stalling_others() {
     let out = b.cloud_sync(&faulty, &RefCell::new(vec![]), false).unwrap();
     assert!(out.missing.is_empty() && b.state().missing.is_empty() && b.files() == a.files());
 }
+
+#[test]
+fn vault_manifest_is_synced_and_locked_files_resist_overwrite() {
+    assert!(synced(".omn-vault.json"));
+    assert!(synced("Folder/.omn-vault.json"));
+    assert!(!synced("Folder/.hidden.json"));
+
+    let dir = crate::vfs::TestDir::new("omn-engine-lock");
+    let local = Dir(dir.path().to_path_buf());
+    local.write("locked.md", b"original").unwrap();
+    let p = dir.join("locked.md");
+    crate::lock::set_lock_flag(&p, true).unwrap();
+    let err = local.write("locked.md", b"overwritten");
+    assert!(err.is_err());
+    assert_eq!(std::fs::read(&p).unwrap(), b"original");
+    crate::lock::set_lock_flag(&p, false).unwrap();
+}

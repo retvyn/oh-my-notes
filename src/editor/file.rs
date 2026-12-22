@@ -223,6 +223,10 @@ impl FileUi {
 }
 
 fn thumb_dir(p: &Path) -> PathBuf {
+    thumb_dir_in(&Store::assets_dir(), p)
+}
+
+fn thumb_dir_in(assets: &Path, p: &Path) -> PathBuf {
     let mut h = rustc_hash::FxHasher::default();
     "v2".hash(&mut h);
     p.hash(&mut h);
@@ -230,7 +234,7 @@ fn thumb_dir(p: &Path) -> PathBuf {
         m.len().hash(&mut h);
         m.modified().ok().hash(&mut h);
     }
-    Store::assets_dir().join("thumbs").join(format!("{:016x}", h.finish()))
+    assets.join("thumbs").join(format!("{:016x}", h.finish()))
 }
 
 fn first_png(dir: &Path) -> Option<PathBuf> {
@@ -521,7 +525,12 @@ fn qlpreview_has_content(probe_dir: &Path) -> bool {
 
 #[cfg(not(target_os = "windows"))]
 fn resolve_excel_quicklook_target(p: &Path) -> PathBuf {
-    let dir = thumb_dir(p);
+    resolve_excel_quicklook_target_in(&Store::assets_dir(), p)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_excel_quicklook_target_in(assets: &Path, p: &Path) -> PathBuf {
+    let dir = thumb_dir_in(assets, p);
     let cached = excel_html_path(p, &dir);
     if cached.is_file() && cached.metadata().is_ok_and(|m| m.len() > 0) {
         return cached;
@@ -558,7 +567,12 @@ fn resolve_excel_quicklook_target(p: &Path) -> PathBuf {
 
 #[cfg(not(target_os = "windows"))]
 fn make_thumb(p: &Path) -> Option<PathBuf> {
-    let dir = thumb_dir(p);
+    make_thumb_in(&Store::assets_dir(), p)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn make_thumb_in(assets: &Path, p: &Path) -> Option<PathBuf> {
+    let dir = thumb_dir_in(assets, p);
     let _ = fdl_core::vfs::create_dir_all(&dir);
     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
     if kind_of(name) == Kind::Excel {
@@ -1567,7 +1581,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn excel_thumb_and_quicklook_fallback_handle_broken_and_strict_workbooks() {
-        use super::{is_blank_png, make_thumb, resolve_excel_quicklook_target};
+        use super::{is_blank_png, make_thumb_in, resolve_excel_quicklook_target_in};
         fn pack_store_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
             let mut out = Vec::new();
             let mut cd = Vec::new();
@@ -1618,7 +1632,8 @@ mod tests {
         }
 
         let dir = std::env::temp_dir().join(format!("omn-excel-ql-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
 
         let strict = dir.join("财务报表.xlsx");
         let strict_bytes = pack_store_zip(&[
@@ -1628,24 +1643,24 @@ mod tests {
             ("xl/worksheets/sheet1.xml", r#"<?xml version="1.0"?><worksheet xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>预算</t></is></c><c r="B1"><v>9800</v></c></row></sheetData></worksheet>"#.as_bytes()),
         ]);
         std::fs::write(&strict, &strict_bytes).unwrap();
-        let strict_thumb = make_thumb(&strict).expect("strict xlsx should render a thumbnail");
+        let strict_thumb = make_thumb_in(&assets, &strict).expect("strict xlsx should render a thumbnail");
         assert!(!is_blank_png(&strict_thumb), "strict xlsx thumb must not be blank");
-        let strict_ql = resolve_excel_quicklook_target(&strict);
+        let strict_ql = resolve_excel_quicklook_target_in(&assets, &strict);
         assert_eq!(strict_ql.extension().and_then(|s| s.to_str()), Some("html"));
         let strict_html = std::fs::read_to_string(&strict_ql).unwrap();
         assert!(strict_html.contains("预算") && strict_html.contains("9800"));
 
         let html_xls = dir.join("export.xls");
         std::fs::write(&html_xls, "<table><tr><th>Item</th><th>Qty</th></tr><tr><td>Apples</td><td>42</td></tr></table>").unwrap();
-        let html_ql = resolve_excel_quicklook_target(&html_xls);
+        let html_ql = resolve_excel_quicklook_target_in(&assets, &html_xls);
         assert_eq!(html_ql.extension().and_then(|s| s.to_str()), Some("html"));
-        let html_thumb = make_thumb(&html_xls).expect("html-as-xls should render a thumbnail");
+        let html_thumb = make_thumb_in(&assets, &html_xls).expect("html-as-xls should render a thumbnail");
         assert!(!is_blank_png(&html_thumb), "html-as-xls thumb must not be blank");
 
         let gbk_csv = dir.join("gbk.csv");
         let gbk_bytes: &[u8] = &[0xD0, 0xD5, 0xC3, 0xFB, b',', 0xB7, 0xD6, 0xCA, 0xFD, b'\n', 0xD5, 0xC5, 0xC8, 0xFD, b',', b'1', b'0', b'0', b'\n'];
         std::fs::write(&gbk_csv, gbk_bytes).unwrap();
-        let gbk_ql = resolve_excel_quicklook_target(&gbk_csv);
+        let gbk_ql = resolve_excel_quicklook_target_in(&assets, &gbk_csv);
         assert_eq!(gbk_ql.extension().and_then(|s| s.to_str()), Some("html"));
         let gbk_html = std::fs::read_to_string(&gbk_ql).unwrap();
         assert!(gbk_html.contains("姓名") && gbk_html.contains("张三"));
@@ -1659,12 +1674,9 @@ mod tests {
             ("xl/worksheets/sheet1.xml", br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Hello</t></is></c><c r="B1"><v>123</v></c></row></sheetData></worksheet>"#),
         ]);
         std::fs::write(&good, &good_bytes).unwrap();
-        let good_ql = resolve_excel_quicklook_target(&good);
+        let good_ql = resolve_excel_quicklook_target_in(&assets, &good);
         assert_eq!(good_ql, good);
 
-        for p in [&strict, &html_xls, &gbk_csv, &good] {
-            let _ = std::fs::remove_dir_all(super::thumb_dir(p));
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

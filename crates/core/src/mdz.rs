@@ -839,12 +839,10 @@ fn rewrite_document_assets_from_entry(doc: &mut Document, collector: &mut AssetC
     doc.map_sources(|src| collector.bundle(src, true).map(|rel| relative_from_entry(&rel, entry_dir_rel)));
     doc.map_links(&mut |url| {
         if url.starts_with('#')
-            || url.starts_with("http://")
-            || url.starts_with("https://")
+            || url.contains("://")
             || url.starts_with("mailto:")
-            || url.starts_with("ohmynotes://")
-            || url.starts_with("ohmynote://")
             || url.starts_with("ohmynote-wiki:")
+            || Path::new(url).is_absolute()
         {
             return None;
         }
@@ -1139,7 +1137,12 @@ mod tests {
             ..Default::default()
         };
         let mdz_path = dir.join("collide.mdz");
-        let rep = export_mdz(&doc, &mdz_path, &MdzExportOptions::default()).unwrap();
+        let rep = export_mdz(
+            &doc,
+            &mdz_path,
+            &MdzExportOptions { base_dir: Some(dir.path()), ..Default::default() },
+        )
+        .unwrap();
         assert_eq!(rep.bundled_assets, 3);
         let mut arc = ZipArchive::open_file(&mdz_path).unwrap();
         let p1 = arc.entries.iter().find(|e| e.name == "assets/photo.png").unwrap().clone();
@@ -1227,6 +1230,7 @@ mod tests {
             &doc,
             &nested_path,
             &MdzExportOptions {
+                base_dir: Some(dir.path()),
                 entry_name: Some("docs/index.md"),
                 ..Default::default()
             },
@@ -1261,6 +1265,7 @@ mod tests {
             &doc,
             &collide_path,
             &MdzExportOptions {
+                base_dir: Some(dir.path()),
                 entry_name: Some("assets/note.md"),
                 ..Default::default()
             },

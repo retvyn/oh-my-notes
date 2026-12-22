@@ -64,7 +64,7 @@ impl Ctx<'_> {
         match p {
             Paint::Color(c) => theme_color(c, self.ty, self.dark),
             Paint::CanvasBackground => self.background,
-            Paint::Neutral(n) => n.light(),
+            Paint::Neutral(n) => if self.dark { n.dark() } else { n.light() },
             Paint::Shadow(a) => Rgba::BLACK.with_alpha(if self.dark { (a * 2.5).min(0.45) } else { a }),
         }
     }
@@ -261,4 +261,22 @@ pub fn export_to_svg(elements: &[Element], files: &BTreeMap<String, FileData>, m
     out.push_str(&body);
     out.push_str("</svg>");
     out
+}
+
+#[cfg(test)]
+mod dark_svg_tests {
+    use super::{SvgExportOpts, export_to_svg};
+    use crate::board::note_card::create_note_card;
+    use crate::board::text_measure::TestMeasure;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn dark_svg_export_uses_dark_neutral_colors_for_note_card() {
+        let card = create_note_card("doc-1", "a.md", "Title", "Body", [0., 0.], [240., 140.], "#f8fafc");
+        let m = TestMeasure;
+        let light = export_to_svg(std::slice::from_ref(&card), &BTreeMap::new(), &m, &SvgExportOpts { dark: false, ..Default::default() });
+        let dark = export_to_svg(std::slice::from_ref(&card), &BTreeMap::new(), &m, &SvgExportOpts { dark: true, ..Default::default() });
+        assert_ne!(light, dark);
+        assert!(dark.contains("#f5f5f5") && dark.contains("#a3a3a3"), "{dark}");
+    }
 }

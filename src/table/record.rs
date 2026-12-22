@@ -11,6 +11,8 @@ struct InlineBody {
     table: TableId,
     rec: RecId,
     folder_page: Option<PathBuf>,
+    target_read_only: bool,
+    locked_encrypted: bool,
     editor: Entity<Editor>,
     dirty: bool,
     last_xml: Option<String>,
@@ -51,14 +53,32 @@ pub(crate) fn drop_body_for_records(v: &mut TableView, ids: &[RecId]) {
     }
 }
 
+pub(crate) fn sync_body_read_only(v: &mut TableView, cx: &mut Context<TableView>) {
+    let base_ro = v.is_read_only(cx);
+    if let Some(b) = v.record.body.as_ref() {
+        let ro = base_ro || b.target_read_only || b.locked_encrypted;
+        let ed = b.editor.clone();
+        ed.update(cx, |e, cx| {
+            if e.read_only != ro {
+                e.set_read_only(ro, cx);
+            }
+        });
+    }
+}
+
 pub(crate) fn flush_body(v: &mut TableView, cx: &mut Context<TableView>) {
     let Some((tid, rec)) = v.record.body.as_ref().filter(|b| b.dirty).map(|b| (b.table, b.rec)) else { return };
     flush_body_for(v, tid, rec, cx);
 }
 
 fn flush_body_for(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<TableView>) {
+    let view_ro = v.is_read_only(cx);
     let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec && b.dirty) else { return };
     b.save = None;
+    if b.locked_encrypted || b.target_read_only || view_ro {
+        b.dirty = false;
+        return;
+    }
     b.dirty = false;
     let editor = b.editor.clone();
     let folder_page = b.folder_page.clone();
@@ -67,13 +87,24 @@ fn flush_body_for(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<
     let next_xml = serialize_body_doc(&doc);
     if !should_persist_body(&last_xml, &next_xml) { return; }
     if folder_page.is_some() {
-        let wrote = v.state.update(cx, |s, _| s.write_folder_body(rec, &doc));
-        if let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec) {
-            b.last_xml = next_xml;
-        }
-        if wrote {
-            cx.emit(TableEvent::LibraryChanged);
-            cx.notify();
+        match v.state.update(cx, |s, cx| s.write_folder_body_in(rec, &doc, cx)) {
+            Ok(wrote) => {
+                if let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec) {
+                    b.last_xml = next_xml;
+                }
+                if wrote {
+                    cx.emit(TableEvent::LibraryChanged);
+                    cx.notify();
+                }
+            }
+            Err(e) => {
+                log::error!("记录正文写入失败: {e:#}");
+                if let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec) {
+                    b.dirty = true;
+                }
+                cx.emit(TableEvent::Toast(crate::settings::text("保存失败")));
+                cx.notify();
+            }
         }
         return;
     }
@@ -91,7 +122,46 @@ pub(crate) fn sync_body_external(v: &mut TableView, rec: RecId, cx: &mut Context
         v.record.body = None;
         return;
     }
-    if b.dirty || b.folder_page.is_some() { return; }
+    if b.dirty { return; }
+    if b.folder_page.is_some() {
+        let res = v.state.read(cx).read_folder_body_doc(rec);
+        let (next_doc, disk_xml, target_locked, locked_enc) = match res {
+            Ok((d, locked)) => {
+                let xml = serialize_body_doc(&d);
+                (d, xml, locked, false)
+            }
+            Err(true) => (
+                crate::model::Document {
+                    blocks: vec![crate::model::Block::text(pick("Encrypted document — unlock to view body", "已加密文档 — 请解锁后查看正文"))],
+                    ..Default::default()
+                },
+                None,
+                false,
+                true,
+            ),
+            Err(false) => return,
+        };
+        let state_ro = v.is_read_only(cx);
+        let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec) else { return };
+        let ro_changed = b.target_read_only != target_locked || b.locked_encrypted != locked_enc;
+        b.target_read_only = target_locked;
+        b.locked_encrypted = locked_enc;
+        let editor = b.editor.clone();
+        if ro_changed {
+            let ro = state_ro || target_locked || locked_enc;
+            editor.update(cx, |e, cx| {
+                e.locked = target_locked;
+                if e.read_only != ro {
+                    e.set_read_only(ro, cx);
+                }
+            });
+        }
+        if disk_xml != b.last_xml || ro_changed {
+            b.last_xml = disk_xml;
+            editor.update(cx, |e, cx| e.receive_external(&next_doc, cx));
+        }
+        return;
+    }
     let disk_xml = v.state.read(cx).doc.get_record_body(tid, rec).map(str::to_string);
     if disk_xml == b.last_xml { return; }
     let editor = b.editor.clone();
@@ -126,20 +196,33 @@ fn body_changed(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<Ta
 }
 
 fn mount_body(v: &mut TableView, rec: RecId, initial_xml: Option<String>, folder_page: Option<PathBuf>, focus_now: bool, window: &mut Window, cx: &mut Context<TableView>) {
-    let doc = match (&folder_page, &initial_xml) {
-        (Some(page), _) => folder::read_body_doc(page).unwrap_or_default(),
-        (None, Some(xml)) => parse_body_doc(xml),
-        (None, None) => crate::model::Document::default(),
+    let (doc, target_locked, locked_encrypted) = match (&folder_page, &initial_xml) {
+        (Some(_), _) => match v.state.read(cx).read_folder_body_doc(rec) {
+            Ok((d, locked)) => (d, locked, false),
+            Err(true) => (
+                crate::model::Document {
+                    blocks: vec![crate::model::Block::text(pick("Encrypted document — unlock to view body", "已加密文档 — 请解锁后查看正文"))],
+                    ..Default::default()
+                },
+                false,
+                true,
+            ),
+            Err(false) => (crate::model::Document::default(), false, false),
+        },
+        (None, Some(xml)) => (parse_body_doc(xml), false, false),
+        (None, None) => (crate::model::Document::default(), false, false),
     };
-    let last_xml = if folder_page.is_some() { serialize_body_doc(&doc) } else { initial_xml };
+    let last_xml = if locked_encrypted { None } else if folder_page.is_some() { serialize_body_doc(&doc) } else { initial_xml };
     let doc_dir = folder_page.as_ref().and_then(|p| p.parent().map(Path::to_path_buf))
         .or_else(|| v.state.read(cx).path.parent().map(Path::to_path_buf));
-    let read_only = v.state.read(cx).read_only;
+    let target_read_only = target_locked || locked_encrypted;
+    let read_only = v.is_read_only(cx) || target_read_only;
     let first_block = doc.blocks.first().map(|b| b.id);
     let editor = cx.new(|cx| {
         let mut e = Editor::new(doc, crate::time::now(), Some(crate::store::PageWidth::Full), window, cx);
         e.doc_dir = doc_dir;
         e.cat_pinned = false;
+        e.locked = target_locked;
         e.read_only = read_only;
         e.info = crate::store::InfoRow { hidden: true, ..Default::default() };
         e.restore_top = Some((1, 0.));
@@ -152,6 +235,9 @@ fn mount_body(v: &mut TableView, rec: RecId, initial_xml: Option<String>, folder
     let sub = cx.subscribe_in(&editor, window, move |v, _, ev: &EditorEvent, window, cx| match ev {
         EditorEvent::Changed => body_changed(v, tid, rec, cx),
         EditorEvent::Save => flush_body_for(v, tid, rec, cx),
+        EditorEvent::LockedEdit => {
+            cx.emit(TableEvent::Toast(pick("Document is locked — unlock it before editing", "文档已锁定，请先解锁再编辑")));
+        }
         EditorEvent::OpenDoc(id) | EditorEvent::OpenDocAt(id, _) => {
             flush_body_for(v, tid, rec, cx);
             cx.emit(TableEvent::OpenNote(id.clone()));
@@ -170,6 +256,8 @@ fn mount_body(v: &mut TableView, rec: RecId, initial_xml: Option<String>, folder
         table: tid,
         rec,
         folder_page,
+        target_read_only,
+        locked_encrypted,
         editor,
         dirty: false,
         last_xml,
@@ -429,7 +517,7 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, r: &Rec
             }))
             .into_any_element(),
     };
-    let inline_body = div().id("tb-rec-inline-wrap").flex_1().min_h(px(220.)).w_full().flex().flex_col().overflow_hidden()
+    let inline_body = div().id("tb-rec-inline-wrap").flex_1().min_h(px(120.)).w_full().flex().flex_col().overflow_hidden()
         .child(body_head)
         .child(body_content);
     let props_box = div().id("tb-rec-body").flex_none().when(!ui.props_collapsed, |d| d.max_h(px(if modal { 340. } else { 320. })))
@@ -442,6 +530,7 @@ pub(crate) fn render(v: &TableView, base: &Base, t: &Table, view: &View, r: &Rec
         crate::design::Popover::new("tb-rec-menu").occlude().w(px(crate::design::menu_w::SM)).py(px(4.)).on_mouse_down_out(cx.listener(|v, _, _, cx| { v.record.menu = None; cx.notify(); }))
             .child(menu_item("tb-rec-dup", "copy", label("创建副本"), false).on_click(cx.listener(move |v, _, _, cx| {
                 v.record.menu = None;
+                flush_body(v, cx);
                 let tid = v.table;
                 v.edit(cx, |d| d.duplicate_records(tid, &[rid]));
             })))

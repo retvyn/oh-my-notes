@@ -228,11 +228,14 @@ impl Workspace {
                 self.store.rebind_favorites(from, to, &moved);
                 self.cross_tree_history(m.history, from, to, &m.id, changes);
                 self.moved_open_document(&m.id, from, to);
+                self.show_toast(crate::settings::text("移动成功"), cx);
             }
             Err(e) => {
                 self.forget_file_change(m.history);
                 self.reapply_pending_tree_writes();
-                self.show_toast_kind(ToastKind::Error, &move_failed(&e), cx);
+                if !self.handle_lock_error(&e, &m.id, false, cx) && !self.handle_crypto_error(&e, cx) {
+                    self.show_toast_kind(ToastKind::Error, &move_failed(&e), cx);
+                }
             }
         }
         self.sort();
@@ -252,6 +255,7 @@ impl Workspace {
             (TreeWrite::Move(m), Ok(())) => {
                 self.tree_move_written(m, changes);
                 if let Some(entries) = entries { self.entries.set(self.store.adopt_written(key, n, writer, entries)); self.sort(); self.sync_sub_pages(cx); self.tops_moved(cx); }
+                self.show_toast(crate::settings::text("移动成功"), cx);
             }
             (TreeWrite::Move(m), Err(e)) => {
                 self.forget_file_change(m.history);
@@ -266,7 +270,9 @@ impl Workspace {
                 }
                 self.reapply_pending_tree_writes();
                 self.sync_sub_pages(cx);
-                self.show_toast_kind(ToastKind::Error, &move_failed(&e), cx);
+                if !self.handle_lock_error(&e, &m.id, false, cx) && !self.handle_crypto_error(&e, cx) {
+                    self.show_toast_kind(ToastKind::Error, &move_failed(&e), cx);
+                }
             }
             (TreeWrite::Rename(r), result) => {
                 if let Some(entries) = entries { self.entries.set(self.store.adopt_written(key, n, writer, entries)); self.tops_moved(cx); }

@@ -43,6 +43,8 @@ impl Store {
 
     pub fn table_folder(&mut self, id: &str) -> Result<String> {
         anyhow::ensure!(!self.flat && self.index.get(id).is_some_and(|m| m.folder.is_none() && !m.local() && m.kind == DocKind::Table), "不是文档库里的数据库");
+        self.ensure_unlocked(id)?;
+        self.ensure_crypto_subtree_unlocked(id)?;
         match self.folder_of_note(id) { Some(f) => Ok(f), None => self.wrap_in_folder(id) }
     }
 
@@ -63,6 +65,7 @@ impl Store {
     pub fn create_child(&mut self, id: &str, doc: &Document) -> Result<String> {
         anyhow::ensure!(self.can_have_children(id), "不能在这里新建子文档");
         self.ensure_unlocked(id)?;
+        self.ensure_crypto_subtree_unlocked(id)?;
         let parent = self.index.get(id).and_then(|m| m.parent.clone());
         let folder = match self.index.get(id) {
             Some(m) if m.folder.is_some() => id.to_string(),
@@ -114,6 +117,8 @@ impl Store {
         let inside = join_rel(&frel, &want).to_lowercase();
         let clash = self.index.iter().find(|(k, m)| k.as_str() != id && m.rel.to_lowercase() == inside).map(|(k, m)| (k.clone(), m.folder.is_none().then(|| ext_of(m).to_string())));
         if let Some((other, other_ext)) = clash {
+            self.ensure_unlocked(&other)?;
+            self.ensure_crypto_subtree_unlocked(&other)?;
             let to = join_rel(&frel, &self.free_name(&frel, &name, other_ext.as_deref(), None));
             self.relocate(&[(other, to)])?;
         }

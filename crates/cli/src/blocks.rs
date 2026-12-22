@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use crate::fail::{R, fail};
 
-pub use fdl_core::block_ref::{Item, fingerprint, items, kind_name, pin, pin_of, text_of};
+pub use fdl_core::block_ref::{Item, cell_blocks, fingerprint, items, kind_name, pin, pin_of, text_of};
 
 pub fn id_of(id: BlockId) -> String { format!("b{}", id.0) }
 
@@ -56,6 +56,24 @@ pub fn block_json(it: &Item) -> Value {
         _ => {}
     }
     if !b.children.is_empty() { v["children"] = json!(b.children.len()); }
+    v
+}
+
+pub fn cell_block_json(table_it: &Item, b: &Block, depth: usize, row: usize, col: usize) -> Value {
+    let table_pin = pin(table_it);
+    let mut v = json!({
+        "ref": table_pin,
+        "table": table_pin,
+        "row": row + 1,
+        "col": col + 1,
+        "id": id_of(b.id),
+        "kind": kind_name(&b.kind),
+        "depth": depth,
+        "text": text_of(b),
+    });
+    if let BlockKind::Todo { done } = b.kind {
+        v["done"] = json!(done);
+    }
     v
 }
 

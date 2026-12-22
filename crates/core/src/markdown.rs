@@ -1282,14 +1282,17 @@ pub fn retarget_embeds(blocks: &mut [Block], to: &mut dyn FnMut(&str) -> Option<
             if let Some(new_name) = to(&inner[..cut]) {
                 let updated_wiki = format!("![[{new_name}{}]]", &inner[cut..]);
                 let ext = Path::new(&embed.target).extension().and_then(|e| e.to_str()).map(str::to_string);
-                if let Some(parent) = Path::new(&embed.target).parent() {
-                    let file_name = if Path::new(&new_name).extension().is_some() {
-                        new_name.clone()
-                    } else if let Some(ext) = ext {
-                        format!("{new_name}.{ext}")
-                    } else {
-                        new_name.clone()
-                    };
+                let file_name = if Path::new(&new_name).extension().is_some() {
+                    new_name.clone()
+                } else if let Some(ext) = ext {
+                    format!("{new_name}.{ext}")
+                } else {
+                    new_name.clone()
+                };
+                let has_dir = new_name.contains('/') || new_name.contains('\\');
+                if has_dir {
+                    embed.target = file_name;
+                } else if let Some(parent) = Path::new(&embed.target).parent() {
                     let next_path = if parent.as_os_str().is_empty() {
                         PathBuf::from(&file_name)
                     } else {

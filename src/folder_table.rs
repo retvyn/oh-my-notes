@@ -16,6 +16,16 @@ struct Open {
 }
 
 impl Workspace {
+    pub(crate) fn flush_folder_tables(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<Entity<TableView>> = self.folder_page.tables.0.borrow().values().map(|o| o.view.clone()).collect();
+        for view in views {
+            view.update(cx, |v, cx| {
+                v.commit_pending(cx);
+                crate::table::save_notes(v, cx);
+            });
+        }
+    }
+
     pub(crate) fn folder_table_focused(&self, window: &Window, cx: &App) -> bool {
         self.folder_page.tables.0.borrow().values().any(|o| o.view.read(cx).focus.contains_focused(window, cx))
     }
@@ -57,6 +67,12 @@ impl Workspace {
             }),
             cx.subscribe_in(&view, window, move |w, _, ev: &TableEvent, window, cx| match ev {
                 TableEvent::OpenPage(path) => if let Some(id) = w.table_row_doc(&f2, path) { w.open(&id, window, cx) },
+                TableEvent::OpenNote(id) => w.open(id, window, cx),
+                TableEvent::LibraryChanged => {
+                    w.entries.set(w.store.list());
+                    w.sort();
+                    cx.notify();
+                }
                 TableEvent::Toast(msg) => w.show_toast(msg, cx),
                 _ => {}
             }),
@@ -66,6 +82,16 @@ impl Workspace {
 
     fn table_row_doc(&self, folder: &str, path: &Path) -> Option<String> {
         self.level_entries(Some(folder)).iter().find(|e| self.store.file_path(&e.id).as_deref() == Some(path)).map(|e| e.id.clone())
+    }
+
+    pub(crate) fn base_table_views(&mut self, dir: &Path, views: &str) {
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let want = real(dir);
+        let top = self.store.top_keys_dirs().into_iter().find(|(_, p)| real(p) == want).map(|(k, _)| crate::shared_store::top_row(&k));
+        let folder = top.or_else(|| self.entries.iter().find(|e| e.meta.folder.is_some() && self.store.folder_dir(Some(&e.id)).is_some_and(|d| real(&d) == want)).map(|e| e.id.clone()));
+        if let Some(folder) = folder {
+            self.folder_page.masonry.set_table_views(&folder, views);
+        }
     }
 
     pub(crate) fn base_table_ops(&mut self, dir: &Path, state: &Entity<BaseState>, ops: Vec<Change>, window: &mut Window, cx: &mut Context<Self>) {

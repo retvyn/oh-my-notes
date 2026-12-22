@@ -147,6 +147,7 @@ impl SaveJob {
         };
         let mut warnings = vec![];
         if disk != xml {
+            if crate::lock::lock_flag(&self.file) { return Outcome::Again }
             if let Err(e) = write_atomic(&self.file, xml.as_bytes()) { return Outcome::Failed(e) }
             if let Some(k) = &self.history {
                 let ours = k.ours;

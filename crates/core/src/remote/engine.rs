@@ -50,6 +50,7 @@ pub fn synced(path: &str) -> bool {
         [".assets", "thumbs", ..] => false,
         [".assets", _, ..] => true,
         [.., ".obsidian", "app.json"] => !parts[..parts.len() - 2].iter().any(|p| p.starts_with('.') || crate::shown::skips_name(p)),
+        [.., ".omn-vault.json"] => !parts[..parts.len() - 1].iter().any(|p| p.starts_with('.') || crate::shown::skips_name(p)),
         _ => !parts.iter().any(|p| p.starts_with('.') || crate::shown::skips_name(p)) && (is_document(name) || crate::shown::is_attachment(name)),
     }
 }
@@ -210,6 +211,7 @@ impl Folder for Dir {
     fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
         if self.make_folder(path, bytes)? { return Ok(()) }
         let p = self.0.join(path);
+        if crate::lock::lock_flag(&p) { return Err(Error::Local(format!("{}: file is locked", p.display()))); }
         if let Some(dir) = p.parent() { vfs::create_dir_all(dir).map_err(|e| local(dir, e))? }
         self.unstub(path);
         crate::store::write_atomic(&p, bytes).map_err(|e| Error::Local(format!("{}: {e}", p.display())))
@@ -218,6 +220,7 @@ impl Folder for Dir {
     fn write_batched(&self, path: &str, bytes: &[u8]) -> Result<()> {
         if self.make_folder(path, bytes)? { return Ok(()) }
         let p = self.0.join(path);
+        if crate::lock::lock_flag(&p) { return Err(Error::Local(format!("{}: file is locked", p.display()))); }
         if let Some(dir) = p.parent() { vfs::create_dir_all(dir).map_err(|e| local(dir, e))? }
         self.unstub(path);
         crate::store::write_atomic_with(&p, bytes, false, crate::store::Flush::Ordered).map_err(|e| Error::Local(format!("{}: {e}", p.display())))
@@ -240,6 +243,7 @@ impl Folder for Dir {
             return self.write(path, &all)
         }
         let p = self.0.join(path);
+        if crate::lock::lock_flag(&p) { return Err(Error::Local(format!("{}: file is locked", p.display()))); }
         if let Some(dir) = p.parent() { vfs::create_dir_all(dir).map_err(|e| local(dir, e))? }
         self.unstub(path);
         let mut failed = None;

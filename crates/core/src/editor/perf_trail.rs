@@ -358,6 +358,30 @@ pub struct Places {
     steps: Vec<(u32, Seg, BlockId)>,
 }
 
+#[derive(Clone)]
+pub enum InlinePath {
+    Stack([Seg; 16], usize),
+    Heap(Path),
+}
+
+impl InlinePath {
+    #[inline]
+    pub fn as_slice(&self) -> &[Seg] {
+        match self {
+            InlinePath::Stack(buf, len) => &buf[..*len],
+            InlinePath::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Path {
+        match self {
+            InlinePath::Stack(buf, len) => buf[..len].to_vec(),
+            InlinePath::Heap(v) => v,
+        }
+    }
+}
+
 impl Places {
     fn walk(&mut self, blocks: &[Block], up: u32, seg: &dyn Fn(usize) -> Seg, fresh: bool) {
         for (i, b) in blocks.iter().enumerate() {
@@ -392,16 +416,52 @@ impl Places {
         self.walk(&blocks[range], 0, &move |i| Seg::Child(k + i), true);
     }
 
-    pub fn find(&self, blocks: &[Block], id: BlockId) -> Option<Path> {
-        let (mut p, top) = self.get(id)?;
-        if block_at(blocks, &p).is_some_and(|b| b.id == id) { return Some(p); }
-        let Some(Seg::Child(i)) = p.first().copied() else { return None };
+    pub fn find_inline(&self, blocks: &[Block], id: BlockId) -> Option<InlinePath> {
+        let mut i = *self.at.get(&id)? as usize;
+        let mut stack = [Seg::Child(0); 16];
+        let mut len = 0usize;
+        let mut heap: Option<Path> = None;
+        let top;
+        loop {
+            let (up, s, b) = self.steps[i];
+            if let Some(v) = &mut heap {
+                v.push(s);
+            } else if len < stack.len() {
+                stack[len] = s;
+                len += 1;
+            } else {
+                let mut v = Vec::with_capacity(32);
+                v.extend_from_slice(&stack[..len]);
+                v.push(s);
+                heap = Some(v);
+            }
+            if up == 0 {
+                top = b;
+                break;
+            }
+            i = up as usize - 1;
+        }
+        let mut path = match heap {
+            Some(mut v) => { v.reverse(); InlinePath::Heap(v) }
+            None => { stack[..len].reverse(); InlinePath::Stack(stack, len) }
+        };
+        if block_at(blocks, path.as_slice()).is_some_and(|b| b.id == id) {
+            return Some(path);
+        }
+        let Some(Seg::Child(idx)) = path.as_slice().first().copied() else { return None };
         let j = (1..=64)
-            .flat_map(|d| [i.checked_sub(d), Some(i + d)])
+            .flat_map(|d| [idx.checked_sub(d), Some(idx + d)])
             .flatten()
             .find(|j| blocks.get(*j).is_some_and(|b| b.id == top))?;
-        p[0] = Seg::Child(j);
-        block_at(blocks, &p).is_some_and(|b| b.id == id).then_some(p)
+        match &mut path {
+            InlinePath::Stack(buf, _) => buf[0] = Seg::Child(j),
+            InlinePath::Heap(v) => v[0] = Seg::Child(j),
+        }
+        block_at(blocks, path.as_slice()).is_some_and(|b| b.id == id).then_some(path)
+    }
+
+    pub fn find(&self, blocks: &[Block], id: BlockId) -> Option<Path> {
+        self.find_inline(blocks, id).map(InlinePath::into_vec)
     }
 
     pub fn get(&self, id: BlockId) -> Option<(Path, BlockId)> {

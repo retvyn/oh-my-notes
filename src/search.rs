@@ -422,6 +422,13 @@ struct Hits {
 }
 
 impl SearchCache {
+    pub(crate) fn clear(&mut self) {
+        self.docs.clear();
+        self.hits = None;
+        self.menu = None;
+        self.generation += 1;
+    }
+
     fn sync(&mut self, entries: &[Entry]) {
         if self.docs.len() == entries.len() && self.docs.iter().zip(entries).all(|(d, e)| d.holds(e)) {
             for (d, e) in self.docs.iter_mut().zip(entries) { d.body = e.body.clone(); d.props_src = e.props.clone(); }
@@ -643,11 +650,12 @@ pub(crate) fn sync_entry_from_doc(entry: &mut Entry, doc: &fdl_core::model::Docu
 impl Workspace {
     pub(crate) fn sync_open_search_entry(&mut self, cx: &App) {
         let mut dirty: Vec<(String, Entity<crate::editor::view::Editor>)> = vec![];
-        if self.unsaved && let (Some(id), Some(ed)) = (&self.current, &self.editor) {
+        if self.unsaved && let (Some(id), Some(ed)) = (&self.current, &self.editor) && !self.store.is_encrypted(id) {
             dirty.push((id.clone(), ed.clone()));
         }
         for s in self.tabs.panes.iter().flat_map(|p| p.tabs.iter()).filter_map(|t| t.state.as_ref()) {
             if s.unsaved && let (Some(id), Some(ed)) = (&s.current, &s.editor)
+                && !self.store.is_encrypted(id)
                 && !dirty.iter().any(|(seen, _)| seen == id)
             {
                 dirty.push((id.clone(), ed.clone()));
@@ -672,7 +680,6 @@ impl Workspace {
             cache.menu = None;
         }
         self.search_open = true;
-        self.search_sel = Some(0);
         self.row_menu = None;
         self.doc_menu = false;
         self.doc_sub = None;
@@ -683,6 +690,7 @@ impl Workspace {
             s.line_height = (sz * 1.46).round();
             s.set_text("", cx)
         });
+        self.search_sel = self.default_search_sel(cx);
         window.focus(&search.focus_handle(cx), cx);
         self.search_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
@@ -761,12 +769,14 @@ impl Workspace {
             self.activate_space_only(&top, cx);
         }
         self.record_space_last_doc(&id);
+        self.pending_search_hit = anchor.clone().map(|a| (id.clone(), a));
         self.open_in(&id, how, window, cx);
         if how != crate::tabs::OpenIn::Window {
             self.reveal_search_pick(&id, window, cx);
         }
         if let Some(ed) = &self.editor {
             if let Some((term, line, nth)) = anchor && self.current.as_deref() == Some(id.as_str()) {
+                self.pending_search_hit = None;
                 ed.update(cx, |e, cx| e.reveal_body_hit(&term, Some((&line, nth)), window, cx));
             }
             if self.view == crate::app::View::Doc {
@@ -1059,7 +1069,7 @@ impl Workspace {
                     |w, _, window, cx| {
                         w.search.update(cx, |s, cx| s.set_text("", cx));
                         window.focus(&w.search.focus_handle(cx), cx);
-                        w.search_sel = Some(0);
+                        w.search_sel = w.default_search_sel(cx);
                         w.search_scroll.set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     },
@@ -1097,6 +1107,18 @@ impl Workspace {
                     .line_height(px(sec_lh))
                     .text_color(Theme::text_caption())
                     .child(crate::settings::tr("最近浏览", "Recently viewed")),
+            );
+        }
+        if q.is_empty() && results.is_empty() {
+            list = list.child(
+                div()
+                    .flex_none()
+                    .m(px(8.))
+                    .px(px(10.))
+                    .text_size(px(g.text_xs))
+                    .line_height(px(sec_lh))
+                    .text_color(Theme::text_caption())
+                    .child(crate::settings::text("没有找到匹配的结果，尝试其他关键词进行搜索")),
             );
         }
         if results.is_empty() && !q.is_empty() {

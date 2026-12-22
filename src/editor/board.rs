@@ -236,6 +236,13 @@ impl Editor {
 
     pub fn board_view(&self) -> Option<Entity<BoardView>> { self.boards.open.as_ref().map(|o| o.1.clone()) }
 
+    pub fn save_board_notes(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, view, _)) = &self.boards.open {
+            let view = view.clone();
+            view.update(cx, |v, cx| v.flush_note_drawer(cx));
+        }
+    }
+
     pub(super) fn board_el(&self) -> Option<AnyElement> {
         let (_, view, _) = self.boards.open.as_ref()?;
         Some(view.clone().into_any_element())

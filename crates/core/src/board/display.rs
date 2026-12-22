@@ -22,6 +22,10 @@ impl Neutral {
     pub fn light(self) -> Rgba {
         match self { Neutral::Surface => Rgba::rgb(0xf5, 0xf5, 0xf5), Neutral::Border => Rgba::rgb(0xe5, 0xe5, 0xe5), Neutral::Text => Rgba::rgb(0x0a, 0x0a, 0x0a), Neutral::Muted => Rgba::rgb(0x73, 0x73, 0x73) }
     }
+
+    pub fn dark(self) -> Rgba {
+        match self { Neutral::Surface => Rgba::rgb(0x26, 0x26, 0x26), Neutral::Border => Rgba::rgb(0x3a, 0x3a, 0x3a), Neutral::Text => Rgba::rgb(0xf5, 0xf5, 0xf5), Neutral::Muted => Rgba::rgb(0xa3, 0xa3, 0xa3) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

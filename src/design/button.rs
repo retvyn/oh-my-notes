@@ -51,6 +51,7 @@ pub struct Button {
     still: bool,
     optical: bool,
     autofocus: bool,
+    skip_tab: bool,
     dark: Option<bool>,
     pick: Option<super::focus::Pick>,
 }
@@ -61,7 +62,7 @@ impl ParentElement for Button {
 
 impl Button {
     pub fn new(id: impl Into<ElementId>, variant: ButtonVariant) -> Self {
-        Button { base: div().id(id), children: vec![], overlays: vec![], variant, size: ButtonSize::Default, icon: None, editor: false, icon_end: None, label: None, selected: false, has_popup: false, disabled: false, on_wash: false, still: false, optical: true, autofocus: false, dark: None, pick: None }
+        Button { base: div().id(id), children: vec![], overlays: vec![], variant, size: ButtonSize::Default, icon: None, editor: false, icon_end: None, label: None, selected: false, has_popup: false, disabled: false, on_wash: false, still: false, optical: true, autofocus: false, skip_tab: false, dark: None, pick: None }
     }
     pub fn primary(id: impl Into<ElementId>) -> Self { Self::new(id, ButtonVariant::Primary) }
     pub fn outline(id: impl Into<ElementId>) -> Self { Self::new(id, ButtonVariant::Outline) }
@@ -83,6 +84,7 @@ impl Button {
     pub fn optical(mut self) -> Self { self.optical = true; self }
     pub fn disabled(mut self, on: bool) -> Self { self.disabled = on; self }
     pub fn autofocus(mut self) -> Self { self.autofocus = true; self }
+    pub fn skip_tab(mut self) -> Self { self.skip_tab = true; self }
     pub fn on_dark(mut self, dark: Option<bool>) -> Self { self.dark = dark; self }
     pub fn overlay_child(mut self, el: impl IntoElement) -> Self { self.overlays.push(el.into_any_element()); self }
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
@@ -125,7 +127,7 @@ impl Button {
         let ex = (if square { ey } else { 0. }).max(if in_bar { super::toolbar::TOOLBAR_GAP / 2. } else { 0. });
         let use_apron = !self.disabled && !placed && !fixed_size && (ex > 0. || ey > 0.);
         let (icon_l, icon_r, label_s, disabled, selected, editor, has_popup, extra, overlays) = (self.icon, self.icon_end, self.label, self.disabled, self.selected, self.editor, self.has_popup, self.children, self.overlays);
-        let (still, optical, autofocus, pick) = (self.still, self.optical, self.autofocus, self.pick);
+        let (still, optical, autofocus, skip_tab, pick) = (self.still, self.optical, self.autofocus, self.skip_tab, self.pick);
         let (ghost_hover, ghost_on) = if self.on_wash { (color::background(), color::background()) } else { super::toolbar::ghost_fills(false) };
         let id = self.base.interactivity().element_id.clone();
         let in_group = super::focus::in_group();
@@ -136,6 +138,8 @@ impl Button {
             shift_margin(&mut caller.margin, ex, ey);
             let (base, focused) = if in_group {
                 super::focus::member_state(self.base, r, selected, disabled, pick, false, window, cx)
+            } else if skip_tab {
+                (self.base, false)
             } else {
                 super::focus::control_state(self.base, r, v == ButtonVariant::Outline, autofocus, false, window, cx)
             };
@@ -188,7 +192,7 @@ impl Button {
                 let d = if in_group {
                     let ringed = !disabled && v == ButtonVariant::Outline && id.as_ref().is_some_and(|id| super::focus::showing(id, window, cx));
                     super::focus::member(d, r, selected, disabled, pick, window, cx).when(ringed, |d| d.border_color(color::ring()))
-                } else if disabled {
+                } else if disabled || skip_tab {
                     d
                 } else {
                     super::focus::control(d, r, v == ButtonVariant::Outline, autofocus, window, cx)

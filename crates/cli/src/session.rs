@@ -337,11 +337,16 @@ impl Session {
         Ok(i)
     }
 
-    fn editable(&self, i: usize) -> R<()> {
+    fn editable(&mut self, i: usize) -> R<()> {
         match self.docs[i].kind {
-            "doc" | "md" => Ok(()),
-            k => Err(fail("read_only", format!("{} is a {k}; only documents can be edited from the CLI so far", self.docs[i].path))),
+            "doc" | "md" => {}
+            k => return Err(fail("read_only", format!("{} is a {k}; only documents can be edited from the CLI so far", self.docs[i].path))),
         }
+        if let Some(id) = self.docs[i].id.clone() {
+            let (top, path) = (self.docs[i].top.clone(), self.docs[i].path.clone());
+            self.lib(&top)?.ensure_unlocked(&id).map_err(|e| crate::fail::from_store(e, Some(&path)))?;
+        }
+        Ok(())
     }
 
     fn info(&self, i: usize) -> Value {
@@ -678,12 +683,27 @@ impl Session {
         let kind = arg(a, "kind");
         let grep = arg(a, "grep").map(str::to_lowercase);
         let done = a.get("done").and_then(Value::as_bool);
-        let list: Vec<Value> = blocks::items(doc).iter()
-            .filter(|it| within.as_ref().is_none_or(|w| it.path.starts_with(w)))
-            .filter(|it| kind.is_none_or(|k| { let n = blocks::kind_name(&it.block.kind); n == k || (k == "heading" && n.starts_with('h') && n.len() == 2) }))
-            .filter(|it| grep.as_ref().is_none_or(|g| blocks::text_of(it.block).to_lowercase().contains(g)))
-            .filter(|it| done.is_none_or(|want| matches!(it.block.kind, BlockKind::Todo { done } if done == want)))
-            .map(blocks::block_json).collect();
+        let matches_filters = |b: &Block| {
+            kind.is_none_or(|k| { let n = blocks::kind_name(&b.kind); n == k || (k == "heading" && n.starts_with('h') && n.len() == 2) })
+                && grep.as_ref().is_none_or(|g| blocks::text_of(b).to_lowercase().contains(g))
+                && done.is_none_or(|want| matches!(b.kind, BlockKind::Todo { done } if done == want))
+        };
+        let mut list = Vec::new();
+        for it in blocks::items(doc) {
+            if !within.as_ref().is_none_or(|w| it.path.starts_with(w)) {
+                continue;
+            }
+            if matches_filters(it.block) {
+                list.push(blocks::block_json(&it));
+            }
+            if matches!(it.block.kind, BlockKind::Table(_)) {
+                for (cb, depth, row, col) in blocks::cell_blocks(&it) {
+                    if matches!(cb.kind, BlockKind::Todo { .. }) && matches_filters(cb) {
+                        list.push(blocks::cell_block_json(&it, cb, depth, row, col));
+                    }
+                }
+            }
+        }
         Ok(json!({ "path": self.docs[i].path, "rev": self.docs[i].rev, "blocks": list }))
     }
 
@@ -945,9 +965,13 @@ impl Session {
 
     fn live_assets(&mut self) -> R<Vec<(String, Vec<String>)>> {
         let mut live: Vec<(String, Vec<String>)> = self.tops.folders.iter().filter(|r| r.store.is_some()).map(|r| (r.key.clone(), vec![])).collect();
-        let ids: Vec<(String, String)> = self.docs_list().map(|e| (e.id.clone(), e.top.clone())).collect();
-        for (id, top) in ids {
-            let Ok(doc) = self.lib(&top)?.load(&id) else { continue };
+        let ids: Vec<(String, String, String)> = self.docs_list().map(|e| (e.id.clone(), e.top.clone(), self.label(e))).collect();
+        for (id, top, path) in ids {
+            let store = self.lib(&top)?;
+            if store.is_encrypted(&id) && !store.is_unlocked(&id) {
+                return Err(fail("encrypted", format!("{path} is encrypted and locked; cannot safely determine unused assets")));
+            }
+            let Ok(doc) = store.load(&id) else { continue };
             let Some((_, l)) = live.iter_mut().find(|(k, _)| *k == top) else { continue };
             l.extend(doc.asset_sources());
             doc.for_each_block(|b| if let BlockKind::DataTable(t) = &b.kind { l.push(t.src.clone()) });
@@ -958,10 +982,16 @@ impl Session {
     fn check(&mut self) -> R<Value> {
         let mut issues = vec![];
         let mut live: std::collections::HashMap<String, Vec<String>> = Default::default();
+        let mut has_locked_encrypted: std::collections::HashSet<String> = Default::default();
         let ids: Vec<(String, String, String, &'static str)> = self.docs_list().map(|e| (e.id.clone(), e.top.clone(), self.label(e), kind_of(e))).collect();
         for (id, top, rel, kind) in ids {
             let live = live.entry(top.clone()).or_default();
-            match self.lib(&top)?.load(&id) {
+            let store = self.lib(&top)?;
+            if store.is_encrypted(&id) && !store.is_unlocked(&id) {
+                has_locked_encrypted.insert(top.clone());
+                continue;
+            }
+            match store.load(&id) {
                 Err(e) => issues.push(json!({ "path": rel, "code": "parse", "message": format!("{e:#}") })),
                 Ok(doc) => {
                     live.extend(doc.asset_sources());
@@ -975,6 +1005,10 @@ impl Session {
         let tops: Vec<String> = self.tops.folders.iter().filter(|r| r.store.is_some()).map(|r| r.key.clone()).collect();
         for top in tops {
             let assets = self.full_path(&top, fdl_core::store::ASSETS);
+            if has_locked_encrypted.contains(&top) {
+                issues.push(json!({ "path": assets, "code": "assets_unchecked", "message": "skipped because encrypted documents are locked" }));
+                continue;
+            }
             match Store::unused_assets_at(self.top_dir(&top), live.remove(&top).unwrap_or_default(), vec![]) {
                 Ok(list) => for (name, size) in list { issues.push(json!({ "path": format!("{assets}/{name}"), "code": "unused_asset", "message": format!("not used by any document ({size} bytes)") })); },
                 Err(e) => issues.push(json!({ "path": assets, "code": "assets_unchecked", "message": format!("{e:#}") })),
@@ -1132,7 +1166,7 @@ impl Session {
                     report.push(json!({ "path": self.entry_by_id(&made).map(|e| self.label(e)).unwrap_or(title), "action": "duplicated", "source": from }));
                 }
                 Pending::Untrash { top, id, title } => {
-                    self.lib(&top)?.restore(&id).map_err(|e| fail("not_found", format!("{title}: {e:#}")))?;
+                    self.lib(&top)?.restore(&id).map_err(|e| crate::fail::from_store(e, Some(&title)))?;
                     self.refresh();
                     let path = self.entry_by_id(&id).map(|e| e.meta.rel.clone()).unwrap_or(title);
                     report.push(json!({ "path": path, "action": "restored from trash" }));
@@ -1140,7 +1174,8 @@ impl Session {
                 Pending::Import { top, path, folder } => {
                     let parent = self.folder_in(&top, folder.as_deref().unwrap_or(""))?;
                     let dir = self.top_dir(&top);
-                    let (id, more) = self.lib(&top)?.batch(|s| crate::library::import_any(s, &dir, &path, parent.as_deref())).map_err(|e| fail("io", format!("{}: {e:#}", path.display())))??;
+                    let p_str = path.display().to_string();
+                    let (id, more) = self.lib(&top)?.batch(|s| crate::library::import_any(s, &dir, &path, parent.as_deref())).map_err(|e| crate::fail::from_store(e, Some(&p_str)))??;
                     self.refresh();
                     let mut r = json!({ "path": self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default(), "action": "imported", "source": path.display().to_string() });
                     if let (Some(r), Some(m)) = (r.as_object_mut(), more.as_object()) { r.extend(m.clone()); }
@@ -1148,7 +1183,7 @@ impl Session {
                 }
                 Pending::ImportGuides { top, chinese } => {
                     let files: Vec<_> = fdl_core::guides::files(chinese).into_iter().map(|(n, b)| (n, std::borrow::Cow::Borrowed(b))).collect();
-                    let id = self.lib(&top)?.import_guides(&files, fdl_core::guides::folder_name(chinese)).map_err(|e| fail("io", format!("{e:#}")))?;
+                    let id = self.lib(&top)?.import_guides(&files, fdl_core::guides::folder_name(chinese)).map_err(|e| crate::fail::from_store(e, None))?;
                     self.refresh();
                     report.push(json!({ "path": self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default(), "action": "imported the guide" }));
                 }

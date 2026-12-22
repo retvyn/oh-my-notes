@@ -51,7 +51,7 @@ fn svg_fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
     }).clone()
 }
 
-fn svg_tree(bytes: &[u8]) -> Option<resvg::usvg::Tree> {
+pub(super) fn svg_tree(bytes: &[u8]) -> Option<resvg::usvg::Tree> {
     let opt = resvg::usvg::Options { fontdb: svg_fonts(), ..Default::default() };
     resvg::usvg::Tree::from_data(bytes, &opt).ok()
 }
@@ -99,23 +99,27 @@ fn ease_out(k: f32) -> f32 {
     1. - (1. - k).powi(3)
 }
 
-actions!(image_viewer, [LbClose, LbPrev, LbNext, LbZoomIn, LbZoomOut, LbToggle, LbFit, LbRotate]);
+actions!(image_viewer, [LbClose, LbPrev, LbNext, LbZoomIn, LbZoomOut, LbToggle, LbFit, LbRotate, LbUndo, LbRedo]);
 
 pub(crate) fn key_bindings() -> Vec<KeyBinding> {
     let c = Some("Lightbox");
+    let no_input = Some("Lightbox && !TextField");
     vec![
         KeyBinding::new("escape", LbClose, c),
-        KeyBinding::new("left", LbPrev, c),
-        KeyBinding::new("right", LbNext, c),
-        KeyBinding::new("up", LbZoomIn, c),
+        KeyBinding::new("left", LbPrev, no_input),
+        KeyBinding::new("right", LbNext, no_input),
+        KeyBinding::new("up", LbZoomIn, no_input),
         KeyBinding::new("cmd-=", LbZoomIn, c),
         KeyBinding::new("cmd-+", LbZoomIn, c),
-        KeyBinding::new("down", LbZoomOut, c),
+        KeyBinding::new("down", LbZoomOut, no_input),
         KeyBinding::new("cmd--", LbZoomOut, c),
         KeyBinding::new("cmd-0", LbToggle, c),
         KeyBinding::new("cmd-1", LbToggle, c),
-        KeyBinding::new("space", LbFit, c),
-        KeyBinding::new("r", LbRotate, c),
+        KeyBinding::new("space", LbFit, no_input),
+        KeyBinding::new("r", LbRotate, no_input),
+        KeyBinding::new("cmd-z", LbUndo, no_input),
+        KeyBinding::new("cmd-shift-z", LbRedo, no_input),
+        KeyBinding::new("cmd-y", LbRedo, no_input),
     ]
 }
 
@@ -166,7 +170,7 @@ struct CropEdit {
     drag: Option<CropDrag>,
 }
 
-struct Lightbox {
+pub(super) struct Lightbox {
     ids: Vec<BlockId>,
     ix: usize,
     scale: f32,
@@ -188,7 +192,9 @@ struct Lightbox {
     fit: f32,
     diagram: Option<crate::mermaid::Diagram>,
     diagram_hi: Option<Option<Arc<RenderImage>>>,
-    annotator: Option<super::image_annotate::AnnotatorState>,
+    diagram_gen: u64,
+    diagram_dark: bool,
+    pub(super) annotator: Option<super::image_annotate::AnnotatorState>,
 }
 
 fn pick(en: &'static str, zh: &'static str) -> &'static str {
@@ -221,19 +227,34 @@ fn resolve_annotate_vault_root(doc_dir: Option<&Path>, image_path: &Path, active
     image_path.parent().map(Path::to_path_buf).unwrap_or(active_dir)
 }
 
+fn is_animated_gif(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if !ext.eq_ignore_ascii_case("gif") {
+        return false;
+    }
+    let Ok(bytes) = fdl_core::vfs::read(path) else { return false };
+    use image::AnimationDecoder as _;
+    let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) else { return false };
+    dec.into_frames().take(2).count() > 1
+}
+
 fn is_annotatable_src(src: &str, read_only: bool, on_disk_exists: bool) -> bool {
+    let ext = Path::new(src)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
     !read_only
         && !src.starts_with("http://")
         && !src.starts_with("https://")
+        && !matches!(ext.as_deref(), Some("svg" | "svg+xml"))
         && on_disk_exists
 }
 
 fn can_annotate_src(img: &ImageUi, src: &str, read_only: bool) -> bool {
-    is_annotatable_src(
-        src,
-        read_only,
-        img.on_disk(src).is_some_and(|(_, exists)| exists),
-    )
+    let Some((path, exists)) = img.on_disk(src) else { return false };
+    is_annotatable_src(src, read_only, exists)
+        && !path.extension().and_then(|e| e.to_str()).is_some_and(|e| is_svg_ext(&e.to_ascii_lowercase()))
+        && !is_animated_gif(&path)
 }
 
 fn invalidate_cached_picture(path: &Path, window: &mut Window, cx: &mut App) {
@@ -266,11 +287,11 @@ pub struct ImageUi {
     pub(super) caption_focus: Option<BlockId>,
     resize: Option<Resize>,
     crop: Option<CropEdit>,
-    lightbox: Option<Lightbox>,
+    pub(super) lightbox: Option<Lightbox>,
     press_open: Option<BlockId>,
     lb_focus: FocusHandle,
     chrome_task: Option<Task<()>>,
-    window: AnyWindowHandle,
+    pub(super) window: AnyWindowHandle,
     remote: RefCell<HashMap<String, Remote>>,
     remote_dir: PathBuf,
     pub(super) generation: u64,
@@ -2051,6 +2072,8 @@ impl Editor {
             fit: 0.,
             diagram,
             diagram_hi: diagram_task.as_ref().map(|_| None),
+            diagram_gen: crate::mermaid::generation(),
+            diagram_dark: crate::theme::dark(),
             annotator: None,
         });
         if let Some(task) = diagram_task {
@@ -2310,6 +2333,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            self.read_only_toast(cx);
+            return;
+        }
         let (vault_root, source_path, base_crop, active_doc_path, block_id, expected_scan, doc) = {
             let Some(lb) = &mut self.img.lightbox else { return };
             let Some(ann) = &mut lb.annotator else { return };
@@ -2471,6 +2498,15 @@ impl Editor {
             });
         })
         .detach();
+    }
+
+    pub(super) fn release_lightbox_images(&mut self, cx: &mut App) {
+        if let Some(old) = self.img.lightbox.take() {
+            if let Some((_, _, Some(im))) = old.rotated { cx.drop_image(im, None); }
+            if let Some(Some(im)) = old.diagram_hi { cx.drop_image(im, None); }
+            for im in old.thumbs.into_inner().into_values().flatten() { cx.drop_image(im, None); }
+        }
+        self.img.chrome_task = None;
     }
 
     pub(super) fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2746,6 +2782,52 @@ impl Editor {
             window.request_animation_frame();
             return;
         }
+        if diagram
+            && let Some(cur_id) = cur
+            && let Some(lb) = &self.img.lightbox
+            && (lb.diagram_gen != crate::mermaid::generation() || lb.diagram_dark != crate::theme::dark())
+            && let Some(src) = self.core.text_of(cur_id).map(|t| t.text.clone())
+        {
+            let avail = (self.content_width() - 32.).max(40.);
+            let next_d = match crate::mermaid::look(cur_id.0, &src, avail, window.window_handle().window_id(), cx) {
+                crate::mermaid::Look::Ready(d) | crate::mermaid::Look::Pending(Some(d)) | crate::mermaid::Look::Failed(_, Some(d)) => Some(d),
+                _ => None,
+            };
+            if let Some(d) = next_d
+                && let Some(lb) = &mut self.img.lightbox
+            {
+                let changed = lb.diagram.as_ref().is_none_or(|old| old.image.id() != d.image.id());
+                lb.diagram_gen = crate::mermaid::generation();
+                lb.diagram_dark = crate::theme::dark();
+                if changed {
+                    if let Some(Some(old_hi)) = lb.diagram_hi.take() {
+                        let _ = window.drop_image(old_hi);
+                    }
+                    let task = d.viewer(window, cx);
+                    let diagram_id = d.image.id();
+                    lb.diagram = Some(d);
+                    lb.diagram_hi = task.as_ref().map(|_| None);
+                    lb.need_fit = true;
+                    if let Some(task) = task {
+                        cx.spawn_in(window, async move |this, cx| {
+                            let Some(im) = task.await else { return };
+                            let _ = this.update_in(cx, |e, window, cx| match &mut e.img.lightbox {
+                                Some(lb) if lb.diagram.as_ref().map(|d| d.image.id()) == Some(diagram_id) && lb.closing.is_none() => {
+                                    if let Some(Some(old)) = lb.diagram_hi.replace(Some(im)) {
+                                        let _ = window.drop_image(old);
+                                    }
+                                    cx.notify();
+                                }
+                                _ => {
+                                    let _ = window.drop_image(im);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            }
+        }
         if self.img.lightbox.as_ref().is_some_and(|l| l.need_fit) {
             self.lb_fit();
             if let Some(lb) = &mut self.img.lightbox { lb.fit = lb.scale; }
@@ -2985,6 +3067,8 @@ impl Editor {
                 cx.notify();
             }))
             .on_action(cx.listener(|e, _: &LbRotate, _, cx| e.lb_rotate(cx)))
+            .on_action(cx.listener(|e, _: &LbUndo, _, cx| e.annotate_undo(cx)))
+            .on_action(cx.listener(|e, _: &LbRedo, _, cx| e.annotate_redo(cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|e, ev: &MouseDownEvent, _, cx| {
@@ -3080,7 +3164,7 @@ impl Editor {
 
     pub fn file_drag_over(&mut self, p: Point<Pixels>, paths: &[PathBuf], inside: bool, cx: &mut Context<Self>) {
         let pics = !paths.is_empty() && paths.iter().all(|f| is_image_name(f));
-        let side = (pics && inside).then(|| self.picture_side_at(p)).flatten();
+        let side = (pics && inside).then(|| self.picture_side_at_for_count(p, None, paths.len())).flatten();
         let d = match side {
             Some((t, before, line)) => Some((t, DropPlace::After, line, Some(before))),
             None if inside => self.file_drop_at(p).map(|(t, pl, l)| (t, pl, l, None)),
@@ -3129,9 +3213,14 @@ impl Editor {
     }
 
     pub(super) fn picture_side_at_for(&self, p: Point<Pixels>, dragged: Option<BlockId>) -> Option<(BlockId, bool, Bounds<Pixels>)> {
+        self.picture_side_at_for_count(p, dragged, 1)
+    }
+
+    pub(super) fn picture_side_at_for_count(&self, p: Point<Pixels>, dragged: Option<BlockId>, incoming: usize) -> Option<(BlockId, bool, Bounds<Pixels>)> {
         if !self.list.viewport_bounds().contains(&p) {
             return None;
         }
+        let incoming = incoming.max(1);
         self.img.boxes.borrow().iter().find_map(|(&target, b)| {
             if dragged == Some(target) {
                 return None;
@@ -3150,10 +3239,10 @@ impl Editor {
                             .and_then(|c| self.core.parent_of(c.id))
                             .is_some_and(|dg| dg.id == g.id)
                     });
-                if !same_row && self.image_row_column_count(target) >= MAX_IMAGE_ROW_COLS {
+                if !same_row && self.image_row_column_count(target) + incoming > MAX_IMAGE_ROW_COLS {
                     return None;
                 }
-            } else if !self.core.takes_images_beside(target) || self.image_row_column_count(target) >= MAX_IMAGE_ROW_COLS {
+            } else if !self.core.takes_images_beside(target) || self.image_row_column_count(target) + incoming > MAX_IMAGE_ROW_COLS {
                 return None;
             }
             let edge = b.size.width * 0.25;
@@ -3165,10 +3254,6 @@ impl Editor {
                 (target, left, Bounds::from_corners(point(x, b.top()), point(x + px(3.), b.bottom())))
             })
         })
-    }
-
-    fn picture_side_at(&self, p: Point<Pixels>) -> Option<(BlockId, bool, Bounds<Pixels>)> {
-        self.picture_side_at_for(p, None)
     }
 
     pub(super) fn caret_drop(&self) -> Option<(BlockId, DropPlace)> {
