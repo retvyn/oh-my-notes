@@ -8,6 +8,7 @@ use std::time::Duration;
 use web_time::Instant;
 
 pub const WAIT: Duration = Duration::from_millis(150);
+pub const LISTED_IN_WAIT: usize = 3000;
 pub const SHOW_AFTER: Duration = Duration::from_millis(300);
 const FADE_IN: Duration = Duration::from_millis(220);
 const FADE_OUT: Duration = Duration::from_millis(420);
@@ -89,6 +90,7 @@ pub fn begin_added(store: &mut crate::shared_store::SharedStore, key: &str, cx: 
 
 fn start(store: &mut crate::shared_store::SharedStore, keys: Vec<String>, over: bool, cx: &mut App) -> Option<crate::shared_store::Rows> {
     let writers: Vec<(String, Store)> = keys.into_iter().filter_map(|k| store.top_writer(&k).map(|w| (k, w))).collect();
+    let big = writers.iter().map(|(_, w)| w.indexed()).sum::<usize>() > LISTED_IN_WAIT;
     let progress = Arc::new(ListProgress::default());
     let counted = progress.clone();
     let started = Instant::now();
@@ -102,7 +104,7 @@ fn start(store: &mut crate::shared_store::SharedStore, keys: Vec<String>, over: 
     });
     store.begin_loading();
     cx.set_global(Load { started, done: None, fading: None, frames: 0, progress, over });
-    match cx.foreground_executor().block_with_timeout(if over { Duration::ZERO } else { WAIT }, task) {
+    match cx.foreground_executor().block_with_timeout(if over || big { Duration::ZERO } else { WAIT }, task) {
         Ok(done) => {
             let entries = finish(store, done);
             cx.global_mut::<Load>().done = Some(Instant::now());
@@ -318,6 +320,21 @@ mod tests {
         Store::set_active_dir(&active);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn big_library_wait_threshold_uses_indexed_count() {
+        assert_eq!(super::LISTED_IN_WAIT, 3000);
+        let dir = fdl_core::vfs::TestDir::new("omn-loading-indexed");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..4 {
+            std::fs::write(dir.join(format!("p{i}.md")), format!("# P{i}\n")).unwrap();
+        }
+        let mut s = Store::open_at(dir.to_path_buf()).unwrap();
+        let _ = s.list();
+        assert_eq!(s.indexed(), 4);
+        assert!(s.indexed() <= super::LISTED_IN_WAIT);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

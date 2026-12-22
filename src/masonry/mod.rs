@@ -106,12 +106,15 @@ const DWELL: std::time::Duration = std::time::Duration::from_millis(120);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held { Size, Gap }
 
+type UsedPictures = HashMap<Vec<PathBuf>, std::sync::Arc<std::collections::HashSet<PathBuf>>>;
+
 pub(crate) struct Masonry {
     pub(crate) scroll: ScrollHandle,
     subs_scroll: ScrollHandle,
     bar: Rc<design::ScrollBar>,
     looks: RefCell<Option<HashMap<String, Look>>>,
     scans: RefCell<HashMap<(PathBuf, bool), Scan>>,
+    picture_refs: Rc<RefCell<UsedPictures>>,
     motion: RefCell<Motion>,
     pub(crate) viewer: RefCell<Option<viewer::Viewer>>,
     held: Cell<Option<Held>>,
@@ -124,8 +127,19 @@ pub(crate) struct Masonry {
 impl Default for Masonry {
     fn default() -> Self {
         Masonry { scroll: ScrollHandle::new(), subs_scroll: ScrollHandle::new(), bar: Rc::new(design::ScrollBar::corners(0., design::scroll::WINDOW_R)), looks: Default::default(), scans: Default::default(),
-            motion: Default::default(), viewer: Default::default(), held: Cell::new(None), hover: Cell::new(None), origin: Default::default(), above: Default::default(), left: Default::default() }
+            picture_refs: Default::default(), motion: Default::default(), viewer: Default::default(), held: Cell::new(None), hover: Cell::new(None), origin: Default::default(), above: Default::default(), left: Default::default() }
     }
+}
+
+fn picture_names(dir: &std::path::Path) -> Option<usize> {
+    let mut n = 0;
+    for (i, e) in std::fs::read_dir(dir).ok()?.flatten().enumerate() {
+        if i >= 4096 { return None }
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with('.') && scan::is_picture(&name) { n += 1 }
+    }
+    Some(n)
 }
 
 fn looks_path() -> PathBuf { crate::store::Store::settings_dir().join("folder-views.json") }
@@ -170,7 +184,14 @@ impl Workspace {
             if s.pics.is_none() || stamp != s.stamp || deep {
                 s.reading = true;
                 let dir = key.0.clone();
-                let used = self.store.pictures_used_under(&dir);
+                let roots: Vec<_> = self.store.top_dirs().into_iter().filter(|root| dir.starts_with(root)).collect();
+                let mut refs = self.folder_page.masonry.picture_refs.borrow_mut();
+                if refs.is_empty() {
+                    let refs = self.folder_page.masonry.picture_refs.clone();
+                    cx.defer(move |_| refs.borrow_mut().clear());
+                }
+                let used = refs.entry(roots).or_insert_with(|| std::sync::Arc::new(self.store.pictures_used_under(&dir))).clone();
+                drop(refs);
                 let read = cx.background_executor().spawn(async move {
                     let _s = crate::devtools::span("masonry-scan");
                     let mut pics = scan::scan(&dir, deep);
@@ -182,14 +203,15 @@ impl Workspace {
                     let pics = read.await;
                     let _ = this.update(cx, |w, cx| {
                         let mut scans = w.folder_page.masonry.scans.borrow_mut();
-                        if let Some(s) = scans.get_mut(&key) {
+                        let changed = if let Some(s) = scans.get_mut(&key) {
                             s.reading = false;
                             let same = s.pics.as_ref().is_some_and(|old| old.len() == pics.len() && old.iter().zip(&pics).all(|(a, b)| a.path == b.path && (a.w, a.h, a.modified) == (b.w, b.h, b.modified)));
                             if !same { s.pics = Some(Rc::new(pics)); }
                             s.stamp = stamp;
-                        }
+                            !same
+                        } else { false };
                         drop(scans);
-                        cx.notify();
+                        if changed { cx.notify(); }
                     });
                 }).detach();
             }
@@ -202,9 +224,12 @@ impl Workspace {
         if let Some(v) = self.folder_page.masonry.look(folder).view.as_deref().and_then(PageView::of) { return Some(v) }
         let Some((least, share)) = AUTO else { return Some(fallback) };
         let Some(dir) = self.picture_dir(folder) else { return Some(fallback) };
-        let pics = self.pictures(&dir, false, cx)?.len();
         let docs = entries.iter().filter(|e| !is_subfolder(e)).count();
-        Some(if pics >= least && pics as f32 >= share * (pics + docs) as f32 { PageView::Masonry } else { fallback })
+        let masonry = |pics: usize| pics >= least && pics as f32 >= share * (pics + docs) as f32;
+        let Some(pics) = self.pictures(&dir, false, cx) else {
+            return picture_names(&dir).is_some_and(|n| !masonry(n)).then_some(fallback);
+        };
+        Some(if masonry(pics.len()) { PageView::Masonry } else { fallback })
     }
 
     pub(crate) fn set_page_view(&mut self, folder: &str, v: PageView) {
@@ -491,3 +516,20 @@ impl Workspace {
 }
 
 fn is_subfolder(e: &Entry) -> bool { e.meta.folder.is_some() && e.note.is_none() }
+
+#[cfg(test)]
+mod picture_names_tests {
+    use super::picture_names;
+
+    #[test]
+    fn counts_visible_pictures_and_skips_hidden_and_docs() {
+        let dir = fdl_core::vfs::TestDir::new("omn-masonry-names");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), b"").unwrap();
+        std::fs::write(dir.join("b.jpg"), b"").unwrap();
+        std::fs::write(dir.join(".hidden.png"), b"").unwrap();
+        std::fs::write(dir.join("note.md"), b"# hi").unwrap();
+        assert_eq!(picture_names(&dir), Some(2));
+        assert_eq!(picture_names(&dir.join("missing")), None);
+    }
+}

@@ -35,7 +35,7 @@ fn walk(dir: &Path, deep: bool, depth: usize, out: &mut Vec<Pic>) {
         if name.starts_with('.') || out.len() >= LIMIT { continue }
         let Ok(kind) = e.file_type() else { continue };
         if kind.is_dir() {
-            if deep && depth < 12 && !fdl_core::shown::skips_dir(name, parent, &names) { subdirs.push(e.path()); }
+            if deep && depth < 12 && !fdl_core::shown::skips_folder(&e.path(), name, parent, &names) { subdirs.push(e.path()); }
         } else if is_picture(name) && let Ok(meta) = e.metadata() {
             let path = e.path();
             let (w, h) = size_of(&path, &meta).unwrap_or((0, 0));
@@ -82,10 +82,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::create_dir_all(dir.join("cache-dir")).unwrap();
+        std::fs::write(dir.join("cache-dir/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
         let png = |p: &Path, w: u32, h: u32| image::RgbaImage::new(w, h).save(p).unwrap();
         png(&dir.join("wide.png"), 30, 10);
         png(&dir.join("sub/tall.png"), 10, 40);
         png(&dir.join(".hidden/x.png"), 5, 5);
+        png(&dir.join("cache-dir/cached.png"), 12, 12);
         std::fs::write(dir.join("note.md"), "# hi").unwrap();
         let top = scan(&dir, false);
         assert_eq!(top.len(), 1);

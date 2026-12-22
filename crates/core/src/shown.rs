@@ -1,4 +1,5 @@
 use crate::store::DocKind;
+use crate::vfs::PathExt as _;
 use std::path::Path;
 
 pub const LIBRARY_FILES: [(&str, DocKind, bool); 10] = [
@@ -56,6 +57,10 @@ pub fn skips_dir(name: &str, parent: &str, beside: &[String]) -> bool {
         || BESIDE.iter().any(|(n, marks)| *n == name && beside.iter().any(|b| marks.iter().any(|m| match m.strip_prefix('*') { Some(ext) => b.ends_with(ext) && b.len() > ext.len(), None => b == m })))
 }
 
+pub fn cache_dir(path: &Path) -> bool { path.join("CACHEDIR.TAG").fs_is_file() }
+
+pub fn skips_folder(path: &Path, name: &str, parent: &str, beside: &[String]) -> bool { skips_dir(name, parent, beside) || cache_dir(path) }
+
 pub struct Ignore { base: String, rules: Vec<Rule> }
 struct Rule { pat: Vec<char>, neg: bool, dir_only: bool, anchored: bool }
 
@@ -77,7 +82,7 @@ impl Ignore {
     pub fn read(dir: &Path, rel: &str, has_git: bool, has_ignore: bool) -> Vec<Ignore> {
         let mut out = vec![];
         let mut add = |p: std::path::PathBuf| if let Ok(t) = crate::vfs::read_to_string(p) { out.push(Ignore::parse(rel, &t)) };
-        if has_git { add(dir.join(".git").join("info").join("exclude")); }
+        if has_git && let Some(x) = exclude_of(&dir.join(".git")) { add(x); }
         if has_ignore { add(dir.join(".gitignore")); }
         out
     }
@@ -88,6 +93,14 @@ impl Ignore {
         let name_at = path.iter().rposition(|c| *c == '/').map_or(0, |i| i + 1);
         self.rules.iter().rev().find(|r| (dir || !r.dir_only) && glob(&r.pat, if r.anchored { &path } else { &path[name_at..] })).map(|r| !r.neg)
     }
+}
+
+pub fn exclude_of(dot_git: &Path) -> Option<std::path::PathBuf> {
+    if dot_git.fs_is_dir() { return Some(dot_git.join("info").join("exclude")) }
+    let text = crate::vfs::read_to_string(dot_git).ok()?;
+    let gitdir = crate::paths::resolve(text.lines().next()?.strip_prefix("gitdir:")?.trim(), dot_git.parent()?);
+    let common = crate::vfs::read_to_string(gitdir.join("commondir")).ok().map(|c| crate::paths::resolve(c.trim(), &gitdir)).unwrap_or(gitdir);
+    Some(common.join("info").join("exclude"))
 }
 
 pub fn ignored(stack: &[Ignore], rel: &str, dir: bool) -> bool {
@@ -177,7 +190,7 @@ pub fn survey(dir: &Path) -> Survey {
         let beside: Vec<String> = list.iter().map(|(n, _)| n.clone()).collect();
         let parent = d.file_name().and_then(|n| n.to_str()).unwrap_or("");
         for (n, is_dir) in &list {
-            if *is_dir && (n.starts_with('.') || skips_dir(n, parent, &beside)) { continue }
+            if *is_dir && (n.starts_with('.') || skips_folder(&d.join(n), n, parent, &beside)) { continue }
             count += 1;
             if count > SURVEY_LIMIT { return Survey::Big }
             if *is_dir { queue.push_back(d.join(n)); }
@@ -275,5 +288,31 @@ mod tests {
         assert_eq!(kind_of_name("b.excalidraw"), Some((DocKind::Board, false)));
         assert_eq!(kind_of_name("c.sqlite"), Some((DocKind::Table, false)));
         for n in ["main.rs", ".md", "x.txt", "pic.png", "noext"] { assert_eq!(kind_of_name(n), None, "{n}"); }
+    }
+
+    #[test]
+    fn cachedir_tag_is_skipped_in_skips_folder_and_survey() {
+        let d = crate::vfs::TestDir::new("fdl-cachedir");
+        let w = |rel: &str, text: &str| {
+            let p = d.join(rel);
+            crate::vfs::create_dir_all(p.parent().unwrap()).unwrap();
+            crate::vfs::write(p, text).unwrap();
+        };
+        w("plain/a.md", "hi");
+        w("custom-build/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
+        for j in 0..SURVEY_LIMIT + 1 {
+            w(&format!("custom-build/{}/{j}.o", j / 1000), "x");
+        }
+        assert!(cache_dir(&d.join("custom-build")));
+        assert!(!cache_dir(&d.join("plain")));
+        assert!(skips_folder(&d.join("custom-build"), "custom-build", "", &[]));
+        assert!(!skips_folder(&d.join("plain"), "plain", "", &[]));
+        assert_eq!(survey(&d), Survey::Plain);
+        w("repo/.git/info/exclude", "gen/\n");
+        w("repo/.git/worktrees/wt/commondir", "../..\n");
+        w("wt/.git", &format!("gitdir: {}\n", d.join("repo/.git/worktrees/wt").display()));
+        let rules = Ignore::read(&d.join("wt"), "wt", true, false);
+        assert!(ignored(&rules, "wt/gen", true) && !ignored(&rules, "wt/src", true));
+        let _ = crate::vfs::remove_dir_all(&d);
     }
 }

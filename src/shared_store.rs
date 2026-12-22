@@ -1,3 +1,6 @@
+#[path = "autosave.rs"]
+pub(crate) mod autosave;
+
 use crate::store::*;
 use crate::model::Document;
 use anyhow::Result;
@@ -613,9 +616,19 @@ impl SharedStore {
     pub fn cloud_only(&self, id: &str) -> Option<std::path::PathBuf> { self.on(id, |s| s.cloud_only(id)).flatten() }
     pub fn load_for_edit(&self, id: &str, shared: bool) -> Result<Document> { self.on_res(id, |s| s.load_for_edit(id, shared)) }
     pub fn load_for_edit_with_gaps(&self, id: &str, shared: bool) -> Result<(Document, Vec<usize>)> { self.on_res(id, |s| s.load_for_edit_with_gaps(id, shared)) }
+    pub fn preview_load(&self, id: &str) -> Option<crate::store::PreviewLoad> { self.on(id, |s| s.preview_load(id)).flatten() }
+    pub fn finish_preview(&self, id: &str, read: crate::store::ReadPreview) -> Result<Document> { self.on_res(id, |s| s.finish_preview(id, read)) }
     pub fn markdown_load(&self, id: &str) -> Option<crate::store::MarkdownLoad> { self.on(id, |s| s.markdown_load(id)).flatten() }
     pub fn finish_markdown_load(&self, id: &str, read: crate::store::ReadMarkdown, shared: bool) -> Result<(Document, Vec<usize>)> {
         self.on_res(id, |s| s.finish_markdown_load(id, read, shared))
+    }
+    #[allow(dead_code)]
+    pub fn finish_markdown_load_progressive(&self, id: &str, read: crate::store::ReadMarkdown, shared: bool, wait: bool) -> Result<(Document, Vec<usize>, Option<crate::store::MarkdownRest>)> {
+        self.on_res(id, |s| s.finish_markdown_load_progressive(id, read, shared, wait))
+    }
+    #[allow(dead_code)]
+    pub fn finish_markdown_rest(&self, id: &str, doc: Document) -> Result<Document> {
+        self.on_res(id, |s| Ok(s.finish_markdown_rest(id, doc)))
     }
     pub fn forget_loaded(&self, id: &str) { self.on(id, |s| s.forget_loaded(id)); }
     pub fn recover_later(&self, doc: &Document) -> Result<()> { self.put(None, |s, _| s.recover_later(doc)) }

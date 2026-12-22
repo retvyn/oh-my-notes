@@ -73,9 +73,10 @@ fn card_root() -> std::path::PathBuf { CARD_ROOT.with(|r| r.borrow().clone()).un
 fn tables_time(srcs: &[String]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
+    if srcs.is_empty() { return h.finish() }
     let root = card_root();
     for s in srcs { modified(&root.join(s)).hash(&mut h); }
-    if !srcs.is_empty() { GRIDS.with(|g| g.borrow().arrived).hash(&mut h); }
+    GRIDS.with(|g| g.borrow().arrived).hash(&mut h);
     h.finish()
 }
 
@@ -478,6 +479,10 @@ pub(crate) fn view_sort_sub() -> SortSubSet {
 pub struct FolderPage {
     pub grid: bool,
     pub hidden_cols: Vec<Col>,
+    pub(crate) thumb_queue: RefCell<Vec<(Entry, u64)>>,
+    pub(crate) thumb_deferred: std::cell::Cell<bool>,
+    pub(crate) thumb_failed: RefCell<HashMap<String, web_time::Instant>>,
+    pub(crate) thumb_task: Option<Task<()>>,
     pub(crate) folder_grid_scroll: UniformListScrollHandle,
     pub(crate) folder_list_scroll: UniformListScrollHandle,
 
@@ -507,6 +512,10 @@ impl Default for FolderPage {
         FolderPage {
             grid: true,
             hidden_cols: vec![],
+            thumb_queue: Default::default(),
+            thumb_deferred: Default::default(),
+            thumb_failed: Default::default(),
+            thumb_task: None,
             folder_grid_scroll: Default::default(),
             folder_list_scroll: Default::default(),
             grid_scrollbar: Rc::new(crate::design::ScrollBar::corners(0., crate::design::scroll::WINDOW_R)),
@@ -877,14 +886,18 @@ impl Workspace {
     }
 
     fn thumb(&self, e: &Entry) -> Thumb {
+        self.thumb_with(e, None)
+    }
+
+    fn thumb_with(&self, e: &Entry, preview: Option<crate::model::Document>) -> Thumb {
         let root = self.store.top_of(&e.id).and_then(|k| self.store.top_path(&k));
         let was = CARD_ROOT.with(|r| r.replace(root));
-        let t = self.thumb_in(e);
+        let t = self.thumb_in(e, preview);
         CARD_ROOT.with(|r| *r.borrow_mut() = was);
         t
     }
 
-    fn thumb_in(&self, e: &Entry) -> Thumb {
+    fn thumb_in(&self, e: &Entry, preview: Option<crate::model::Document>) -> Thumb {
         use std::hash::{Hash, Hasher};
         let mut stamp = rustc_hash::FxHasher::default();
         e.meta.modified.hash(&mut stamp);
@@ -892,28 +905,40 @@ impl Workspace {
         let file_time = (e.meta.kind == crate::store::DocKind::Table).then(|| self.store.file_path(&e.id).and_then(|p| modified(&p))).flatten();
         file_time.hash(&mut stamp);
         let cached_tables = self.folder_page.thumbs.borrow().get(&e.id).map(|(_, t, _)| tables_time(&t.tables)).unwrap_or(0);
-        let mut page_stamp = stamp.clone();
+        let page_stamp = stamp.clone();
         cached_tables.hash(&mut stamp);
         let base_stamp = stamp.finish();
         let listed = (self.entries.generation(), base_stamp);
         if let Some((m, t, used)) = self.folder_page.thumbs.borrow_mut().get_mut(&e.id)
             && (if t.has_subpages { t.listed == listed } else { *m == base_stamp }) { *used = web_time::Instant::now(); return t.clone(); }
-        let tree = crate::tree::Tree::new(&self.entries);
-        let level = if e.note.is_some() { Some(e.id.as_str()) } else { e.meta.parent.as_deref() };
-        let children: Vec<&Entry> = tree.children(level).iter().copied().filter(|p| p.id != e.id).collect();
-        let mut full_stamp = rustc_hash::FxHasher::default();
-        e.meta.modified.hash(&mut full_stamp);
-        file_time.hash(&mut full_stamp);
-        crate::settings::feishu().hash(&mut full_stamp);
-        for child in &children { (&child.id, &child.title, &child.icon).hash(&mut full_stamp); }
-        let mut children_stamp = full_stamp.clone();
-        cached_tables.hash(&mut full_stamp);
-        let full_stamp = full_stamp.finish();
-        if let Some((m, t, used)) = self.folder_page.thumbs.borrow_mut().get_mut(&e.id)
-            && *m == full_stamp {
-            *used = web_time::Instant::now();
-            if t.has_subpages && t.listed != listed { *t = Rc::new(ThumbContent { blocks: t.blocks.clone(), eqnos: t.eqnos.clone(), grids: t.grids.clone(), has_subpages: true, tables: t.tables.clone(), listed }); }
-            return t.clone();
+        if self.folder_page.thumb_deferred.get() && preview.is_none() {
+            let mut q = self.folder_page.thumb_queue.borrow_mut();
+            let waits = self.folder_page.thumb_failed.borrow().get(&e.id).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+            if !waits && !q.iter().any(|(card, g)| card.id == e.id && *g == self.entries.generation()) {
+                if q.len() >= 128 { q.remove(0); }
+                q.push((e.clone(), self.entries.generation()));
+            }
+            return self.folder_page.thumbs.borrow().get(&e.id).map(|(_, t, _)| t.clone()).unwrap_or_else(|| Rc::new(ThumbContent { blocks: vec![], eqnos: HashMap::new(), grids: HashMap::new(), has_subpages: false, tables: vec![], listed: (0, 0) }));
+        }
+        let load_children = || {
+            let tree = crate::tree::Tree::new(&self.entries);
+            let level = if e.note.is_some() { Some(e.id.as_str()) } else { e.meta.parent.as_deref() };
+            let children: Vec<&Entry> = tree.children(level).iter().copied().filter(|p| p.id != e.id).collect();
+            let mut s = page_stamp.clone();
+            for child in &children { (&child.id, &child.title, &child.icon).hash(&mut s); }
+            (children, s)
+        };
+        let mut list = None;
+        if let Some((m, t, used)) = self.folder_page.thumbs.borrow_mut().get_mut(&e.id) && t.has_subpages {
+            let (children, children_stamp) = load_children();
+            let mut full_stamp = children_stamp.clone();
+            cached_tables.hash(&mut full_stamp);
+            if *m == full_stamp.finish() {
+                *used = web_time::Instant::now();
+                *t = Rc::new(ThumbContent { blocks: t.blocks.clone(), eqnos: t.eqnos.clone(), grids: t.grids.clone(), has_subpages: true, tables: t.tables.clone(), listed });
+                return t.clone();
+            }
+            list = Some((children, children_stamp));
         }
         let _s = crate::devtools::span("thumb-miss");
         fn subpages(blocks: &mut [crate::model::Block], entries: &[&Entry], budget: &mut usize) {
@@ -929,7 +954,7 @@ impl Workspace {
         }
         let mut budget = 32;
         let (mut eqnos, mut grids) = (HashMap::new(), HashMap::new());
-        let doc = { let _s = crate::devtools::span("thumb-load"); self.store.load(e.note.as_deref().unwrap_or(&e.id)) };
+        let doc = { let _s = crate::devtools::span("thumb-load"); preview.map_or_else(|| self.store.load(e.note.as_deref().unwrap_or(&e.id)), Ok) };
         let loaded = doc.as_ref().map(|doc| {
             if e.meta.kind == crate::store::DocKind::Table {
                 return doc.blocks.iter().filter_map(|b| match &b.kind {
@@ -943,11 +968,21 @@ impl Workspace {
         let read = loaded.is_ok();
         let mut blocks = loaded.unwrap_or_default();
         let has_subpages = has_subpage_list(&blocks);
-        if has_subpages { subpages(&mut blocks, &children, &mut budget); }
+        let mut content_stamp = if has_subpages {
+            let (children, children_stamp) = list.unwrap_or_else(load_children);
+            subpages(&mut blocks, &children, &mut budget);
+            children_stamp
+        } else { page_stamp.clone() };
         let mut tables = vec![];
         if let Ok(doc) = &doc { table_srcs(&doc.blocks, &mut tables); }
         let tt = tables_time(&tables);
-        let stamp = if has_subpages { tt.hash(&mut children_stamp); children_stamp.finish() } else { tt.hash(&mut page_stamp); page_stamp.finish() };
+        tt.hash(&mut content_stamp);
+        let stamp = content_stamp.finish();
+        let listed = if has_subpages && tt != cached_tables {
+            let mut base = page_stamp;
+            tt.hash(&mut base);
+            (self.entries.generation(), base.finish())
+        } else { listed };
         let t: Thumb = Rc::new(ThumbContent { blocks, eqnos, grids, has_subpages, tables, listed });
         if !read { return t; }
         let mut thumbs = self.folder_page.thumbs.borrow_mut();
@@ -957,6 +992,44 @@ impl Workspace {
         }
         thumbs.insert(e.id.clone(), (stamp, t.clone(), web_time::Instant::now()));
         t
+    }
+
+    pub(crate) fn pump_thumbs(&mut self, cx: &mut Context<Self>) {
+        if self.folder_page.thumb_task.is_some() || self.folder_page.thumb_queue.borrow().is_empty() { return }
+        let task = cx.spawn(async move |this: WeakEntity<Workspace>, cx: &mut AsyncApp| {
+            loop {
+                let Ok(Some((e, generation, load))) = this.update(cx, |w, _| {
+                    let mut q = w.folder_page.thumb_queue.borrow_mut();
+                    q.retain(|(_, g)| *g == w.entries.generation());
+                    let (e, generation) = q.last()?.clone();
+                    let load = w.store.preview_load(e.note.as_deref().unwrap_or(&e.id));
+                    Some((e, generation, load))
+                }) else { break };
+                let read = match load {
+                    Some(job) => Some(cx.background_executor().spawn(async move { job.run() }).await),
+                    None => None,
+                };
+                let built = this.update(cx, |w, cx| {
+                    w.folder_page.thumb_queue.borrow_mut().retain(|(card, g)| card.id != e.id || *g != generation);
+                    if generation != w.entries.generation() { cx.notify(); return }
+                    let id = e.note.as_deref().unwrap_or(&e.id);
+                    let doc = match read { Some(r) => r.and_then(|r| w.store.finish_preview(id, r)), None => w.store.load(id) };
+                    if let Ok(doc) = doc {
+                        let was = w.folder_page.thumb_deferred.replace(false);
+                        w.thumb_with(&e, Some(doc));
+                        w.folder_page.thumb_deferred.set(was);
+                        w.folder_page.thumb_failed.borrow_mut().remove(&e.id);
+                        fetch_card_grids(cx);
+                    } else {
+                        w.folder_page.thumb_failed.borrow_mut().insert(e.id.clone(), web_time::Instant::now());
+                    }
+                    cx.notify();
+                });
+                if built.is_err() { break }
+            }
+            let _ = this.update(cx, |w, _| { w.folder_page.thumb_task = None; });
+        });
+        self.folder_page.thumb_task = Some(task);
     }
 
     fn open_row_menu(&mut self, id: &str, key: &str, cx: &mut Context<Self>) {
@@ -1136,6 +1209,7 @@ impl Workspace {
         let rows = entries.len().div_ceil(n);
         self.page_nav.cols.set(n);
         let grid = uniform_list("page-grid-area", rows, cx.processor(move |workspace, range: std::ops::Range<usize>, window, cx| {
+            let was = workspace.folder_page.thumb_deferred.replace(!cfg!(target_family = "wasm"));
             let cards: Vec<AnyElement> = range.map(|row| {
                 let start = row * n;
                 let end = (start + n).min(entries.len());
@@ -1148,6 +1222,11 @@ impl Workspace {
                     }))
                     .into_any_element()
             }).collect();
+            workspace.folder_page.thumb_deferred.set(was);
+            if workspace.folder_page.thumb_task.is_none() && !workspace.folder_page.thumb_queue.borrow().is_empty() {
+                let entity = cx.entity();
+                window.defer(cx, move |_, cx| { entity.update(cx, |w, cx| w.pump_thumbs(cx)); });
+            }
             fetch_card_grids(cx);
             cards
         }))
@@ -1471,6 +1550,16 @@ mod sort_tests {
         assert_eq!(fp.effective_order(Some("x"), &cyc).field, PageSort::Title);
         fp.sort = PageSort::Manual;
         for parent in [None, Some("a"), Some("b"), Some("c")] { assert_eq!(fp.effective_order(parent, &entries).field, PageSort::Manual); }
+    }
+
+    #[test]
+    fn empty_tables_time_is_zero_and_deferred_queue_starts_empty() {
+        assert_eq!(super::tables_time(&[]), 0);
+        let fp = FolderPage::default();
+        assert!(!fp.thumb_deferred.get());
+        assert!(fp.thumb_queue.borrow().is_empty());
+        assert!(fp.thumb_failed.borrow().is_empty());
+        assert!(fp.thumb_task.is_none());
     }
 }
 

@@ -434,12 +434,17 @@ pub(super) fn diff(before: &HashMap<String, BTreeMap<String, Value>>, after: &Ha
 
 pub(super) fn dir(root: &Path) -> PathBuf { root.join(INTERNAL).join(META) }
 
-pub(super) fn load(root: &Path, me: &str, warnings: &mut Vec<String>) -> Merged {
+pub(super) fn load(root: &Path, me: &str, warnings: &mut Vec<String>) -> Merged { load_shards(root, me, None, warnings) }
+
+pub(super) fn load_item(root: &Path, me: &str, item: &str, warnings: &mut Vec<String>) -> Merged { load_shards(root, me, Some(shard_of(item)), warnings) }
+
+fn load_shards(root: &Path, me: &str, only: Option<u8>, warnings: &mut Vec<String>) -> Merged {
     let mut merged = Merged::default();
     let (files, dirs) = listing(root);
     for (rel, p) in files {
         match kind_of(&rel) {
             Kind::Device => {}
+            Kind::Shard(Some(n)) if only.is_some_and(|o| o != n) => {}
             Kind::Shard(_) => read_shard(root, me, &rel, &mut merged, warnings),
             Kind::Whole => {
                 let stem = rel.trim_end_matches(".json").to_string();

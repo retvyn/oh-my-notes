@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use crate::time::now;
 use web_time::UNIX_EPOCH;
 #[path = "file_history.rs"] mod file_history;
+mod save_job;
+pub use save_job::{SaveJob, SavedRow, Written};
 pub use file_history::{FileState, FileDelta, FileChanges};
 #[path = "layout.rs"] mod layout;
 pub use layout::{file_name_for, relative, resolve, file_link};
@@ -310,8 +312,9 @@ pub struct Store {
     loaded: std::cell::RefCell<HashMap<String, String>>,
     written: std::cell::RefCell<HashMap<String, bool>>,
     copied: std::cell::RefCell<HashMap<String, HashMap<PathBuf, String>>>,
+    reads_as: std::sync::Arc<std::sync::Mutex<HashMap<String, ReadsAs>>>,
     comment_seen: std::cell::RefCell<HashMap<String, crate::comments::Sidecar>>,
-    parsed: HashMap<String, (web_time::SystemTime, u64, Parsed)>,
+    parsed: Deferred<ParsedMap>,
     checked: HashMap<String, Option<(web_time::SystemTime, u64)>>,
     inodes: BTreeMap<String, crate::file_ids::Seen>,
     inodes_due: std::cell::Cell<bool>,
@@ -338,6 +341,7 @@ pub struct Store {
     synced: std::cell::RefCell<Option<Synced>>,
     tables_kept: std::cell::RefCell<HashMap<String, (meta::Seen, String)>>,
     name_later: std::cell::Cell<Option<bool>>,
+    saving: std::cell::RefCell<HashMap<String, u32>>,
     outside: std::cell::RefCell<HashMap<String, OutsideMerge>>,
     here: meta::Here,
     clean_due: Option<bool>,
@@ -373,6 +377,72 @@ struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, 
     comments: usize, tags: Vec<String>, aliases: Vec<String> }
 
 const PARSED_CACHE: u32 = 12;
+
+type ParsedMap = HashMap<String, (web_time::SystemTime, u64, Parsed)>;
+
+struct Deferred<T> {
+    cell: std::sync::OnceLock<T>,
+    pending: std::sync::Mutex<Option<Box<dyn FnOnce() -> T + Send>>>,
+}
+
+impl<T: Default + Send + 'static> Deferred<T> {
+    fn spawn(make: impl FnOnce() -> T + Send + 'static) -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        if let Ok(h) = std::thread::Builder::new().name("parse-cache".into()).spawn(make) {
+            return Deferred {
+                cell: std::sync::OnceLock::new(),
+                pending: std::sync::Mutex::new(Some(Box::new(move || h.join().unwrap_or_default()))),
+            };
+        }
+        #[cfg(not(target_family = "wasm"))]
+        return Deferred::default();
+        #[cfg(target_family = "wasm")]
+        Deferred::from(make())
+    }
+}
+
+impl<T: Default> Default for Deferred<T> {
+    fn default() -> Self { Deferred::from(T::default()) }
+}
+
+impl<T> From<T> for Deferred<T> {
+    fn from(v: T) -> Self {
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(v);
+        Deferred { cell, pending: std::sync::Mutex::new(None) }
+    }
+}
+
+impl<T: Default> std::ops::Deref for Deferred<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.cell.get_or_init(|| self.pending.lock().ok().and_then(|mut p| p.take()).map_or_else(T::default, |f| f()))
+    }
+}
+
+impl<T: Default> std::ops::DerefMut for Deferred<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        let _ = &**self;
+        self.cell.get_mut().expect("made on the first look")
+    }
+}
+
+impl<T: Default + Clone> Clone for Deferred<T> {
+    fn clone(&self) -> Self { Deferred::from((**self).clone()) }
+}
+
+impl<T: Default + Clone> Deferred<T> {
+    fn hand_over(&self) -> Self {
+        if let Some(v) = self.cell.get() { return Deferred::from(v.clone()) }
+        match self.pending.lock().ok().and_then(|mut p| p.take()) {
+            Some(f) => {
+                let _ = self.cell.set(T::default());
+                Deferred { cell: std::sync::OnceLock::new(), pending: std::sync::Mutex::new(Some(f)) }
+            }
+            None => self.clone(),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct ParsedCache { version: String, docs: HashMap<PathBuf, CachedDoc> }
@@ -460,17 +530,77 @@ struct Batch { lock: Option<WriteLock>, depth: u32, index: std::cell::Cell<bool>
 pub const FORMAT: u32 = 6;
 
 pub const OFF_THREAD_BYTES: u64 = 1 << 20;
+pub use crate::markdown_split::PROGRESSIVE_BYTES;
 
 pub struct MarkdownLoad { path: PathBuf, title: String, base: Option<PathBuf> }
 
-pub struct ReadMarkdown { path: PathBuf, text: String, doc: Document, gaps: Vec<usize> }
+pub struct PreviewLoad { path: PathBuf, title: String, base: Option<PathBuf>, kind: DocKind, markdown: bool, html: bool }
+
+pub struct ReadPreview { path: PathBuf, text: String, doc: Document }
+
+impl PreviewLoad {
+    pub fn run(self) -> Result<ReadPreview> {
+        let text = Store::read_page_text(&self.path)?;
+        let doc = if self.kind == DocKind::Board {
+            crate::whiteboard::parse_file(&text, &self.title)?
+        } else if self.html {
+            let mut doc = crate::html_page::read(&text, "", self.path.parent());
+            doc.title = crate::model::RichText::plain(self.title);
+            doc
+        } else if self.markdown {
+            crate::markdown::parse_file(&text, &self.title, self.base.as_deref())
+        } else {
+            docxml::parse(&text)?
+        };
+        Ok(ReadPreview { path: self.path, text, doc })
+    }
+}
+
+pub struct MarkdownRest(std::sync::mpsc::Receiver<(Document, Vec<usize>)>);
+
+impl MarkdownRest {
+    pub fn take(&self, wait: bool) -> Option<(Document, Vec<usize>)> {
+        if wait { self.0.recv().ok() } else { self.0.try_recv().ok() }
+    }
+}
+
+pub struct ReadMarkdown { path: PathBuf, text: String, doc: Document, gaps: Vec<usize>, rest: Option<MarkdownRest> }
+
+impl ReadMarkdown {
+    pub fn first_part(&self) -> Option<usize> { self.rest.as_ref().map(|_| self.doc.blocks.len()) }
+}
 
 impl MarkdownLoad {
     pub fn run(self) -> Result<ReadMarkdown> {
         let text = crate::vfs::read_to_string(&self.path)?;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(at) = crate::markdown_split::split_point(&text) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (whole, title, base) = (text.clone(), self.title.clone(), self.base.clone());
+            std::thread::Builder::new()
+                .name("markdown-rest".into())
+                .spawn(move || { let _ = tx.send(crate::markdown::parse_file_with_gaps(&whole, &title, base.as_deref())); })?;
+            let (doc, gaps) = crate::markdown::parse_file_with_gaps(&text[..at], &self.title, self.base.as_deref());
+            return Ok(ReadMarkdown { path: self.path, text, doc, gaps, rest: Some(MarkdownRest(rx)) });
+        }
         let (doc, gaps) = crate::markdown::parse_file_with_gaps(&text, &self.title, self.base.as_deref());
-        Ok(ReadMarkdown { path: self.path, text, doc, gaps })
+        Ok(ReadMarkdown { path: self.path, text, doc, gaps, rest: None })
     }
+}
+
+pub(super) struct ReadsAs {
+    disk: u64,
+    text: std::sync::Arc<String>,
+    links: Vec<String>,
+    mentions: HashMap<String, String>,
+    copied: Option<HashMap<PathBuf, String>>,
+}
+
+fn text_hash(t: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
 }
 
 pub const NOT_DOWNLOADED: &str = "这篇文档还在从 iCloud 下载，请稍后再打开";
@@ -1083,7 +1213,7 @@ impl Store {
     pub fn look_at(root: &Path) -> FolderLook {
         let internal = if Self::flat_at(root) { root.to_path_buf() } else { root.join(INTERNAL) };
         if Self::format_at(root) >= 5 {
-            let o = meta::load(root, &device().id, &mut vec![]).root_object("look.");
+            let o = meta::load_item(root, &device().id, meta::FOLDER_ITEM, &mut vec![]).root_object("look.");
             if o.as_object().is_some_and(|o| !o.is_empty()) { return serde_json::from_value(o).unwrap_or_default(); }
         }
         #[derive(Deserialize, Default)]
@@ -1601,8 +1731,8 @@ impl Store {
         let trash = checked_trash(load_json(&base.join("trash").join("index.json"), "回收站索引", &mut warnings));
         let v5 = !flat && Self::format_at(&root) >= 5;
         let v6 = v5 && Self::format_at(&root) >= 6;
-        let mut store = Store { file_changes: vec![], top_dir: root, index: HashMap::new(), foreign: DiskIndex::new(), trash, flat, warnings, migrated: None, loaded: Default::default(), written: Default::default(), copied: Default::default(), comment_seen: Default::default(), parsed: HashMap::new(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(),
-            v5, me, clock: Default::default(), seen: Default::default(), merged: Default::default(), key: key.to_string(), place_by_hand: true, v6, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), outside: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default() };
+        let mut store = Store { file_changes: vec![], top_dir: root, index: HashMap::new(), foreign: DiskIndex::new(), trash, flat, warnings, migrated: None, loaded: Default::default(), written: Default::default(), copied: Default::default(), reads_as: Default::default(), comment_seen: Default::default(), parsed: Default::default(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(),
+            v5, me, clock: Default::default(), seen: Default::default(), merged: Default::default(), key: key.to_string(), place_by_hand: true, v6, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), saving: Default::default(), outside: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default() };
         if flat {
             store.index = load_json(&base.join("index.json"), "文档索引", &mut store.warnings);
             store.index.retain(|id, _| safe_entry_id(id));
@@ -2139,13 +2269,10 @@ impl Store {
         cells.into_iter().filter_map(|(note, block, title)| Some(crate::model::DocLink { target: by_rel.get(note.as_str())?.to_string(), block, line: vec![(title, None)] })).collect()
     }
 
-    fn links_to_paths(&self, dir: &str, doc: &mut Document) {
-        layout::each_inline(doc, &mut |i| {
-            let Some(l) = i.doc_link().cloned() else { return };
-            if docxml::doc_link_href(&i.xml).is_some() { return; }
-            let target = self.index.get(&l.id).or_else(|| self.trash.get(&l.id).map(|t| &t.meta)).filter(|m| !m.local() && m.folder.is_none() && !m.rel.is_empty());
-            if let Some(m) = target { i.xml = docxml::doc_link_href_xml(&layout::relative(dir, &m.rel), &l.title); }
-        });
+    fn links_to_paths(&self, dir: &str, doc: &mut Document) { links_to_paths_by(dir, doc, &|id| self.link_path(id)) }
+
+    fn link_path(&self, id: &str) -> Option<String> {
+        self.index.get(id).or_else(|| self.trash.get(id).map(|t| &t.meta)).filter(|m| !m.local() && m.folder.is_none() && !m.rel.is_empty()).map(|m| m.rel.clone())
     }
 
     fn file_refs(&self, id: &str, doc: &Document) -> Vec<String> {
@@ -2175,14 +2302,30 @@ impl Store {
             return Ok((doc, vec![]));
         }
         if !self.is_markdown(id) {
-            let mut doc = docxml::parse(text)?;
-            if text.contains("href=") { self.links_to_ids(&self.doc_dir(id), &mut doc); }
-            self.sources_here(id, &mut doc, false);
-            if text.contains("<datatable") { self.update_table_refs(&mut doc); }
-            return Ok((doc, vec![]));
+            return Ok((self.xml_after_parse(id, text, docxml::parse(text)?), vec![]));
         }
         let (doc, gaps) = crate::markdown::parse_file_with_gaps(text, &self.markdown_title(id), self.base(id).as_deref());
         Ok((self.markdown_after_parse(id, text, doc), gaps))
+    }
+
+    fn xml_after_parse(&self, id: &str, text: &str, mut doc: Document) -> Document {
+        if text.contains("href=") { self.links_to_ids(&self.doc_dir(id), &mut doc); }
+        self.sources_here(id, &mut doc, false);
+        if text.contains("<datatable") { self.update_table_refs(&mut doc); }
+        doc
+    }
+
+    pub fn preview_load(&self, id: &str) -> Option<PreviewLoad> {
+        let m = self.index.get(id)?;
+        if m.kind == DocKind::Table || m.obsidian_base() { return None }
+        Some(PreviewLoad { path: self.path(id), title: self.markdown_title(id), base: self.base(id), kind: m.kind, markdown: m.markdown, html: self.is_html(id) })
+    }
+
+    pub fn finish_preview(&self, id: &str, read: ReadPreview) -> Result<Document> {
+        anyhow::ensure!(self.index.contains_key(id) && self.path(id) == read.path, "文档在读取时被移动或删除了");
+        if self.kind(id) == DocKind::Board || self.is_html(id) { return Ok(read.doc) }
+        if self.is_markdown(id) { return Ok(self.markdown_after_parse(id, &read.text, read.doc)) }
+        Ok(self.xml_after_parse(id, &read.text, read.doc))
     }
 
     fn markdown_after_parse(&self, id: &str, text: &str, mut doc: Document) -> Document {
@@ -2209,10 +2352,79 @@ impl Store {
     }
 
     pub fn finish_markdown_load(&self, id: &str, read: ReadMarkdown, shared: bool) -> Result<(Document, Vec<usize>)> {
+        self.finish_markdown_load_progressive(id, read, shared, true).map(|(doc, gaps, _)| (doc, gaps))
+    }
+
+    pub fn finish_markdown_load_progressive(&self, id: &str, read: ReadMarkdown, shared: bool, wait: bool) -> Result<(Document, Vec<usize>, Option<MarkdownRest>)> {
         anyhow::ensure!(self.index.contains_key(id) && self.path(id) == read.path, "文档在读取时被移动或删除了");
-        let doc = self.markdown_after_parse(id, &read.text, read.doc);
-        if !shared { self.loaded.borrow_mut().insert(id.to_string(), read.text); self.written.borrow_mut().remove(id); }
-        Ok((doc, read.gaps))
+        let ReadMarkdown { text, doc, gaps, rest, .. } = read;
+        let (doc, gaps, rest) = match rest {
+            Some(r) if wait || shared || !self.comment_files(id).is_empty() => {
+                let (d, g) = r.take(true).unwrap_or((doc, gaps));
+                (d, g, None)
+            }
+            r => (doc, gaps, r),
+        };
+        let doc = self.markdown_after_parse(id, &text, doc);
+        if !shared {
+            #[cfg(not(target_family = "wasm"))]
+            if rest.is_none() && let Some(job) = self.reads_as_job(id, &text, &doc) {
+                let _ = std::thread::Builder::new().name("reads-as".into()).spawn(job);
+            }
+            self.loaded.borrow_mut().insert(id.to_string(), text);
+            self.written.borrow_mut().remove(id);
+        }
+        Ok((doc, gaps, rest))
+    }
+
+    pub fn finish_markdown_rest(&self, id: &str, doc: Document) -> Document {
+        let loaded = self.loaded.borrow();
+        let text = loaded.get(id).map_or("", String::as_str);
+        let doc = self.markdown_after_parse(id, text, doc);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(job) = self.reads_as_job(id, text, &doc) {
+            let _ = std::thread::Builder::new().name("reads-as".into()).spawn(job);
+        }
+        doc
+    }
+
+    pub(super) fn mention_paths<'a>(&self, id: &str, links: impl IntoIterator<Item = &'a String>) -> HashMap<String, String> {
+        let from = self.doc_dir(id);
+        links.into_iter().filter_map(|to| self.index.get(to).filter(|m| !m.local() && !m.rel.is_empty())
+            .map(|m| (to.clone(), format!("{}{}", layout::relative(&from, &m.rel), if m.folder.is_some() { "/" } else { "" })))).collect()
+    }
+
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) fn reads_as_job(&self, id: &str, disk: &str, doc: &Document) -> Option<impl FnOnce() + Send + 'static> {
+        let m = self.index.get(id)?;
+        if !self.is_markdown(id) || self.flat || m.local() || self.base(id).is_some() { return None }
+        let mut links = HashSet::new();
+        layout::each_inline_ref(doc, &mut |i| if let Some(l) = i.doc_link() { links.insert(l.id.clone()); });
+        let links: Vec<String> = links.into_iter().collect();
+        let mentions = self.mention_paths(id, &links);
+        let copied = self.copied.borrow().get(id).cloned();
+        let (doc, disk, top, file, slot, id) = (doc.clone(), disk.to_string(), self.top_dir.clone(), self.path(id), self.reads_as.clone(), id.to_string());
+        Some(move || {
+            let mention = |to: &str| mentions.get(to).cloned();
+            let (text, files) = markdown_text(&doc, Some(&disk), &MdWrite { top: &top, file: &file, base: None, name: None, copied: copied.as_ref(), mentions: Some(&mention) });
+            if !files.is_empty() { return }
+            let r = ReadsAs { disk: text_hash(&disk), text: std::sync::Arc::new(text), links, mentions, copied };
+            if let Ok(mut s) = slot.lock() { s.insert(id, r); }
+        })
+    }
+
+    pub(super) fn reads_as(&self, id: &str, disk: &str) -> Option<std::sync::Arc<String>> {
+        let mut s = self.reads_as.lock().ok()?;
+        let r = s.get(id)?;
+        if r.disk == text_hash(disk) && r.copied.as_ref() == self.copied.borrow().get(id) && r.mentions == self.mention_paths(id, &r.links) {
+            return Some(r.text.clone());
+        }
+        s.remove(id);
+        None
+    }
+
+    pub(super) fn reads_as_gone(&self, id: &str) {
+        if let Ok(mut s) = self.reads_as.lock() { s.remove(id); }
     }
 
     fn library_tops(&self, id: &str) -> Vec<PathBuf> {
@@ -2246,16 +2458,113 @@ impl Store {
         doc.map_sources(|src| here(src).filter(|p| !assets_only || assets().iter().any(|a| p.starts_with(a))).map(|p| p.to_string_lossy().into_owned()));
     }
 
-    fn portable_sources(&self, id: &str, doc: &Document) -> Option<Document> {
-        let tops = self.library_tops(id);
-        let portable = |src: &str| Path::new(src).fs_is_absolute().then(|| tops.iter().find_map(|t| crate::paths::portable_in(Path::new(src), t))).flatten();
-        let cover = doc.cover.as_ref().map(|c| c.src.as_str());
-        if !doc.asset_sources().iter().map(String::as_str).chain(cover).any(|s| portable(s).is_some()) { return None }
-        let mut out = doc.clone();
-        out.map_sources(portable);
-        Some(out)
+    fn portable_sources(&self, id: &str, doc: &Document) -> Option<Document> { portable_sources_in(&self.library_tops(id), doc) }
+
+    fn record_previous_at(&self, rel: &str, previous: &[u8], force: bool) {
+        if let Some(o) = self.objects() { record_previous_in(&o, &self.top_dir, rel, previous, force) }
+    }
+}
+
+fn links_to_paths_by(dir: &str, doc: &mut Document, path: &dyn Fn(&str) -> Option<String>) {
+    layout::each_inline(doc, &mut |i| {
+        let Some(l) = i.doc_link().cloned() else { return };
+        if docxml::doc_link_href(&i.xml).is_some() { return; }
+        if let Some(rel) = path(&l.id) { i.xml = docxml::doc_link_href_xml(&layout::relative(dir, &rel), &l.title); }
+    });
+}
+
+fn record_previous_in(o: &crate::objects::Objects, top: &Path, rel: &str, previous: &[u8], force: bool) {
+    let head = o.head().and_then(|c| o.commit(&c));
+    let latest = head.as_ref().and_then(|c| o.item_at(&c.tree, rel)).map(|i| i.sha);
+    let recent = head.is_some_and(|c| crate::time::now_ms().saturating_sub(c.time) < crate::versions::MIN_INTERVAL * 1000);
+    if latest.as_deref() == Some(crate::sync_base::blob_sha(previous).as_str()) {
+        if force {
+            let _ = o.seal();
+            let _ = o.mark_saved(rel);
+        }
+        let _ = o.keep(previous);
+        return
+    }
+    if !force && recent { let _ = o.keep(previous); return }
+    let _ = o.seal();
+    let _ = o.record(&[(rel.to_string(), Some(previous.to_vec()))], &|ps| crate::writers::trailer_for(top, ps), crate::time::now_ms());
+    let _ = o.seal();
+    let _ = o.mark_saved(rel);
+}
+
+fn portable_sources_in(tops: &[PathBuf], doc: &Document) -> Option<Document> {
+    let portable = |src: &str| Path::new(src).fs_is_absolute().then(|| tops.iter().find_map(|t| crate::paths::portable_in(Path::new(src), t))).flatten();
+    let cover = doc.cover.as_ref().map(|c| c.src.as_str());
+    if !doc.asset_sources().iter().map(String::as_str).chain(cover).any(|s| portable(s).is_some()) { return None }
+    let mut out = doc.clone();
+    out.map_sources(portable);
+    Some(out)
+}
+
+pub(super) struct MarkdownMeta {
+    widths: Vec<Vec<f32>>,
+    nowrap: Vec<Vec<bool>>,
+    merges: (Vec<Vec<[u32; 4]>>, Vec<u32>),
+    folds: Vec<String>,
+    wraps: (Vec<String>, Vec<String>),
+    captions: Vec<(String, String)>,
+}
+
+impl MarkdownMeta {
+    pub(super) fn of(blocks: &[crate::model::Block]) -> Self {
+        use crate::markdown as md;
+        MarkdownMeta {
+            widths: md::table_widths(blocks),
+            nowrap: md::table_nowrap(blocks),
+            merges: md::table_merges(blocks),
+            folds: md::folds(blocks),
+            wraps: md::wrap_marks(blocks),
+            captions: md::code_captions(blocks),
+        }
     }
 
+    pub(super) fn put(self, m: &mut Meta) {
+        m.table_widths = self.widths;
+        m.table_nowrap = self.nowrap;
+        (m.table_merges, m.table_merge_keys) = self.merges;
+        m.folds = self.folds;
+        (m.wraps, m.unwraps) = self.wraps;
+        m.code_captions = self.captions;
+    }
+}
+
+pub(super) struct MdWrite<'a> {
+    pub top: &'a Path,
+    pub file: &'a Path,
+    pub base: Option<&'a Path>,
+    pub name: Option<&'a str>,
+    pub copied: Option<&'a HashMap<PathBuf, String>>,
+    pub mentions: Option<&'a dyn Fn(&str) -> Option<String>>,
+}
+
+pub(super) fn markdown_text(doc: &Document, disk: Option<&str>, w: &MdWrite) -> (String, Vec<(PathBuf, String)>) {
+    let disk_front = disk.map(|d| crate::markdown::front_matter(d.trim_start_matches('\u{feff}')).0).unwrap_or_default();
+    let front = match &doc.props { Some(yaml) => crate::markdown::framed_front(yaml, disk_front), None => disk_front.to_string() };
+    let wiki = disk.filter(|d| d.contains("![[")).and_then(|_| Some((w.file.parent()?.to_path_buf(), crate::markdown::wiki_vault(w.file, Some(w.top), &[]))));
+    let dir = w.file.parent().filter(|_| w.base.is_none());
+    let attach = dir.and_then(|d| d.ancestors().find(|v| v.starts_with(w.top) && v.join(".obsidian").fs_is_dir())).map(crate::markdown::Attach::of);
+    let out = crate::markdown::write_file_with(doc, &front, &crate::markdown::Options {
+        library_dir: Some(w.top),
+        base: w.base,
+        name: w.name,
+        copied: w.copied,
+        original: disk,
+        wiki: wiki.as_ref().map(|(d, v)| (d.as_path(), Some(v.as_path()))),
+        dir,
+        mentions: w.mentions,
+        attach: attach.as_ref(),
+        ..Default::default()
+    });
+    let bom = if disk.is_some_and(|d| d.starts_with('\u{feff}')) { "\u{feff}" } else { "" };
+    (format!("{bom}{}", out.text), out.files)
+}
+
+impl Store {
     fn serialize_doc(&self, id: &str, doc: &Document, disk: Option<&str>) -> String { self.serialize_with_copies(id, doc, disk).0 }
 
     fn serialize_with_copies(&self, id: &str, doc: &Document, disk: Option<&str>) -> (String, Vec<(PathBuf, String)>) {
@@ -2273,26 +2582,15 @@ impl Store {
             }
             return (docxml::serialize(portable.as_ref().unwrap_or(doc)), vec![]);
         }
-        let disk_front = disk.map(|d| crate::markdown::front_matter(d.trim_start_matches('\u{feff}')).0).unwrap_or_default();
-        let front = match &doc.props { Some(yaml) => crate::markdown::framed_front(yaml, disk_front), None => disk_front.to_string() };
-        let front = front.as_str();
         let base = self.base(id);
         let name = base.is_some().then(|| self.markdown_title(id));
         let copied = self.copied.borrow();
-        let wiki = disk.filter(|d| d.contains("![[")).and_then(|_| self.wiki_dirs(id));
-        let file = self.path(id);
-        let dir = file.parent().filter(|_| base.is_none());
         let from = self.doc_dir(id);
         let mention = |to: &str| self.index.get(to).filter(|m| !m.local() && !m.rel.is_empty())
             .map(|m| format!("{}{}", layout::relative(&from, &m.rel), if m.folder.is_some() { "/" } else { "" }));
         let mentions: Option<&dyn Fn(&str) -> Option<String>> = (base.is_none() && !self.flat).then_some(&mention);
-        let attach = dir.and_then(|d| d.ancestors().find(|v| v.starts_with(&self.top_dir) && v.join(".obsidian").fs_is_dir())).map(crate::markdown::Attach::of);
-        let out = crate::markdown::write_file_with(doc, front, &crate::markdown::Options {
-            library_dir: Some(&self.top_dir), base: base.as_deref(), name: name.as_deref(), copied: copied.get(id), original: disk,
-            wiki: wiki.as_ref().map(|(d, v)| (d.as_path(), Some(v.as_path()))), dir, mentions, attach: attach.as_ref(), ..Default::default()
-        });
-        let bom = if disk.is_some_and(|d| d.starts_with('\u{feff}')) { "\u{feff}" } else { "" };
-        (format!("{bom}{}", out.text), out.files)
+        let file = self.path(id);
+        markdown_text(doc, disk, &MdWrite { top: &self.top_dir, file: &file, base: base.as_deref(), name: name.as_deref(), copied: copied.get(id), mentions })
     }
 
     fn begin_write(&mut self) -> Result<WriteLock> {
@@ -2779,7 +3077,7 @@ impl Store {
 
     pub fn pictures_used(&self) -> HashSet<String> {
         let mut used = HashSet::new();
-        for (id, (_, _, p)) in &self.parsed {
+        for (id, (_, _, p)) in self.parsed.iter() {
             let Some(m) = self.index.get(id) else { continue };
             let dir = layout::parent_rel(&m.rel);
             used.extend(p.files.iter().filter_map(|f| layout::link_path(dir, f)).filter(|r| crate::shown::is_picture(r)));
@@ -3003,16 +3301,21 @@ impl Store {
     }
 
     fn load_parsed(&mut self) {
-        let Some(c) = crate::vfs::read(parsed_cache_path(&self.top_dir, &self.key)).ok().and_then(|b| serde_json::from_slice::<ParsedCache>(&b).ok()) else { return };
-        if c.version != parsed_cache_version() { return }
-        let mut docs = c.docs;
-        let ids: Vec<String> = self.index.iter().filter(|(_, m)| m.folder.is_none()).map(|(k, _)| k.clone()).collect();
-        for id in ids {
-            let Some(d) = docs.remove(&self.path(&id)) else { continue };
-            let reminders = d.reminders.into_iter().map(|(expire, notify, should_notify, whole_day)| crate::model::InlineReminder { expire, notify, should_notify, whole_day }).collect();
-            let links = d.links.into_iter().map(|(target, block, line)| crate::model::DocLink { target, block, line }).collect();
-            self.parsed.insert(id, (d.modified, d.len, Parsed { title: d.title, icon: d.icon, body: d.body.into(), props: d.props.map(Into::into), reminders, links, files: d.files, comments: d.comments, tags: d.tags, aliases: d.aliases }));
-        }
+        let path = parsed_cache_path(&self.top_dir, &self.key);
+        let wanted: Vec<(String, PathBuf)> = self.index.iter().filter(|(_, m)| m.folder.is_none()).map(|(k, _)| (k.clone(), self.path(k))).collect();
+        self.parsed = Deferred::spawn(move || {
+            let mut out = ParsedMap::new();
+            let Some(c) = crate::vfs::read(&path).ok().and_then(|b| serde_json::from_slice::<ParsedCache>(&b).ok()) else { return out };
+            if c.version != parsed_cache_version() { return out }
+            let mut docs = c.docs;
+            for (id, at) in wanted {
+                let Some(d) = docs.remove(&at) else { continue };
+                let reminders = d.reminders.into_iter().map(|(expire, notify, should_notify, whole_day)| crate::model::InlineReminder { expire, notify, should_notify, whole_day }).collect();
+                let links = d.links.into_iter().map(|(target, block, line)| crate::model::DocLink { target, block, line }).collect();
+                out.insert(id, (d.modified, d.len, Parsed { title: d.title, icon: d.icon, body: d.body.into(), props: d.props.map(Into::into), reminders, links, files: d.files, comments: d.comments, tags: d.tags, aliases: d.aliases }));
+            }
+            out
+        });
     }
 
     fn save_parsed(&self) -> Result<()> {
@@ -3033,10 +3336,14 @@ impl Store {
     fn read_doc_text(&self, id: &str) -> Result<String> {
         let p = self.path(id);
         if self.kind(id) == DocKind::Table { anyhow::ensure!(p.fs_exists(), "数据库文件已不在原处，可能已被移动或删除"); return Ok(String::new()); }
-        anyhow::ensure!(!crate::vfs::is_dataless(&p), NOT_DOWNLOADED);
-        match crate::vfs::read_to_string(&p) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && layout::placeholder(&p).is_some_and(|ph| ph.fs_exists()) => {
-                if let Some(ph) = layout::placeholder(&p) { layout::download(&ph); }
+        Self::read_page_text(&p)
+    }
+
+    fn read_page_text(p: &Path) -> Result<String> {
+        anyhow::ensure!(!crate::vfs::is_dataless(p), NOT_DOWNLOADED);
+        match crate::vfs::read_to_string(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && layout::placeholder(p).is_some_and(|ph| ph.fs_exists()) => {
+                if let Some(ph) = layout::placeholder(p) { layout::download(&ph); }
                 anyhow::bail!(NOT_DOWNLOADED)
             }
             r => Ok(r?),
@@ -3066,6 +3373,7 @@ impl Store {
     pub fn refresh_external(&self, id: &str) -> Result<Option<Document>> {
         let kind = self.kind(id);
         if kind == DocKind::Table { return Ok(None) }
+        if self.saving(id) { return Ok(None) }
         let disk = self.read_doc_text(id)?;
         if self.loaded.borrow().get(id).is_none_or(|base| base == &disk) { return Ok(None) }
         anyhow::ensure!(kind != DocKind::Board || !disk.trim().is_empty(), "画板文件是空的，可能正在写入");
@@ -3235,6 +3543,10 @@ impl Store {
         self.write_doc_against(id, doc, disk, false)
     }
 
+    fn wrote_last(&self, id: &str, disk: &str) -> bool {
+        self.written.borrow().get(id) == Some(&true) && self.loaded.borrow().get(id).is_some_and(|l| l == disk)
+    }
+
     fn write_doc_against(&mut self, id: &str, doc: &Document, disk: Option<String>, overwrite: bool) -> Result<Meta> {
         anyhow::ensure!(!self.is_read_only_file(id), "{}只能阅读，不能修改", if self.is_html(id) { "HTML 文件" } else { "这个文件" });
         let refreshed;
@@ -3246,7 +3558,10 @@ impl Store {
             let message = if self.index.get(id).is_some_and(Meta::local) { "文件已在别处被修改，未覆盖磁盘内容。请另存副本或重新打开文件" } else { "文档已被另一个实例修改，未覆盖磁盘内容。请另存副本或重新载入磁盘版本" };
             anyhow::ensure!(disk == previous || disk == xml, "{message}");
         }
-        let same = self.is_markdown(id) && disk.as_deref().is_some_and(|d| d == xml || self.parse_doc(id, d).is_ok_and(|was| self.serialize_doc(id, &was, Some(d)) == xml));
+        let same = self.is_markdown(id) && disk.as_deref().is_some_and(|d| d == xml || (!self.wrote_last(id, d) && match self.reads_as(id, d) {
+            Some(t) => *t == xml,
+            None => self.parse_doc(id, d).is_ok_and(|was| self.serialize_doc(id, &was, Some(d)) == xml),
+        }));
         let table_refs_only = !self.is_markdown(id) && disk.as_deref().is_some_and(|d| d != xml && d.contains("<datatable")
             && docxml::parse(d).is_ok_and(|mut was| self.update_table_refs(&mut was) && docxml::serialize(&was) == xml));
         if !same {
@@ -3285,13 +3600,13 @@ impl Store {
             else if let Err(e) = self.follow_title(id, &title, renamed) { self.warnings.push(format!("未能按标题重命名文件：{e}")); }
         }
         let t = now();
-        let widths = self.is_markdown(id).then(|| (crate::markdown::table_widths(&doc.blocks), crate::markdown::table_nowrap(&doc.blocks), crate::markdown::table_merges(&doc.blocks), crate::markdown::folds(&doc.blocks), crate::markdown::wrap_marks(&doc.blocks), crate::markdown::code_captions(&doc.blocks)));
+        let widths = self.is_markdown(id).then(|| MarkdownMeta::of(&doc.blocks));
         let m = self.index.get_mut(id).ok_or_else(|| anyhow::anyhow!("文档不存在"))?;
         m.modified = t;
-        if let Some((w, n, merges, f, c, names)) = widths { m.table_widths = w; m.table_nowrap = n; (m.table_merges, m.table_merge_keys) = merges; m.folds = f; (m.wraps, m.unwraps) = c; m.code_captions = names; }
+        if let Some(w) = widths { w.put(m) }
         let m = m.clone();
         self.save_index()?;
-        if !same { self.parsed.remove(id); self.note_file(id); }
+        if !same { self.parsed.remove(id); self.note_file(id); self.reads_as_gone(id); }
         let had_disk = disk.is_some();
         self.loaded.borrow_mut().insert(id.to_string(), if same { disk.unwrap_or(xml) } else { xml });
         if same { self.written.borrow_mut().remove(id); }
@@ -3937,26 +4252,6 @@ impl Store {
 
     fn record_previous(&self, id: &str, previous: &[u8], force: bool) { if let Some(rel) = self.rel_of(id) { self.record_previous_at(&rel, previous, force) } }
 
-    fn record_previous_at(&self, rel: &str, previous: &[u8], force: bool) {
-        let Some(o) = self.objects() else { return };
-        let head = o.head().and_then(|c| o.commit(&c));
-        let latest = head.as_ref().and_then(|c| o.item_at(&c.tree, rel)).map(|i| i.sha);
-        let recent = head.is_some_and(|c| crate::time::now_ms().saturating_sub(c.time) < crate::versions::MIN_INTERVAL * 1000);
-        if latest.as_deref() == Some(crate::sync_base::blob_sha(previous).as_str()) {
-            if force {
-                let _ = o.seal();
-                let _ = o.mark_saved(rel);
-            }
-            let _ = o.keep(previous);
-            return
-        }
-        if !force && recent { let _ = o.keep(previous); return }
-        let _ = o.seal();
-        let _ = o.record(&[(rel.to_string(), Some(previous.to_vec()))], &|ps| crate::writers::trailer_for(&self.top_dir, ps), crate::time::now_ms());
-        let _ = o.seal();
-        let _ = o.mark_saved(rel);
-    }
-
     fn commit_now(&self, id: &str) -> Result<Option<crate::remote::Sha>> {
         let (o, rel) = (self.objects().context("本机历史版本已关闭")?, self.rel_of(id).context("找不到文档")?);
         o.note([rel.as_str()])?;
@@ -4104,6 +4399,20 @@ impl Store {
             s.scroll_top = m.items.keys().filter_map(|id| Some((id.clone(), serde_json::from_value(m.get(id, "scroll")?.clone()).ok()?))).collect();
         }
         s
+    }
+
+    fn history_setting(&self) -> (bool, u32) {
+        let s = if self.v5 {
+            let m = self.merged.borrow();
+            Settings {
+                history_retention_days: m.get(meta::FOLDER_ITEM, "history_retention_days").and_then(|v| v.as_u64()).map(|n| n as u32).filter(|&n| n != crate::versions::DEFAULT_RETENTION_DAYS),
+                local_history: m.get(meta::FOLDER_ITEM, "local_history").and_then(|v| v.as_bool()),
+                ..Default::default()
+            }
+        } else {
+            reread(&self.internal().join("settings.json")).unwrap_or_default()
+        };
+        (s.keeps_history(), s.history_retention_days())
     }
 
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
@@ -7834,7 +8143,7 @@ mod tests {
         let index = crate::vfs::read(trash.join("index.json")).unwrap();
         crate::vfs::rename(&trash, lib.0.join(".ohmynote/trash-away")).unwrap();
         crate::vfs::write(&trash, b"").unwrap();
-        let mut s = Store { file_changes: vec![], top_dir: lib.0.to_path_buf(), index: HashMap::new(), foreign: DiskIndex::new(), flat: false, migrated: None, trash: serde_json::from_slice(&index).unwrap(), warnings: vec![], loaded: Default::default(), written: Default::default(), copied: Default::default(), comment_seen: Default::default(), parsed: HashMap::new(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(), v5: false, me: device(), clock: Default::default(), seen: Default::default(), merged: Default::default(), key: library_key(&lib.0), place_by_hand: true, v6: false, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), outside: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default() };
+        let mut s = Store { file_changes: vec![], top_dir: lib.0.to_path_buf(), index: HashMap::new(), foreign: DiskIndex::new(), flat: false, migrated: None, trash: serde_json::from_slice(&index).unwrap(), warnings: vec![], loaded: Default::default(), written: Default::default(), copied: Default::default(), reads_as: Default::default(), comment_seen: Default::default(), parsed: Default::default(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(), v5: false, me: device(), clock: Default::default(), seen: Default::default(), merged: Default::default(), key: library_key(&lib.0), place_by_hand: true, v6: false, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), saving: Default::default(), outside: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default() };
         assert_eq!(s.list_trash().len(), 1);
         assert_eq!(s.trash.len(), 1);
     }
@@ -10104,6 +10413,120 @@ mod tests {
         assert!(empty.path.as_os_str().is_empty());
         let future: Location = serde_json::from_str(r#"{"path":"/tmp/omn-lib","future_field":1}"#).unwrap();
         assert_eq!(future.path, PathBuf::from("/tmp/omn-lib"));
+    }
+
+    #[test]
+    fn the_look_reads_the_root_items_shard_alone() {
+        let lib = Lib::new("look-shard");
+        lib.open();
+        let other = Device { id: "other".into(), name: "other".into(), platform: "macos".into() };
+        let items: Vec<(String, String, serde_json::Value)> = (0..200).map(|n| (format!("页-{n}"), "title".into(), format!("第 {n} 篇").into())).collect();
+        meta::commit(&lib.0, &other, &Default::default(), items, &mut vec![]).unwrap();
+        Store::save_look_at(&lib.0, &FolderLook { theme: Some("纸".into()), ..Default::default() }).unwrap();
+        meta::commit(&lib.0, &other, &Default::default(), vec![(meta::FOLDER_ITEM.into(), "look.doc_family".into(), "宋体".into())], &mut vec![]).unwrap();
+        let whole = meta::load(&lib.0, &device().id, &mut vec![]);
+        let alone = meta::load_item(&lib.0, &device().id, meta::FOLDER_ITEM, &mut vec![]);
+        assert_eq!(alone.root_object("look."), whole.root_object("look."));
+        assert!(alone.items.len() < whole.items.len());
+        let look = Store::look_at(&lib.0);
+        assert_eq!((look.theme.as_deref(), look.doc_family.as_deref()), (Some("纸"), Some("宋体")));
+    }
+
+    #[test]
+    fn the_parse_cache_is_read_on_its_own_thread() {
+        let d: Deferred<Vec<u32>> = Deferred::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            vec![1, 2]
+        });
+        assert_eq!(*d, vec![1, 2]);
+        let mut w = d.hand_over();
+        w.push(3);
+        assert_eq!((&*d, &*w), (&vec![1, 2], &vec![1, 2, 3]));
+        let d: Deferred<Vec<u32>> = Deferred::spawn(|| vec![7]);
+        let w = d.hand_over();
+        assert_eq!((&*d, &*w), (&vec![], &vec![7]));
+    }
+
+    #[test]
+    fn big_markdown_opens_from_its_first_part() {
+        let lib = Lib::new("md-first-part");
+        let chunk = "# Part\n\nText *here*.\n\n- a\n- b\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```\n# code\n```\n\n";
+        let text = chunk.repeat(PROGRESSIVE_BYTES / chunk.len() + 1);
+        let s = lib.open();
+        crate::vfs::write(lib.0.join("Big.md"), &text).unwrap();
+        drop(s);
+        let mut s = lib.open();
+        let id = s.list().into_iter().find(|e| e.title == "Big").unwrap().id;
+        let whole = s.load_for_edit(&id, false).unwrap();
+        let same = |a: &[crate::model::Block], b: &[crate::model::Block]| a.len() == b.len() && crate::markdown_split::blocks_prefix_matches(a, b);
+        let read = s.markdown_load(&id).unwrap().run().unwrap();
+        let n = read.first_part().expect("read in two parts");
+        let (first, _, rest) = s.finish_markdown_load_progressive(&id, read, false, false).unwrap();
+        assert!(first.blocks.len() == n && n < whole.blocks.len() / 4);
+        assert!(same(&first.blocks, &whole.blocks[..n]));
+        let (raw_whole, _) = rest.expect("rest on its way").take(true).unwrap();
+        let rest_doc = s.finish_markdown_rest(&id, raw_whole);
+        assert!(same(&rest_doc.blocks, &whole.blocks));
+        let (all, _, rest) = s.finish_markdown_load_progressive(&id, s.markdown_load(&id).unwrap().run().unwrap(), false, true).unwrap();
+        assert!(rest.is_none() && same(&all.blocks, &whole.blocks));
+    }
+
+    #[test]
+    fn build_output_and_caches_are_not_listed_but_move_with_their_folder() {
+        let lib = Lib::new("skip-build");
+        let w = |rel: &str, text: &str| {
+            let p = lib.0.join(rel);
+            crate::vfs::create_dir_all(p.parent().unwrap()).unwrap();
+            crate::vfs::write(p, text).unwrap();
+        };
+        w("项目/说明.md", "# 说明");
+        w("项目/target-promo/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
+        w("项目/target-promo/release/build/serde_json-1/out/notes.md", "编译产物");
+        crate::vfs::create_dir_all(lib.0.join("项目/target-promo/release/build/serde_json-2/out")).unwrap();
+        w("项目/node_modules/pkg/README.md", "依赖");
+        w("项目/.gitignore", "生成/\n");
+        w("项目/生成/页.md", "生成的");
+        w("仓库/.git/info/exclude", "草稿/\n");
+        w("仓库/.git/worktrees/wt/commondir", "../..\n");
+        w("wt/.git", &format!("gitdir: {}\n", lib.0.join("仓库/.git/worktrees/wt").display()));
+        w("wt/草稿/页.md", "不显示");
+        w("wt/正文.md", "显示");
+        crate::vfs::create_dir_all(lib.0.join("项目/空文件夹")).unwrap();
+        let mut s = lib.open();
+        let rels: Vec<String> = s.list().into_iter().map(|e| e.meta.rel).chain(s.index.values().map(|m| m.rel.clone())).collect();
+        for gone in ["target-promo", "node_modules", "生成", "草稿", "serde_json"] {
+            assert!(!rels.iter().any(|r| r.contains(gone)), "{gone} in {rels:?}");
+        }
+        for here in ["项目/说明.md", "wt/正文.md", "项目/空文件夹"] {
+            assert!(rels.iter().any(|r| r == here), "{here} not in {rels:?}");
+        }
+        let proj = s.index.iter().find(|(_, m)| m.rel == "项目" && m.folder.is_some()).map(|(k, _)| k.clone()).unwrap();
+        s.delete(&proj, None).unwrap();
+        assert!(!lib.0.join("项目").fs_exists());
+        let t = s.trash_path(&proj);
+        for kept in ["target-promo/CACHEDIR.TAG", "target-promo/release/build/serde_json-1/out/notes.md", "node_modules/pkg/README.md", "生成/页.md"] {
+            assert!(t.join(kept).fs_is_file(), "{kept}");
+        }
+        s.restore(&proj).unwrap();
+        assert!(lib.0.join("项目/target-promo/release/build/serde_json-2/out").fs_is_dir() && lib.0.join("项目/node_modules/pkg/README.md").fs_is_file());
+    }
+
+    #[test]
+    fn preview_load_reads_off_thread_and_rejects_moved_files() {
+        let lib = Lib::new("preview-load");
+        let mut s = lib.open();
+        let id = s.create_from(&doc_with("Card", "preview body")).unwrap();
+        s.forget_loaded(&id);
+        let job = s.preview_load(&id).expect("preview load");
+        let read = std::thread::spawn(move || job.run()).join().unwrap().unwrap();
+        let loaded = s.finish_preview(&id, read).unwrap();
+        assert_eq!(loaded.title.text, "Card");
+        assert!(loaded.plain_text().contains("preview body"));
+        assert!(s.loaded.borrow().get(&id).is_none());
+        let job2 = s.preview_load(&id).unwrap();
+        let read2 = job2.run().unwrap();
+        s.rename(&id, "MovedCard").unwrap();
+        assert!(s.finish_preview(&id, read2).is_err());
     }
 
 }

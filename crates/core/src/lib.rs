@@ -36,6 +36,7 @@ pub mod lang;
 #[cfg(not(target_family = "wasm"))]
 pub mod local_backup;
 pub mod markdown;
+pub mod markdown_split;
 pub(crate) mod merge;
 pub mod merge_file;
 #[cfg(not(target_family = "wasm"))]

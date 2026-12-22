@@ -37,7 +37,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
         let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
         let Ok(t) = e.file_type() else { continue };
         if t.fs_is_dir() {
-            if name.starts_with('.') || crate::shown::skips_dir(&name, parent, &names) { continue }
+            if name.starts_with('.') || crate::shown::skips_folder(&e.path(), &name, parent, &names) { continue }
             walk(root, &e.path(), out);
         } else if t.fs_is_file() && crate::shown::kind_of_name(&name).is_some() && let Ok(rel) = e.path().strip_prefix(root) {
             out.push(rel.to_string_lossy().replace('\\', "/"))
@@ -111,6 +111,9 @@ mod tests {
         std::fs::create_dir_all(r.join(".assets/files/abc123")).unwrap();
         std::fs::create_dir_all(r.join("方案")).unwrap();
         std::fs::create_dir_all(r.join(".ohmynote/trash")).unwrap();
+        std::fs::create_dir_all(r.join("cache-out")).unwrap();
+        std::fs::write(r.join("cache-out/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        std::fs::write(r.join("cache-out/ignored.md"), "![](.assets/6191bdf9-atlas%20map.png)").unwrap();
         std::fs::write(r.join("a.md"), "![](.assets/6191bdf9-atlas%20map.png)").unwrap();
         std::fs::write(r.join("方案/b.xml"), "<img src=\"../.assets/files/abc123/r&amp;d.pdf\"/>").unwrap();
         std::fs::write(r.join(".ohmynote/trash/c.md"), "6191bdf9-atlas map.png").unwrap();
