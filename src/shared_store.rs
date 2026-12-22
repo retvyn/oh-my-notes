@@ -377,6 +377,7 @@ impl SharedStore {
         if !lost.is_empty() || !back.is_empty() { crate::disk_watch::look_again(); }
         (lost, back)
     }
+    pub fn entries_gen(&self) -> u64 { self.0.borrow().entries_gen }
     pub fn listed_rows(&self) -> Rows { self.rows(false) }
     fn rows(&self, ordered: bool) -> Rows {
         let tops = self.top_folders().into_iter().map(|t| (t.0, t.1, t.3.is_some())).collect();

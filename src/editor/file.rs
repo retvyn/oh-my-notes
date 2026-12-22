@@ -1063,6 +1063,7 @@ impl Editor {
         self.file.sizes.borrow_mut().clear();
         self.file.thumbs.borrow_mut().retain(|_, t| *t == Thumb::Pending);
         self.img.generation += 1;
+        self.embeds.invalidate_cache();
         cx.notify();
     }
 

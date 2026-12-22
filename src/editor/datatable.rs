@@ -192,11 +192,13 @@ fn datatable_to_link_in_core(core: &mut Core, id: BlockId, doc_id: String, title
 fn link_to_datatable_in_core(core: &mut Core, pos: Pos, tref: TableRef) -> Option<BlockId> {
     core.doc_link_at(pos)?;
     let obj_len = super::core::EQUATION.len();
-    let only_link = core.text_of(pos.block).is_some_and(|rt| {
-        let mut s = rt.text.clone();
-        if pos.offset + obj_len <= s.len() { s.replace_range(pos.offset..pos.offset + obj_len, ""); }
-        s.trim().is_empty()
-    });
+    let only_link = pos.block != super::core::TITLE
+        && core.block(pos.block).is_some_and(|b| b.children.is_empty())
+        && core.text_of(pos.block).is_some_and(|rt| {
+            let mut s = rt.text.clone();
+            if pos.offset + obj_len <= s.len() { s.replace_range(pos.offset..pos.offset + obj_len, ""); }
+            s.trim().is_empty()
+        });
     let block = Block::new(BlockKind::DataTable(tref), RichText::default());
     let nid = block.id;
     core.begin_group();
@@ -442,6 +444,7 @@ impl Editor {
     }
 
     pub fn turn_datatable_into_link(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.read_only { return false; }
         let Some(BlockKind::DataTable(t)) = self.core.block(id).map(|b| b.kind.clone()) else { return false };
         let root = crate::store::Store::active_dir();
         let store = store_opt(cx);
@@ -456,6 +459,7 @@ impl Editor {
     }
 
     pub fn turn_link_into_datatable(&mut self, pos: Pos, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
+        if self.read_only { return None; }
         let link = self.core.doc_link_at(pos)?;
         let tref = embeddable_table_ref(&link.id, cx)?;
         let nid = link_to_datatable_in_core(&mut self.core, pos, tref)?;
@@ -464,6 +468,7 @@ impl Editor {
     }
 
     pub fn embed_database_doc(&mut self, doc_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
+        if self.read_only { return None; }
         let tref = embeddable_table_ref(doc_id, cx)?;
         let nid = self.core.insert_block(Block::new(BlockKind::DataTable(tref), RichText::default()));
         let p = self.core.ensure_paragraph_after(nid);
@@ -795,5 +800,44 @@ mod tests {
         assert_eq!(core.doc_link_at(pos).map(|l| l.id), Some("db-wave3".to_string()));
         assert!(core.redo());
         assert!(matches!(core.block(dt_id).map(|b| &b.kind), Some(BlockKind::DataTable(t)) if t == &tref));
+    }
+
+    #[core::prelude::v1::test]
+    fn doc_mention_to_datatable_preserves_nested_children_and_title() {
+        let child = Block::text("Nested child");
+        let child_id = child.id;
+        let parent = Block::new(BlockKind::Bullet, RichText::default()).with_children(vec![child]);
+        let parent_id = parent.id;
+        let mut core = Core::new(Document { title: RichText::plain("Title "), blocks: vec![parent], ..Default::default() });
+        core.sel = Selection::caret(Pos::new(parent_id, 0));
+        let pos = core
+            .insert_doc_link(&InlineDocLink { id: "db-child".into(), title: "Tasks".into() })
+            .unwrap();
+        let tref = TableRef { doc_id: Some("db-child".into()), src: "Tasks.sqlite".into(), ..TableRef::new("") };
+        let dt_id = link_to_datatable_in_core(&mut core, pos, tref.clone()).unwrap();
+        assert!(core.block(parent_id).is_some());
+        assert_eq!(core.block(parent_id).unwrap().children.len(), 1);
+        assert_eq!(core.block(parent_id).unwrap().children[0].id, child_id);
+        assert!(matches!(core.block(dt_id).map(|b| &b.kind), Some(BlockKind::DataTable(t)) if t == &tref));
+        assert!(core.undo());
+        assert!(core.doc_link_at(pos).is_some());
+        assert_eq!(core.block(parent_id).unwrap().children[0].id, child_id);
+
+        let title_off = core.doc.title.text.len();
+        core.doc.title.push(
+            "\u{fffc}",
+            crate::model::Marks {
+                inline: Some(fdl_core::docxml::to_inline(crate::model::InlineKind::DocLink(
+                    InlineDocLink { id: "db-top".into(), title: "TopDb".into() },
+                ))),
+                ..Default::default()
+            },
+        );
+        let tpos = Pos::new(crate::editor::core::TITLE, title_off);
+        let top_dt = link_to_datatable_in_core(&mut core, tpos, tref).unwrap();
+        assert_eq!(core.doc.blocks[0].id, top_dt);
+        assert!(core.doc_link_at(tpos).is_none());
+        assert!(core.undo());
+        assert!(core.doc_link_at(tpos).is_some());
     }
 }

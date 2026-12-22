@@ -106,6 +106,49 @@ pub(crate) fn resolve_embed_path(target: &str, doc_dir: Option<&Path>, library_r
     fdl_core::markdown::resolve_embed_target(clean, library_root, Some(library_root))
 }
 
+pub(crate) fn is_embed_target_encrypted(path: &Path) -> bool {
+    fdl_core::doc_crypto::is_encrypted_ext(path) || fdl_core::doc_crypto::is_encrypted_file(path)
+}
+
+pub(crate) fn is_embed_target_locked(path: &Path, target: &str, store: Option<&SharedStore>) -> bool {
+    if fdl_core::lock::lock_flag(path) {
+        return true;
+    }
+    let Some(st) = store else {
+        return false;
+    };
+    if !target.is_empty() && st.is_locked(target) {
+        return true;
+    }
+    if let Some(key) = st.folder_of_path(path) {
+        if st.top_locked(&key) {
+            return true;
+        }
+        if let Some(top) = st.top_path(&key)
+            && let Ok(rel_path) = path.strip_prefix(&top)
+        {
+            let rel = rel_path
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            let found = st.listed(|tops| {
+                tops.iter()
+                    .filter(|r| r.0 == key)
+                    .flat_map(|r| &r.1)
+                    .find(|e| e.meta.rel == rel)
+                    .map(|e| e.id.clone())
+            });
+            if let Some(id) = found
+                && st.is_locked(&id)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EmbedSummary {
     pub title: String,
@@ -113,6 +156,7 @@ pub(crate) struct EmbedSummary {
     pub kind: EmbedTargetKind,
     pub path: Option<PathBuf>,
     pub missing: bool,
+    pub encrypted: bool,
 }
 
 fn trim_excerpt(text: &str) -> String {
@@ -153,6 +197,7 @@ pub(crate) fn load_embed_summary_with_store(
             kind: EmbedTargetKind::Unknown,
             path: None,
             missing: true,
+            encrypted: false,
         };
     };
     load_embed_summary_from_path(&path, fallback_title)
@@ -166,6 +211,16 @@ pub(crate) fn load_embed_summary(embed: &EmbedBlock, doc_dir: Option<&Path>, lib
 fn load_embed_summary_from_path(path: &Path, fallback_title: String) -> EmbedSummary {
     let path = path.to_path_buf();
     let kind = target_kind(&path);
+    if fdl_core::doc_crypto::is_encrypted_ext(&path) {
+        return EmbedSummary {
+            title: fallback_title,
+            excerpt: pick("Encrypted document — open to unlock", "已加密文档 — 请打开后解锁").to_string(),
+            kind,
+            path: Some(path),
+            missing: false,
+            encrypted: true,
+        };
+    }
     let Ok(bytes) = fdl_core::store::read_bounded(&path, SUMMARY_MAX_BYTES) else {
         return EmbedSummary {
             title: fallback_title,
@@ -173,8 +228,19 @@ fn load_embed_summary_from_path(path: &Path, fallback_title: String) -> EmbedSum
             kind,
             path: Some(path),
             missing: false,
+            encrypted: false,
         };
     };
+    if fdl_core::doc_crypto::is_encrypted_bytes(&bytes) {
+        return EmbedSummary {
+            title: fallback_title,
+            excerpt: pick("Encrypted document — open to unlock", "已加密文档 — 请打开后解锁").to_string(),
+            kind,
+            path: Some(path),
+            missing: false,
+            encrypted: true,
+        };
+    }
     let text = String::from_utf8_lossy(&bytes);
     match kind {
         EmbedTargetKind::DocxXml => match fdl_core::docxml::parse(&text) {
@@ -187,6 +253,7 @@ fn load_embed_summary_from_path(path: &Path, fallback_title: String) -> EmbedSum
                     kind,
                     path: Some(path),
                     missing: false,
+                    encrypted: false,
                 }
             }
             Err(_) => EmbedSummary {
@@ -195,6 +262,7 @@ fn load_embed_summary_from_path(path: &Path, fallback_title: String) -> EmbedSum
                 kind,
                 path: Some(path),
                 missing: false,
+                encrypted: false,
             },
         },
         EmbedTargetKind::Markdown => {
@@ -211,6 +279,7 @@ fn load_embed_summary_from_path(path: &Path, fallback_title: String) -> EmbedSum
                 kind,
                 path: Some(path),
                 missing: false,
+                encrypted: false,
             }
         }
         EmbedTargetKind::Excalidraw => {
@@ -235,6 +304,7 @@ fn load_embed_summary_from_path(path: &Path, fallback_title: String) -> EmbedSum
                 kind,
                 path: Some(path),
                 missing: false,
+                encrypted: false,
             }
         }
         EmbedTargetKind::Unknown => EmbedSummary {
@@ -243,11 +313,23 @@ fn load_embed_summary_from_path(path: &Path, fallback_title: String) -> EmbedSum
             kind,
             path: Some(path),
             missing: false,
+            encrypted: false,
         },
     }
 }
 
+fn ensure_embed_writable(path: &Path, target: &str, store: Option<&SharedStore>) -> anyhow::Result<()> {
+    if is_embed_target_encrypted(path) {
+        anyhow::bail!("Refusing to overwrite encrypted document");
+    }
+    if is_embed_target_locked(path, target, store) {
+        anyhow::bail!("Refusing to overwrite locked document");
+    }
+    Ok(())
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    ensure_embed_writable(path, "", None)?;
     let parent = path.parent().ok_or_else(|| anyhow::anyhow!("Invalid target path"))?;
     fdl_core::vfs::create_dir_all(parent)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
@@ -260,7 +342,15 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn save_embedded_doc(path: &Path, doc: &Document, is_markdown: bool, library_root: &Path) -> anyhow::Result<()> {
+fn save_embedded_doc_checked(
+    path: &Path,
+    target: &str,
+    doc: &Document,
+    is_markdown: bool,
+    library_root: &Path,
+    store: Option<&SharedStore>,
+) -> anyhow::Result<()> {
+    ensure_embed_writable(path, target, store)?;
     let bytes = if is_markdown {
         let original = fdl_core::vfs::read_to_string(path).ok();
         let front = original
@@ -281,9 +371,26 @@ pub(crate) fn save_embedded_doc(path: &Path, doc: &Document, is_markdown: bool, 
     atomic_write(path, &bytes)
 }
 
-pub(crate) fn save_embedded_board(path: &Path, board: &Board, library_root: &Path) -> anyhow::Result<()> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn save_embedded_doc(path: &Path, doc: &Document, is_markdown: bool, library_root: &Path) -> anyhow::Result<()> {
+    save_embedded_doc_checked(path, "", doc, is_markdown, library_root, None)
+}
+
+fn save_embedded_board_checked(
+    path: &Path,
+    target: &str,
+    board: &Board,
+    library_root: &Path,
+    store: Option<&SharedStore>,
+) -> anyhow::Result<()> {
+    ensure_embed_writable(path, target, store)?;
     let json = board.file_json_in(library_root);
     atomic_write(path, json.as_bytes())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn save_embedded_board(path: &Path, board: &Board, library_root: &Path) -> anyhow::Result<()> {
+    save_embedded_board_checked(path, "", board, library_root, None)
 }
 
 pub(crate) fn clamp_embed_height(h: f32) -> f32 {
@@ -332,8 +439,8 @@ pub(crate) fn slash_embed_item() -> (&'static str, &'static str, &'static [&'sta
 }
 
 pub(crate) enum EmbedSurface {
-    Doc(Entity<Editor>, PathBuf, bool, Rc<Cell<u64>>),
-    Board(Entity<BoardView>, PathBuf, Rc<Cell<bool>>),
+    Doc(Entity<Editor>, PathBuf, String, bool, Rc<Cell<u64>>),
+    Board(Entity<BoardView>, PathBuf, String, Rc<Cell<bool>>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -356,6 +463,7 @@ pub(crate) enum EmbedAction {
 pub(crate) struct EmbedUi {
     surfaces: HashMap<BlockId, (String, EmbedSurface, Subscription)>,
     summaries: RefCell<HashMap<String, EmbedSummary>>,
+    synced: Cell<Option<(u64, bool, u64)>>,
     surface_gen: u64,
     pub height_drag: Option<EmbedHeightDrag>,
     pub depth: usize,
@@ -374,6 +482,15 @@ impl EmbedUi {
     pub fn set_self_path(&mut self, path: &Path) {
         self.ancestors
             .insert(path.fs_canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+        self.synced.set(None);
+    }
+
+    pub fn sync_key(&self) -> Option<(u64, bool, u64)> {
+        self.synced.get()
+    }
+
+    pub fn mark_synced(&self, key: (u64, bool, u64)) {
+        self.synced.set(Some(key));
     }
 
     pub fn allows_preview(&self, target_path: Option<&Path>) -> bool {
@@ -415,8 +532,13 @@ impl EmbedUi {
             .clone()
     }
 
+    pub fn clear_summaries(&self) {
+        self.summaries.borrow_mut().clear();
+    }
+
     pub fn invalidate_cache(&self) {
         self.summaries.borrow_mut().clear();
+        self.synced.set(None);
     }
 
     pub fn start_height_drag(&mut self, block: BlockId, start_y: f32, start_h: f32) {
@@ -465,34 +587,47 @@ impl EmbedUi {
     }
 
     pub fn save_all(&self, library_root: &Path, cx: &mut App) {
+        let store = cx.try_global::<SharedStore>().cloned();
         let items: Vec<_> = self
             .surfaces
             .values()
             .map(|(_, s, _)| match s {
-                EmbedSurface::Doc(ed, p, is_md, saved_gen) => (Some((ed.clone(), p.clone(), *is_md, saved_gen.clone())), None),
-                EmbedSurface::Board(bv, p, dirty) => (None, Some((bv.clone(), p.clone(), dirty.clone()))),
+                EmbedSurface::Doc(ed, p, target, is_md, saved_gen) => {
+                    (Some((ed.clone(), p.clone(), target.clone(), *is_md, saved_gen.clone())), None)
+                }
+                EmbedSurface::Board(bv, p, target, dirty) => {
+                    (None, Some((bv.clone(), p.clone(), target.clone(), dirty.clone())))
+                }
             })
             .collect();
         for (doc_item, board_item) in items {
-            if let Some((ed, path, is_md, saved_gen)) = doc_item {
+            if let Some((ed, path, target, is_md, saved_gen)) = doc_item {
                 ed.update(cx, |child, cx| {
                     child.commit_tables(cx);
                     child.save_table_notes(cx);
                     child.save_embeds(cx);
                 });
+                let read_only = ed.read(cx).read_only;
                 let cur_gen = ed.read(cx).core.generation;
-                if cur_gen != saved_gen.get() {
+                if !read_only
+                    && cur_gen != saved_gen.get()
+                    && !is_embed_target_encrypted(&path)
+                    && !is_embed_target_locked(&path, &target, store.as_ref())
+                {
                     let committed = ed.read(cx).core.committed_doc();
-                    if save_embedded_doc(&path, committed.as_ref(), is_md, library_root).is_ok() {
+                    if save_embedded_doc_checked(&path, &target, committed.as_ref(), is_md, library_root, store.as_ref()).is_ok() {
                         saved_gen.set(cur_gen);
                     }
                 }
             }
-            if let Some((bv, path, dirty)) = board_item
+            if let Some((bv, path, target, dirty)) = board_item
                 && dirty.get()
+                && !bv.read(cx).read_only_locked
+                && !is_embed_target_encrypted(&path)
+                && !is_embed_target_locked(&path, &target, store.as_ref())
             {
                 let bd = bv.read(cx).board();
-                if save_embedded_board(&path, &bd, library_root).is_ok() {
+                if save_embedded_board_checked(&path, &target, &bd, library_root, store.as_ref()).is_ok() {
                     dirty.set(false);
                 }
             }
@@ -523,16 +658,43 @@ impl EmbedUi {
             }
             return;
         };
+        if is_embed_target_encrypted(&path) {
+            if self.surfaces.remove(&id).is_some() {
+                self.surface_gen = self.surface_gen.wrapping_add(1);
+            }
+            return;
+        }
+        let effective_read_only = read_only || is_embed_target_locked(&path, &embed.target, store.as_ref());
         let key = path.to_string_lossy().into_owned();
-        if self.surfaces.get(&id).is_some_and(|(k, ..)| k == &key) {
+        if let Some((k, surface, _)) = self.surfaces.get(&id)
+            && k == &key
+        {
+            match surface {
+                EmbedSurface::Doc(ed, ..) => {
+                    let ed = ed.clone();
+                    if ed.read(cx).read_only != effective_read_only {
+                        ed.update(cx, |child, cx| child.set_read_only(effective_read_only, cx));
+                    }
+                }
+                EmbedSurface::Board(bv, ..) => {
+                    let bv = bv.clone();
+                    if bv.read(cx).read_only_locked != effective_read_only {
+                        bv.update(cx, |b, cx| b.set_read_only(effective_read_only, cx));
+                    }
+                }
+            }
             return;
         }
         let kind = target_kind(&path);
         let Ok(bytes) = fdl_core::store::read_bounded(&path, 8 * 1024 * 1024) else {
             return;
         };
+        if fdl_core::doc_crypto::is_encrypted_bytes(&bytes) {
+            return;
+        }
         let text = String::from_utf8_lossy(&bytes);
         let root_buf = library_root.to_path_buf();
+        let target_str = embed.target.clone();
         match kind {
             EmbedTargetKind::DocxXml | EmbedTargetKind::Markdown => {
                 let is_md = kind == EmbedTargetKind::Markdown;
@@ -559,18 +721,28 @@ impl EmbedUi {
                     e.markdown = is_md;
                     e.core.markdown = is_md;
                     e.doc_dir = child_dir;
-                    e.read_only = read_only;
                     e.embeds = EmbedUi::with_guard(child_depth, child_ancestors);
                     e.embeds.set_self_path(&child_path);
+                    if effective_read_only {
+                        e.set_read_only(true, cx);
+                    }
                     e
                 });
                 let saved_gen = Rc::new(Cell::new(ed.read(cx).core.generation));
                 let saved_gen_sub = saved_gen.clone();
                 let save_path = path.clone();
+                let target_sub = target_str.clone();
                 let sub = cx.subscribe_in(&ed, window, move |_host, child, ev: &EditorEvent, _window, cx| match ev {
                     EditorEvent::Changed | EditorEvent::Save => {
+                        if child.update(cx, |c, cx| c.reject_read_only_edit(cx)) {
+                            return;
+                        }
+                        if child.read(cx).read_only {
+                            return;
+                        }
+                        let st = cx.try_global::<SharedStore>();
                         let committed = child.read(cx).core.committed_doc();
-                        if save_embedded_doc(&save_path, committed.as_ref(), is_md, &root_buf).is_ok() {
+                        if save_embedded_doc_checked(&save_path, &target_sub, committed.as_ref(), is_md, &root_buf, st).is_ok() {
                             saved_gen_sub.set(child.read(cx).core.generation);
                         }
                     }
@@ -582,7 +754,7 @@ impl EmbedUi {
                     _ => {}
                 });
                 self.surfaces
-                    .insert(id, (key, EmbedSurface::Doc(ed, path, is_md, saved_gen), sub));
+                    .insert(id, (key, EmbedSurface::Doc(ed, path, target_str, is_md, saved_gen), sub));
                 self.surface_gen = self.surface_gen.wrapping_add(1);
             }
             EmbedTargetKind::Excalidraw => {
@@ -591,7 +763,7 @@ impl EmbedUi {
                 };
                 let view = cx.new(|cx| {
                     let mut bv = BoardView::new(Arc::new(board), None, window, cx);
-                    if read_only {
+                    if effective_read_only {
                         bv.set_read_only(true, cx);
                     }
                     bv
@@ -599,17 +771,22 @@ impl EmbedUi {
                 let dirty = Rc::new(Cell::new(false));
                 let dirty_sub = dirty.clone();
                 let save_path = path.clone();
+                let target_sub = target_str.clone();
                 let sub = cx.subscribe_in(&view, window, move |_host, bv, ev: &BoardEvent, _window, cx| {
                     if matches!(ev, BoardEvent::Changed) {
+                        if bv.read(cx).read_only_locked {
+                            return;
+                        }
                         dirty_sub.set(true);
+                        let st = cx.try_global::<SharedStore>();
                         let bd = bv.read(cx).board();
-                        if save_embedded_board(&save_path, &bd, &root_buf).is_ok() {
+                        if save_embedded_board_checked(&save_path, &target_sub, &bd, &root_buf, st).is_ok() {
                             dirty_sub.set(false);
                         }
                     }
                 });
                 self.surfaces
-                    .insert(id, (key, EmbedSurface::Board(view, path, dirty), sub));
+                    .insert(id, (key, EmbedSurface::Board(view, path, target_str, dirty), sub));
                 self.surface_gen = self.surface_gen.wrapping_add(1);
             }
             EmbedTargetKind::Unknown => {}
@@ -648,9 +825,9 @@ pub(crate) fn render_embed_hover_bar(
 ) -> AnyElement {
     let target = embed.target.clone();
     let path = summary.path.clone();
-    let is_card = embed.view == EmbedView::Card || !preview_allowed;
-    let is_preview = embed.view == EmbedView::Preview && preview_allowed;
-    let missing = summary.missing;
+    let can_preview = preview_allowed && !summary.missing && !summary.encrypted;
+    let is_card = embed.view == EmbedView::Card || !can_preview;
+    let is_preview = embed.view == EmbedView::Preview && can_preview;
 
     let act_link = on_action.clone();
     let act_card = on_action.clone();
@@ -695,12 +872,12 @@ pub(crate) fn render_embed_hover_bar(
                     .editor_icon("view-preview")
                     .label(pick("Preview", "预览视图"))
                     .pressed(is_preview)
-                    .disabled(!preview_allowed || missing)
+                    .disabled(!can_preview)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |e, _, window, cx| {
                             cx.stop_propagation();
-                            if preview_allowed && !missing {
+                            if can_preview {
                                 act_preview(EmbedAction::SwitchView(id, EmbedView::Preview), e, window, cx);
                             }
                         }),
@@ -752,14 +929,17 @@ pub(crate) fn render_embed_card(
     let target = embed.target.clone();
     let path = summary.path.clone();
     let open_act = on_action.clone();
-    let hover_bar = render_embed_hover_bar(id, embed, summary, !nested_guard, read_only, on_action, cx);
-    let badge = if nested_guard {
+    let hover_bar = render_embed_hover_bar(id, embed, summary, !nested_guard && !summary.encrypted, read_only, on_action, cx);
+    let badge = if summary.encrypted {
+        Some(pick("Encrypted", "已加密"))
+    } else if nested_guard {
         Some(pick("Nested preview shown as card", "嵌套预览已折叠为卡片"))
     } else if summary.missing {
         Some(pick("Missing", "缺失"))
     } else {
         None
     };
+    let card_icon = if summary.encrypted { "lock" } else { target_icon_name(summary.kind) };
 
     div()
         .id(("embed-card", id.0))
@@ -798,7 +978,7 @@ pub(crate) fn render_embed_card(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(target_icon_name(summary.kind), 15., Theme::primary())),
+                        .child(icon(card_icon, 15., Theme::primary())),
                 )
                 .child(
                     div()
@@ -867,9 +1047,10 @@ pub(crate) fn render_embed_preview(
     on_resize_start: impl Fn(BlockId, f32, f32, &mut Editor, &mut Window, &mut Context<Editor>) + Clone + 'static,
     cx: &mut Context<Editor>,
 ) -> AnyElement {
-    let preview_allowed = ui.allows_preview(summary.path.as_deref());
+    let guard_allows = ui.allows_preview(summary.path.as_deref());
+    let preview_allowed = guard_allows && !summary.encrypted;
     if embed.view == EmbedView::Card || !preview_allowed || summary.missing {
-        return render_embed_card(id, embed, summary, !preview_allowed, read_only, on_action, cx);
+        return render_embed_card(id, embed, summary, !guard_allows, read_only, on_action, cx);
     }
 
     let group = SharedString::from(format!("embed-preview-{}", id.0));
@@ -1078,6 +1259,53 @@ mod tests {
         assert_eq!(clamp_embed_height(1200.), EMBED_MAX_HEIGHT);
         assert_eq!(clamp_embed_height(420.), 420.);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_and_locked_targets_do_not_leak_or_overwrite() {
+        use super::{is_embed_target_encrypted, is_embed_target_locked, save_embedded_board};
+        use crate::whiteboard::Board;
+
+        let dir = fdl_core::vfs::TestDir::new("omn-embed-sec");
+        let r = dir.path();
+
+        let enc_path = r.join("Secret.md");
+        let enc_payload = format!(
+            "{}\n{{\"v\":1,\"alg\":\"xchacha20poly1305\"}}\nSECRET_CIPHERTEXT_TOKEN\n",
+            fdl_core::doc_crypto::ENVELOPE_MAGIC_LINE
+        );
+        std::fs::write(&enc_path, &enc_payload).unwrap();
+        assert!(is_embed_target_encrypted(&enc_path));
+
+        let sum = load_embed_summary(&EmbedBlock::new("Secret.md", EmbedView::Preview), Some(r), r);
+        assert!(sum.encrypted);
+        assert!(!sum.missing);
+        assert!(!sum.excerpt.contains("OMN-ENCRYPTED-V1"));
+        assert!(!sum.excerpt.contains("SECRET_CIPHERTEXT_TOKEN"));
+
+        let overwrite_doc = Document { title: RichText::plain("Pwned"), blocks: vec![Block::text("Plaintext")], ..Default::default() };
+        assert!(save_embedded_doc(&enc_path, &overwrite_doc, true, r).is_err());
+        assert_eq!(std::fs::read_to_string(&enc_path).unwrap(), enc_payload);
+
+        let locked_doc = r.join("Locked.md");
+        let locked_original = "# Locked\n\nOriginal body\n";
+        std::fs::write(&locked_doc, locked_original).unwrap();
+        let locked_board = r.join("Locked.excalidraw");
+        let locked_board_original = r#"{"type":"excalidraw","elements":[]}"#;
+        std::fs::write(&locked_board, locked_board_original).unwrap();
+        fdl_core::lock::set_lock_flag(&locked_doc, true).unwrap();
+        fdl_core::lock::set_lock_flag(&locked_board, true).unwrap();
+
+        assert!(is_embed_target_locked(&locked_doc, "", None));
+        assert!(is_embed_target_locked(&locked_board, "", None));
+        assert!(save_embedded_doc(&locked_doc, &overwrite_doc, true, r).is_err());
+        assert!(save_embedded_board(&locked_board, &Board::default(), r).is_err());
+        assert_eq!(std::fs::read_to_string(&locked_doc).unwrap(), locked_original);
+        assert_eq!(std::fs::read_to_string(&locked_board).unwrap(), locked_board_original);
+
+        let _ = fdl_core::lock::set_lock_flag(&locked_doc, false);
+        let _ = fdl_core::lock::set_lock_flag(&locked_board, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

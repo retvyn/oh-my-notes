@@ -2582,7 +2582,7 @@ impl Editor {
                     ),
             );
         } else if let Some(ref path) = embed_path {
-            let preview_ok = self.embeds.allows_preview(Some(path));
+            let preview_ok = !super::embed::is_embed_target_encrypted(path) && self.embeds.allows_preview(Some(path));
             bar = bar
                 .child(ButtonGroupSeparator::new())
                 .child(

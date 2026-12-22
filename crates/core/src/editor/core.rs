@@ -450,18 +450,37 @@ const UNDO_STEPS: usize = 500;
 const UNDO_BYTES: usize = 256 << 20;
 const UNDO_MIN_STEPS: usize = 20;
 
-fn doc_bytes(doc: &Document) -> usize {
-    let mut n = doc.title.text.len();
-    doc.for_each_block(|b| {
-        n += std::mem::size_of::<Block>() + b.text.text.len() + b.text.runs.len() * std::mem::size_of::<crate::model::Run>();
+fn blocks_bytes(blocks: &[Block]) -> usize {
+    fn walk(b: &Block, n: &mut usize) {
+        *n += std::mem::size_of::<Block>()
+            + b.text.text.len()
+            + b.text.runs.len() * std::mem::size_of::<crate::model::Run>();
         if let BlockKind::Raw { xml, .. } = &b.kind {
-            n += xml.len();
+            *n += xml.len();
         }
         if let BlockKind::Board(bd) = &b.kind {
-            n += bd.elements.len() * std::mem::size_of::<crate::board::types::Element>();
+            *n += bd.elements.len() * std::mem::size_of::<crate::board::types::Element>();
         }
-    });
+        for c in &b.children {
+            walk(c, n);
+        }
+        if let BlockKind::Table(t) = &b.kind {
+            for cell in t.rows.iter().flatten() {
+                for cb in &cell.blocks {
+                    walk(cb, n);
+                }
+            }
+        }
+    }
+    let mut n = 0;
+    for b in blocks {
+        walk(b, &mut n);
+    }
     n
+}
+
+fn doc_bytes(doc: &Document) -> usize {
+    doc.title.text.len() + blocks_bytes(&doc.blocks)
 }
 
 impl Snapshot {
@@ -930,6 +949,24 @@ impl Core {
     pub fn append_loaded(&mut self, blocks: Vec<Block>) {
         if blocks.is_empty() {
             return;
+        }
+        if !self.undo.is_empty() || !self.redo.is_empty() {
+            let extra_bytes = blocks_bytes(&blocks);
+            for entry in &mut self.undo {
+                if let HistoryEntry::Full(snap_arc) = entry {
+                    let snap = std::sync::Arc::make_mut(snap_arc);
+                    snap.doc.blocks.extend(blocks.clone());
+                    snap.bytes = snap.bytes.saturating_add(extra_bytes);
+                    self.undo_bytes = self.undo_bytes.saturating_add(extra_bytes);
+                }
+            }
+            for entry in &mut self.redo {
+                if let HistoryEntry::Full(snap_arc) = entry {
+                    let snap = std::sync::Arc::make_mut(snap_arc);
+                    snap.doc.blocks.extend(blocks.clone());
+                    snap.bytes = snap.bytes.saturating_add(extra_bytes);
+                }
+            }
         }
         let start = self.doc.blocks.len();
         self.doc.blocks.extend(blocks);
@@ -10078,5 +10115,50 @@ mod tests {
         assert!(!c.dirty);
         assert_eq!(c.doc.blocks.last().unwrap().text.text, "tail2");
         c.check_invariants();
+    }
+
+    #[test]
+    fn append_loaded_preserves_tail_across_full_snapshot_undo_and_redo() {
+        let b0 = Block::text("alpha");
+        let b1 = Block::text("beta");
+        let b0_id = b0.id;
+        let mut c = Core::new(Document { title: RichText::plain("Long"), blocks: vec![b0, b1], ..Default::default() });
+        c.markdown = true;
+        c.sel = Selection::caret(Pos::new(b0_id, 5));
+        c.insert_text("!");
+        c.enter();
+        c.insert_text("second");
+        c.enter();
+        c.insert_text("third");
+        assert!(c.undo());
+        assert!(!c.redo.is_empty());
+
+        let tail0 = Block::text("tail-zero");
+        let tail1 = Block::text("tail-one");
+        let (t0_id, t1_id) = (tail0.id, tail1.id);
+        c.append_loaded(vec![tail0, tail1]);
+        c.check_invariants();
+        let expected_undo_bytes: usize = c.undo.iter().map(HistoryEntry::bytes).sum();
+        assert_eq!(c.undo_bytes, expected_undo_bytes);
+        assert!(c.block(t0_id).is_some() && c.block(t1_id).is_some());
+
+        let mut undos = 0;
+        while c.undo() {
+            undos += 1;
+            c.check_invariants();
+            assert!(c.block(t0_id).is_some() && c.block(t1_id).is_some());
+        }
+        assert!(undos >= 2);
+        assert_eq!(c.doc.blocks.len(), 4);
+        assert_eq!(c.block(b0_id).unwrap().text.text, "alpha");
+
+        let mut redos = 0;
+        while c.redo() {
+            redos += 1;
+            c.check_invariants();
+            assert!(c.block(t0_id).is_some() && c.block(t1_id).is_some());
+        }
+        assert!(redos > undos);
+        assert_eq!(c.doc.blocks.last().unwrap().id, t1_id);
     }
 }

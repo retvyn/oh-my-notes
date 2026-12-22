@@ -839,6 +839,7 @@ impl Editor {
         self.vim.reset_for_document();
         (self.which_key.0, self.which_key.1) = (false, None);
         self.follow_open_board(board_at, cx);
+        self.embeds.height_drag = None;
         self.embeds.invalidate_cache();
         self.refresh_find(false, cx);
         cx.notify();
@@ -4822,13 +4823,15 @@ pub(super) fn embed_to_inline_in_core(core: &mut Core, id: BlockId, resolved_id:
 pub(super) fn inline_to_embed_in_core(core: &mut Core, pos: Pos, embed: EmbedBlock) -> Option<BlockId> {
     core.doc_link_at(pos)?;
     let obj_len = super::core::EQUATION.len();
-    let only_link = core.text_of(pos.block).is_some_and(|rt| {
-        let mut s = rt.text.clone();
-        if pos.offset + obj_len <= s.len() {
-            s.replace_range(pos.offset..pos.offset + obj_len, "");
-        }
-        s.trim().is_empty()
-    });
+    let only_link = pos.block != super::core::TITLE
+        && core.block(pos.block).is_some_and(|b| b.children.is_empty())
+        && core.text_of(pos.block).is_some_and(|rt| {
+            let mut s = rt.text.clone();
+            if pos.offset + obj_len <= s.len() {
+                s.replace_range(pos.offset..pos.offset + obj_len, "");
+            }
+            s.trim().is_empty()
+        });
     let block = Block::embed(embed);
     let nid = block.id;
     core.begin_group();
@@ -4938,6 +4941,18 @@ impl Editor {
     }
 
     pub(super) fn sync_embeds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries_gen = cx
+            .try_global::<crate::shared_store::SharedStore>()
+            .map_or(0, |s| s.entries_gen());
+        let key = (self.core.struct_gen, self.read_only, entries_gen);
+        let prev = self.embeds.sync_key();
+        if prev == Some(key) {
+            return;
+        }
+        if prev.is_some_and(|(_, _, eg)| eg != entries_gen) {
+            self.embeds.clear_summaries();
+        }
+        self.embeds.mark_synced(key);
         let mut items: Vec<(BlockId, EmbedBlock)> = Vec::new();
         self.core.doc.for_each_block(|b| {
             if let Some(embed) = b.as_embed() {
@@ -4998,8 +5013,25 @@ impl Editor {
     pub(super) fn handle_embed_action(&mut self, action: super::embed::EmbedAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             super::embed::EmbedAction::SwitchView(id, view) => {
-                if !self.read_only && switch_embed_view_in_core(&mut self.core, id, view) {
-                    self.changed_preserving_viewport(window, cx);
+                if !self.read_only {
+                    if view == EmbedView::Preview
+                        && let Some(embed) = self.core.block(id).and_then(Block::as_embed)
+                    {
+                        let root = self.embed_library_root(cx);
+                        let store = cx.try_global::<crate::shared_store::SharedStore>();
+                        if let Some(p) = super::embed::resolve_embed_path_with_store(
+                            &embed.target,
+                            self.doc_dir.as_deref(),
+                            &root,
+                            store,
+                        ) && super::embed::is_embed_target_encrypted(&p)
+                        {
+                            return;
+                        }
+                    }
+                    if switch_embed_view_in_core(&mut self.core, id, view) {
+                        self.changed_preserving_viewport(window, cx);
+                    }
                 }
             }
             super::embed::EmbedAction::ConvertToLink(id) => {
@@ -5045,7 +5077,16 @@ impl Editor {
             return None;
         }
         let link = self.core.doc_link_at(pos)?;
-        let embed = self.embed_spec_for_doc_id(&link.id, &link.title, view, cx);
+        let effective_view = if view == EmbedView::Preview
+            && self
+                .resolve_doc_link_embed_path(&link.id, cx)
+                .is_some_and(|p| super::embed::is_embed_target_encrypted(&p))
+        {
+            EmbedView::Card
+        } else {
+            view
+        };
+        let embed = self.embed_spec_for_doc_id(&link.id, &link.title, effective_view, cx);
         let nid = inline_to_embed_in_core(&mut self.core, pos, embed)?;
         window.focus(&self.focus, cx);
         self.changed(window, cx);
@@ -5810,25 +5851,81 @@ mod wave3_wiring_tests {
         core.markdown = true;
         core.sel = Selection::caret(Pos::new(b0_id, 5));
         core.insert_text("!");
+        core.enter();
+        core.insert_text("inserted line");
         let sel_after_edit = core.sel;
         assert_eq!(core.block(b0_id).unwrap().text.text, "alpha!");
         assert!(core.dirty);
 
         let prefix_len = core.doc.blocks.len();
+        assert_eq!(prefix_len, 3);
         let tail0 = Block::text("gamma");
         let tail1 = Block::text("delta");
         let (t0_id, t1_id) = (tail0.id, tail1.id);
         core.append_loaded(vec![tail0, tail1]);
         let tight = tight_markdown_tail_blocks(&core.doc.blocks, prefix_len, &[0, 0]);
 
-        assert_eq!(core.doc.blocks.len(), 4);
+        assert_eq!(core.doc.blocks.len(), 5);
         assert_eq!(core.block(b0_id).unwrap().text.text, "alpha!");
         assert_eq!(core.sel, sel_after_edit);
         assert!(tight.contains(&t0_id) && tight.contains(&t1_id));
 
-        assert!(core.undo());
+        let mut undos = 0;
+        while core.undo() {
+            undos += 1;
+            assert!(core.block(t0_id).is_some() && core.block(t1_id).is_some());
+        }
+        assert!(undos >= 2);
         assert_eq!(core.block(b0_id).unwrap().text.text, "alpha");
-        assert!(core.block(t0_id).is_some() && core.block(t1_id).is_some());
+        assert_eq!(core.doc.blocks.len(), 4);
+
+        let mut redos = 0;
+        while core.redo() {
+            redos += 1;
+            assert!(core.block(t0_id).is_some() && core.block(t1_id).is_some());
+        }
+        assert_eq!(redos, undos);
+        assert_eq!(core.doc.blocks.len(), 5);
+        assert_eq!(core.block(b0_id).unwrap().text.text, "alpha!");
+    }
+
+    #[test]
+    fn doc_mention_conversion_preserves_nested_children_and_title() {
+        let child = Block::text("Keep me");
+        let child_id = child.id;
+        let parent = Block::new(crate::model::BlockKind::Bullet, RichText::default()).with_children(vec![child]);
+        let parent_id = parent.id;
+        let mut core = Core::new(Document { title: RichText::plain("Header "), blocks: vec![parent], ..Default::default() });
+
+        core.sel = Selection::caret(Pos::new(parent_id, 0));
+        let link_pos = core
+            .insert_doc_link(&InlineDocLink { id: "doc-sub".into(), title: "Sub".into() })
+            .unwrap();
+        let embed_id = inline_to_embed_in_core(&mut core, link_pos, EmbedBlock::new("Sub.md", EmbedView::Card)).unwrap();
+        assert!(core.block(parent_id).is_some());
+        assert_eq!(core.block(parent_id).unwrap().children.len(), 1);
+        assert_eq!(core.block(parent_id).unwrap().children[0].id, child_id);
+        assert!(core.block(embed_id).and_then(|b| b.as_embed()).is_some());
+        assert!(core.undo());
+        assert!(core.doc_link_at(link_pos).is_some());
+        assert_eq!(core.block(parent_id).unwrap().children[0].id, child_id);
+
+        let title_off = core.doc.title.text.len();
+        core.doc.title.push(
+            "\u{fffc}",
+            crate::model::Marks {
+                inline: Some(fdl_core::docxml::to_inline(crate::model::InlineKind::DocLink(
+                    InlineDocLink { id: "doc-top".into(), title: "Top".into() },
+                ))),
+                ..Default::default()
+            },
+        );
+        let title_link_pos = Pos::new(crate::editor::core::TITLE, title_off);
+        let top_embed_id = inline_to_embed_in_core(&mut core, title_link_pos, EmbedBlock::new("Top.md", EmbedView::Card)).unwrap();
+        assert_eq!(core.doc.blocks[0].id, top_embed_id);
+        assert!(core.doc_link_at(title_link_pos).is_none());
+        assert!(core.undo());
+        assert!(core.doc_link_at(title_link_pos).is_some());
     }
 
     #[test]

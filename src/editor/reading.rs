@@ -41,6 +41,7 @@ impl Editor {
         self.hover = None;
         self.img.hover = None;
         self.gap_hover = None;
+        self.embeds.height_drag = None;
         self.tables.insert = None;
         self.hide_link_card(cx);
         if on {
