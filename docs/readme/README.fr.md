@@ -46,9 +46,9 @@
 
 ## Pourquoi Oh-My-Notes
 
-- **De vrais fichiers, aucun enfermement.** Chaque dossier est un vrai répertoire sur disque (`.md`, `.xml`, `.excalidraw`, `.sqlite`) — ouvrez vos dossiers existants sur place aux côtés d'Obsidian, VS Code ou Git.
+- **De vrais fichiers, aucun enfermement.** Chaque dossier est un vrai répertoire sur disque (`.md`, `.mdz`, `.xml`, `.excalidraw`, `.sqlite`) — ouvrez vos dossiers existants sur place aux côtés d'Obsidian, VS Code ou Git.
 - **Vitesse GPU native à 120 Hz.** Conçu directement avec Rust et [GPUI](https://www.gpui.rs/), sans Electron ni WebView : saisie dans une note d'un million de caractères en `5,06 ms` P50 par image (budget de `8,3 ms` à 120 Hz).
-- **Privé par défaut.** Aucun compte, aucun cloud hébergé, journaux de plantage uniquement locaux et zéro télémétrie — les mises à jour, la synchronisation auto-hébergée et le téléchargement de polices restent désactivés tant que vous ne les activez pas.
+- **Privé par défaut.** Aucun compte, aucun cloud hébergé, journaux de plantage uniquement locaux, chiffrement local XChaCha20-Poly1305 des documents/dossiers en option et zéro télémétrie — les mises à jour, la synchronisation auto-hébergée, la réécriture IA et le téléchargement de polices restent désactivés tant que vous ne les activez pas.
 
 ## Fonctionnalités
 
@@ -58,10 +58,10 @@
   <img src="../../docs/images/readme-write.webp" width="100%" alt="Note ouverte dans Oh-My-Notes présentant des titres, une illustration intégrée et des équations mathématiques KaTeX en ligne et en bloc.">
 </p>
 
-- **Markdown en direct et documents enrichis :** Raccourcis en ligne `#`, `-`, `[]`, `>` et menu `/` (`H1`–`H9`, listes, tâches, encadrés, colonnes, tableaux à cellules fusionnées, couvertures, propriétés, sommaire, sous-pages, rappels, comptes à rebours et commentaires en ligne), plus `@mentions`, `[[liens wiki]]` avec rétroliens et stockage DocxXML préservant les collages HTML/Feishu.
-- **Blocs de code intelligents :** Coloration syntaxique, coloration GFM en ligne complète et bascule sur place entre aperçu GFM rendu et source brute pour les blocs Markdown, avec mémorisation du langage et du retour à la ligne par défaut et détection automatique du langage au collage.
+- **Markdown en direct et documents enrichis :** Raccourcis en ligne `#`, `-`, `[]`, `>` et menu `/` (`H1`–`H9`, listes, tâches, encadrés, colonnes, tableaux à cellules fusionnées, couvertures, propriétés, sommaire, sous-pages, rappels, comptes à rebours et commentaires en ligne), plus `@mentions`, `[[liens wiki]]` avec rétroliens, **documents intégrés `![[page]]`** (carte ou aperçu/édition en direct), **rangées multi-images côte à côte et annotation d'images**, **reproduction de mise en forme**, **édition multi-curseur** (`⌘D` / `Ctrl+D`, `⌥+clic`) et stockage DocxXML préservant les collages HTML/Feishu.
+- **Blocs de code intelligents :** Coloration syntaxique, coloration GFM en ligne complète, bascule sur place entre aperçu GFM rendu et source brute, sélection horizontale fluide et copie intégrale sans retour à la ligne, avec mémorisation du langage/retour à la ligne par défaut et détection automatique du langage au collage.
 - **Annotations manuscrites, maths et diagrammes hors ligne :** 12 tracés stylo/surligneur en 7 couleurs (respectant la réduction des animations), plus équations KaTeX hors ligne (`katex-rs`) et diagrammes Mermaid natifs en Rust (`pele-rs`) s'adaptant aux thèmes clair et sombre.
-- **Modes d'écriture, Vim et correction native :** Concentration, Machine à écrire, Focus paragraphe (`⌘⇧F`), Lecture, curseur fluide, **mode Vim** (`⌘⇧J` / `Ctrl+Shift+J` avec Normal/Insertion/Visuel, sauts Flash, Which-Key, coupure automatique de l'IME) et correction orthographique et grammaticale native macOS/Windows activable à la demande.
+- **Modes d'écriture, Vim, correction et réécriture IA optionnelle :** Concentration, Machine à écrire, Focus paragraphe (`⌘⇧F`), Lecture, curseur fluide, **mode Vim** (`⌘⇧J` / `Ctrl+Shift+J` avec Normal/Insertion/Visuel, sauts Flash, Which-Key, coupure automatique de l'IME), correction orthographique et grammaticale native macOS/Windows et **réécriture IA sur place optionnelle** (OpenAI / Anthropic / Gemini / Ollama, BYOK, aperçu diff en ligne et annulation en une étape, désactivée par défaut).
 
 ### Tableaux blancs infinis
 
@@ -69,11 +69,11 @@
   <img src="../../docs/images/readme-board.webp" width="100%" alt="Tableau blanc Oh-My-Notes rassemblant schémas, graphiques, photos, annotations manuscrites, cadres, flèches liées et pense-bêtes.">
 </p>
 
-Intégrez des tableaux blancs compatibles Excalidraw dans n'importe quelle note ou enregistrez des fichiers `.excalidraw` autonomes interopérables avec excalidraw.com. Inclut formes, AutoShape, flèches intelligentes, tracé libre, pense-bêtes, cadres, recadrage d'image, lasso, remplissage, pointeur laser, pipette, raccourcis d'organigramme, conversion Mermaid vers tableau et bibliothèques de formes — rendus par moteur hybride GPUI + `vello_cpu` pour des tableaux fluides de plus de 10 000 formes avec zoom par pincement.
+Intégrez des tableaux blancs compatibles Excalidraw dans n'importe quelle note ou enregistrez des fichiers `.excalidraw` autonomes interopérables avec excalidraw.com. Inclut **cartes de notes à la Heptabase** (placez des notes sur le canevas, reliez-les par flèches, disposition automatique, édition en direct dans un tiroir latéral et extraction de sélections vers des cartes liées), formes, AutoShape, flèches intelligentes, tracé libre, pense-bêtes, cadres, recadrage d'image, lasso, remplissage, pointeur laser, pipette, raccourcis d'organigramme, conversion Mermaid vers tableau et bibliothèques de formes — rendus par moteur hybride GPUI + `vello_cpu` pour des tableaux fluides de plus de 10 000 formes avec zoom par pincement.
 
 ### Bases de données SQLite multivues
 
-- **23 types de champs et dossier comme base de données :** Stockez vos enregistrements dans des fichiers `.sqlite` locaux ou affichez directement n'importe quel dossier comme base de données, avec colonnes formule, recherche, relation, progression, note/étoiles et **Note** (chaque cellule est une vraie note), plus import CSV.
+- **23 types de champs, corps de fiche et sous-bases intégrées :** Stockez vos enregistrements dans des fichiers `.sqlite` locaux ou affichez directement n'importe quel dossier comme base de données, avec colonnes formule, recherche, relation, progression, note/étoiles, **Note** (chaque cellule est une vraie note), **éditeur de corps enrichi dans le tiroir de détail**, **sous-bases intégrées** dans les documents et import CSV.
 - **5 vues natives :** **Grille**, **Kanban**, **Calendrier**, **Gantt** et **Formulaire** partagent un **ViewConfig** unifié (filtres, tris, regroupements, statistiques de colonne, visibilité/ordre des champs et mise en page de vue) — également pilotable via `omn table view`.
 
 ### Web Clipper
@@ -85,9 +85,9 @@ Intégrez des tableaux blancs compatibles Excalidraw dans n'importe quelle note 
 ### Espaces, apparence et outils de bibliothèque
 
 - **Espaces, onglets et volets scindés :** **Espaces** colorés (`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`) avec **Favoris globaux**, onglets épinglés (`⌘T` / `⌘⇧T`), volets scindés horizontaux/verticaux redimensionnables, multi-fenêtres, Toujours au premier plan et Notes rapides macOS (`⌥ Space`).
-- **Vrais dossiers et recherche :** Piles de cartes ou listes triables, dossiers imbriqués avec glisser-déposer annulable, édition sur place de fichiers `.md` autonomes, recherche plein texte (`⌘J`), rechercher/remplacer par regex et rétention réglable de la corbeille.
+- **Vrais dossiers, recherche et protection :** Piles de cartes ou listes triables, dossiers imbriqués avec glisser-déposer annulable, édition sur place de fichiers `.md` et `.mdz`, recherche plein texte dans l'espace actif (`⌘J`) avec mise en évidence dans la barre latérale, rechercher/remplacer par regex, **verrouillage de documents et dossiers** (protection lecture seule OS), **chiffrement XChaCha20-Poly1305 de documents et dossiers** (exclus de la recherche et des aperçus tant qu'ils sont verrouillés, avec verrouillage automatique après inactivité) et rétention réglable de la corbeille.
 - **Verre natif, thèmes et 10 langues :** Translucidité native macOS Liquid Glass / Vibrancy et Windows DWM, 4 thèmes (**Feishu**, **Craft**, **Notion**, **Obsidian**), 5 **teintes papier**, mode sombre adaptatif (`⌃⌘D`), CSS personnalisé à rechargement à chaud ([docs/THEMES.md](../../docs/THEMES.md)), 10 langues d'interface (dont l'arabe RTL) et raccourcis personnalisables (`⌘ /`).
-- **Import, export et historique :** Import non destructif depuis **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** ou tout dossier Markdown ; export en Markdown, HTML, SVG, PDF ou impression ; instantanés locaux automatiques (jusqu'à 30) avec comparaison/restauration en place et `omn assets clean`.
+- **Import, export et historique :** Import non destructif depuis **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** ou tout dossier Markdown ; export en **Word (`.docx`)**, **EPUB (`.epub`)**, archives autonomes **`.mdz`**, Markdown, HTML, SVG, PDF ou impression ; instantanés locaux automatiques (jusqu'à 30) avec comparaison/restauration en place et `omn assets clean`.
 
 ## Téléchargement
 

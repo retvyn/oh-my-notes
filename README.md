@@ -46,9 +46,9 @@
 
 ## Why Oh-My-Notes
 
-- **Plain files, zero lock-in.** Every folder is a real directory on disk (`.md`, `.xml`, `.excalidraw`, `.sqlite`) — open existing folders in place alongside Obsidian, VS Code, or Git.
+- **Plain files, zero lock-in.** Every folder is a real directory on disk (`.md`, `.mdz`, `.xml`, `.excalidraw`, `.sqlite`) — open existing folders in place alongside Obsidian, VS Code, or Git.
 - **Native 120 Hz GPU speed.** Built directly on Rust and [GPUI](https://www.gpui.rs/) with no Electron or WebView — `5.06 ms` P50 typing in a 1M-character note (120 Hz budget: `8.3 ms`).
-- **Private by default.** No account, no hosted cloud, local-only crash logs, and zero telemetry — updates, self-hosted sync, and font downloads stay off until you opt in.
+- **Private by default.** No account, no hosted cloud, local-only crash logs, optional XChaCha20-Poly1305 document/folder encryption, and zero telemetry — updates, self-hosted sync, AI rewrite, and font downloads stay off until you opt in.
 
 ## Features
 
@@ -58,10 +58,10 @@
   <img src="docs/images/readme-write.webp" width="100%" alt="A note open in Oh-My-Notes showing headings, an embedded illustration, and native inline and block KaTeX math equations.">
 </p>
 
-- **Live Markdown & rich docs:** Inline `#`, `-`, `[]`, `>` shortcuts and `/` menu (`H1`–`H9`, lists, to-dos, callouts, columns, merged-cell tables, covers, properties, TOC, subpages, reminders, countdowns, inline comments), plus `@mentions`, `[[wikilinks]]` with backlinks, and DocxXML storage preserving HTML/Feishu pastes.
-- **Smart code blocks:** Syntax highlighting, full GFM inline highlighting, and in-place switching between rendered GFM Markdown preview and raw source, plus remembered language/wrap defaults and automatic language detection on paste.
+- **Live Markdown & rich docs:** Inline `#`, `-`, `[]`, `>` shortcuts and `/` menu (`H1`–`H9`, lists, to-dos, callouts, columns, merged-cell tables, covers, properties, TOC, subpages, reminders, countdowns, inline comments), plus `@mentions`, `[[wikilinks]]` with backlinks, **`![[page]]` embedded documents** (card or live inline preview/editing), **side-by-side multi-image rows & image annotation**, **format painter**, **multi-cursor editing** (`⌘D` / `Ctrl+D`, `⌥+click`), and DocxXML storage preserving HTML/Feishu pastes.
+- **Smart code blocks:** Syntax highlighting, full GFM inline highlighting, in-place switching between rendered GFM Markdown preview and raw source, full horizontal selection & copy on unwrapped blocks, plus remembered language/wrap defaults and automatic language detection on paste.
 - **Hand-drawn annotations, offline math & diagrams:** 12 pen/highlight strokes in 7 colors (respecting Reduce Motion), plus offline KaTeX equations (`katex-rs`) and native Rust Mermaid diagrams (`pele-rs`) that adapt to light/dark themes.
-- **Writing modes, Vim & native proofing:** Focus, Typewriter, Paragraph Focus (`⌘⇧F`), Reading, Smooth Caret, **Vim Mode** (`⌘⇧J` / `Ctrl+Shift+J` with Normal/Insert/Visual, Flash jumps, Which-Key, auto IME-off), and opt-in macOS/Windows spell & grammar checking.
+- **Writing modes, Vim, proofing & opt-in AI rewrite:** Focus, Typewriter, Paragraph Focus (`⌘⇧F`), Reading, Smooth Caret, **Vim Mode** (`⌘⇧J` / `Ctrl+Shift+J` with Normal/Insert/Visual, Flash jumps, Which-Key, auto IME-off), opt-in macOS/Windows spell & grammar checking, and opt-in **in-app AI inline rewrite** (OpenAI / Anthropic / Gemini / Ollama, BYOK, inline diff & single-step undo, off by default).
 
 ### Infinite whiteboards
 
@@ -69,11 +69,11 @@
   <img src="docs/images/readme-board.webp" width="100%" alt="An Oh-My-Notes whiteboard combining diagrams, charts, photos, handwritten labels, frames, connecting arrows, and sticky notes.">
 </p>
 
-Embed Excalidraw-compatible whiteboards in any note or save standalone `.excalidraw` files interoperable with excalidraw.com. Includes shapes, AutoShape, smart arrows, freehand, sticky notes, frames, image crop, lasso, fill, laser pointer, eyedropper, flowchart shortcuts, Mermaid-to-board conversion, and shape libraries — rendered via hybrid GPUI + `vello_cpu` for smooth 10,000+ shape boards with pinch-to-zoom.
+Embed Excalidraw-compatible whiteboards in any note or save standalone `.excalidraw` files interoperable with excalidraw.com. Includes **Heptabase-style Note Cards** (place notes on the canvas, connect with arrows, auto-layout, edit live in a slide-over drawer, and extract selections into linked cards), shapes, AutoShape, smart arrows, freehand, sticky notes, frames, image crop, lasso, fill, laser pointer, eyedropper, flowchart shortcuts, Mermaid-to-board conversion, and shape libraries — rendered via hybrid GPUI + `vello_cpu` for smooth 10,000+ shape boards with pinch-to-zoom.
 
 ### Multi-view SQLite databases
 
-- **23 field types & folder-as-database:** Store records in local `.sqlite` files or view any folder as a database, including formula, lookup, relation, progress, rating, and **Note** columns (each cell is a real note), plus CSV import.
+- **23 field types, inline record bodies & child databases:** Store records in local `.sqlite` files or view any folder as a database, including formula, lookup, relation, progress, rating, **Note** columns (each cell is a real note), **rich body editors inside record detail drawers**, **embedded child databases** inside documents, and CSV import.
 - **5 native views:** **Grid**, **Kanban**, **Calendar**, **Gantt**, and **Form** share one **ViewConfig** (filters, sorts, groups, column stats, field visibility/order, view layouts) — also scriptable via `omn table view`.
 
 ### Web Clipper
@@ -85,9 +85,9 @@ Embed Excalidraw-compatible whiteboards in any note or save standalone `.excalid
 ### Spaces, appearance, and library tools
 
 - **Spaces, tabs & splits:** Color-coded **Spaces** (`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`) with **Global Favorites**, pinned tabs (`⌘T` / `⌘⇧T`), draggable horizontal/vertical splits, multi-window, Always-on-Top, and macOS Quick Notes (`⌥ Space`).
-- **Real folders & search:** Stacked card decks or sortable lists, nested folders with undoable drag-and-drop, in-place `.md` editing, full-text search (`⌘J`), regex find/replace, and configurable Trash retention.
+- **Real folders, search & protection:** Stacked card decks or sortable lists, nested folders with undoable drag-and-drop, in-place `.md` and `.mdz` editing, active-space full-text search (`⌘J`) with sidebar reveal, regex find/replace, **document & folder locking** (OS read-only protection), **XChaCha20-Poly1305 document & folder encryption** (excluded from search/previews while locked, with idle auto-lock), and configurable Trash retention.
 - **Native glass, themes & 10 languages:** macOS Liquid Glass / Vibrancy & Windows DWM translucency, 4 themes (**Feishu**, **Craft**, **Notion**, **Obsidian**), 5 **Paper Tones**, adaptive Dark Mode (`⌃⌘D`), live custom CSS ([docs/THEMES.md](docs/THEMES.md)), 10 UI languages (including RTL Arabic), and rebindable shortcuts (`⌘ /`).
-- **Import, export & history:** Non-destructive import from **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan**, or any Markdown folder; export to Markdown, HTML, SVG, PDF, or Print; automatic local snapshots (up to 30) with inline diff/restore and `omn assets clean`.
+- **Import, export & history:** Non-destructive import from **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan**, or any Markdown folder; export to **Word (`.docx`)**, **EPUB (`.epub`)**, self-contained **`.mdz`** archives, Markdown, HTML, SVG, PDF, or Print; automatic local snapshots (up to 30) with inline diff/restore and `omn assets clean`.
 
 ## Download
 
