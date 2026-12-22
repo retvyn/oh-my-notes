@@ -1,5 +1,6 @@
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
+pub mod ai_rewrite;
 pub mod app_backup;
 pub mod app_dirs;
 pub mod app_url;

@@ -3,6 +3,7 @@
 
 pub(crate) const APP_ID: &str = "com.ohmynotes.app";
 
+mod ai_rewrite;
 mod app;
 mod app_backup;
 mod agent_connect;
