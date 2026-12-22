@@ -2552,7 +2552,58 @@ fn table_cells(line: &str) -> Vec<String> {
     cells
 }
 
-fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
+fn table_cells_math(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix(['|', '\u{ff5c}']).unwrap_or(t);
+    let t = t.strip_suffix(['|', '\u{ff5c}']).filter(|x| !x.ends_with('\\')).unwrap_or(t);
+    let mut cells = vec![];
+    let mut cur = String::new();
+    let mut i = 0;
+    while i < t.len() {
+        let rest = &t[i..];
+        let c = rest.chars().next().unwrap();
+        let prev = t[..i].chars().next_back();
+        if c == '\\' && let Some(next) = rest[1..].chars().next().filter(|&n| n == '|' || n == '\u{ff5c}') {
+            cur.push('|');
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        if c == '$' && let Some((n, end)) = math_at(prev, rest) {
+            let span = &rest[..n * 2 + end];
+            let mut sc = span.chars().peekable();
+            while let Some(ch) = sc.next() {
+                if ch == '\\' && matches!(sc.peek(), Some('|' | '\u{ff5c}')) {
+                    cur.push('|');
+                    sc.next();
+                } else {
+                    cur.push(ch);
+                }
+            }
+            i += span.len();
+            continue;
+        }
+        if c == '|' || c == '\u{ff5c}' {
+            cells.push(std::mem::take(&mut cur).trim().to_string());
+            i += c.len_utf8();
+            continue;
+        }
+        cur.push(c);
+        i += c.len_utf8();
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+fn table_row_cells(line: &str, ncols: usize) -> Vec<String> {
+    let plain = table_cells(line);
+    if plain.len() <= ncols {
+        return plain;
+    }
+    let math = table_cells_math(line);
+    if math.len() == ncols { math } else { plain }
+}
+
+pub(crate) fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
     let head = lines.first()?;
     let sep = lines.get(1)?;
     if !head.contains(['|', '\u{ff5c}']) {
@@ -2566,7 +2617,7 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
     if !seps.iter().all(ok) || !sep.contains(['-', '\u{ff0d}']) {
         return None;
     }
-    let header = table_cells(head);
+    let header = table_row_cells(head, seps.len());
     let ncols = header.len();
     if ncols != seps.len() {
         return None;
@@ -2585,7 +2636,7 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
         if l.trim().is_empty() || !l.contains(['|', '\u{ff5c}']) {
             break;
         }
-        rows.push(table_cells(l));
+        rows.push(table_row_cells(l, ncols));
         n += 1;
     }
     let rows: Vec<Vec<TableCell>> = rows
@@ -2593,9 +2644,9 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
         .map(|r| {
             (0..ncols)
                 .map(|c| {
-                    let mut b = Block::new(BlockKind::Text, md_inline(r.get(c).map_or("", String::as_str)));
-                    b.align = aligns[c];
-                    TableCell { blocks: vec![b], ..TableCell::empty() }
+                    let mut blocks = cell_blocks(r.get(c).map_or("", String::as_str));
+                    for b in &mut blocks { b.align = aligns[c]; }
+                    TableCell { blocks, ..TableCell::empty() }
                 })
                 .collect()
         })
@@ -2604,6 +2655,37 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
     let mut t = Table { col_widths, header_rows: 1, header_col: false, caption: None, rows, nowrap: vec![] };
     t.repair();
     Some((Block::new(BlockKind::Table(t), RichText::default()), n))
+}
+
+fn cell_blocks(raw: &str) -> Vec<Block> {
+    let mut lines = vec![];
+    let (mut start, mut i) = (0, 0);
+    while let Some(c) = raw[i..].chars().next() {
+        let rest = &raw[i..];
+        if c == '\\' && rest[1..].chars().next().is_some_and(|n| n.is_ascii_punctuation()) { i += 2; continue; }
+        if c == '`' {
+            let n = rest.bytes().take_while(|&b| b == b'`').count();
+            i += find_run(&rest[n..], &rest[..n], b'`').map_or(n, |end| 2 * n + end);
+            continue;
+        }
+        if let Some(t) = ["<br>", "<br/>", "<br />"].into_iter().find(|t| rest.get(..t.len()).is_some_and(|r| r.eq_ignore_ascii_case(t))) {
+            lines.push(&raw[start..i]);
+            i += t.len();
+            start = i;
+            continue;
+        }
+        i += c.len_utf8();
+    }
+    lines.push(&raw[start..]);
+    fn todo(l: &str) -> Option<(bool, &str)> {
+        let (done, rest) = match l.get(..3)? { "[ ]" => (false, &l[3..]), "[x]" | "[X]" => (true, &l[3..]), _ => return None };
+        (rest.is_empty() || rest.starts_with(' ')).then(|| (done, rest.strip_prefix(' ').unwrap_or(rest)))
+    }
+    if !lines.iter().any(|l| todo(l).is_some()) { return vec![Block::new(BlockKind::Text, md_inline(raw))] }
+    lines.into_iter().map(|l| match todo(l) {
+        Some((done, rest)) => Block::new(BlockKind::Todo { done }, md_inline(rest)),
+        None => Block::new(BlockKind::Text, md_inline(l)),
+    }).collect()
 }
 
 pub fn rich_paste(html: Option<Vec<Block>>, text: Option<&str>, has_image: bool) -> Option<Vec<Block>> {
@@ -3581,5 +3663,29 @@ mod tests {
         let th = html_to_blocks("<h2>接口说明</h2><table><tr><td style=\"font-size:10pt\"><p style=\"font-size:16px\">字段</p></td></tr><tr><td style=\"font-size:10pt\"><div>大量表格正文内容</div></td></tr></table>");
         let tbl = th.iter().find_map(|b| match &b.kind { BlockKind::Table(t) => Some(t), _ => None }).unwrap();
         assert!(tbl.cells().all(|(_, _, c)| c.blocks.iter().all(|blk| matches!(blk.kind, BlockKind::Text))));
+    }
+
+    #[test]
+    fn pasted_pipe_table_parses_inline_tex_in_cells() {
+        let md = "| 表达式 | 说明 | 绝对值 |\n| --- | --- | --- |\n| $E = mc^2$ | 质能方程 $\\frac{1}{2}mv^2$ | $|x|$ |\n| $$a + b$$ | 金额 $5 | $10 |\n";
+        let blocks = super::markdown_to_blocks(md, super::Off::default());
+        assert_eq!(blocks.len(), 1);
+        let BlockKind::Table(t) = &blocks[0].kind else { panic!("expected table, got {:?}", blocks[0].kind) };
+        assert_eq!(t.rows.len(), 3);
+        assert_eq!(t.ncols(), 3);
+        let eqs = |r: usize, c: usize| -> Vec<String> {
+            t.rows[r][c].blocks[0]
+                .text
+                .spans()
+                .filter_map(|(_, m)| m.inline.as_ref().and_then(crate::model::Inline::equation).map(str::to_string))
+                .collect()
+        };
+        assert_eq!(eqs(1, 0), vec!["E = mc^2"]);
+        assert_eq!(eqs(1, 1), vec!["\\frac{1}{2}mv^2"]);
+        assert_eq!(eqs(1, 2), vec!["|x|"]);
+        assert_eq!(eqs(2, 0), vec!["a + b"]);
+        assert!(eqs(2, 1).is_empty(), "currency must stay plain text");
+        assert_eq!(t.rows[2][1].blocks[0].text.text, "金额 $5");
+        assert_eq!(t.rows[2][2].blocks[0].text.text, "$10");
     }
 }

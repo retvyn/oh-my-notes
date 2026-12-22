@@ -547,13 +547,13 @@ pub fn is_valid_excalidraw_data(v: &Value) -> bool {
 }
 
 pub fn load_file(s: &str, opts: &RestoreOpts) -> Result<SceneData, String> {
-    let v: Value = serde_json::from_str(s).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
     if !is_valid_excalidraw_data(&v) { return Err("not Excalidraw scene data".into()); }
     Ok(SceneData { elements: restore_elements(v.get("elements"), None, opts), app_state: restore_app_state(v.get("appState"), None), files: restore_files(v.get("files")) })
 }
 
 pub fn load_scene(s: &str, opts: &RestoreOpts) -> Result<SceneData, String> {
-    let v: Value = serde_json::from_str(s).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
     if !v.is_object() { return Err("scene is not an object".into()); }
     Ok(SceneData { elements: restore_elements(v.get("elements"), None, opts), app_state: restore_app_state(v.get("appState"), None), files: restore_files(v.get("files")) })
 }
@@ -580,7 +580,7 @@ pub fn load_from_blob(bytes: &[u8], mime_type: &str, name: &str, local_app_state
     let declared = if mime_type.is_empty() { super::image::get_mime_type(name) } else { mime_type };
     let mime = super::image::normalize_file_mime_type(name, declared, bytes);
     let contents = parse_file_contents(bytes, &mime)?;
-    let data: Value = match serde_json::from_str(&contents) {
+    let data: Value = match serde_json::from_str(contents.trim_start_matches('\u{feff}')) {
         Ok(v) => v,
         Err(_) if super::image::is_supported_image_file_type(&mime) => return Err(LoadError::ImageWithoutScene),
         Err(_) => return Err(LoadError::Invalid),

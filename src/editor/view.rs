@@ -149,6 +149,7 @@ pub struct Editor {
     pub(super) marquee: Option<Marquee>,
     drag_at: Option<Point<Pixels>>,
     drag_scrolled: Option<web_time::Instant>,
+    drag_hscroll_pending: bool,
     drag_active: Option<bool>,
     pub gap_press: Option<Point<Pixels>>,
     pub hover: Option<BlockId>,
@@ -216,6 +217,7 @@ pub struct Editor {
     pub(super) cat_rows: Vec<(BlockId, usize)>,
     pub(super) cat_list_top: Rc<Cell<Pixels>>,
     pub(super) cat_rect: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) cat_pin_rect: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) cat_collapsed: std::collections::HashSet<BlockId>,
     pub(super) cat_active: Option<BlockId>,
     pub(super) cat_shown_active: Option<BlockId>,
@@ -480,6 +482,7 @@ impl Editor {
             marquee: None,
             drag_at: None,
             drag_scrolled: None,
+            drag_hscroll_pending: false,
             drag_active: None,
             gap_press: None,
             hover: None,
@@ -545,6 +548,7 @@ impl Editor {
             cat_rows: vec![],
             cat_list_top: Rc::default(),
             cat_rect: Rc::default(),
+            cat_pin_rect: Rc::default(),
             cat_collapsed: Default::default(),
             cat_active: None,
             cat_shown_active: None,
@@ -2161,13 +2165,6 @@ impl Editor {
         } else {
             self.sync_typing();
             if !self.core.unpair_backspace() {
-                if let Some((eq_pos, src)) = self.core.equation_before_caret()
-                    && (!self.core.typing.md_shortcuts || !self.core.markdown_enabled(eq_pos.block) || src.contains(['\n', '\r', '\u{fffc}']))
-                {
-                    self.toolbar_hidden = true;
-                    self.open_equation_editor(eq_pos, window, cx);
-                    return;
-                }
                 self.core.backspace();
             }
             self.vim.note_inserted_key(fdl_core::editor::vim::InsertKey::Backspace);
@@ -2279,6 +2276,11 @@ impl Editor {
             self.core.break_coalescing();
         } else {
             self.sync_typing();
+            if let Some(p) = self.core.markdown_display_equation() {
+                self.vim.note_inserted_key(fdl_core::editor::vim::InsertKey::Enter);
+                self.changed(window, cx);
+                return self.open_equation_editor(p, window, cx);
+            }
             if !self.core.markdown_enter_shortcut() { self.core.enter(); }
             self.vim.note_inserted_key(fdl_core::editor::vim::InsertKey::Enter);
         }
@@ -2627,6 +2629,16 @@ impl Editor {
         self.core.select_all();
         self.toolbar_hidden = false;
         self.changed(window, cx);
+    }
+
+    pub(super) fn accessible_selection(&self) -> Option<String> {
+        if self.core.in_block_mode() || self.core.cell_sel.is_some() {
+            return self.core.copied().map(|(text, _)| text);
+        }
+        if self.core.sel.is_collapsed() {
+            return None;
+        }
+        Some(self.core.selected_text())
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
@@ -3263,6 +3275,20 @@ impl Editor {
                 };
             }
         }
+        if matches!(self.core.kind_of(pos.block), Some(BlockKind::Code { wrap: false, .. }))
+            && let Some((scroll, _)) = self.code_hscroll.borrow().get(&pos.block)
+        {
+            let b = scroll.bounds();
+            if b.size.width > px(0.) {
+                let clamped_x = clamp_code_viewport_x(p.x, b);
+                if clamped_x != p.x
+                    && let Some(l) = self.cache.borrow().get(&pos.block)
+                {
+                    let (offset, row_end) = l.caret_for(point(clamped_x, p.y));
+                    (pos, at_row_end) = (Pos::new(pos.block, offset), row_end);
+                }
+            }
+        }
         Some((Pos::new(pos.block, pos.offset.min(self.core.len_of(pos.block))), at_row_end))
     }
 
@@ -3385,6 +3411,39 @@ impl Editor {
         cx.notify();
     }
 
+    fn drag_hscroll_target(&self) -> Option<ScrollHandle> {
+        if self.marquee.is_some() || self.core.cell_sel.is_some() {
+            return None;
+        }
+        let block = self.core.sel.head.block;
+        if !matches!(self.core.kind_of(block), Some(BlockKind::Code { wrap: false, .. })) {
+            return None;
+        }
+        let scroll = self.code_hscroll.borrow().get(&block)?.0.clone();
+        let b = scroll.bounds();
+        (b.size.width > px(0.) && scroll.max_offset().x > px(0.)).then_some(scroll)
+    }
+
+    fn drag_autoscroll_needed(&self, p: Point<Pixels>) -> bool {
+        let v = self.list.viewport_bounds();
+        if p.y < v.top() + px(20.) || p.y > v.bottom() - px(20.) {
+            return true;
+        }
+        if let Some(scroll) = self.drag_hscroll_target() {
+            let b = scroll.bounds();
+            let (active, _) = code_hscroll_drag_step(
+                f32::from(p.x),
+                f32::from(b.left()),
+                f32::from(b.right()),
+                f32::from(scroll.offset().x),
+                f32::from(scroll.max_offset().x),
+                0.,
+            );
+            return active;
+        }
+        false
+    }
+
     pub fn drag_to(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
         self.drag_at = Some(p);
         if self.marquee.is_some() {
@@ -3393,11 +3452,15 @@ impl Editor {
         if self.cell_drag_to(p, cx) {
             return;
         }
+        let mut notify = false;
         if let Some((pos, at_row_end)) = self.pos_at(p)
             && pos != self.core.sel.head
         {
             self.core.sel.head = pos;
             self.caret_row_end = at_row_end.then_some((pos.block, pos.offset));
+            notify = true;
+        }
+        if notify || self.drag_autoscroll_needed(p) {
             cx.notify();
         }
     }
@@ -3443,19 +3506,57 @@ impl Editor {
         let active = window.is_window_active();
         if *self.drag_active.get_or_insert(active) && !active {
             self.drag_scrolled = None;
+            self.drag_hscroll_pending = false;
             return;
         }
         let v = self.list.viewport_bounds();
-        let dir = if at.y < v.top() + px(20.) { -1. } else if at.y > v.bottom() - px(20.) { 1. } else { 0. };
-        if dir == 0. {
+        let vdir = if at.y < v.top() + px(20.) { -1. } else if at.y > v.bottom() - px(20.) { 1. } else { 0. };
+        let h_target = self.drag_hscroll_target();
+        let h_pending = std::mem::take(&mut self.drag_hscroll_pending);
+        let h_in_zone = h_target.as_ref().is_some_and(|scroll| {
+            let b = scroll.bounds();
+            code_hscroll_drag_step(
+                f32::from(at.x),
+                f32::from(b.left()),
+                f32::from(b.right()),
+                f32::from(scroll.offset().x),
+                f32::from(scroll.max_offset().x),
+                0.,
+            )
+            .0
+        });
+        if vdir != 0. || h_in_zone || h_pending {
+            self.drag_to(at, cx);
+        }
+        if vdir == 0. && !h_in_zone {
             self.drag_scrolled = None;
             return;
         }
-        self.drag_to(at, cx);
         let now = web_time::Instant::now();
         let dt = self.drag_scrolled.map_or(0., |t| (now - t).as_secs_f32().min(0.05));
         self.drag_scrolled = Some(now);
-        self.list.scroll_by(px(dir * 600. * dt));
+        if vdir != 0. {
+            self.list.scroll_by(px(vdir * 600. * dt));
+        }
+        if let Some(scroll) = h_target
+            && h_in_zone
+        {
+            let b = scroll.bounds();
+            let off = scroll.offset();
+            let max = scroll.max_offset().x;
+            let (keep, next_x) = code_hscroll_drag_step(
+                f32::from(at.x),
+                f32::from(b.left()),
+                f32::from(b.right()),
+                f32::from(off.x),
+                f32::from(max),
+                dt,
+            );
+            if keep && (next_x - f32::from(off.x)).abs() > 0.01 {
+                scroll.set_offset(point(px(next_x), off.y));
+                self.drag_hscroll_pending = true;
+            }
+        }
         window.request_animation_frame();
     }
 
@@ -3472,6 +3573,7 @@ impl Editor {
             self.marquee = None;
             self.drag_at = None;
             self.drag_scrolled = None;
+            self.drag_hscroll_pending = false;
             self.drag_active = None;
             if was_marquee && self.core.in_block_mode() {
                 self.toolbar_hidden = false;
@@ -3544,7 +3646,9 @@ impl Editor {
         if ev.pressed_button.is_some() || matches!(self.menu, Some(Menu::Block { .. }) | Some(Menu::Add { .. })) {
             return;
         }
-        if super::catalogue::outline_contains_pointer(self.cat_rect.get(), p) {
+        if super::catalogue::outline_contains_pointer(self.cat_rect.get(), p)
+            || self.cat_pin_rect.get().is_some_and(|r| r.dilate(px(2.)).contains(&p))
+        {
             if self.hover.take().is_some() { cx.notify(); }
             return;
         }
@@ -3559,7 +3663,9 @@ impl Editor {
 
     pub(super) fn hover_left(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(id) = self.hover else { return };
-        if super::catalogue::outline_contains_pointer(self.cat_rect.get(), p) {
+        if super::catalogue::outline_contains_pointer(self.cat_rect.get(), p)
+            || self.cat_pin_rect.get().is_some_and(|r| r.dilate(px(2.)).contains(&p))
+        {
             self.hover = None;
             cx.notify();
             return;
@@ -4698,5 +4804,107 @@ pub(crate) fn resolve_editor_escape(state: EditorEscapeState) -> EditorEscapeAct
         EditorEscapeAction::HoldMarkdownPreview
     } else {
         EditorEscapeAction::DismissDoc
+    }
+}
+
+pub(super) fn clamp_code_viewport_x(x: Pixels, viewport: Bounds<Pixels>) -> Pixels {
+    x.clamp(viewport.left(), viewport.right())
+}
+
+pub(super) fn code_hscroll_drag_step(
+    at_x: f32,
+    left: f32,
+    right: f32,
+    offset_x: f32,
+    max_x: f32,
+    dt: f32,
+) -> (bool, f32) {
+    let width = right - left;
+    if width <= 0. || max_x <= 0. {
+        return (false, offset_x);
+    }
+    let edge = 24f32.min(width * 0.25);
+    let speed_for = |depth: f32| -> f32 {
+        if depth <= 1. {
+            180. + depth * 300.
+        } else {
+            (480. + (depth - 1.) * 360.).min(1200.)
+        }
+    };
+    if at_x < left + edge && offset_x < 0. {
+        let depth = ((left + edge - at_x) / edge).max(0.);
+        let next = (offset_x + speed_for(depth) * dt).clamp(-max_x, 0.);
+        return (true, next);
+    }
+    if at_x > right - edge && offset_x > -max_x {
+        let depth = ((at_x - (right - edge)) / edge).max(0.);
+        let next = (offset_x - speed_for(depth) * dt).clamp(-max_x, 0.);
+        return (true, next);
+    }
+    (false, offset_x)
+}
+
+#[cfg(test)]
+mod code_hscroll_tests {
+    use super::{clamp_code_viewport_x, code_hscroll_drag_step};
+    use crate::editor::core::{Core, Pos, Selection};
+    use crate::model::{Block, BlockKind, Document, RichText};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn unwrapped_code_drag_autoscrolls_and_selects_beyond_viewport_width() {
+        let long_line = (0..120).map(|i| format!("tok{i:03}_")).collect::<String>();
+        let code_block = Block::new(
+            BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, raw: false, lines: true },
+            RichText::plain(&long_line),
+        );
+        let id = code_block.id;
+        let mut core = Core::new(Document { title: RichText::plain("T"), blocks: vec![code_block], ..Default::default() });
+
+        let char_w = 10.0f32;
+        let content_w = long_line.len() as f32 * char_w;
+        let viewport = Bounds::new(point(px(100.), px(100.)), size(px(400.), px(24.)));
+        let max_x = (content_w + 8. - 400.).max(0.);
+        let mut offset_x = 0.0f32;
+
+        let index_at = |x: f32, off_x: f32| -> usize {
+            let clamped = f32::from(clamp_code_viewport_x(px(x), viewport));
+            let local_x = (clamped - (100. + off_x)).max(0.);
+            ((local_x / char_w).round() as usize).min(long_line.len())
+        };
+        let start = index_at(120., offset_x);
+        core.sel = Selection::caret(Pos::new(id, start));
+        core.sel.head = Pos::new(id, index_at(560., offset_x));
+        let initial_selected_len = core.copied().unwrap().0.len();
+        assert!(initial_selected_len < long_line.len() / 2, "initial visible slice should be partial: {initial_selected_len}");
+
+        let mut frames = 0;
+        loop {
+            let (can_scroll, next_x) = code_hscroll_drag_step(560., 100., 500., offset_x, max_x, 0.05);
+            offset_x = next_x;
+            core.sel.head = Pos::new(id, index_at(560., offset_x));
+            if !can_scroll {
+                break;
+            }
+            frames += 1;
+            assert!(frames < 500, "drag autoscroll must converge");
+        }
+        assert!((offset_x + max_x).abs() < 0.01);
+        assert_eq!(core.copied().unwrap().0, &long_line[start..]);
+
+        core.sel = Selection::caret(Pos::new(id, long_line.len()));
+        let mut back_frames = 0;
+        loop {
+            let (can_scroll, next_x) = code_hscroll_drag_step(60., 100., 500., offset_x, max_x, 0.05);
+            offset_x = next_x;
+            core.sel.head = Pos::new(id, index_at(60., offset_x));
+            if !can_scroll {
+                break;
+            }
+            back_frames += 1;
+            assert!(back_frames < 500, "left drag autoscroll must converge");
+        }
+        assert!(offset_x.abs() < 0.01);
+        assert_eq!(core.copied().unwrap().0, long_line);
     }
 }

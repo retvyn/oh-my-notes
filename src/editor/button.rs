@@ -101,6 +101,11 @@ const MAX_TEXT: usize = 200;
 pub const TYPE_MENU_H: f32 = dmenu::PAD + dmenu::LABEL_H + dmenu::ROW_H * 2. + dmenu::PAD;
 pub const ACTIONS: [ButtonAction; 2] = [ButtonAction::OpenLink, ButtonAction::DuplicatePage];
 
+fn link_to_open(src: &str) -> Option<&str> {
+    let src = src.trim();
+    (is_link_input(src) || crate::external_link::link_input(src).is_some()).then_some(src)
+}
+
 fn action_icon(a: ButtonAction) -> &'static str {
     match a {
         ButtonAction::OpenLink => "button-link",
@@ -215,14 +220,16 @@ impl Editor {
         }
         let Some(b) = self.core.button_at(at) else { return };
         match b.action {
-            ButtonAction::OpenLink => {
-                let src = b.src.trim();
-                if is_link_input(src) {
-                    if !crate::editor::link::follow(cx, src) { self.toast_kind(ToastKind::Info, crate::editor::link::not_opened(), cx); }
-                } else {
-                    self.toast_kind(ToastKind::Error, crate::settings::tr("请输入有效的链接", "Enter a valid link"), cx);
+            ButtonAction::OpenLink => match link_to_open(&b.src) {
+                Some(src) => {
+                    if src.starts_with("ohmynote-wiki:") || (crate::paste::relative_link(src) && !src.starts_with("www.")) {
+                        cx.emit(EditorEvent::OpenRelative(src.to_string()));
+                    } else if !crate::editor::link::follow(cx, src) {
+                        self.toast_kind(ToastKind::Info, crate::editor::link::not_opened(), cx);
+                    }
                 }
-            }
+                None => self.toast_kind(ToastKind::Error, crate::settings::tr("请输入有效的链接", "Enter a valid link"), cx),
+            },
             ButtonAction::DuplicatePage => cx.emit(EditorEvent::Duplicate),
             ButtonAction::FollowPage => self.toast(crate::settings::text("当前位置暂不支持该功能"), cx),
         }
@@ -365,7 +372,7 @@ impl Editor {
         let text = self.btn.text.read(cx).text.clone();
         let link = self.btn.url.read(cx).text.trim().to_string();
         p.text_err = text_error(&text);
-        p.link_err = p.preview.action == ButtonAction::OpenLink && !is_link_input(&link) && crate::external_link::link_input(&link).is_none();
+        p.link_err = p.preview.action == ButtonAction::OpenLink && link_to_open(&link).is_none();
         p.drop = false;
         if p.text_err.is_some() || p.link_err {
             return cx.notify();
@@ -611,5 +618,28 @@ impl Editor {
             );
         }
         div().id("btn-type-menu-box").child(el)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_to_open;
+
+    #[test]
+    fn a_button_opens_files_and_other_apps_links() {
+        for ok in [
+            "https://example.com",
+            "example.com",
+            "obsidian://open?vault=Notes",
+            "file:///Users/me/a%20b.pdf",
+            "/Users/me/Notes",
+            "~/Documents",
+            "whatsapp://send?phone=1",
+        ] {
+            assert_eq!(link_to_open(&format!(" {ok} ")), Some(ok), "{ok}");
+        }
+        for no in ["", "not a link", "javascript:alert(1)", "ms-msdt:/id"] {
+            assert_eq!(link_to_open(no), None, "{no}");
+        }
     }
 }

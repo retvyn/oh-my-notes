@@ -41,12 +41,19 @@ pub struct PageLayout {
     pub content: f32,
     pub cat: CatMode,
     pub right: bool,
+    pub column: f32,
+}
+
+pub fn bleed(l: &PageLayout, column: f32) -> (f32, f32) {
+    let outline = match l.cat { CatMode::Pinned(u) => u.min(RESPONSE_MAX), _ => 0. };
+    let (left, right) = if l.right { (0., outline) } else { (outline, 0.) };
+    ((l.ml - PAD - left).max(0.), (l.mr - column - PAD - right).max(0.))
 }
 
 pub fn page_layout(o: f32, max: Option<f32>, cat: Option<f32>, pinned: bool, right: bool) -> PageLayout {
     let centered = |cat| {
         let m = max.map_or(PAD, |w| ((o - w) / 2.).max(PAD));
-        PageLayout { ml: m, mr: m, content: o - 2. * m, cat, right }
+        PageLayout { ml: m, mr: m, content: o - 2. * m, cat, right, column: 0. }
     };
     let Some(w) = cat else { return centered(CatMode::None) };
     if !pinned {
@@ -55,7 +62,7 @@ pub fn page_layout(o: f32, max: Option<f32>, cat: Option<f32>, pinned: bool, rig
     match max {
         None if o - w - GAP - PAD >= EDITOR_MIN => {
             let (ml, mr) = if right { (PAD, w + GAP) } else { (w + GAP, PAD) };
-            PageLayout { ml, mr, content: o - w - GAP - PAD, cat: CatMode::Pinned(w), right }
+            PageLayout { ml, mr, content: o - w - GAP - PAD, cat: CatMode::Pinned(w), right, column: 0. }
         }
         Some(max) if o - (w + GAP - PAD) - 2. * PAD >= max.min(EDITOR_MIN) => {
             let start = w + GAP - PAD;
@@ -63,7 +70,7 @@ pub fn page_layout(o: f32, max: Option<f32>, cat: Option<f32>, pinned: bool, rig
             let content = max.min(room - 2. * PAD);
             let near = start + (room - content) / 2.;
             let (ml, mr) = if right { (o - near - content, near) } else { (near, o - near - content) };
-            PageLayout { ml, mr, content, cat: CatMode::Pinned(w), right }
+            PageLayout { ml, mr, content, cat: CatMode::Pinned(w), right, column: 0. }
         }
         _ => centered(CatMode::Forced),
     }
@@ -289,9 +296,7 @@ impl Editor {
     }
 
     pub(super) fn bleed(&self) -> (f32, f32) {
-        let outline = match self.layout.cat { CatMode::Pinned(u) => u.min(RESPONSE_MAX), _ => 0. };
-        let (l, r) = if self.layout.right { (0., outline) } else { (outline, 0.) };
-        ((self.layout.ml - PAD - l).max(0.), (self.layout.mr - PAD - r).max(0.))
+        bleed(&self.layout, self.layout.column)
     }
 
     pub(super) fn update_catalogue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -322,6 +327,7 @@ impl Editor {
         let shown = !p.hide_outline && !self.focus_mode && !self.cat_entries.is_empty();
         self.layout = page_layout(o, self.column_max(), shown.then_some(self.cat_width.1), self.cat_pinned, p.outline_right && column == 0.);
         self.layout.mr += column;
+        self.layout.column = column;
     }
 
     fn measure_catalogue(&self, window: &mut Window) -> f32 {
@@ -422,9 +428,19 @@ impl Editor {
     pub(super) fn render_catalogue(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let mode = self.layout.cat;
         self.cat_rect.set(None);
+        self.cat_pin_rect.set(None);
         if mode == CatMode::None {
             return None;
         }
+        let top = CAT_TOP + self.core.doc.cover.as_ref().map_or(0., |_| {
+            let at = self.list.logical_scroll_top();
+            if at.item_ix == 0 { (super::cover::cover_height(window) - f32::from(at.offset_in_item)).max(0.) } else { 0. }
+        });
+        let overlapped = mode == CatMode::Unpinned
+            && self.handle_block().is_some_and(|hb| {
+                let pr = unpinned_button_bounds(self.content_origin.get(), self.pane_size(), top, self.layout.right);
+                self.handle_rect(hb, self.is_empty_line(hb)).is_some_and(|hr| hr.intersects(&pr))
+            });
         let floating = mode == CatMode::Forced;
         let pinned = self.cat_pinned;
         let right = self.layout.right;
@@ -434,9 +450,19 @@ impl Editor {
             .absolute()
             .map(|b| if right { b.right(pin_x) } else { b.left(pin_x) })
             .top(px(10.))
+            .when(overlapped, |b| b.opacity(0.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(mode == CatMode::Unpinned, |b| b.on_mouse_move(cx.listener(|ed, _, _, cx| {
+                if ed.hover.take().is_some() { cx.notify(); }
+            })))
             .child(icon(if pinned { "catalogue-collapse" } else { "catalogue-list" }, 16., crate::design::color::muted_foreground()))
             .tip_label(if pinned { crate::settings::text("收起目录") } else { crate::settings::text("展开目录") }.into(), TipSide::Above)
             .on_click(cx.listener(move |ed, _, _, cx| ed.set_cat_pinned(!pinned, cx)));
+        let pin: AnyElement = if mode == CatMode::Unpinned {
+            deferred(pin).with_priority(2).into_any_element()
+        } else {
+            pin.into_any_element()
+        };
 
         let pane = self.pane_size();
         let list_w = match mode {
@@ -444,13 +470,10 @@ impl Editor {
             CatMode::Forced => Some(self.cat_width.1.min(f32::from(pane.width) - 2. * FLOAT_X) - 4.),
             _ => None,
         };
-        let top = CAT_TOP + self.core.doc.cover.as_ref().map_or(0., |_| {
-            let at = self.list.logical_scroll_top();
-            if at.item_ix == 0 { (super::cover::cover_height(window) - f32::from(at.offset_in_item)).max(0.) } else { 0. }
-        });
         let body = list_w.map(|w| self.catalogue_list(w, f32::from(pane.height) - top - PIN_H - 40., window, cx));
         let edge = px(if floating { FLOAT_X } else { 0. });
         let rect = self.cat_rect.clone();
+        let pin_rect = self.cat_pin_rect.clone();
         Some(
             div()
                 .id("catalogue")
@@ -459,19 +482,34 @@ impl Editor {
                 .top(px(top))
                 .pl(px(4.))
                 .pt(px(PIN_H))
-                .block_mouse_except_scroll()
+                .when(list_w.is_some(), |d| d.block_mouse_except_scroll().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
                 .cursor(CursorStyle::Arrow)
-                .when(list_w.is_none(), |d| d.w(px(42.)).h(px(PIN_H)).pt_0())
-                .on_hover(cx.listener(|ed, on: &bool, _, cx| {
-                    if *on && ed.hover.take().is_some() { cx.notify(); }
-                }))
-                .child(canvas(move |b, _, _| rect.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
+                .when(list_w.is_none(), |d| {
+                    d.w(px(42.)).h(px(PIN_H)).pt_0().child(
+                        canvas(
+                            move |b, _, _| {
+                                pin_rect.set(Some(Bounds::new(
+                                    point(if right { b.right() - px(14. + 28.) } else { b.left() + px(14.) }, b.top() + px(10.)),
+                                    size(px(28.), px(24.)),
+                                )))
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                })
+                .when(list_w.is_some(), |d| {
+                    d.on_hover(cx.listener(|ed, on: &bool, _, cx| {
+                        if *on && ed.hover.take().is_some() { cx.notify(); }
+                    }))
+                    .child(canvas(move |b, _, _| rect.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
+                })
                 .when(floating, |d| {
                     let mut sh = crate::design::shadow::popover();
                     if let Some(r) = sh.first_mut() { r.spread_radius = r.spread_radius.max(px(1. / window.scale_factor())); }
                     d.bg(crate::design::color::popover()).rounded(px(crate::design::R)).shadow(sh)
                 })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(pin)
                 .children(body)
                 .into_any_element(),
@@ -702,6 +740,11 @@ impl Editor {
     }
 }
 
+fn unpinned_button_bounds(origin: Point<Pixels>, pane: Size<Pixels>, top: f32, right: bool) -> Bounds<Pixels> {
+    let left = if right { origin.x + pane.width - px(BAR_LANE + 14. + 28.) } else { origin.x + px(4. + 14.) };
+    Bounds::new(point(left, origin.y + px(top + 10.)), size(px(28.), px(24.)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CAT_MIN, CatMode, EDITOR_MIN, GAP, PAD, UNFOLD, cat_width, entries, page_layout};
@@ -788,5 +831,34 @@ mod tests {
         assert!(!handle_occludes_outline(Bounds::new(point(px(66. - 48.), px(200.)), size(px(42.), px(26.))), outline));
         assert!(!handle_occludes_outline(Bounds::new(point(px(66. - 48.), px(60.)), size(px(42.), px(26.))), None));
         assert!(outline_contains_pointer(outline, point(px(20.), px(70.))) && outline_contains_pointer(outline, point(px(45.), px(70.))) && !outline_contains_pointer(outline, point(px(120.), px(70.))));
+    }
+
+    #[test]
+    fn a_table_bleeds_into_the_margin_but_not_under_the_comment_column() {
+        let column = 300.;
+        let mut l = page_layout(1400. - column, Some(720.), None, false, false);
+        let open = l.mr;
+        l.mr += column;
+        let (left, right) = super::bleed(&l, column);
+        assert_eq!(right, (open - PAD).max(0.));
+        assert_eq!(left, (l.ml - PAD).max(0.));
+        assert!(l.ml + l.content + right <= 1400. - column);
+        let l = page_layout(1400., Some(720.), None, false, false);
+        assert_eq!(super::bleed(&l, 0.).1, (l.mr - PAD).max(0.));
+    }
+
+    #[test]
+    fn unpinned_outline_button_detects_narrow_margin_handle_overlap() {
+        use super::CAT_TOP;
+        use gpui::{Bounds, point, px, size};
+        let btn = super::unpinned_button_bounds(point(px(280.), px(48.)), size(px(620.), px(652.)), CAT_TOP, false);
+        assert_eq!(btn, Bounds::new(point(px(298.), px(112.)), size(px(28.), px(24.))));
+        let narrow = page_layout(620., None, Some(140.), false, false);
+        let narrow_handle = Bounds::new(point(px(280. + narrow.ml - 48.), px(110.)), size(px(42.), px(26.)));
+        assert!(narrow_handle.intersects(&btn));
+        assert!(narrow_handle.right() >= btn.right() + px(12.));
+        let wide = page_layout(1380., Some(820.), Some(140.), false, false);
+        let wide_handle = Bounds::new(point(px(280. + wide.ml - 48.), px(110.)), size(px(42.), px(26.)));
+        assert!(!wide_handle.intersects(&btn));
     }
 }

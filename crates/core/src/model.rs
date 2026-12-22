@@ -265,6 +265,12 @@ pub struct InlineReminder {
 }
 
 impl InlineReminder {
+    pub const COUNTDOWN_EXPIRE: i64 = i64::MIN;
+
+    pub fn is_countdown(&self) -> bool {
+        self.expire == Self::COUNTDOWN_EXPIRE
+    }
+
     pub fn label(&self, sep: &str) -> String {
         let (y, m, d, h, mi) = crate::time::civil(self.expire.max(0) as u64 / 1000);
         if self.whole_day { format!("{y}年{m}月{d}日") } else { format!("{y}年{m}月{d}日{sep}{h:02}:{mi:02}") }
@@ -1148,6 +1154,23 @@ impl Countdown {
         let elapsed = (now_ms.saturating_sub(self.start) as f64 / 1000.).ceil();
         (self.duration.round() - elapsed).max(0.) as u64
     }
+
+    pub fn ends_at(&self) -> Option<i64> {
+        if self.start == 0 || !self.duration.is_finite() {
+            return None;
+        }
+        let start = i64::try_from(self.start).ok()?;
+        let rounded = self.duration.round();
+        if rounded <= 0. {
+            return Some(start);
+        }
+        if rounded >= (i64::MAX / 1000) as f64 {
+            return None;
+        }
+        let r = rounded as i64;
+        let delta = r.checked_sub(1)?.checked_mul(1000)?.checked_add(1)?;
+        start.checked_add(delta)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1388,7 +1411,17 @@ impl Document {
 
     pub fn reminders(&self) -> Vec<InlineReminder> {
         let mut out = vec![];
-        self.for_each_block(|b| out.extend(b.text.runs.iter().filter_map(|r| r.marks.inline.as_ref().and_then(Inline::reminder)).copied()));
+        self.for_each_block(|b| {
+            out.extend(b.text.runs.iter().filter_map(|r| r.marks.inline.as_ref().and_then(Inline::reminder)).copied());
+            if let BlockKind::Countdown(c) = &b.kind && c.notify && let Some(end) = c.ends_at() {
+                out.push(InlineReminder {
+                    expire: InlineReminder::COUNTDOWN_EXPIRE,
+                    notify: end,
+                    should_notify: true,
+                    whole_day: false,
+                });
+            }
+        });
         out
     }
 
@@ -1621,5 +1654,39 @@ mod tests {
         assert_eq!(last_code_lang(), "Rust");
         assert_eq!(last_code_wrap(), Some(true));
         assert!(code_wrap());
+    }
+
+    #[test]
+    fn countdowns_that_notify_are_reminders() {
+        for d in [0.4, 1., 60.4, 61., 3601.6] {
+            let c = Countdown { duration: d, start: 1_800_000_000_000, ..Default::default() };
+            let end = c.ends_at().unwrap();
+            assert_eq!(c.remaining(end as u64), 0, "{d}");
+            if d.round() >= 1. { assert!(c.remaining(end as u64 - 1) > 0, "{d}") }
+        }
+        assert_eq!(Countdown::default().ends_at(), None);
+        for bad in [
+            Countdown { duration: 1e20, start: 1_800_000_000_000, ..Default::default() },
+            Countdown { duration: f64::INFINITY, start: 1_800_000_000_000, ..Default::default() },
+            Countdown { duration: f64::NEG_INFINITY, start: 1_800_000_000_000, ..Default::default() },
+            Countdown { duration: f64::NAN, start: 1_800_000_000_000, ..Default::default() },
+            Countdown { duration: 10., start: u64::MAX, ..Default::default() },
+            Countdown { duration: 10., start: i64::MAX as u64 - 500, ..Default::default() },
+        ] {
+            assert_eq!(bad.ends_at(), None, "{bad:?}");
+        }
+        assert_eq!(Countdown { duration: -5., start: 1_800_000_000_000, ..Default::default() }.ends_at(), Some(1_800_000_000_000));
+        let cd = |start: u64, notify: bool| format!("<countdown duration=\"61\" start-time=\"{start}\" notify=\"{notify}\" color=\"#FF8800\" timing=\"duration\"/>");
+        let xml = format!(
+            "<title>T</title><p>交付 <time expire-time=\"1761200000000\" notify-time=\"1761199700000\" should-notify=\"true\">x</time></p>{}{}{}",
+            cd(1_800_000_000_000, true),
+            cd(1_800_000_000_000, false),
+            cd(0, true)
+        );
+        let rs = crate::docxml::parse(&xml).unwrap().reminders();
+        assert_eq!(rs.len(), 2, "{rs:?}");
+        assert!(!rs[0].is_countdown() && rs[0].notify == 1_761_199_700_000);
+        assert!(rs[1].is_countdown());
+        assert_eq!(rs[1], InlineReminder { expire: InlineReminder::COUNTDOWN_EXPIRE, notify: 1_800_000_060_001, should_notify: true, whole_day: false });
     }
 }

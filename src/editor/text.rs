@@ -628,6 +628,11 @@ thread_local! {
     pub static DOC_TITLES: std::cell::RefCell<std::collections::HashMap<String, (String, Option<String>)>> = Default::default();
 }
 
+fn doc_link_weight(spec_weight: FontWeight, theme_a_weight: f32) -> FontWeight {
+    let base = if theme_a_weight > 0. { FontWeight(theme_a_weight) } else { FontWeight::NORMAL };
+    if spec_weight.0 > base.0 { spec_weight } else { base }
+}
+
 fn doc_geom(ix: usize, l: &crate::model::InlineDocLink, spec: &TextSpec, row_w: f32, window: &mut Window) -> EqGeom {
     let (fs, lh) = (spec.size, spec.line_height);
     let live = DOC_TITLES.with(|t| t.borrow().get(&l.id).cloned());
@@ -640,7 +645,7 @@ fn doc_geom(ix: usize, l: &crate::model::InlineDocLink, spec: &TextSpec, row_w: 
         family: theme::DOC_UI_FONT.into(),
         features: FontFeatures::default(),
         fallbacks: Some(fallbacks_default()),
-        weight: if spec.weight.0 > 500. { spec.weight } else { FontWeight(500.) },
+        weight: doc_link_weight(spec.weight, theme::style().num("a.weight")),
         style: FontStyle::Normal,
     };
     let name: String = title.chars().take(200).collect();
@@ -2453,5 +2458,14 @@ mod tests {
                 assert!(han.0 != reg_han.0 && han.1 != reg_han.1 && asc.0 != reg_asc.0 && asc.1 != reg_asc.1, "{family} {weight:?}");
             }
         }
+    }
+
+    #[test]
+    fn doc_link_weight_defaults_to_regular_and_inherits_theme_or_heading() {
+        use gpui::FontWeight;
+        assert_eq!(super::doc_link_weight(FontWeight::NORMAL, 0.), FontWeight::NORMAL);
+        assert_eq!(super::doc_link_weight(FontWeight::SEMIBOLD, 0.), FontWeight::SEMIBOLD);
+        assert_eq!(super::doc_link_weight(FontWeight::NORMAL, 500.), FontWeight(500.));
+        assert_eq!(super::doc_link_weight(FontWeight::BOLD, 500.), FontWeight::BOLD);
     }
 }

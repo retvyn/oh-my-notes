@@ -19,6 +19,23 @@ pub fn items(doc: &Document) -> Vec<Item<'_>> {
     out
 }
 
+pub fn cell_blocks<'a>(it: &Item<'a>) -> Vec<(&'a Block, usize, usize, usize)> {
+    fn walk<'a>(list: &'a [Block], depth: usize, r: usize, c: usize, out: &mut Vec<(&'a Block, usize, usize, usize)>) {
+        for b in list {
+            out.push((b, depth, r, c));
+            walk(&b.children, depth + 1, r, c, out);
+        }
+    }
+    let mut out = vec![];
+    let BlockKind::Table(t) = &it.block.kind else { return out };
+    for (r, row) in t.rows.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate().filter(|(_, c)| !c.is_covered()) {
+            walk(&cell.blocks, it.path.len(), r, c, &mut out);
+        }
+    }
+    out
+}
+
 pub fn ref_of(path: &[usize]) -> String {
     format!("#{}", path.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join("."))
 }
@@ -121,5 +138,26 @@ mod tests {
         doc.blocks[2].children[0].text = RichText::plain("changed");
         assert_eq!(locate(&doc, &inside), None);
         for bad in ["", "#", "#0", "1..2", "#1~abc", "#a", "#1~ab$d"] { assert!(parse(bad).is_none(), "{bad}"); }
+    }
+
+    #[test]
+    fn cell_blocks_lists_table_cell_todos_with_coordinates() {
+        let doc = crate::docxml::parse(
+            "<title>Demo</title><checkbox done=\"false\">outside</checkbox>\
+             <table><tr><td><p>Task</p></td><td><p>Who</p></td></tr>\
+             <tr><td><checkbox done=\"false\">inside</checkbox></td><td><p>Anna</p></td></tr>\
+             <tr><td><checkbox done=\"true\">done</checkbox><p>note</p></td><td><p>Bob</p></td></tr></table>",
+        ).unwrap();
+        let all = items(&doc);
+        let table = all.iter().find(|it| matches!(it.block.kind, BlockKind::Table(_))).unwrap();
+        let cells = cell_blocks(table);
+        let todos: Vec<_> = cells
+            .iter()
+            .filter_map(|(b, d, r, c)| match b.kind {
+                BlockKind::Todo { done } => Some((b.text.text.as_str(), done, *d, *r + 1, *c + 1)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(todos, [("inside", false, 1, 2, 1), ("done", true, 1, 3, 1)]);
     }
 }

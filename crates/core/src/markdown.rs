@@ -191,6 +191,7 @@ struct Piece {
     list: bool,
     nest: Option<Box<(String, Vec<Piece>)>>,
     html: bool,
+    picture: bool,
 }
 
 struct Writer<'a> {
@@ -236,6 +237,15 @@ impl Writer<'_> {
         read(format!("{}\n{}\n", a.text, b.text)) == [a.text.clone(), b.text.clone()]
     }
 
+    fn probe(&mut self, bs: &[Block]) -> Vec<Piece> {
+        let (files, generated, missing, nest) = (self.files.len(), self.generated.len(), self.missing, self.nest.take());
+        let out = self.pieces(bs);
+        self.files.truncate(files);
+        self.generated.truncate(generated);
+        (self.missing, self.nest) = (missing, nest);
+        out
+    }
+
     fn pieces<'b>(&mut self, bs: &'b [Block]) -> Vec<Piece> {
         let mut out: Vec<Piece> = Vec::with_capacity(bs.len());
         let mut prev_list = false;
@@ -275,7 +285,7 @@ impl Writer<'_> {
             let sep = if out.is_empty() { "" } else if list && prev_list && same { "\n" } else { "\n\n" };
             let nest = nest.filter(|(head, kids)| s.strip_prefix(head.as_str()).and_then(|r| r.strip_prefix('\n')) == Some(indent(&joined_raw(kids), "    ").as_str())).map(Box::new);
             let html = matches!(b.kind, BlockKind::Code { raw: true, .. }) && crate::paste::reads_as_html_block(&b.text.text);
-            out.push(Piece { sep, text: s, para: b.kind == BlockKind::Text && b.children.is_empty(), list, nest, html });
+            out.push(Piece { sep, text: s, para: b.kind == BlockKind::Text && b.children.is_empty(), list, nest, html, picture: matches!(b.kind, BlockKind::Image { .. }) });
             prev_list = list;
         };
         if has_grid {
@@ -290,12 +300,19 @@ impl Writer<'_> {
         out
     }
 
-    fn text_head(&mut self, b: &Block) -> (String, usize) {
-        let picture = (self.opts.file && b.text.is_empty() && matches!(b.kind, BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. })
-            && matches!(b.children.first().map(|c| &c.kind), Some(BlockKind::Image { .. })))
-            .then(|| joined_raw(&self.pieces(&b.children[..1]))).filter(|p| !p.is_empty() && !p.contains('\n'));
+    fn text_head(&mut self, b: &Block) -> (String, Option<Vec<Piece>>) {
+        let item = self.opts.file && b.text.is_empty() && matches!(b.kind, BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. });
+        let mut kids = (item && !b.children.is_empty()).then(|| self.pieces(&b.children));
+        let picture = kids
+            .as_mut()
+            .filter(|ps| ps.first().is_some_and(|p| p.picture && !p.text.is_empty() && !p.text.contains('\n')))
+            .map(|ps| {
+                let p = ps.remove(0);
+                if let Some(next) = ps.first_mut() { next.sep = ""; }
+                p.text
+            });
         if let Some(p) = picture {
-            return (p, 1);
+            return (p, kids);
         }
         let lone = (b.kind == BlockKind::Text && b.align == Align::Center && !b.text.text.is_empty() && b.text.text.chars().nth(1).is_none())
             .then(|| b.text.spans().next().and_then(|(_, m)| m.inline.as_ref().and_then(Inline::equation).map(str::to_string))).flatten()
@@ -326,16 +343,16 @@ impl Writer<'_> {
         } else {
             text
         };
-        (text, 0)
+        (text, kids)
     }
 
     fn block(&mut self, b: &Block, seq: u32) -> String {
-        let nested = |w: &mut Self, head: String, skip: usize| -> String {
-            let rest = &b.children[skip..];
-            if rest.is_empty() {
-                return head;
-            }
-            let pieces = w.pieces(rest);
+        let nested = |w: &mut Self, head: String, kids: Option<Vec<Piece>>| -> String {
+            let pieces = match kids {
+                Some(ps) => ps,
+                None if b.children.is_empty() => return head,
+                None => w.pieces(&b.children),
+            };
             let kids = joined_raw(&pieces);
             if kids.is_empty() {
                 return head;
@@ -346,11 +363,11 @@ impl Writer<'_> {
         };
         match &b.kind {
             BlockKind::Text => {
-                let (text, skip) = self.text_head(b);
-                nested(self, text, skip)
+                let (text, kids) = self.text_head(b);
+                nested(self, text, kids)
             }
             BlockKind::Heading { level, .. } => {
-                let (mut text, skip) = self.text_head(b);
+                let (mut text, kids) = self.text_head(b);
                 let words = text.trim_end_matches('#').len();
                 if words < text.len() && (words == 0 || text[..words].ends_with([' ', '\t'])) { text.insert(words, '\\') }
                 let hashes = &"######"[..(*level).clamp(1, 6) as usize];
@@ -358,25 +375,25 @@ impl Writer<'_> {
                 head.push_str(hashes);
                 head.push(' ');
                 head.push_str(&text);
-                nested(self, head, skip)
+                nested(self, head, kids)
             }
             BlockKind::Bullet => {
-                let (text, skip) = self.text_head(b);
+                let (text, kids) = self.text_head(b);
                 let mut head = String::with_capacity(2 + text.len());
                 head.push_str("- ");
                 head.push_str(&text);
-                nested(self, head, skip)
+                nested(self, head, kids)
             }
             BlockKind::Ordered { .. } => {
-                let (text, skip) = self.text_head(b);
-                nested(self, format!("{seq}. {text}"), skip)
+                let (text, kids) = self.text_head(b);
+                nested(self, format!("{seq}. {text}"), kids)
             }
             BlockKind::Todo { done } => {
-                let (text, skip) = self.text_head(b);
+                let (text, kids) = self.text_head(b);
                 let mut head = String::with_capacity(6 + text.len());
                 head.push_str(if *done { "- [x] " } else { "- [ ] " });
                 head.push_str(&text);
-                nested(self, head, skip)
+                nested(self, head, kids)
             }
             BlockKind::Code { raw: true, .. } if crate::paste::reads_as_html_block(&b.text.text) => b.text.text.clone(),
             BlockKind::Code { lang, .. } => {
@@ -387,7 +404,7 @@ impl Writer<'_> {
             }
             BlockKind::Quote => indent(&self.blocks(&b.children), "> "),
             BlockKind::Callout { md: Some(ty), .. } => {
-                let first = b.children.iter().position(|c| !self.pieces(std::slice::from_ref(c)).is_empty());
+                let first = b.children.iter().position(|c| !self.probe(std::slice::from_ref(c)).is_empty());
                 let (title, body) = match first.map(|k| (k, &b.children[k])) {
                     Some((k, t)) if callout_title(t) => {
                         let mut t = t.text.clone();
@@ -1215,6 +1232,82 @@ fn walk_names(vault: &Path, hidden: bool) -> Names {
     out
 }
 
+fn group_line(b: &Block, span: (usize, usize)) -> bool {
+    b.kind == BlockKind::Text && !b.text.is_empty() && span.1 == span.0 + 1
+        && !b.text.text.contains('\n') && !b.text.text.ends_with('\\')
+}
+
+fn file_blocks(body: &str) -> (Vec<Block>, Vec<(usize, usize)>) {
+    let (blocks, spans) = crate::paste::markdown_to_blocks_with_lines(body, crate::paste::Off { file: true, alt: true, ..Default::default() });
+    if blocks.len() < 4 || spans.len() != blocks.len() { return (blocks, spans) }
+    let words = |i: usize| group_line(&blocks[i], spans[i]);
+    let pair = |i: usize| spans[i].1 == spans[i + 1].0 && words(i) && words(i + 1);
+    let mut gaps = (2..blocks.len() - 1).filter(|&i| spans[i - 1].1 < spans[i].0 && pair(i - 2) && pair(i)).peekable();
+    if gaps.peek().is_none() { return (blocks, spans) }
+    let norm = body.contains('\r').then(|| body.replace("\r\n", "\n").replace('\r', "\n"));
+    let lines: Vec<_> = norm.as_deref().unwrap_or(body).split('\n').collect();
+    let mut extra = vec![0; blocks.len()];
+    for i in gaps {
+        if crate::paste::pipe_table(&[lines[spans[i - 1].0], lines[spans[i].0]]).is_some() { continue }
+        let gap = &lines[spans[i - 1].1..spans[i].0];
+        if gap.iter().all(|l| l.trim().is_empty()) { extra[i] = gap.len().min(8); }
+    }
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut ranges = Vec::with_capacity(blocks.len());
+    for ((b, span), n) in blocks.into_iter().zip(spans).zip(extra) {
+        for line in span.0 - n..span.0 {
+            out.push(Block::text(""));
+            ranges.push((line, line + 1));
+        }
+        out.push(b);
+        ranges.push(span);
+    }
+    (out, ranges)
+}
+
+fn grouped_lines(body: &str, opts: &Options) -> Option<String> {
+    if !body.contains(BLANK) || opts.attach.is_some_and(|a| !a.lines) { return None }
+    if opts.original.is_some_and(|o| o.lines().any(|l| l.trim() == BLANK)) { return None }
+    let fresh = opts.original.is_none_or(|o| front_matter(o.trim_start_matches('\u{feff}')).1.trim().is_empty());
+    let (blocks, spans) = crate::paste::markdown_to_blocks_with_lines(body, crate::paste::Off { file: true, alt: true, ..Default::default() });
+    if blocks.len() < 5 || blocks.len() != spans.len() { return None }
+    let lines: Vec<_> = body.split_inclusive('\n').collect();
+    if lines.iter().any(|l| l.strip_suffix("\r\n").unwrap_or(l).contains('\r')) { return None }
+    let plain = |i: usize| group_line(&blocks[i], spans[i]);
+    let mut remove = vec![false; lines.len()];
+    let mut changed = false;
+    let spacer = |i: usize| blocks[i].kind == BlockKind::Text && blocks[i].text.is_empty() && lines[spans[i].0].trim_end() == BLANK;
+    let mut i = 2;
+    while i + 2 < blocks.len() {
+        if !spacer(i) { i += 1; continue }
+        let start = i;
+        while i < blocks.len() && spacer(i) { i += 1; }
+        if i + 1 >= blocks.len() { break }
+        if ![start - 2, start - 1, i, i + 1].into_iter().all(plain) { continue }
+        if !fresh && (spans[start - 2].1 != spans[start - 1].0 || spans[i].1 != spans[i + 1].0) { continue }
+        let mut a = start - 2;
+        let mut b = i + 1;
+        if fresh {
+            while a > 0 && plain(a - 1) { a -= 1; }
+            while b + 1 < blocks.len() && plain(b + 1) { b += 1; }
+        }
+        for j in a..b {
+            for k in spans[j].1..spans[j + 1].0 {
+                if lines[k].trim().is_empty() { remove[k] = true; }
+            }
+        }
+        for span in &spans[start..i] { remove[span.0] = true; }
+        changed = true;
+    }
+    if !changed { return None }
+    let mut out = String::with_capacity(body.len());
+    for (line, strip) in lines.into_iter().zip(remove) {
+        if !strip { out.push_str(line); }
+        else if let Some(rest) = line.strip_prefix(BLANK) { out.push_str(rest); }
+    }
+    Some(out)
+}
+
 pub fn parse_file_with_gaps(text: &str, title: &str, base: Option<&Path>) -> (Document, Vec<usize>) {
     let text = text.trim_start_matches('\u{feff}');
     let (front, body) = front_matter(text);
@@ -1223,7 +1316,7 @@ pub fn parse_file_with_gaps(text: &str, title: &str, base: Option<&Path>) -> (Do
     } else {
         std::borrow::Cow::Borrowed(body)
     };
-    let (mut blocks, spans) = crate::paste::markdown_to_blocks_with_lines(&norm, crate::paste::Off { file: true, alt: true, ..Default::default() });
+    let (mut blocks, spans) = file_blocks(&norm);
     decode_annotation_spans(&mut blocks);
     let lines: Vec<&str> = norm.trim_end_matches('\n').split('\n').collect();
     let gaps = spans.iter().enumerate().map(|(ix, &(start, _))| {
@@ -1243,7 +1336,7 @@ pub fn parse_file_with_gaps(text: &str, title: &str, base: Option<&Path>) -> (Do
 pub fn parse_file(text: &str, title: &str, base: Option<&Path>) -> Document {
     let text = text.trim_start_matches('\u{feff}');
     let (front, body) = front_matter(text);
-    let mut blocks = crate::paste::markdown_to_blocks(body, crate::paste::Off { file: true, alt: true, ..Default::default() });
+    let mut blocks = file_blocks(body).0;
     decode_annotation_spans(&mut blocks);
     if let Some(dir) = base {
         resolve_images(&mut blocks, dir);
@@ -1275,6 +1368,7 @@ pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
             .unwrap_or_else(|| if reads_as(&canonical, &canonical, &opts) { canonical } else { preserve(original, &pieces, &opts, false, true) }),
         None => canonical,
     };
+    let body = grouped_lines(&body, &opts).filter(|s| reads_as(s, &joined(&pieces), &opts)).unwrap_or(body);
     let body = if front.is_empty() { not_front_matter(body) } else { body };
     let text = if body.trim().is_empty() { front.to_string() } else if front.is_empty() || front.ends_with('\n') { format!("{front}{body}") } else { format!("{front}\n{body}") };
     Export { text, files: w.files, generated: vec![], missing: 0 }
@@ -1288,7 +1382,9 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
     let lines: Vec<&str> = norm.lines().collect();
     let kept: std::collections::HashSet<&str> = out.lines().collect();
     let lost: Vec<&str> = crate::paste::unfenced(&lines).filter(|l| crate::paste::link_def(l).is_some() && !kept.contains(l)).collect();
-    if !lost.is_empty() {
+    if !lost.is_empty() && out.trim().is_empty() && lines.iter().all(|l| l.trim().is_empty() || crate::paste::link_def(l).is_some()) {
+        out = norm.trim_start_matches('\n').to_string();
+    } else if !lost.is_empty() {
         let n = out.trim_end().len();
         out.truncate(n);
         out = format!("{out}{}{}\n", if out.is_empty() { "" } else { "\n\n" }, lost.join("\n"));
@@ -1298,9 +1394,11 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
 }
 
 fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, least: bool) -> String {
-    let (mut blocks, spans) = crate::paste::markdown_to_blocks_with_lines(norm, crate::paste::Off { file: true, alt: true, ..Default::default() });
+    let (mut blocks, mut spans) = file_blocks(norm);
     decode_annotation_spans(&mut blocks);
     if blocks.len() != spans.len() { return joined(pieces); }
+    let last = norm.split('\n').count() - norm.ends_with('\n') as usize;
+    for (a, b) in &mut spans { (*a, *b) = ((*a).min(last), (*b).min(last)); }
     let absolute: Vec<bool> = blocks.iter().map(|b| opts.dir.is_some() && stale(b, opts, true)).collect();
     if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
     if let Some(dir) = opts.dir { resolve_present(&mut blocks, dir); }
@@ -1392,6 +1490,7 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
                 out.push_str(words);
                 hold_next = t[words.len()..].to_string();
             }
+            Some(k) if strict && p.text == BLANK && lines[old[k].1.0].trim().is_empty() => out.push_str(BLANK),
             Some(k) => out.push_str(&text_of(old[k].1)),
             None => {
                 let was = at[j].map(|k| text_of(old[k].1)).unwrap_or_default();
@@ -1559,7 +1658,7 @@ fn joined(pieces: &[Piece]) -> String {
 }
 
 fn reads_as(body: &str, canonical: &str, opts: &Options) -> bool {
-    let read = || crate::paste::markdown_to_blocks(body, crate::paste::Off { file: true, alt: true, ..Default::default() });
+    let read = || file_blocks(body).0;
     let mut blocks = match opts.refs { Some(r) => crate::paste::with_refs(r, read), None => read() };
     decode_annotation_spans(&mut blocks);
     if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
@@ -1664,12 +1763,28 @@ fn match_pieces(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
 fn table(t: &Table, file: bool, files: &mut impl FnMut(&InlineKind) -> Option<String>) -> String {
     let cols = t.rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
     let mut cell = |c: &TableCell| {
-        let mut text = RichText::default();
-        for b in c.blocks.iter().filter(|b| !inline(&b.text, files).is_empty()) {
-            if !text.is_empty() { text.push("\n", Marks::default()) }
-            text.append(&b.text);
-        }
-        let s = inline(&text, files).replace('|', "\\|");
+        let s = if c.blocks.iter().any(|b| matches!(b.kind, BlockKind::Todo { .. })) {
+            let mut lines = vec![];
+            for b in &c.blocks {
+                let mut at = 0;
+                for (n, line) in b.text.text.split('\n').enumerate() {
+                    let s = inline(&b.text.slice(at..at + line.len()), files);
+                    at += line.len() + 1;
+                    lines.push(match b.kind {
+                        BlockKind::Todo { done } if n == 0 => format!("{}{}{s}", if done { "[x]" } else { "[ ]" }, if s.is_empty() { "" } else { " " }),
+                        _ => s,
+                    });
+                }
+            }
+            lines.join("<br>").replace('|', "\\|")
+        } else {
+            let mut text = RichText::default();
+            for b in c.blocks.iter().filter(|b| !inline(&b.text, files).is_empty()) {
+                if !text.is_empty() { text.push("\n", Marks::default()) }
+                text.append(&b.text);
+            }
+            inline(&text, files).replace('|', "\\|")
+        };
         if file { hold_end(hold_lead(s, true)) } else { s }
     };
     let mut row = |r: &Vec<TableCell>| {
@@ -2331,9 +2446,10 @@ fn lost_in(bs: &[Block], cell: bool, out: &mut std::collections::BTreeSet<Loss>)
             BlockKind::Callout { .. } => add(Loss::Callout),
             BlockKind::Grid | BlockKind::Column { .. } => add(Loss::Grid),
             BlockKind::Table(t) => {
+                let todo = |c: &TableCell| c.blocks.iter().any(|b| matches!(b.kind, BlockKind::Todo { .. }));
                 let rich = |c: &TableCell| c.colspan > 1 || c.rowspan > 1 || c.bg.is_some() || c.valign.is_some()
-                    || c.blocks.iter().filter(|b| !b.text.text.trim().is_empty() || !matches!(b.kind, BlockKind::Text)).count() > 1
-                    || c.blocks.iter().any(|b| !matches!(b.kind, BlockKind::Text) || !b.children.is_empty());
+                    || !todo(c) && c.blocks.iter().filter(|b| !b.text.text.trim().is_empty() || !matches!(b.kind, BlockKind::Text)).count() > 1
+                    || c.blocks.iter().any(|b| !matches!(b.kind, BlockKind::Text | BlockKind::Todo { .. }) || !b.children.is_empty());
                 if t.header_rows != 1 || t.header_col || t.rows.iter().flatten().any(rich) { add(Loss::Table); }
                 for c in t.rows.iter().flatten() { lost_in(&c.blocks, true, out); }
             }
@@ -2460,15 +2576,26 @@ mod tests {
         let (obs_doc, gaps) = parse_file_with_gaps(obs, "addresses", None);
         assert_eq!(
             texts(&obs_doc),
-            ["Addresses", "Example Street 1", "1000 Lisbon", "Land registry: 1234", "Meter: PT 0000 1111", "Other Road 22", "4000 Porto", "", "Third Avenue 3", "Springfield"]
+            ["Addresses", "Example Street 1", "1000 Lisbon", "", "Land registry: 1234", "Meter: PT 0000 1111", "", "Other Road 22", "4000 Porto", "", "Third Avenue 3", "Springfield"]
         );
         assert_eq!(write_file_with(&obs_doc, "", &Options { original: Some(obs), ..Default::default() }).text, obs);
         assert_eq!(gaps[2], 0);
-        assert_eq!(gaps[3], 1);
-        assert_eq!(gaps[4], 0);
-        assert_eq!(gaps[5], 1);
-        assert_eq!(gaps[6], 0);
-        assert_eq!(gaps[9], 0);
+        assert_eq!(gaps[5], 0);
+        assert_eq!(gaps[8], 0);
+        assert_eq!(gaps[11], 0);
+
+        let fresh_groups = Document {
+            blocks: ["Example Street 1", "1000 Lisbon", "", "Land registry: 1234", "Meter: PT 0000 1111"]
+                .into_iter()
+                .map(Block::text)
+                .collect(),
+            ..Default::default()
+        };
+        let vault = Attach::of(Path::new("/no-such-vault"));
+        let saved_fresh = write_file_with(&fresh_groups, "", &Options { attach: Some(&vault), ..Default::default() }).text;
+        assert_eq!(saved_fresh, "Example Street 1\n1000 Lisbon\n\nLand registry: 1234\nMeter: PT 0000 1111\n");
+        assert!(!saved_fresh.contains("&nbsp;"), "{saved_fresh}");
+        assert_eq!(texts(&parse_file(&saved_fresh, "fresh", None)), ["Example Street 1", "1000 Lisbon", "", "Land registry: 1234", "Meter: PT 0000 1111"]);
     }
     #[test]
     fn paragraphs_in_an_obsidian_vault_are_lines() {
@@ -4056,6 +4183,92 @@ mod html_blocks {
         }
         let md = "- ![a|300](c.png)\n";
         assert_eq!(write_file_with(&parse_file(md, "t", None), "", &Options { original: Some(md), ..Default::default() }).text, md);
+        let sheet = Block::new(BlockKind::Raw { tag: "sheet".into(), xml: "<sheet token=\"s\"/>".into() }, RichText::default());
+        let picture = Block::new(BlockKind::Image { src_kind: "path".into(), src: "p.png".into(), width: None, height: None, caption: None, crop: None, share: None }, RichText::default());
+        let item = Block::new(BlockKind::Bullet, RichText::default()).with_children(vec![Block::new(BlockKind::Quote, RichText::default()).with_children(vec![sheet]), picture.clone()]);
+        let once = write_file(&Document { blocks: vec![item], ..Default::default() }, "", None);
+        assert!(once.starts_with("- <img src=\"p.png\"") && once.lines().count() == 1, "{once}");
+        assert_eq!(write_file(&parse_file(&once, "t", None), "", None), once);
+        let column = Block::new(BlockKind::Column { ratio: 0.5 }, RichText::default()).with_children(vec![picture]);
+        let code = Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: true, raw: false, lines: true }, RichText::plain("x"));
+        let item = Block::new(BlockKind::Ordered { seq: None }, RichText::default()).with_children(vec![Block::new(BlockKind::Grid, RichText::default()).with_children(vec![column]), code]);
+        let once = write_file(&Document { blocks: vec![item], ..Default::default() }, "", None);
+        assert!(once.starts_with("1. <img src=\"p.png\"") && once.contains("\n    ```rust\n"), "{once}");
+        assert_eq!(write_file(&parse_file(&once, "t", None), "", None), once);
+    }
+
+    #[test]
+    fn a_fence_left_open_and_link_definitions_alone_keep_the_file() {
+        for md in [
+            "[r]: https://e.com/7\n\n[s]: https://e.com/6 \"t\"\n",
+            "[r]: https://e.com/7\n\n\n[s]: https://e.com/6",
+            "```\n",
+            "a\n\n```\n",
+            "a\n\n```c\nx\n",
+            "```\nx\n\n",
+            "a\n\n```\nx",
+            "<div>\nh\n</div>\n```c\nx\n\n```\n",
+            "a\n\n~~~\nb\n",
+        ] {
+            let saved = write_file_with(&parse_file(md, "t", None), "", &Options { original: Some(md), ..Default::default() }).text;
+            assert_eq!(saved, md, "{md:?}");
+        }
+    }
+
+    #[test]
+    fn a_cells_todos_round_trip() {
+        let doc = crate::docxml::parse(
+            "<title></title><table><thead><tr><th><p>Task</p></th><th><p>[ ] words</p></th></tr></thead>\
+             <tbody><tr><td><checkbox done=\"false\">open</checkbox><checkbox done=\"true\">done</checkbox><p>a note</p><p></p></td><td><checkbox done=\"true\"></checkbox></td></tr></tbody></table>",
+        ).unwrap();
+        assert!(losses(&doc).is_empty(), "{:?}", losses(&doc));
+        let md = write_file(&doc, "", None);
+        assert_eq!(md, "| Task | \\[ \\] words |\n| --- | --- |\n| [ ] open<br>[x] done<br>a note<br> | [x] |\n");
+        let back = parse_file(&md, "", None);
+        let cells = |d: &Document| {
+            let BlockKind::Table(t) = &d.blocks[0].kind else { panic!() };
+            t.rows.iter().flatten().map(|c| c.blocks.iter().map(|b| (b.kind.clone(), b.text.text.clone())).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        assert_eq!(cells(&back), cells(&doc));
+        assert_eq!(write_file(&back, "", None), md);
+        let mut first_empty = doc.clone();
+        let BlockKind::Table(t) = &mut first_empty.blocks[0].kind else { panic!() };
+        t.rows[1][0].blocks[0].text = RichText::plain("\nnext");
+        let md = write_file(&first_empty, "", None);
+        assert!(md.contains("| [ ]<br>next<br>[x] done"), "{md}");
+        assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+        assert!(losses(&first_empty).contains(&Loss::LineBreaks) && !losses(&first_empty).contains(&Loss::Table));
+    }
+
+    #[test]
+    fn markdown_edge_cases_round_trip() {
+        for md in ["- [ ]\n", "- [x]\n", "- [ ]\n- [x] done\n"] {
+            let doc = parse_file(md, "t", None);
+            assert!(matches!(doc.blocks[0].kind, BlockKind::Todo { .. }), "{md}: {:?}", doc.blocks);
+            let out = write_file(&doc, "", None);
+            let reparsed = parse_file(&out, "t", None);
+            assert_eq!(
+                reparsed.blocks.iter().map(|b| (b.kind.clone(), b.text.text.clone())).collect::<Vec<_>>(),
+                doc.blocks.iter().map(|b| (b.kind.clone(), b.text.text.clone())).collect::<Vec<_>>(),
+                "{md} -> {out:?}"
+            );
+        }
+        for literal in ["[a]", "\\[a\\]", "- not a bullet", "> not a quote", "# not a heading"] {
+            let doc = Document { blocks: vec![Block::text(literal)], ..Default::default() };
+            let md = write_file(&doc, "", None);
+            let back = parse_file(&md, "t", None);
+            assert_eq!(back.blocks.len(), 1, "{literal} -> {md:?}");
+            assert_eq!(back.blocks[0].kind, BlockKind::Text, "{literal} -> {md:?}");
+            assert_eq!(back.blocks[0].text.text, literal, "{literal} -> {md:?}");
+        }
+        for src in [
+            "<details>\n<summary>Closed</summary>\n\nBody\n</details>\n",
+            "<details open>\n<summary>Open</summary>\n\nBody\n</details>\n",
+        ] {
+            let doc = parse_file(src, "t", None);
+            let saved = write_file_with(&doc, "", &Options { original: Some(src), ..Default::default() }).text;
+            assert_eq!(saved, src);
+        }
     }
 
     #[test]

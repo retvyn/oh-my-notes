@@ -341,14 +341,36 @@ impl R<'_> {
 
     fn code_column(&self, id: BlockId, wrap: bool, el: RichTextElement, below: f32) -> AnyElement {
         if wrap {
+            self.ed.code_hscroll.borrow_mut().remove(&id);
             return div().flex_1().min_w_0().overflow_hidden().child(el).into_any_element();
         }
         let (scroll, bar) = self.ed.code_hscroll.borrow_mut().entry(id).or_insert_with(|| (ScrollHandle::new(), Default::default())).clone();
+        let wheel_scroll = scroll.clone();
         div()
             .relative()
             .flex_1()
             .min_w_0()
-            .child(div().id(("code-scroll", id.0)).w_full().flex().overflow_x_scroll().track_scroll(&scroll).child(RichTextElement { fit_content: true, ..el }))
+            .child(
+                div()
+                    .id(("code-scroll", id.0))
+                    .w_full()
+                    .flex()
+                    .overflow_x_scroll()
+                    .track_scroll(&scroll)
+                    .on_scroll(move |ev: &ScrollEvent, window, cx| {
+                        let max = wheel_scroll.max_offset().x;
+                        let off = wheel_scroll.offset();
+                        if let Some(next_x) = super::table::shift_wheel_scroll_x(ev, off.x, max) {
+                            cx.stop_propagation();
+                            if next_x != off.x {
+                                wheel_scroll.set_offset(point(next_x, off.y));
+                                window.refresh();
+                            }
+                        }
+                    })
+                    .child(RichTextElement { fit_content: true, ..el })
+                    .child(div().flex_none().w(px(8.))),
+            )
             .child(super::scrollbar::table_scrollbar(scroll, bar).absolute().left_0().right_0().bottom(px(-below)).h(px(12.)))
             .into_any_element()
     }
@@ -1377,12 +1399,12 @@ impl R<'_> {
         };
         let below = below || code_too;
         let g = SharedString::from(format!("code-{}", id.0));
-        let expand = shown.clone().map(|d| {
+        let button = |name: &'static str, right: f32| {
             div()
-                .id(("diagram-expand", id.0))
+                .id((name, id.0))
                 .absolute()
                 .top(px(if below { 12. } else { top }))
-                .right(px(side))
+                .right(px(right))
                 .size(px(28.))
                 .rounded(px(6.))
                 .bg(crate::theme::glass_surface_fill(Theme::bg_body()))
@@ -1393,8 +1415,33 @@ impl R<'_> {
                 .justify_center()
                 .cursor_control()
                 .opacity(0.)
-                .group_hover(g, |s| s.opacity(1.))
+                .group_hover(g.clone(), |s| s.opacity(1.))
                 .hover(|s| s.bg(Theme::fill_hover()))
+        };
+        let copy = shown.clone().map(|d| {
+            button("diagram-copy", side + 32.)
+                .tip_above(crate::settings::text("复制"), None)
+                .child(icon("copy", 16., Theme::icon()))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    let (diagram, renderer) = (d.clone(), cx.svg_renderer());
+                    let png = cx.background_executor().spawn(async move { diagram_png(&diagram, renderer) });
+                    cx.spawn(async move |editor, cx| {
+                        let image = png.await;
+                        let _ = editor.update(cx, |e, cx| {
+                            let Some(image) = image else { return e.toast(crate::settings::tr("无法读取这张图片", "Couldn’t read this picture"), cx) };
+                            match crate::clipboard::FAKE_CLIPBOARD.lock().unwrap().as_mut() {
+                                Some(f) => *f = crate::clipboard::FakeClipboard { images: vec![image], ..Default::default() },
+                                None => cx.write_to_clipboard(ClipboardItem::new_image(&image)),
+                            }
+                            e.toast_kind(crate::editor_ui::ToastKind::Success, crate::settings::text("已复制图片"), cx);
+                        });
+                    })
+                    .detach();
+                }))
+        });
+        let expand = shown.clone().map(|d| {
+            button("diagram-expand", side)
                 .tip_above(crate::settings::tr("放大查看", "View larger"), None)
                 .child(icon("maximize", 16., Theme::icon()))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
@@ -1439,6 +1486,7 @@ impl R<'_> {
                 .when(below, |d| d.mt(px(-4.)))
                 .when(!below, |d| d.pt(px(top)))
                 .child(body)
+                .children(copy)
                 .children(expand)
                 .into_any_element(),
             code_too,
@@ -1956,9 +2004,9 @@ impl Editor {
         self.spell_kick(cx);
         let a = self.item_opacity(ix);
         let top = self.tables.row_top.clone();
-        let padded = div().w_full().pl(px(self.layout.ml)).pr(px(self.layout.mr)).when(a < 1., |d| d.opacity(a))
+        let padded = div().w_full().when(a < 1., |d| d.opacity(a))
             .when(matches!(self.items.get(ix), Some(Item::Block { .. })), |d| d.child(canvas(move |b, _, _| top.set(Some(b.top())), |_, _, _, _| {}).absolute().top_0().left_0()))
-            .child(content);
+            .child(div().ml(px(self.layout.ml)).w(px(self.layout.content)).child(content));
         match cover {
             Some(c) => div().w_full().child(c).child(padded).into_any_element(),
             None => padded.into_any_element(),
@@ -2204,11 +2252,15 @@ impl Editor {
             && let Some((scroll, _)) = self.code_hscroll.borrow().get(&block)
         {
             let (b, off, max) = (scroll.bounds(), scroll.offset(), scroll.max_offset().x);
-            let pad = px(16.);
-            let dx = if t.left() < b.left() + pad { b.left() + pad - t.left() } else if t.right() > b.right() - pad { b.right() - pad - t.right() } else { px(0.) };
-            let x = (off.x + dx).clamp(-max, px(0.));
-            if dx != px(0.) && x != off.x {
-                scroll.set_offset(point(x, off.y));
+            if let Some(next_x) = code_hscroll_reveal_x(
+                f32::from(t.left()),
+                f32::from(t.right()),
+                f32::from(b.left()),
+                f32::from(b.right()),
+                f32::from(off.x),
+                f32::from(max),
+            ) {
+                scroll.set_offset(point(px(next_x), off.y));
                 window.request_animation_frame();
             }
         }
@@ -2535,7 +2587,19 @@ impl Editor {
                 }),
             );
         let ed_pinch = cx.entity().downgrade();
+        let selection = if window.is_a11y_active() && focused && active {
+            self.accessible_selection()
+        } else {
+            None
+        };
         self.register_actions(root, cx)
+            .id("editor-document")
+            .role(gpui::accesskit::Role::MultilineTextInput)
+            .a11y_synthetic_children(move |tree| {
+                if let Some(text) = selection {
+                    expose_selection(tree, text);
+                }
+            })
             .child(
                 div()
                     .id("editor-page")
@@ -2582,6 +2646,71 @@ impl Editor {
             .children(board)
             .child(root_canvas)
     }
+}
+
+fn expose_selection(tree: &mut gpui::A11ySubtreeBuilder, text: String) {
+    use gpui::accesskit::{Node, Role, TextPosition, TextSelection};
+    use unicode_segmentation::UnicodeSegmentation;
+    if text.is_empty() { return }
+    let node = tree.synthetic_node_id("selection");
+    let mut run = Node::new(Role::TextRun);
+    let mut lengths = Vec::new();
+    for g in text.graphemes(true) {
+        if let Ok(len) = u8::try_from(g.len()) {
+            lengths.push(len);
+        } else {
+            lengths.extend(g.chars().map(|c| c.len_utf8() as u8));
+        }
+    }
+    let count = lengths.len();
+    run.set_character_lengths(lengths);
+    run.set_value(text);
+    if tree.push_child(node, run) {
+        tree.parent_node().set_text_selection(TextSelection {
+            anchor: TextPosition { node, character_index: 0 },
+            focus: TextPosition { node, character_index: count },
+        });
+    }
+}
+
+fn diagram_png(diagram: &crate::mermaid::Diagram, renderer: SvgRenderer) -> Option<Image> {
+    let data = renderer.render_single_frame(diagram.image.bytes(), 1. / SMOOTH_SVG_SCALE_FACTOR).ok()?;
+    let size = data.size(0);
+    let mut pixels = data.as_bytes(0)?.to_vec();
+    for p in pixels.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    let img = image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, pixels)?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(Image::from_bytes(ImageFormat::Png, png.into_inner()))
+}
+
+pub(super) fn code_hscroll_reveal_x(
+    caret_left: f32,
+    caret_right: f32,
+    view_left: f32,
+    view_right: f32,
+    offset_x: f32,
+    max_x: f32,
+) -> Option<f32> {
+    let width = view_right - view_left;
+    if width <= 0. || max_x <= 0. {
+        return None;
+    }
+    let pad = 16f32.min(width / 3.);
+    let dx = if caret_left < view_left + pad {
+        view_left + pad - caret_left
+    } else if caret_right > view_right - pad {
+        view_right - pad - caret_right
+    } else {
+        0.
+    };
+    if dx == 0. {
+        return None;
+    }
+    let next = (offset_x + dx).clamp(-max_x, 0.);
+    ((next - offset_x).abs() > 0.01).then_some(next)
 }
 
 fn code_rows(cache: &HashMap<BlockId, super::text::TextLayout>) -> HashMap<BlockId, Vec<usize>> {
@@ -3132,5 +3261,16 @@ mod rtl_tests {
             super::plan_code_view_toggle(false, true, false, false, true, true, false),
             super::CodeViewToggle { next_show_code: true, hold_preview: false, checkpoint: true }
         );
+    }
+
+    #[test]
+    fn code_hscroll_reveal_keeps_caret_visible_across_keyboard_moves() {
+        assert_eq!(super::code_hscroll_reveal_x(700., 702., 100., 500., 0., 800.), Some(-218.));
+        assert_eq!(super::code_hscroll_reveal_x(1300., 1302., 100., 500., 0., 800.), Some(-800.));
+        assert_eq!(super::code_hscroll_reveal_x(250., 252., 100., 500., -200., 800.), None);
+        assert_eq!(super::code_hscroll_reveal_x(40., 42., 100., 500., -200., 800.), Some(-124.));
+        assert_eq!(super::code_hscroll_reveal_x(-100., -98., 100., 500., -200., 800.), Some(0.));
+        assert_eq!(super::code_hscroll_reveal_x(700., 702., 100., 500., 0., 0.), None);
+        assert_eq!(super::code_hscroll_reveal_x(700., 702., 100., 100., 0., 800.), None);
     }
 }

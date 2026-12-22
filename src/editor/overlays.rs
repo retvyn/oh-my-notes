@@ -1340,16 +1340,23 @@ impl Editor {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child({
                 let h = crate::design::scroll::handle("equation-input");
-                Textarea::new("equation-input")
+                let g = crate::design::geo();
+                Textarea::new("equation-input-box")
                     .focused(focused)
-                    .max_h(px(500.))
-                    .overflow_y_scroll()
-                    .track_scroll(&h)
                     .relative()
                     .flex()
-                    .items_start()
-                    .child(self.eq_field.clone())
-                    .child(crate::design::scroll::bar("equation-input", &h, crate::design::geo().area_r))
+                    .child(
+                        div()
+                            .id("equation-input")
+                            .flex_1()
+                            .max_h(px(500. - 2. * 8. - 2.))
+                            .overflow_y_scroll()
+                            .track_scroll(&h)
+                            .flex()
+                            .items_start()
+                            .child(self.eq_field.clone()),
+                    )
+                    .child(crate::design::scroll::bar("equation-input", &h, g.area_r))
             })
             .child(
                 div()

@@ -112,9 +112,19 @@ pub enum Status {
 }
 
 pub fn next_change(rs: &[InlineReminder], now: i64) -> Option<i64> {
-    if rs.is_empty() { return None }
+    let mut has_inline = false;
     let midnight = day_start(now) + DAY;
-    rs.iter().flat_map(|r| [r.expire + 1, r.expire - 7 * DAY]).filter(|t| *t > now).chain([midnight]).min()
+    let mut min: Option<i64> = None;
+    for r in rs.iter().filter(|r| !r.is_countdown()) {
+        has_inline = true;
+        for t in [r.expire.saturating_add(1), r.expire.saturating_sub(7 * DAY)] {
+            if t > now {
+                min = Some(min.map_or(t, |m| m.min(t)));
+            }
+        }
+    }
+    if !has_inline { return None }
+    Some(min.map_or(midnight, |m| m.min(midnight)))
 }
 
 pub fn status(expire: i64, now: i64) -> Status {
@@ -235,6 +245,9 @@ pub(crate) fn reminder_label(r: &InlineReminder, sep: &str) -> String {
 }
 
 pub fn notification(r: &InlineReminder) -> String {
+    if r.is_countdown() {
+        return crate::settings::text("倒计时已结束").to_string();
+    }
     crate::localized_format!("日期提醒：{}", "Reminder: {}", reminder_label(r, " "))
 }
 

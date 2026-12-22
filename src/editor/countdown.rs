@@ -513,6 +513,7 @@ impl Editor {
         self.cd.last.remove(&id);
         self.close_countdown(window, cx);
         self.changed_preserving_viewport(window, cx);
+        crate::reminders::look_again(cx);
     }
 
     fn cd_open_drop(&mut self, drop: Drop, cx: &mut Context<Self>) {

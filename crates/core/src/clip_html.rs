@@ -149,7 +149,7 @@ fn table(t: &Table, dir: &Path, out: &mut String) {
 }
 
 const INLINE_IMAGE: u64 = 10 * 1024 * 1024;
-pub const CLIPBOARD_IMAGE_LIMIT: u64 = 32 * 1024 * 1024;
+pub const CLIPBOARD_IMAGE_LIMIT: u64 = 64 * 1024 * 1024;
 
 fn image_url(src: &str, dir: &Path) -> Option<String> {
     use base64::Engine;

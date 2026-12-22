@@ -28,7 +28,7 @@ pub const IMAGE_MIME_TYPES: [&str; 9] = [mime::SVG, mime::PNG, mime::JPG, mime::
 pub fn is_supported_image_file_type(t: &str) -> bool { IMAGE_MIME_TYPES.contains(&t) }
 
 pub fn get_mime_type(name: &str) -> &'static str {
-    let n = name;
+    let n = name.to_ascii_lowercase();
     if n.ends_with(".excalidraw") || n.ends_with(".json") { mime::JSON }
     else if n.ends_with(".png") { mime::PNG }
     else if n.ends_with(".jpg") || n.ends_with(".jpeg") { mime::JPG }
@@ -47,8 +47,10 @@ pub fn sniff_image_mime_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 pub fn normalize_file_mime_type(name: &str, declared: &str, bytes: &[u8]) -> String {
+    let name = name.to_ascii_lowercase();
     if name.ends_with(".excalidrawlib") { return mime::EXCALIDRAWLIB.into(); }
     if name.ends_with(".excalidraw") { return mime::EXCALIDRAW.into(); }
+    let declared = if declared.is_empty() || declared == "application/octet-stream" { get_mime_type(&name) } else { declared };
     if (declared.is_empty() || declared.starts_with("image/")) && let Some(m) = sniff_image_mime_type(bytes) { return m.into(); }
     declared.into()
 }

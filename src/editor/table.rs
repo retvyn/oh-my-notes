@@ -1036,7 +1036,8 @@ impl R<'_> {
                     .mt(px(-26.))
                     .mr(px(-reach_r))
                     .mb(px(-12.))
-                    .child(
+                    .child({
+                        let wheel_scroll = scroll.clone();
                         div()
                             .id(("table", id.0))
                             .w_full()
@@ -1046,8 +1047,19 @@ impl R<'_> {
                             .pb(px(12.))
                             .overflow_x_scroll()
                             .track_scroll(&scroll)
-                            .child(div().flex().flex_col().w(px(BAR + total)).when_some(caption_row, |d, c| d.child(c)).child(grid)),
-                    )
+                            .on_scroll(move |ev: &ScrollEvent, window, cx| {
+                                let max = wheel_scroll.max_offset().x;
+                                let off = wheel_scroll.offset();
+                                if let Some(next_x) = shift_wheel_scroll_x(ev, off.x, max) {
+                                    cx.stop_propagation();
+                                    if next_x != off.x {
+                                        wheel_scroll.set_offset(point(next_x, off.y));
+                                        window.refresh();
+                                    }
+                                }
+                            })
+                            .child(div().flex().flex_col().w(px(BAR + total)).when_some(caption_row, |d, c| d.child(c)).child(grid))
+                    })
                     .child(edges.absolute().top_0().left_0().size_full())
                     .child(super::scrollbar::table_scrollbar(scroll, bar).absolute().left(px(reach)).right(px(reach_r)).bottom_0().h(px(12.))),
             )
@@ -1055,11 +1067,34 @@ impl R<'_> {
     }
 }
 
+pub(super) fn shift_wheel_scroll_x(ev: &ScrollEvent, offset_x: Pixels, max_x: Pixels) -> Option<Pixels> {
+    if !ev.modifiers.shift || max_x <= px(0.) {
+        return None;
+    }
+    let dx = match ev.delta {
+        ScrollDelta::Lines(d) if d.x == 0. && d.y != 0. => px(d.y * 20.),
+        _ => return None,
+    };
+    Some((offset_x + dx).clamp(-max_x, px(0.)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BAR, STICKY_TOP, col_insert_zone, sticky_clip_bounds};
+    use super::{BAR, STICKY_TOP, col_insert_zone, shift_wheel_scroll_x, sticky_clip_bounds};
     use crate::model::Table;
-    use gpui::{Bounds, point, px};
+    use gpui::{Bounds, Modifiers, ScrollDelta, ScrollEvent, point, px};
+
+    #[test]
+    fn shift_and_a_mouse_wheel_scroll_sideways() {
+        let ev = |delta, shift| ScrollEvent { delta, modifiers: Modifiers { shift, ..Default::default() }, ..Default::default() };
+        assert_eq!(shift_wheel_scroll_x(&ev(ScrollDelta::Lines(point(0., -3.)), true), px(0.), px(200.)), Some(px(-60.)));
+        assert_eq!(shift_wheel_scroll_x(&ev(ScrollDelta::Lines(point(0., -3.)), false), px(0.), px(200.)), None);
+        assert_eq!(shift_wheel_scroll_x(&ev(ScrollDelta::Lines(point(-3., 0.)), true), px(0.), px(200.)), None);
+        assert_eq!(shift_wheel_scroll_x(&ev(ScrollDelta::Pixels(point(px(0.), px(-40.))), true), px(0.), px(200.)), None);
+        assert_eq!(shift_wheel_scroll_x(&ev(ScrollDelta::Lines(point(0., -20.)), true), px(-50.), px(200.)), Some(px(-200.)));
+        assert_eq!(shift_wheel_scroll_x(&ev(ScrollDelta::Lines(point(0., 10.)), true), px(-50.), px(200.)), Some(px(0.)));
+        assert_eq!(shift_wheel_scroll_x(&ev(ScrollDelta::Lines(point(0., -3.)), true), px(0.), px(0.)), None);
+    }
 
     #[test]
     fn sticky_clip_bounds_keeps_lines_within_visible_table() {

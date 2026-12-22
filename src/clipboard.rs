@@ -140,4 +140,21 @@ mod tests {
         let mixed = copied_in("hi".into(), "<p>hi</p>".into(), &[img("img/pic.png"), Block::text("hi")], Some(&dir));
         assert_eq!(mixed.entries().len(), 1);
     }
+
+    #[test]
+    fn copied_big_photo_is_still_the_picture() {
+        let dir = fdl_core::vfs::TestDir::new("ohmynotes-clip-big");
+        let assets = dir.join(".assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(36 * 1024 * 1024, 0);
+        std::fs::write(assets.join("big.png"), &png).unwrap();
+        let img = Block::new(
+            BlockKind::Image { src_kind: "src".into(), src: ".assets/big.png".into(), width: None, height: None, caption: None, crop: None, share: None },
+            Default::default(),
+        );
+        let item = copied_in(String::new(), "<document/>".into(), &[img], Some(&dir));
+        assert_eq!(item.entries().len(), 2);
+        assert!(matches!(item.entries()[1], gpui::ClipboardEntry::Image(ref i) if i.bytes().len() == png.len()));
+    }
 }

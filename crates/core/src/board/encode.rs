@@ -100,16 +100,24 @@ pub fn encode_png_metadata(png: &[u8], metadata: &str) -> Result<Vec<u8>, String
     let mut data: Vec<u8> = mime::EXCALIDRAW.bytes().collect();
     data.push(0);
     data.extend(text.chars().map(|c| c as u32 as u8));
-    let at = chunks.len().saturating_sub(1);
+    let key = &data[..mime::EXCALIDRAW.len() + 1];
+    chunks.retain(|(name, bytes)| name != b"tEXt" || !bytes.starts_with(key));
+    let at = chunks.iter().position(|(name, _)| name == b"tEXt" || name == b"IEND").unwrap_or(chunks.len());
     chunks.insert(at, (*b"tEXt", data));
     Ok(encode_png_chunks(&chunks))
 }
 
 pub fn decode_png_metadata(png: &[u8]) -> Result<String, SceneDataError> {
-    match get_text_chunk(png) {
-        Some((k, text)) if k == mime::EXCALIDRAW => decode_encoded_json(&text),
-        _ => Err(SceneDataError::NoScene),
+    let mut error = SceneDataError::NoScene;
+    for (name, data) in png_chunks(png).map_err(|_| SceneDataError::NoScene)?.into_iter().rev() {
+        if name != *b"tEXt" { continue }
+        let Some(payload) = data.strip_prefix(mime::EXCALIDRAW.as_bytes()).and_then(|s| s.strip_prefix(&[0])) else { continue };
+        match decode_encoded_json(&to_byte_string(payload)) {
+            Ok(scene) => return Ok(scene),
+            Err(e) => error = e,
+        }
     }
+    Err(error)
 }
 
 pub fn encode_svg_base64_payload(payload: &str) -> String {
@@ -121,10 +129,56 @@ pub fn encode_svg_base64_payload(payload: &str) -> String {
 
 pub fn decode_svg_base64_payload(svg: &str) -> Result<String, SceneDataError> {
     if !svg.contains(&format!("payload-type:{}", mime::EXCALIDRAW)) { return Err(SceneDataError::NoScene); }
-    let re = regex::Regex::new(r"<!-- payload-start -->\s*(.+?)\s*<!-- payload-end -->").unwrap();
+    let re = regex::Regex::new(r"<!-- payload-start -->\s*([A-Za-z0-9+/=\s]+?)\s*<!-- payload-end -->").unwrap();
     let Some(m) = re.captures(svg) else { return Err(SceneDataError::NoScene) };
     let version = regex::Regex::new(r"<!-- payload-version:(\d+) -->").unwrap().captures(svg).map_or("1".to_string(), |c| c[1].to_string());
-    let bytes = base64::engine::general_purpose::STANDARD.decode(m[1].trim()).map_err(|_| SceneDataError::Failed)?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(m[1].split_ascii_whitespace().collect::<String>()).map_err(|_| SceneDataError::Failed)?;
     let json = if version != "1" { to_byte_string(&bytes) } else { String::from_utf8(bytes).map_err(|_| SceneDataError::Failed)? };
     decode_encoded_json(&json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::image::{get_mime_type, normalize_file_mime_type};
+    use crate::board::restore::{RestoreOpts, load_file, load_from_blob, load_scene};
+
+    fn minimal_png() -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        encode_png_chunks(&[(*b"IHDR", ihdr), (*b"IEND", vec![])])
+    }
+
+    #[test]
+    fn png_svg_and_bom_board_imports_work() {
+        let scene_v1 = r#"{"type":"excalidraw","version":2,"elements":[],"appState":{},"files":{}}"#;
+        let scene_v2 = r#"{"type":"excalidraw","version":2,"elements":[{"id":"a"}],"appState":{},"files":{}}"#;
+        let mut chunks = png_chunks(&minimal_png()).unwrap();
+        chunks.insert(1, (*b"tEXt", b"Software\0Photoshop".to_vec()));
+        let base = encode_png_chunks(&chunks);
+        let with_v1 = encode_png_metadata(&base, scene_v1).unwrap();
+        assert_eq!(decode_png_metadata(&with_v1).unwrap(), scene_v1);
+        let with_v2 = encode_png_metadata(&with_v1, scene_v2).unwrap();
+        assert_eq!(decode_png_metadata(&with_v2).unwrap(), scene_v2);
+        let out_chunks = png_chunks(&with_v2).unwrap();
+        let excal_count = out_chunks.iter().filter(|(n, d)| n == b"tEXt" && d.starts_with(mime::EXCALIDRAW.as_bytes())).count();
+        assert_eq!(excal_count, 1);
+
+        let payload = encode_svg_base64_payload(scene_v1);
+        let wrapped = payload.replace("<!-- payload-start -->", "<!-- payload-start -->\n  ").replace("<!-- payload-end -->", "\n<!-- payload-end -->");
+        let svg = format!("<svg>{wrapped}</svg>");
+        assert_eq!(decode_svg_base64_payload(&svg).unwrap(), scene_v1);
+
+        assert_eq!(get_mime_type("Drawing.PNG"), mime::PNG);
+        assert_eq!(get_mime_type("Board.EXCALIDRAW"), mime::JSON);
+        assert_eq!(normalize_file_mime_type("DRAWING.PNG", "application/octet-stream", &with_v2), mime::PNG);
+        assert_eq!(normalize_file_mime_type("Board.EXCALIDRAW", "", b"{}"), mime::EXCALIDRAW);
+
+        let bom_scene = format!("\u{feff}{scene_v1}");
+        assert!(load_file(&bom_scene, &RestoreOpts::default()).is_ok());
+        assert!(load_scene(&bom_scene, &RestoreOpts::default()).is_ok());
+        assert!(load_from_blob(bom_scene.as_bytes(), "application/octet-stream", "Board.EXCALIDRAW", None, None, &RestoreOpts::default()).is_ok());
+    }
 }

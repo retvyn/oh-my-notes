@@ -1141,6 +1141,10 @@ impl Core {
     }
 
     pub fn selected_text(&self) -> String {
+        self.selection_text(false)
+    }
+
+    fn selection_text(&self, copying: bool) -> String {
         if self.sel.anchor.block == self.sel.head.block {
             let id = self.sel.head.block;
             let Some(t) = self.text_of(id) else { return String::new() };
@@ -1149,7 +1153,17 @@ impl Core {
             } else {
                 (self.sel.head.offset, self.sel.anchor.offset)
             };
-            return t.slice(a.min(b)..b).plain_text();
+            let mut out = String::new();
+            if copying
+                && a == 0
+                && b == t.len()
+                && self.block(id).is_some_and(|blk| matches!(blk.kind, BlockKind::Ordered { .. }))
+                && let Some(&marker) = copy_markers(&self.doc.blocks).get(&id)
+            {
+                out.push_str(&marker.text());
+            }
+            out.push_str(&t.slice(a.min(b)..b).plain_text());
+            return out;
         }
         let us = self.units();
         let (s, e) = self.ordered_in(&us);
@@ -1157,22 +1171,109 @@ impl Core {
         let ei = self.unit_index(&us, e.block).unwrap_or(0);
         let end_i = ei.max(si);
         let index = (end_i - si >= 64).then(|| block_index(&self.doc));
+        let mut markers = None;
         let mut out = String::new();
-        for u in us[si..=end_i].iter().filter(|u| u.text) {
-            let t = if u.id == TITLE {
+        let text_of_unit = |id: BlockId| -> Option<&RichText> {
+            if id == TITLE {
                 Some(&self.doc.title)
             } else if let Some(idx) = &index {
-                idx.get(&u.id).map(|b| &b.text)
+                idx.get(&id).map(|b| &b.text)
             } else {
-                self.text_of(u.id)
+                self.text_of(id)
+            }
+        };
+        let is_ordered = |id: BlockId| -> bool {
+            if let Some(idx) = &index {
+                idx.get(&id).is_some_and(|b| matches!(b.kind, BlockKind::Ordered { .. }))
+            } else {
+                self.block(id).is_some_and(|b| matches!(b.kind, BlockKind::Ordered { .. }))
+            }
+        };
+        let mut k = si;
+        while k <= end_i {
+            let u = &us[k];
+            if !u.text {
+                k += 1;
+                continue;
+            }
+            if copying && let Some((tid, _, _)) = self.cell_of(u.id) {
+                let mut end_k = k;
+                let mut cell_texts: HashMap<(usize, usize), Vec<String>> = HashMap::default();
+                let mut min_r = usize::MAX;
+                let mut max_r = 0;
+                let mut min_c = usize::MAX;
+                let mut max_c = 0;
+                while end_k <= end_i {
+                    let uk = &us[end_k];
+                    if !uk.text {
+                        if self.cell_of(uk.id).is_some_and(|(t, _, _)| t == tid) {
+                            end_k += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    let Some((t, r, c)) = self.cell_of(uk.id) else { break };
+                    if t != tid { break; }
+                    if let Some(txt) = text_of_unit(uk.id) {
+                        let a = if uk.id == s.block { s.offset } else { 0 };
+                        let b = if uk.id == e.block { e.offset } else { txt.len() };
+                        let mut piece = String::new();
+                        if a == 0 && b == txt.len() && is_ordered(uk.id)
+                            && let Some(&marker) = markers.get_or_insert_with(|| copy_markers(&self.doc.blocks)).get(&uk.id)
+                        {
+                            piece.push_str(&marker.text());
+                        }
+                        piece.push_str(&txt.slice(a.min(b)..b).plain_text());
+                        min_r = min_r.min(r);
+                        max_r = max_r.max(r);
+                        min_c = min_c.min(c);
+                        max_c = max_c.max(c);
+                        cell_texts.entry((r, c)).or_default().push(piece);
+                    }
+                    end_k += 1;
+                }
+                if cell_texts.len() > 1 {
+                    let cols = max_c - min_c + 1;
+                    let mut rows: Vec<Vec<String>> = Vec::with_capacity(max_r - min_r + 1);
+                    for r in min_r..=max_r {
+                        let mut row = Vec::with_capacity(cols);
+                        for c in min_c..=max_c {
+                            let val = cell_texts
+                                .get(&(r, c))
+                                .map(|parts| parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("<br>"))
+                                .unwrap_or_default();
+                            row.push(val);
+                        }
+                        rows.push(row);
+                    }
+                    let aligns: Vec<Align> = match self.table(tid) {
+                        Some(tbl) => (min_c..=max_c).map(|c| table_col_align(tbl, c)).collect(),
+                        None => vec![Align::Left; cols],
+                    };
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&markdown_pipe_table_from_rows(&rows, &aligns));
+                    k = end_k;
+                    continue;
+                }
+            }
+            let Some(t) = text_of_unit(u.id) else {
+                k += 1;
+                continue;
             };
-            let Some(t) = t else { continue };
             let a = if u.id == s.block { s.offset } else { 0 };
             let b = if u.id == e.block { e.offset } else { t.len() };
             if !out.is_empty() {
                 out.push('\n');
             }
+            if copying && a == 0 && b == t.len() && is_ordered(u.id)
+                && let Some(&marker) = markers.get_or_insert_with(|| copy_markers(&self.doc.blocks)).get(&u.id)
+            {
+                out.push_str(&marker.text());
+            }
             out.push_str(&t.slice(a.min(b)..b).plain_text());
+            k += 1;
         }
         out
     }
@@ -1245,11 +1346,12 @@ impl Core {
         let cells = self.cell_sel.is_some();
         let blocks = if cells { self.selected_cells_content() } else { self.selected_blocks_content() };
         let text = if self.in_block_mode() || cells || self.caret_on_atomic() {
-            Document { blocks: blocks.clone(), ..Default::default() }.plain_text()
+            let markers = copy_markers(if cells { &blocks } else { &self.doc.blocks });
+            plain_blocks_for_copy(&blocks, &markers)
         } else if self.sel.is_collapsed() {
             return None;
         } else {
-            self.selected_text()
+            self.selection_text(true)
         };
         Some((text, blocks))
     }
@@ -2276,30 +2378,16 @@ impl Core {
         }
         let p = self.sel.head;
         if p.offset > 0 && self.text_of(p.block).is_some() {
-            if self.typing.md_shortcuts
-                && self.markdown_enabled(p.block)
-                && let Some((eq_pos, src)) = self.equation_before_caret()
-                && !src.contains(['\n', '\r', '\u{fffc}'])
-            {
-                let before = self.block_text_flags(p.block);
-                self.break_coalescing();
-                self.checkpoint_text_block(EditKind::Delete, p.block);
-                let t = self.text_mut(p.block).unwrap();
-                let mut marks = t.spans().find(|(r, _)| r.start <= eq_pos.offset && eq_pos.offset < r.end).map(|(_, m)| m.clone()).unwrap_or_default();
-                marks.inline = None;
-                marks.code = false;
-                let raw = format!("${src}");
-                t.delete_range(eq_pos.offset..p.offset);
-                t.insert_plain(eq_pos.offset, &raw, marks);
-                self.sel = Selection::caret(Pos::new(p.block, eq_pos.offset + raw.len()));
-                self.finish_text_edit(p.block, before, true);
+            let start = prev_grapheme(&self.text_of(p.block).unwrap().text, p.offset);
+            if self.equation_source(Pos::new(p.block, start)).is_some() {
+                self.sel = Selection { anchor: p, head: Pos::new(p.block, start) };
+                self.pending_marks = None;
                 self.break_coalescing();
                 return;
             }
             let before = self.block_text_flags(p.block);
             self.checkpoint_text_block(EditKind::Delete, p.block);
             let t = self.text_mut(p.block).unwrap();
-            let start = prev_grapheme(&t.text, p.offset);
             t.delete_range(start..p.offset);
             self.sel = Selection::caret(Pos::new(p.block, start));
             self.finish_text_edit(p.block, before, true);
@@ -4604,7 +4692,37 @@ impl Core {
     }
 
     pub fn markdown_enter_shortcut(&mut self) -> bool {
-        self.typing.md_shortcuts && (self.markdown_divider() || self.markdown_block_trigger(true))
+        self.typing.md_shortcuts
+            && (self.markdown_divider() || self.markdown_display_equation().is_some() || self.markdown_block_trigger(true))
+    }
+
+    pub fn markdown_display_equation(&mut self) -> Option<Pos> {
+        let p = self.sel.head;
+        if !self.typing.md_shortcuts
+            || !self.sel.is_collapsed()
+            || !self.markdown_enabled(p.block)
+            || self.is_in_table(p.block)
+            || self.parent_kind_is(p.block, |k| matches!(k, BlockKind::Callout { .. }))
+        {
+            return None;
+        }
+        let text = &self.text_of(p.block)?.text;
+        if text != "$$" || p.offset != text.len() {
+            return None;
+        }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.turn_one(p.block, BlockKind::Text);
+        let mut ins = RichText::default();
+        ins.push(EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(String::new()))), ..Marks::default() });
+        if let Some(b) = self.block_mut(p.block) {
+            b.text = ins;
+            b.align = Align::Center;
+        }
+        self.normalize();
+        let eq = Pos::new(p.block, 0);
+        self.sel = Selection::caret(Pos::new(p.block, EQUATION.len()));
+        Some(eq)
     }
 
     fn markdown_block_trigger(&mut self, enter: bool) -> bool {
@@ -5423,6 +5541,148 @@ impl BlockKind {
             k => k,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct CopyMarker {
+    n: u32,
+    depth: usize,
+}
+
+impl CopyMarker {
+    fn text(self) -> String {
+        format!("{}{} ", "  ".repeat(self.depth), ordered_marker(self.n, self.depth))
+    }
+}
+
+fn copy_markers(blocks: &[Block]) -> HashMap<BlockId, CopyMarker> {
+    fn walk(blocks: &[Block], depth: usize, out: &mut HashMap<BlockId, CopyMarker>) {
+        let mut n = 0u32;
+        for b in blocks {
+            if let BlockKind::Ordered { seq } = b.kind {
+                n = seq.unwrap_or_else(|| n.saturating_add(1));
+                out.insert(b.id, CopyMarker { n, depth });
+            } else {
+                n = 0;
+            }
+            walk(&b.children, depth + usize::from(b.kind.nests()), out);
+            if let BlockKind::Table(t) = &b.kind {
+                for (_, _, cell) in t.cells() {
+                    walk(&cell.blocks, 0, out);
+                }
+            }
+        }
+    }
+    let mut out = HashMap::default();
+    walk(blocks, 0, &mut out);
+    out
+}
+
+fn table_col_align(t: &Table, c: usize) -> Align {
+    let of = |r: &Vec<TableCell>| r.get(c).and_then(|x| x.blocks.first()).map(|b| b.align);
+    let n = |a| t.rows.iter().filter(|r| of(r) == Some(a)).count();
+    let head = t.rows.first().and_then(of).unwrap_or_default();
+    [Align::Left, Align::Center, Align::Right]
+        .into_iter()
+        .fold(head, |best, a| if n(a) > n(best) { a } else { best })
+}
+
+fn markdown_pipe_table_from_rows(rows: &[Vec<String>], aligns: &[Align]) -> String {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let fmt_row = |r: &[String]| {
+        let mut cells: Vec<String> = r
+            .iter()
+            .map(|s| s.replace('\n', "<br>").replace('|', "\\|"))
+            .collect();
+        cells.resize(cols, String::new());
+        format!("| {} |", cells.join(" | "))
+    };
+    let sep: String = (0..cols)
+        .map(|c| match aligns.get(c).copied().unwrap_or(Align::Left) {
+            Align::Center => " :---: |",
+            Align::Right => " ---: |",
+            Align::Left | Align::Justify => " --- |",
+        })
+        .collect();
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    let mut iter = rows.iter();
+    match iter.next() {
+        Some(r) => lines.push(fmt_row(r)),
+        None => lines.push(fmt_row(&[])),
+    }
+    lines.push(format!("|{sep}"));
+    for r in iter {
+        lines.push(fmt_row(r));
+    }
+    lines.join("\n")
+}
+
+fn plain_table_text(t: &Table, markers: &HashMap<BlockId, CopyMarker>) -> String {
+    let cols = t.rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let aligns: Vec<Align> = (0..cols).map(|c| table_col_align(t, c)).collect();
+    let rows: Vec<Vec<String>> = t
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| {
+                    let parts: Vec<String> = cell
+                        .blocks
+                        .iter()
+                        .filter_map(|b| {
+                            let s = plain_block_line(b, markers);
+                            (!s.is_empty()).then_some(s)
+                        })
+                        .collect();
+                    parts.join("<br>")
+                })
+                .collect()
+        })
+        .collect();
+    markdown_pipe_table_from_rows(&rows, &aligns)
+}
+
+fn plain_block_line(b: &Block, markers: &HashMap<BlockId, CopyMarker>) -> String {
+    let mut out = String::new();
+    if matches!(b.kind, BlockKind::Ordered { .. }) && let Some(&m) = markers.get(&b.id) {
+        out.push_str(&m.text());
+    }
+    out.push_str(&b.text.plain_text());
+    out
+}
+
+fn plain_blocks_for_copy(blocks: &[Block], markers: &HashMap<BlockId, CopyMarker>) -> String {
+    fn walk(blocks: &[Block], markers: &HashMap<BlockId, CopyMarker>, out: &mut String) {
+        for b in blocks {
+            if let BlockKind::Table(t) = &b.kind {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&plain_table_text(t, markers));
+                continue;
+            }
+            let line = plain_block_line(b, markers);
+            if !line.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&line);
+            }
+            walk(&b.children, markers, out);
+            if let BlockKind::Board(bd) = &b.kind {
+                let t = bd.plain_text();
+                if !t.is_empty() {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&t);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(blocks, markers, &mut out);
+    out
 }
 
 pub fn ordered_number(siblings: &[Block], index: usize) -> u32 {
@@ -7595,11 +7855,13 @@ mod tests {
     }
 
     #[test]
-    fn inline_equation_backspace_respects_shortcuts_cr_and_clears_code_mark() {
+    fn inline_equation_backspace_selects_then_deletes_regardless_of_shortcuts_or_marks() {
         let mut c = doc("<title>T</title><p>hi <latex>x+1</latex></p>");
         let b = id(&c, 1);
         c.typing.md_shortcuts = false;
         c.sel = Selection::caret(Pos::new(b, c.len_of(b)));
+        c.backspace();
+        assert_eq!(c.sel, Selection { anchor: Pos::new(b, 3 + EQUATION.len()), head: Pos::new(b, 3) });
         c.backspace();
         assert_eq!(c.text_of(b).unwrap().text, "hi ");
 
@@ -7608,6 +7870,8 @@ mod tests {
         c2.sel = Selection::caret(Pos::new(b2, 0));
         c2.insert_equation("a\rb");
         c2.backspace();
+        assert_eq!(c2.sel, Selection { anchor: Pos::new(b2, EQUATION.len()), head: Pos::new(b2, 0) });
+        c2.backspace();
         assert_eq!(c2.text_of(b2).unwrap().text, "");
 
         let mut c3 = doc("<title>T</title><p>hi <latex>x</latex></p>");
@@ -7615,8 +7879,9 @@ mod tests {
         c3.text_mut(b3).unwrap().update_marks(3..3 + EQUATION.len(), |m| m.code = true);
         c3.sel = Selection::caret(Pos::new(b3, 3 + EQUATION.len()));
         c3.backspace();
-        assert_eq!(c3.text_of(b3).unwrap().text, "hi $x");
-        assert!(!c3.text_of(b3).unwrap().marks_at(4).code);
+        assert_eq!(c3.sel, Selection { anchor: Pos::new(b3, 3 + EQUATION.len()), head: Pos::new(b3, 3) });
+        c3.backspace();
+        assert_eq!(c3.text_of(b3).unwrap().text, "hi ");
         c3.check_invariants();
     }
 
@@ -7700,43 +7965,28 @@ mod tests {
     }
 
     #[test]
-    fn inline_equation_backspace_reverts_to_source_and_preserves_revisions() {
-        let mut c = doc("<title>T</title><p>hi <latex>x^2 + 1</latex> end</p>");
+    fn backspace_after_inline_equation_selects_before_deleting() {
+        let mut c = doc("<title>T</title><p>a<latex>E=mc^2</latex>b</p>");
         let b = id(&c, 1);
-        let eq_at = 3;
-        let after_eq = eq_at + EQUATION.len();
-        c.sel = Selection::caret(Pos::new(b, after_eq));
-        assert_eq!(c.equation_before_caret(), Some((Pos::new(b, eq_at), "x^2 + 1".into())));
-
-        let (d0, s0, eq0) = (c.display_gen, c.struct_gen, c.eq_gen);
+        let before = xml(&c);
+        let undo_len = c.undo.len();
+        c.sel = Selection::caret(Pos::new(b, 1 + EQUATION.len()));
+        assert_eq!(c.equation_before_caret(), Some((Pos::new(b, 1), "E=mc^2".into())));
         c.backspace();
-        assert_eq!(c.text_of(b).unwrap().text, "hi $x^2 + 1 end");
-        assert_eq!(c.sel, Selection::caret(Pos::new(b, eq_at + "$x^2 + 1".len())));
-        assert_eq!(c.struct_gen, s0);
-        assert_eq!(c.display_gen, d0 + 1);
-        assert_eq!(c.eq_gen, eq0 + 1);
-        assert_eq!(c.dirty_text_log_since(d0), Some(&[(d0 + 1, b)][..]));
-
+        assert_eq!(xml(&c), before);
+        assert_eq!(c.undo.len(), undo_len);
+        assert_eq!(c.sel, Selection { anchor: Pos::new(b, 1 + EQUATION.len()), head: Pos::new(b, 1) });
         c.backspace();
-        c.insert_text("2$");
-        assert!(c.markdown_inline_shortcut());
-        assert_eq!(c.equation_source(Pos::new(b, eq_at)).as_deref(), Some("x^2 + 2"));
-
+        assert_eq!(xml(&c), "<title>T</title>\n<p>ab</p>\n");
+        assert_eq!(c.sel, Selection::caret(Pos::new(b, 1)));
         assert!(c.undo());
-        assert!(c.undo());
-        assert!(c.undo());
-        assert_eq!(c.text_of(b).unwrap().text, "hi $x^2 + 1 end");
-        assert!(c.undo());
-        assert_eq!(c.equation_source(Pos::new(b, eq_at)).as_deref(), Some("x^2 + 1"));
-
-        c.sel = Selection { anchor: Pos::new(b, eq_at), head: Pos::new(b, after_eq) };
-        c.backspace();
-        assert_eq!(c.text_of(b).unwrap().text, "hi  end");
-
+        assert_eq!(xml(&c), before);
         let mut c2 = doc("<title>T</title><p></p>");
         let b2 = id(&c2, 1);
         c2.sel = Selection::caret(Pos::new(b2, 0));
         c2.insert_equation("");
+        c2.backspace();
+        assert_eq!(c2.sel, Selection { anchor: Pos::new(b2, EQUATION.len()), head: Pos::new(b2, 0) });
         c2.backspace();
         assert_eq!(c2.text_of(b2).unwrap().text, "");
 
@@ -7744,7 +7994,8 @@ mod tests {
         let b3 = id(&c3, 1);
         c3.sel = Selection::caret(Pos::new(b3, 0));
         c3.insert_equation("a\nb");
-        assert_eq!(c3.equation_before_caret(), Some((Pos::new(b3, 0), "a\nb".into())));
+        c3.backspace();
+        assert_eq!(c3.sel, Selection { anchor: Pos::new(b3, EQUATION.len()), head: Pos::new(b3, 0) });
         c3.backspace();
         assert_eq!(c3.text_of(b3).unwrap().text, "");
 
@@ -7754,6 +8005,84 @@ mod tests {
         assert_eq!(c4.equation_before_caret(), None);
         c4.backspace();
         assert_eq!(c4.text_of(b4).unwrap().text, "x ");
+    }
+
+    #[test]
+    fn markdown_display_equation_trigger_and_guards() {
+        let mut c = doc("<title>T</title><p></p>");
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        c.insert_text("$$");
+        let p = c.markdown_display_equation().expect("triggers on $$");
+        assert_eq!(p, Pos::new(b, 0));
+        assert_eq!(c.sel, Selection::caret(Pos::new(b, EQUATION.len())));
+        assert_eq!(c.equation_source(p).as_deref(), Some(""));
+        assert_eq!(c.block(b).unwrap().align, Align::Center);
+        assert_eq!(c.block(b).unwrap().kind, BlockKind::Text);
+        assert!(c.undo());
+        assert_eq!(xml(&c), "<title>T</title>\n<p>$$</p>\n");
+        assert_eq!(c.block(b).unwrap().align, Align::Left);
+        assert!(c.markdown_enter_shortcut());
+        c.set_equation_source(Pos::new(b, 0), "E = mc^2");
+        let md = crate::markdown::write_file(&c.doc, "", None);
+        assert_eq!(md, "$$\nE = mc^2\n$$\n");
+        let from_md = crate::markdown::parse_file(&md, "T", None);
+        assert_eq!(crate::markdown::write_file(&from_md, "", None), md);
+
+        let mut code = doc("<title>T</title><pre lang=\"rust\">$$</pre>");
+        let cb = id(&code, 1);
+        code.sel = Selection::caret(Pos::new(cb, 2));
+        assert_eq!(code.markdown_display_equation(), None);
+        let mut tbl = doc("<title>T</title><table><tr><td><p>$$</p></td></tr></table>");
+        let cell = tbl.units().into_iter().find(|u| u.id != TITLE).unwrap().id;
+        tbl.sel = Selection::caret(Pos::new(cell, 2));
+        assert_eq!(tbl.markdown_display_equation(), None);
+        let mut cal = doc("<title>T</title><callout><p>$$</p></callout>");
+        let inside = cal.units().into_iter().find(|u| u.id != TITLE).unwrap().id;
+        cal.sel = Selection::caret(Pos::new(inside, 2));
+        assert_eq!(cal.markdown_display_equation(), None);
+        let mut extra = doc("<title>T</title><p>$$x</p>");
+        extra.sel = Selection::caret(Pos::new(id(&extra, 1), 2));
+        assert_eq!(extra.markdown_display_equation(), None);
+        let mut off = doc("<title>T</title><p>$$</p>");
+        off.typing.md_shortcuts = false;
+        off.sel = Selection::caret(Pos::new(id(&off, 1), 2));
+        assert_eq!(off.markdown_display_equation(), None);
+    }
+
+    #[test]
+    fn copy_preserves_ordered_list_numbers_and_markdown_table_pipes() {
+        use crate::editor::table_ops::{CellSel, CellSelKind};
+        let mut c = doc("<title>T</title><ol><li>first</li><li>second</li><li>third</li></ol>");
+        let b1 = id(&c, 1);
+        let b2 = id(&c, 2);
+        let b3 = id(&c, 3);
+        c.sel = Selection { anchor: Pos::new(b2, 0), head: Pos::new(b3, 5) };
+        assert_eq!(c.copied().unwrap().0, "2. second\n3. third");
+        c.sel = Selection { anchor: Pos::new(b1, 1), head: Pos::new(b1, 4) };
+        assert_eq!(c.copied().unwrap().0, "irs");
+        c.select_blocks(b1, b2);
+        assert_eq!(c.copied().unwrap().0, "1. first\n2. second");
+
+        let mut tc = doc(
+            "<title>T</title><table><thead><tr><th><p>Name</p></th><th><p>Role</p></th><th><p>Note</p></th></tr></thead>\
+             <tbody><tr><td><p>Alice</p></td><td><p>Dev</p></td><td><p>a|b</p></td></tr>\
+             <tr><td><p>Bob</p></td><td><p>PM</p></td><td><p>ok</p></td></tr></tbody></table>",
+        );
+        let tid = tc.doc.blocks[0].id;
+        tc.select_cells(CellSel { table: tid, anchor: (0, 0), head: (1, 1), kind: CellSelKind::Range });
+        assert_eq!(tc.copied().unwrap().0, "| Name | Role |\n| --- | --- |\n| Alice | Dev |");
+        tc.cell_sel = None;
+        tc.select_blocks(tid, tid);
+        assert_eq!(tc.copied().unwrap().0, "| Name | Role | Note |\n| --- | --- | --- |\n| Alice | Dev | a\\|b |\n| Bob | PM | ok |");
+        tc.clear_block_sel();
+        let us = tc.units();
+        let c00 = us[1].id;
+        let c11 = us[5].id;
+        tc.sel = Selection { anchor: Pos::new(c00, 0), head: Pos::new(c11, 3) };
+        assert_eq!(tc.copied().unwrap().0, "| Name | Role | Note |\n| --- | --- | --- |\n| Alice | Dev |  |");
+        tc.sel = Selection { anchor: Pos::new(c00, 0), head: Pos::new(c00, 4) };
+        assert_eq!(tc.copied().unwrap().0, "Name");
     }
 
     #[test]
