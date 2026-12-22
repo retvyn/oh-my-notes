@@ -42,7 +42,6 @@ impl Diagram {
         }))
     }
 
-    #[allow(dead_code)]
     pub fn png(&self, renderer: SvgRenderer) -> Option<Image> {
         let data = renderer.render_single_frame(self.image.bytes(), 1. / SMOOTH_SVG_SCALE_FACTOR).ok()?;
         let size = data.size(0);

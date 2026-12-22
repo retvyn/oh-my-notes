@@ -376,7 +376,7 @@ struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, 
     files: Vec<String>,
     comments: usize, tags: Vec<String>, aliases: Vec<String> }
 
-const PARSED_CACHE: u32 = 12;
+const PARSED_CACHE: u32 = 13;
 
 type ParsedMap = HashMap<String, (web_time::SystemTime, u64, Parsed)>;
 
@@ -6338,7 +6338,7 @@ mod tests {
 
     #[test]
     fn parsed_cache_digest_follows_parsed_cache() {
-        const DIGEST: (u32, &str) = (12, "0d4bdb9cb22bff9c5cd61d2f");
+        const DIGEST: (u32, &str) = (13, "da5359c3e94927f0132ee09e");
         let lib = Lib::new("listcache-digest");
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         crate::vfs::create_dir_all(lib.0.join("vault/Folder")).unwrap();

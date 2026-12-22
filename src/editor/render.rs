@@ -1425,7 +1425,7 @@ impl R<'_> {
                 .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
                     let (diagram, renderer) = (d.clone(), cx.svg_renderer());
-                    let png = cx.background_executor().spawn(async move { diagram_png(&diagram, renderer) });
+                    let png = cx.background_executor().spawn(async move { diagram.png(renderer) });
                     cx.spawn(async move |editor, cx| {
                         let image = png.await;
                         let _ = editor.update(cx, |e, cx| {
@@ -2671,19 +2671,6 @@ fn expose_selection(tree: &mut gpui::A11ySubtreeBuilder, text: String) {
             focus: TextPosition { node, character_index: count },
         });
     }
-}
-
-fn diagram_png(diagram: &crate::mermaid::Diagram, renderer: SvgRenderer) -> Option<Image> {
-    let data = renderer.render_single_frame(diagram.image.bytes(), 1. / SMOOTH_SVG_SCALE_FACTOR).ok()?;
-    let size = data.size(0);
-    let mut pixels = data.as_bytes(0)?.to_vec();
-    for p in pixels.as_chunks_mut::<4>().0 {
-        p.swap(0, 2);
-    }
-    let img = image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, pixels)?;
-    let mut png = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    Some(Image::from_bytes(ImageFormat::Png, png.into_inner()))
 }
 
 pub(super) fn code_hscroll_reveal_x(
