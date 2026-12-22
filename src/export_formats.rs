@@ -16,6 +16,21 @@ pub fn is_mdz_path(path: &Path) -> bool {
     mdz::is_mdz_path(path)
 }
 
+fn transcode_image_to_png(bytes: &[u8], ext: &str) -> Option<(Vec<u8>, u32, u32)> {
+    let png_bytes = match ext {
+        "svg" => crate::editor::image::svg_to_png(bytes).ok()?,
+        _ => {
+            let img = image::load_from_memory(bytes).ok()?;
+            let (w, h) = (img.width(), img.height());
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+            return Some((out.into_inner(), w, h));
+        }
+    };
+    let (w, h) = fdl_core::docx_export::sniff_dimensions(&png_bytes, "png").unwrap_or((0, 0));
+    Some((png_bytes, w, h))
+}
+
 pub fn export_docx_file(
     doc: &Document,
     dest: &Path,
@@ -28,6 +43,7 @@ pub fn export_docx_file(
         base_dir,
         sub_pages,
         author: None,
+        transcode_to_png: Some(&transcode_image_to_png),
     };
     docx_export::export_docx_to(doc, dest, &opts)
 }
@@ -158,6 +174,25 @@ impl MdzRegistry {
         Some(save_mdz_session_force(session, doc, library_dir))
     }
 
+    pub fn register_staged_asset(&self, doc_id: &str, abs_path: &Path) -> bool {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = map.get_mut(doc_id) else { return false };
+        let staging = session.staging_dir().fs_canonicalize().unwrap_or_else(|_| session.staging_dir().to_path_buf());
+        let cand = abs_path.fs_canonicalize().unwrap_or_else(|_| abs_path.to_path_buf());
+        if let Ok(rel) = cand.strip_prefix(&staging) {
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !rel_str.is_empty() {
+                session.register_preserved(rel_str);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn close_doc(&mut self, doc_id: &str) -> Result<()> {
         let removed = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(doc_id);
         if let Some(session) = removed {
@@ -168,13 +203,20 @@ impl MdzRegistry {
 }
 
 fn downloads_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Downloads"))
-        .unwrap_or_default()
+    dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default()
 }
 
 fn safe_file_stem(doc: &Document) -> String {
-    display_title(&doc.title.text).replace(['/', ':', '\\'], "_")
+    let cleaned: String = display_title(&doc.title.text)
+        .chars()
+        .map(|c| match c {
+            '/' | ':' | '\\' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() { "untitled".to_string() } else { trimmed.to_string() }
 }
 
 fn pick_save_path(suggested_name: &str, cx: &mut App) -> impl std::future::Future<Output = Option<PathBuf>> + use<> {
@@ -317,9 +359,15 @@ impl Workspace {
             }
         };
         let entry_path = session.entry_path();
+        let display_name = session.manifest().title.clone();
         match self.store.open_local(&entry_path) {
             Ok(id) => {
                 self.entries.set(self.store.list());
+                if !display_name.trim().is_empty()
+                    && let Some(e) = self.entries.edit().iter_mut().find(|e| e.id == id)
+                {
+                    e.title = display_name;
+                }
                 self.sort();
                 cx.notify();
                 Some((id, session))

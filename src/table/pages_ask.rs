@@ -6,6 +6,7 @@ pub(crate) struct PagesAsk {
     title: &'static str,
     delete: bool,
     body: Option<String>,
+    before: Option<Rc<dyn Fn(&mut TableView, &mut Context<TableView>)>>,
     run: Rc<dyn Fn(&mut Doc)>,
 }
 
@@ -20,12 +21,26 @@ impl TableView {
             })
         };
         if n == 0 { self.edit(cx, run); return }
-        self.pages_ask = Some(PagesAsk { n, title, delete, body: None, run: Rc::new(run) });
+        self.pages_ask = Some(PagesAsk { n, title, delete, body: None, before: None, run: Rc::new(run) });
         cx.notify();
     }
 
-    pub(crate) fn ask_then(&mut self, title: &'static str, body: String, cx: &mut Context<Self>, run: impl Fn(&mut Doc) + 'static) {
-        self.pages_ask = Some(PagesAsk { n: 0, title, delete: true, body: Some(body), run: Rc::new(run) });
+    pub(crate) fn ask_then_with(
+        &mut self,
+        title: &'static str,
+        body: String,
+        cx: &mut Context<Self>,
+        before: impl Fn(&mut TableView, &mut Context<TableView>) + 'static,
+        run: impl Fn(&mut Doc) + 'static,
+    ) {
+        self.pages_ask = Some(PagesAsk {
+            n: 0,
+            title,
+            delete: true,
+            body: Some(body),
+            before: Some(Rc::new(before)),
+            run: Rc::new(run),
+        });
         cx.notify();
     }
 }
@@ -33,12 +48,16 @@ impl TableView {
 pub(crate) fn render(v: &TableView, window: &mut Window, cx: &Context<TableView>) -> Option<AnyElement> {
     let a = v.pages_ask.as_ref()?;
     let body = a.body.clone().unwrap_or_else(|| crate::localized_format!("会修改 {} 篇文档。每篇改动前的样子留在它的版本历史里，撤销可以一次改回。", "This changes {} documents. Each keeps how it was in its version history, and undo puts them all back at once.", a.n));
+    let before = a.before.clone();
     let run = a.run.clone();
     let ok = if a.delete { crate::design::Button::destructive("tb-pages-ok").label(tr("删除", "Delete")) } else { crate::design::Button::primary("tb-pages-ok").label(tr("确定", "OK")) };
     let buttons = div().flex().items_center().justify_end().gap(px(8.))
         .child(crate::design::Button::outline("tb-pages-cancel").label(tr("取消", "Cancel")).on_click(cx.listener(|v, _, _, cx| { v.pages_ask = None; cx.notify(); })))
         .child(ok.on_click(cx.listener(move |v, _, window, cx| {
             v.pages_ask = None;
+            if let Some(before) = before.as_ref() {
+                before(v, cx);
+            }
             let run = run.clone();
             v.edit(cx, move |d| run(d));
             v.col_sel.clear();

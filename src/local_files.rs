@@ -208,7 +208,14 @@ impl Incoming {
     pub fn push_urls(&self, urls: Vec<String>) {
         if urls.is_empty() { return }
         let (links, files): (Vec<String>, Vec<String>) = urls.into_iter().partition(|u| is_link(u));
-        let paths = files.iter().filter_map(|u| u.strip_prefix("file://")).map(|p| PathBuf::from(crate::markdown::percent_decode(p.trim_end_matches('/'))));
+        let paths = files.iter().filter_map(|u| {
+            let raw = u.strip_prefix("file://")?;
+            let mut decoded = crate::markdown::percent_decode(raw.trim_end_matches('/'));
+            if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
+                decoded.remove(0);
+            }
+            Some(PathBuf::from(decoded))
+        });
         let mut q = self.0.borrow_mut();
         q.0.extend(paths.filter(|p| is_openable_local(p) || p.fs_is_dir()));
         q.1.extend(links);

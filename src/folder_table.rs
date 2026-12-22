@@ -26,6 +26,17 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn has_unsaved_folder_tables(&self, cx: &App) -> bool {
+        self.folder_page.tables.0.borrow().values().any(|o| o.view.read(cx).has_unsaved_editors())
+    }
+
+    pub(crate) fn close_locked_crypto_folder_tables(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<Entity<TableView>> = self.folder_page.tables.0.borrow().values().map(|o| o.view.clone()).collect();
+        for view in views {
+            view.update(cx, |v, cx| v.close_locked_crypto_editors(cx));
+        }
+    }
+
     pub(crate) fn folder_table_focused(&self, window: &Window, cx: &App) -> bool {
         self.folder_page.tables.0.borrow().values().any(|o| o.view.read(cx).focus.contains_focused(window, cx))
     }

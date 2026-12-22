@@ -1677,6 +1677,11 @@ pub fn sync_profile_with_backend(
                         });
                         Ok(())
                     };
+                    let is_vault_manifest = rel == crate::doc_crypto::FOLDER_MANIFEST_FILE
+                        || rel.ends_with(&format!("/{}", crate::doc_crypto::FOLDER_MANIFEST_FILE));
+                    if is_vault_manifest {
+                        apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, None, &mut outcome, &mut next_files, &mut missing_etag_uploads)?;
+                    } else {
                     match settings.conflict {
                         ConflictStrategy::SmartMerge => {
                             let kind = Kind::of_name(rel);
@@ -1743,6 +1748,7 @@ pub fn sync_profile_with_backend(
                         }
                         ConflictStrategy::KeepLocal => push_local_win(&mut outcome, &mut next_files, &mut missing_etag_uploads)?,
                         ConflictStrategy::KeepRemote => pull_remote_win(r.mtime_ms, &mut outcome, &mut next_files)?,
+                    }
                     }
                     state_dirty = true;
                 }
@@ -2950,6 +2956,9 @@ fn write_local_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> 
 
 fn delete_local_file(root: &Path, rel: &str) -> Result<(), String> {
     let path = rel_to_path(root, rel)?;
+    if crate::lock::lock_flag(&path) {
+        return Err(format!("delete {rel}: file is locked"));
+    }
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

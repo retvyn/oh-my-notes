@@ -66,7 +66,9 @@ pub fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
 
 #[cfg(not(target_family = "wasm"))]
 fn write_via_temp<T>(dest: &Path, prefix: &str, suffix: &str, f: impl FnOnce(std::fs::File) -> Result<T>) -> Result<T> {
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent).with_context(|| format!("创建目录失败：{}", parent.display()))?;
     }
     let tmp = dest.with_file_name(format!("{prefix}{}-{}{suffix}", std::process::id(), uuid::Uuid::new_v4()));

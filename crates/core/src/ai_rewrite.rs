@@ -1261,15 +1261,17 @@ pub fn consume_sse_stream<R: BufRead>(
         let payload = data.join("\n");
         data.clear();
         let name = ev.take();
-        match parse_protocol_sse(protocol, name.as_deref(), &payload)? {
-            SseEvent::Delta(chunk) => {
+        match parse_protocol_sse(protocol, name.as_deref(), &payload) {
+            Ok(SseEvent::Delta(chunk)) => {
                 out.push_str(&chunk);
                 cb(&chunk);
                 Ok(false)
             }
-            SseEvent::Done => Ok(true),
-            SseEvent::Ignore => Ok(false),
-            SseEvent::Error(msg) => Err(AiError::Http { status: 200, message: msg }),
+            Ok(SseEvent::Done) => Ok(true),
+            Ok(SseEvent::Ignore) => Ok(false),
+            Ok(SseEvent::Error(msg)) => Err(AiError::Http { status: 200, message: msg }),
+            Err(_) if !out.is_empty() => Ok(false),
+            Err(err) => Err(err),
         }
     };
 
@@ -1399,8 +1401,8 @@ fn build_ureq_agent(url: &ValidatedUrl, timeout_secs: u64, proxy_url: Option<&st
         .https_only(!url.is_loopback)
         .max_redirects(0)
         .proxy(proxy)
-        .timeout_connect(Some(std::time::Duration::from_secs(15)))
-        .timeout_per_read(Some(std::time::Duration::from_secs(timeout)))
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .timeout_per_read(Some(std::time::Duration::from_secs(timeout.min(30))))
         .timeout_per_write(Some(std::time::Duration::from_secs(30)))
         .timeout_global(Some(std::time::Duration::from_secs(global)))
         .user_agent(concat!("Oh My Notes/", env!("CARGO_PKG_VERSION")))
@@ -1860,6 +1862,7 @@ pub struct RewriteTarget {
     pub original_text: String,
     pub context_before: Option<String>,
     pub context_after: Option<String>,
+    pub doc_generation: u64,
 }
 
 pub fn capture_target(core: &Core) -> Option<RewriteTarget> {
@@ -1911,6 +1914,7 @@ pub fn capture_target(core: &Core) -> Option<RewriteTarget> {
         original_text,
         context_before,
         context_after,
+        doc_generation: core.generation,
     })
 }
 
@@ -1926,10 +1930,27 @@ pub fn apply_replace(core: &mut Core, target: &RewriteTarget, proposal: &str) ->
     }
     if let Some(ids) = &target.block_sel {
         let valid: Vec<BlockId> = ids.iter().copied().filter(|id| core.path(*id).is_some()).collect();
+        if valid.len() != ids.len() {
+            return false;
+        }
+        if core.generation != target.doc_generation {
+            let mut parts = Vec::new();
+            for id in core.text_blocks_in(&valid) {
+                if let Some(t) = core.text_of(id) {
+                    parts.push(t.plain_text());
+                }
+            }
+            if parts.join("\n") != target.original_text {
+                return false;
+            }
+        }
         if let (Some(&first), Some(&last)) = (valid.first(), valid.last()) {
+            core.begin_group();
             core.select_range(first, last);
+            core.extra_sels.clear();
             core.paste_over_block_sel();
             core.paste_markdown(proposal);
+            core.end_group();
             return true;
         }
         return false;
@@ -1937,7 +1958,20 @@ pub fn apply_replace(core: &mut Core, target: &RewriteTarget, proposal: &str) ->
     let (Some(anchor), Some(head)) = (clamp_pos(core, target.sel.anchor), clamp_pos(core, target.sel.head)) else {
         return false;
     };
+    if core.generation != target.doc_generation {
+        let prev_sel = core.sel;
+        let prev_bs = core.block_sel;
+        core.block_sel = None;
+        core.sel = Selection { anchor, head };
+        let current = core.selected_text();
+        core.sel = prev_sel;
+        core.block_sel = prev_bs;
+        if current != target.original_text {
+            return false;
+        }
+    }
     core.block_sel = None;
+    core.extra_sels.clear();
     core.sel = Selection { anchor, head };
     core.paste_markdown(proposal);
     true
@@ -2529,5 +2563,25 @@ mod tests {
         assert!(apply_replace(&mut core, &bs_target, "Replaced both blocks."));
         assert_eq!(core.doc.blocks.len(), 1);
         assert_eq!(core.doc.blocks[0].text.plain_text(), "Replaced both blocks.");
+        assert!(core.undo(), "block-mode replace should undo in a single step");
+        assert_eq!(core.doc.blocks.len(), 2);
+        assert_eq!(core.doc.blocks[0].text.plain_text(), "Updated first.");
+        assert_eq!(core.doc.blocks[1].text.plain_text(), "Second paragraph.");
+
+        let stale_target = capture_target(&core).unwrap();
+        core.sel = Selection::caret(Pos::new(b0, 0));
+        core.insert_text("MUTATED ");
+        assert!(
+            !apply_replace(&mut core, &stale_target, "Stale proposal"),
+            "apply_replace must reject stale target after document changed"
+        );
+        assert!(core.doc.blocks[0].text.plain_text().starts_with("MUTATED "));
+
+        core.sel = Selection { anchor: Pos::new(b0, 0), head: Pos::new(b0, 7) };
+        let mc_target = capture_target(&core).unwrap();
+        core.add_cursor(Pos::new(b1, 0));
+        assert!(apply_replace(&mut core, &mc_target, "CLEAN"));
+        assert!(!core.has_extra_cursors(), "apply_replace must clear extra cursors");
+        assert_eq!(core.doc.blocks[1].text.plain_text(), "Second paragraph.");
     }
 }

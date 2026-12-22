@@ -243,6 +243,28 @@ impl Editor {
         }
     }
 
+    pub fn has_unsaved_board_drawer(&self, cx: &App) -> bool {
+        self.boards.open.as_ref().is_some_and(|(_, v, _)| v.read(cx).has_unsaved_drawer())
+    }
+
+    pub fn sync_board_lock(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, view, _)) = &self.boards.open {
+            let view = view.clone();
+            view.update(cx, |v, cx| v.sync_drawer_lock(cx));
+        }
+    }
+
+    pub fn close_locked_crypto_board(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, view, _)) = &self.boards.open {
+            let view = view.clone();
+            view.update(cx, |v, cx| v.close_locked_encrypted_drawer(cx));
+        }
+    }
+
+    pub fn has_locked_encrypted_board(&self, store: &crate::shared_store::SharedStore, cx: &App) -> bool {
+        self.boards.open.as_ref().is_some_and(|(_, v, _)| v.read(cx).has_locked_encrypted_drawer(store))
+    }
+
     pub(super) fn board_el(&self) -> Option<AnyElement> {
         let (_, view, _) = self.boards.open.as_ref()?;
         Some(view.clone().into_any_element())

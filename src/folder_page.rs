@@ -510,6 +510,7 @@ struct Level { key: (u64, u64), parent: Option<String>, order: Order, entries: R
 impl FolderPage {
     pub(crate) fn clear_thumbs(&self) {
         self.thumbs.borrow_mut().clear();
+        self.thumb_queue.borrow_mut().clear();
     }
 }
 
@@ -1190,6 +1191,11 @@ impl Workspace {
                             .when_some(check, |d, c| d.child(c.mr(px(12.))))
                             .child(entry_icon(e))
                             .child(div().min_w_0().text_size(px(crate::theme::ui_font() + 2.)).line_height(px(((crate::theme::ui_font() + 2.) * 1.46).round())).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(display_title(&e.title))))
+                            .when(ws.store.is_encrypted(e.note.as_deref().unwrap_or(&e.id)), |d| {
+                                let target = e.note.as_deref().unwrap_or(&e.id);
+                                let locked = !ws.store.is_unlocked(target);
+                                d.child(icon("lock", 13., if locked { crate::design::color::warning() } else { crate::design::color::muted_foreground() }).ml(px(6.)).flex_none())
+                            })
                             .when(e.meta.pinned, |d| d.child(icon("pin-filled", 14., Theme::pinned()).ml(px(6.)))),
                     );
                 for c in &cols {
@@ -1253,6 +1259,46 @@ impl Workspace {
     }
 
     fn thumb_page_with(&self, e: &Entry, thumb: &Thumb, pad: f32, indent: f32, h: f32) -> Div {
+        let target_id = e.note.as_deref().unwrap_or(&e.id);
+        if self.store.is_encrypted(target_id) {
+            let locked = !self.store.is_unlocked(target_id);
+            let title = display_title(&e.title);
+            return div()
+                .size_full()
+                .p(px(pad))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(px(indent))
+                        .child(icon("lock", 13., if locked { crate::design::color::warning() } else { crate::design::color::muted_foreground() }).flex_none())
+                        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::BOLD).child(ui_text(title))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .child(icon("lock", 26., if locked { crate::design::color::warning() } else { Theme::text_placeholder() }))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::ui_font()))
+                                .text_color(Theme::text_placeholder())
+                                .child(ui_text(if locked {
+                                    crate::settings::tr("已加密文档", "Encrypted document")
+                                } else {
+                                    crate::settings::tr("已解锁加密文档", "Unlocked encrypted document")
+                                })),
+                        ),
+                );
+        }
         if thumb.blocks.is_empty() && e.title.trim().is_empty() {
                 div()
                     .size_full()

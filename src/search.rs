@@ -648,7 +648,8 @@ pub(crate) fn sync_entry_from_doc(entry: &mut Entry, doc: &fdl_core::model::Docu
 }
 
 impl Workspace {
-    pub(crate) fn sync_open_search_entry(&mut self, cx: &App) {
+    pub(crate) fn sync_open_search_entry(&mut self, cx: &mut Context<Self>) {
+        self.land_markdown_rest(cx);
         let mut dirty: Vec<(String, Entity<crate::editor::view::Editor>)> = vec![];
         if self.unsaved && let (Some(id), Some(ed)) = (&self.current, &self.editor) && !self.store.is_encrypted(id) {
             dirty.push((id.clone(), ed.clone()));

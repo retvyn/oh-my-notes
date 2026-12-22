@@ -105,19 +105,34 @@ impl Store {
             }
             match (from, to) {
                 (Some(_), None) => {
+                    self.ensure_can_delete(&c.id)?;
+                    self.ensure_crypto_subtree_unlocked(&c.id)?;
                     anyhow::ensure!(!self.trash.contains_key(&c.id) && !self.trash_path(&c.id).fs_try_exists()?, "回收站存在冲突，未覆盖");
                     projected.remove(&c.id);
                 }
                 (None, Some(target)) => {
+                    self.ensure_open_folder(target.parent.as_deref())?;
+                    self.ensure_vault_unlocked_for_parent(target.parent.as_deref())?;
                     let saved = self.trash.get(&c.id).ok_or_else(|| anyhow::anyhow!("恢复内容已不在回收站，无法重做或撤销"))?;
                     anyhow::ensure!(target.folder || self.trash_path(&c.id).fs_is_file(), "恢复内容已不在回收站，无法重做或撤销");
                     let mut meta = saved.meta.clone();
                     meta.parent = target.parent.clone(); meta.order = target.order; meta.top_order = target.top_order;
                     projected.insert(c.id.clone(), meta);
                 }
-                (Some(from), Some(to)) if from.place() != to.place() => {
-                    let m = projected.get_mut(&c.id).unwrap();
-                    m.parent = to.parent.clone(); m.order = to.order; m.top_order = to.top_order;
+                (Some(from), Some(to)) => {
+                    if from.parent != to.parent {
+                        self.ensure_can_move(&c.id, to.parent.as_deref())?;
+                        self.ensure_crypto_move_allowed(&c.id, to.parent.as_deref())?;
+                    }
+                    if from.title != to.title {
+                        self.ensure_unlocked(&c.id)?;
+                        self.ensure_open_folder(to.parent.as_deref())?;
+                        self.ensure_crypto_subtree_unlocked(&c.id)?;
+                    }
+                    if from.place() != to.place() {
+                        let m = projected.get_mut(&c.id).unwrap();
+                        m.parent = to.parent.clone(); m.order = to.order; m.top_order = to.top_order;
+                    }
                 }
                 _ => {}
             }
@@ -149,12 +164,11 @@ impl Store {
                 }
                 if from.title != to.title {
                     if !to.folder && !self.index[&c.id].markdown && !self.index[&c.id].local() {
-                        let path = self.path(&c.id);
-                        let text = crate::vfs::read_to_string(&path)?;
+                        let text = self.read_doc_text(&c.id)?;
                         let mut doc = docxml::parse(&text)?;
                         doc.title = crate::model::RichText::plain(&to.title);
                         let out = docxml::serialize(&doc);
-                        if out != text { self.keep_version(&c.id, &text, true); write_atomic(&path, out.as_bytes())?; }
+                        if out != text { self.keep_version(&c.id, &text, true); self.write_doc_bytes(&c.id, out.as_bytes())?; }
                     }
                     self.follow_title(&c.id, &to.title, true)?;
                     if let Some(m) = self.index.get_mut(&c.id) { m.modified = now(); }

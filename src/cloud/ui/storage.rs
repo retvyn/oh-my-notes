@@ -155,15 +155,15 @@ impl SpaceBindings {
     }
 
     fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent).map_err(|e| format!("create space bindings dir: {e}"))?;
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("serialize space bindings: {e}"))?;
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
         std::fs::write(&tmp, &bytes).map_err(|e| format!("write space bindings: {e}"))?;
-        #[cfg(windows)]
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path).map_err(|e| {
+        fdl_core::zip_io::replace_file(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("save space bindings: {e}")
         })

@@ -28,6 +28,7 @@ impl Store {
         let _lock = self.begin_write()?;
         self.validate_folder(None, parent)?;
         self.ensure_open_folder(parent)?;
+        self.ensure_vault_unlocked_for_parent(parent)?;
         let id = uuid::Uuid::new_v4().to_string();
         let t = now();
         if self.flat {

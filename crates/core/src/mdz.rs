@@ -255,7 +255,7 @@ impl MdzSession {
             let now = crate::time::now();
             let parsed_manifest = read_manifest(&staging_dir, &extracted)?;
             let entry_name = resolve_entry_name(parsed_manifest.as_ref(), &extracted)?;
-            let entry_abs = staging_dir.join(&entry_name);
+            let entry_abs = join_rel(&staging_dir, &entry_name);
             let raw_md = crate::store::read_bounded(&entry_abs, MAX_MDZ_ENTRY_BYTES)
                 .with_context(|| format!("读取 .mdz 主文档失败：{entry_name}"))?;
             let markdown_text = String::from_utf8(raw_md)
@@ -341,7 +341,7 @@ impl MdzSession {
     }
 
     pub fn entry_path(&self) -> PathBuf {
-        self.staging_dir.join(&self.entry_name)
+        join_rel(&self.staging_dir, &self.entry_name)
     }
 
     pub fn manifest(&self) -> &MdzManifest {
@@ -358,6 +358,12 @@ impl MdzSession {
 
     pub fn fingerprint(&self) -> &ArchiveFingerprint {
         &self.fingerprint
+    }
+
+    pub fn register_preserved(&mut self, rel: String) {
+        if rel != self.entry_name && rel != MANIFEST_ENTRY {
+            self.preserved_entries.insert(rel);
+        }
     }
 
     pub fn preserved_entries(&self) -> &BTreeSet<String> {
@@ -451,7 +457,7 @@ pub fn save_mdz_atomic(session: &mut MdzSession, doc: &Document, opts: &MdzSaveO
     rewrite_document_assets_from_entry(&mut staged_doc, &mut collector, &entry_dir_rel);
 
     for (rel, bytes) in &collector.assets {
-        let dest = session.staging_dir.join(rel);
+        let dest = join_rel(&session.staging_dir, rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -488,7 +494,7 @@ pub fn save_mdz_atomic(session: &mut MdzSession, doc: &Document, opts: &MdzSaveO
         if safe == session.entry_name || safe == MANIFEST_ENTRY {
             continue;
         }
-        let abs = session.staging_dir.join(&safe);
+        let abs = join_rel(&session.staging_dir, &safe);
         if abs.fs_is_file() {
             if safe.starts_with("assets/") {
                 asset_list.push(safe.clone());
@@ -624,6 +630,22 @@ fn verify_mdz_archive(
     Ok(())
 }
 
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        out.push(seg);
+    }
+    out
+}
+
+fn normalize_leading_dot_slash(raw: &str) -> &str {
+    let mut s = raw.trim();
+    while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix(".\\")) {
+        s = rest;
+    }
+    s
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn extract_archive_safely(archive_path: &Path, staging_dir: &Path) -> Result<Vec<String>> {
     let mut arc = crate::zip_io::ZipArchive::open_file(archive_path)?;
@@ -638,7 +660,11 @@ fn extract_archive_safely(archive_path: &Path, staging_dir: &Path) -> Result<Vec
 
     for entry in arc.entries.clone() {
         anyhow::ensure!(!entry.is_symlink, ".mdz 归档包含不安全的符号链接：{}", entry.name);
-        let safe_rel = crate::zip_io::validate_safe_rel_path(&entry.name)?;
+        let entry_clean = normalize_leading_dot_slash(&entry.name);
+        if entry_clean.is_empty() && entry.is_dir {
+            continue;
+        }
+        let safe_rel = crate::zip_io::validate_safe_rel_path(entry_clean)?;
         if entry.is_dir {
             continue;
         }
@@ -653,7 +679,7 @@ fn extract_archive_safely(archive_path: &Path, staging_dir: &Path) -> Result<Vec
             .ok_or_else(|| anyhow::anyhow!(".mdz 归档总大小溢出"))?;
         anyhow::ensure!(total_bytes <= MAX_MDZ_TOTAL_BYTES, ".mdz 归档解压总大小超出安全限制");
 
-        let dest = canonical_root.join(&safe_rel);
+        let dest = join_rel(&canonical_root, &safe_rel);
         let Some(parent) = dest.parent() else {
             anyhow::bail!(".mdz 归档目标路径无效：{safe_rel}");
         };
@@ -692,7 +718,7 @@ fn resolve_entry_name(manifest: Option<&MdzManifest>, extracted: &[String]) -> R
     if let Some(m) = manifest
         && !m.entry.trim().is_empty()
     {
-        let safe = crate::zip_io::validate_safe_rel_path(&m.entry)?;
+        let safe = crate::zip_io::validate_safe_rel_path(normalize_leading_dot_slash(&m.entry))?;
         if extracted.iter().any(|p| p == &safe) {
             return Ok(safe);
         }
@@ -761,7 +787,9 @@ impl<'a> AssetCollector<'a> {
         {
             return None;
         }
-        let Some(found) = locate_local_file(src, self.library_dir, self.base_dir) else {
+        let Some(found) = locate_local_file(src, self.library_dir, self.base_dir)
+            .or_else(|| self.staging_root.and_then(|sr| locate_local_file(src, Some(sr), self.base_dir)))
+        else {
             if require_exists {
                 self.missing.insert(src.to_string());
             }
@@ -1254,7 +1282,8 @@ mod tests {
 
         let mut edited = sess.document().clone();
         edited.blocks.push(Block::text("Edited under docs/index.md"));
-        sess.save_atomic(&edited, None).unwrap();
+        let save_rep = sess.save_atomic(&edited, None).unwrap();
+        assert!(save_rep.missing_assets.is_empty(), "nested entry relative assets must not be flagged missing: {:?}", save_rep.missing_assets);
 
         let reopened = MdzSession::open_in(&nested_path, &dir.join("stage2")).unwrap();
         assert_eq!(reopened.entry_name(), "docs/index.md");
@@ -1275,5 +1304,30 @@ mod tests {
         let names: Vec<String> = collide_arc.entries.iter().map(|e| e.name.clone()).collect();
         assert!(names.contains(&"assets/note.md".into()));
         assert!(names.contains(&"assets/note (2).md".into()));
+    }
+
+    #[test]
+    fn mdz_handles_dot_slash_entry_and_register_preserved() {
+        let dir = crate::vfs::TestDir::new("fdl-mdz-dot-slash");
+        let arc_path = dir.join("dotslash.mdz");
+        let mut zw = crate::zip_io::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zw.add_bytes("./index.md", b"# DotSlash\n\nBody\n", 0).unwrap();
+        zw.add_bytes("./assets/pic.png", b"\x89PNG\r\n\x1a\nfake", 0).unwrap();
+        let (buf, _) = zw.finish().unwrap();
+        std::fs::write(&arc_path, buf.into_inner()).unwrap();
+
+        let mut sess = MdzSession::open_in(&arc_path, &dir.join("stage")).unwrap();
+        assert_eq!(sess.entry_name(), "index.md");
+        assert!(sess.document().plain_text().contains("Body"));
+
+        let extra_path = sess.staging_dir().join("assets").join("extra.png");
+        std::fs::create_dir_all(extra_path.parent().unwrap()).unwrap();
+        std::fs::write(&extra_path, b"\x89PNG\r\n\x1a\nextra").unwrap();
+        sess.register_preserved("assets/extra.png".into());
+        let doc = sess.document().clone();
+        sess.save_atomic(&doc, None).unwrap();
+
+        let saved_arc = ZipArchive::open_file(&arc_path).unwrap();
+        assert!(saved_arc.entries.iter().any(|e| e.name == "assets/extra.png"));
     }
 }

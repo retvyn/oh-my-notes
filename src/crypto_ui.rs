@@ -300,6 +300,7 @@ impl CryptoDialog {
                 let mut f = TextField::new(hint, cx);
                 f.max_len = Some(MAX_DOC_PASSWORD);
                 f.masked = true;
+                f.tab_events = true;
                 f
             })
         };
@@ -430,6 +431,13 @@ impl CryptoDialog {
     }
 
     pub fn render(&self, window: &Window, cx: &App, dialog_focus: &crate::design::DialogFocus, callbacks: CryptoDialogCallbacks) -> AnyElement {
+        let primary = match self.kind {
+            CryptoDialogKind::SetPassword => &self.new_field,
+            CryptoDialogKind::Unlock | CryptoDialogKind::ChangePassword | CryptoDialogKind::RemovePassword => {
+                &self.current_field
+            }
+        };
+        crate::design::focus::autofocus(&primary.focus_handle(cx));
         let g = geo();
         let name = self.target.display_name();
         let is_folder = self.target.is_folder();

@@ -40,8 +40,23 @@ fn windows(cx: &App) -> Vec<WindowHandle<Workspace>> { cx.windows().into_iter().
 fn targets(cx: &mut App, windows: &[WindowHandle<Workspace>]) -> Vec<Target> {
     let mut t: Vec<Target> = cx.global::<SharedStore>().top_keys_dirs().into_iter().map(|(_, path)| Target { path, deep: true }).collect();
     for w in windows {
-        let Ok(dir) = w.read_with(cx, |w, _| w.current.as_ref().and_then(|id| w.store.file_path(id)).and_then(|p| p.parent().map(|d| d.to_path_buf()))) else { continue };
-        if let Some(dir) = dir && !t.iter().any(|x| dir.starts_with(&x.path)) { t.push(Target { path: dir, deep: false }); }
+        let Ok(dirs) = w.read_with(cx, |w, cx| {
+            let mut out = vec![];
+            if let Some(dir) = w.current.as_ref().and_then(|id| w.store.file_path(id)).and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+                out.push(dir);
+            }
+            for pid in w.visible_parked_docs(cx) {
+                if let Some(dir) = w.store.file_path(&pid).and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    && !out.contains(&dir)
+                {
+                    out.push(dir);
+                }
+            }
+            out
+        }) else { continue };
+        for dir in dirs {
+            if !t.iter().any(|x| dir.starts_with(&x.path)) { t.push(Target { path: dir, deep: false }); }
+        }
     }
     t
 }
@@ -62,7 +77,7 @@ async fn run(cx: &mut AsyncApp) {
     let writes = |cx: &mut AsyncApp| cx.update(|cx| cx.try_global::<SharedStore>().map(|s| s.top_keys_dirs().into_iter().map(|(k, _)| { let n = s.writes(&k); (k, n) }).collect()).unwrap_or_default());
     let (mut folders, mut last) = shape(HashMap::new(), dirs(cx)).await;
     let mut last_writes: HashMap<String, Option<u64>> = writes(cx);
-    let mut last_files: HashMap<EntityId, Option<(PathBuf, _, u64)>> = HashMap::new();
+    let mut last_files: HashMap<EntityId, Option<Vec<(PathBuf, _, u64)>>> = HashMap::new();
     let mut paths: Option<Vec<PathBuf>> = Some(vec![]);
     let mut watch = Watch::default();
     let mut soon = false;
@@ -86,21 +101,50 @@ async fn run(cx: &mut AsyncApp) {
         let mut open_files = vec![];
         last_files.retain(|id, _| entities.iter().any(|w| w.entity_id() == *id));
         for w in &entities {
-            let path = cx.update(|cx| { let w = w.read(cx); w.current.as_ref()
-                .filter(|id| !w.store.file_task_busy() && !w.tree_writes_pending() && w.store.kind(id) != crate::store::DocKind::Table)
-                .and_then(|id| w.store.file_path(id)) });
-            let file = bg.spawn(async move {
-                let path = path?;
-                let meta = fdl_core::vfs::metadata(&path).ok()?;
-                Some((path, meta.modified().ok()?, meta.len()))
+            let watched_paths = cx.update(|cx| {
+                let w = w.read(cx);
+                if w.store.file_task_busy() || w.tree_writes_pending() { return vec![]; }
+                let mut ps = vec![];
+                if let Some(id) = w.current.as_ref()
+                    && w.store.kind(id) != crate::store::DocKind::Table
+                    && let Some(p) = w.store.file_path(id)
+                {
+                    ps.push(p);
+                }
+                for pid in w.visible_parked_docs(cx) {
+                    if w.store.kind(&pid) != crate::store::DocKind::Table
+                        && let Some(p) = w.store.file_path(&pid)
+                        && !ps.contains(&p)
+                    {
+                        ps.push(p);
+                    }
+                }
+                ps
+            });
+            let files = bg.spawn(async move {
+                let mut snaps = Vec::with_capacity(watched_paths.len());
+                for path in watched_paths {
+                    if let Ok(meta) = fdl_core::vfs::metadata(&path)
+                        && let Ok(mtime) = meta.modified()
+                    {
+                        snaps.push((path, mtime, meta.len()));
+                    }
+                }
+                (!snaps.is_empty()).then_some(snaps)
             }).await;
             let seen = last_files.entry(w.entity_id()).or_default();
-            if file == *seen { continue }
+            if files == *seen { continue }
             let settled = cx.update(|cx| w.update(cx, |w, cx| { let _s = crate::devtools::span("refresh-external"); w.refresh_external(None, cx) }));
             #[cfg(feature = "devtools")]
-            eprintln!("disk-poll: window {:?} looked at {:?}, settled {settled}", w.entity_id(), file.as_ref().map(|f| &f.0));
-            if let (Some((p, ..)), Some((q, ..))) = (&file, &*seen) && p == q && !open_files.contains(p) { open_files.push(p.clone()); }
-            *seen = if settled { file } else { None };
+            eprintln!("disk-poll: window {:?} looked at {:?}, settled {settled}", w.entity_id(), files.as_ref().map(|v| v.iter().map(|f| &f.0).collect::<Vec<_>>()));
+            if let (Some(cur), Some(prev)) = (&files, &*seen) {
+                for (p, m, l) in cur {
+                    if prev.iter().any(|(qp, qm, ql)| qp == p && (qm != m || ql != l)) && !open_files.contains(p) {
+                        open_files.push(p.clone());
+                    }
+                }
+            }
+            *seen = if settled { files } else { None };
             soon |= !settled;
         }
         let mut changes = Changes { open_files, ..Default::default() };

@@ -114,6 +114,18 @@ pub type BoundsMap = Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrollIntent { RevealCaret, PreserveViewport }
 
+thread_local! {
+    static SHARED_COPIED_FORMAT: RefCell<Option<core::CopiedFormat>> = const { RefCell::new(None) };
+}
+
+fn store_shared_format(fmt: core::CopiedFormat) {
+    SHARED_COPIED_FORMAT.with(|slot| *slot.borrow_mut() = Some(fmt));
+}
+
+fn load_shared_format() -> Option<core::CopiedFormat> {
+    SHARED_COPIED_FORMAT.with(|slot| slot.borrow().clone())
+}
+
 pub(super) fn pick_loc(en: &'static str, zh: &'static str) -> &'static str {
     match crate::settings::lang() {
         crate::settings::Lang::Zh => zh,
@@ -3249,6 +3261,7 @@ impl Editor {
             );
         };
         self.copied_format = Some(fmt.clone());
+        store_shared_format(fmt.clone());
         self.format_painter = Some(FormatPainter { format: fmt, sticky });
         if sticky {
             self.menu = None;
@@ -3264,7 +3277,7 @@ impl Editor {
         cx.notify();
     }
 
-    pub(super) fn cancel_format_painter(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_format_painter(&mut self, cx: &mut Context<Self>) {
         if self.format_painter.take().is_some() {
             cx.notify();
         }
@@ -3285,6 +3298,11 @@ impl Editor {
         if painted {
             self.changed(window, cx);
         } else {
+            self.toast_kind(
+                crate::editor_ui::ToastKind::Info,
+                crate::settings::tr("此块不支持应用文本格式", "Text formatting cannot be applied to this block"),
+                cx,
+            );
             cx.notify();
         }
     }
@@ -3294,8 +3312,9 @@ impl Editor {
             return;
         }
         if let Some(fmt) = self.core.pick_format() {
-            self.copied_format = Some(fmt);
-            self.toast_kind(crate::editor_ui::ToastKind::Success, pick_loc("Copied format", "已复制格式"), cx);
+            self.copied_format = Some(fmt.clone());
+            store_shared_format(fmt);
+            self.toast_kind(crate::editor_ui::ToastKind::Success, crate::settings::tr("已复制格式", "Copied format"), cx);
         }
     }
 
@@ -3306,11 +3325,22 @@ impl Editor {
         if self.read_only {
             return self.read_only_toast(cx);
         }
-        let fmt = self.format_painter.as_ref().map(|p| p.format.clone()).or_else(|| self.copied_format.clone());
-        if let Some(fmt) = fmt
-            && self.core.paint_format(&fmt)
-        {
-            self.changed(window, cx);
+        let fmt = self
+            .format_painter
+            .as_ref()
+            .map(|p| p.format.clone())
+            .or_else(|| self.copied_format.clone())
+            .or_else(load_shared_format);
+        if let Some(fmt) = fmt {
+            if self.core.paint_format(&fmt) {
+                self.changed(window, cx);
+            } else {
+                self.toast_kind(
+                    crate::editor_ui::ToastKind::Info,
+                    crate::settings::tr("此块不支持应用文本格式", "Text formatting cannot be applied to this block"),
+                    cx,
+                );
+            }
         }
     }
 
@@ -3374,8 +3404,10 @@ impl Editor {
     }
 
     fn on_annotate(&mut self, _: &k::Annotate, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.toggle_last_annotation(window, cx);
+        if self.guard(window, cx) {
+            self.menu = None;
+            self.toggle_last_annotation(window, cx);
+        }
     }
 
     fn on_apply_last_color(&mut self, _: &k::ApplyLastColor, window: &mut Window, cx: &mut Context<Self>) {
@@ -5033,7 +5065,42 @@ impl Editor {
 
     pub fn save_embeds(&mut self, cx: &mut Context<Self>) {
         let root = self.embed_library_root(cx);
-        self.embeds.save_all(&root, cx);
+        if let Err(err) = self.embeds.save_all(&root, cx) {
+            self.toast_kind(
+                crate::ui::ToastKind::Error,
+                &crate::localized_format!("保存失败：{}", "Could not save: {}", crate::settings::diagnostic(&err.to_string())),
+                cx,
+            );
+        }
+    }
+
+    pub fn invalidate_embeds_cache(&mut self, cx: &mut Context<Self>) {
+        self.save_embeds(cx);
+        self.embeds.invalidate_cache();
+        cx.notify();
+    }
+
+    pub fn has_aux_unsaved(&self, cx: &App) -> bool {
+        self.has_unsaved_board_drawer(cx)
+            || self.has_unsaved_table_editors(cx)
+            || self.embeds.has_unsaved(cx)
+    }
+
+    pub fn sync_aux_locks(&mut self, cx: &mut Context<Self>) {
+        self.sync_board_lock(cx);
+        self.embeds.invalidate_sync();
+        cx.notify();
+    }
+
+    pub fn close_locked_crypto_aux(&mut self, cx: &mut Context<Self>) {
+        self.close_locked_crypto_board(cx);
+        self.close_locked_crypto_tables(cx);
+        self.embeds.invalidate_cache();
+        cx.notify();
+    }
+
+    pub fn has_locked_encrypted_aux(&self, store: &crate::shared_store::SharedStore, cx: &App) -> bool {
+        self.has_locked_encrypted_board(store, cx) || self.has_locked_encrypted_tables(store, cx)
     }
 
     pub(super) fn start_embed_height_drag(&mut self, id: BlockId, start_y: f32, start_h: f32, cx: &mut Context<Self>) {

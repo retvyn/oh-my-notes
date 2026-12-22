@@ -24,6 +24,12 @@ pub fn merge_file(base: Option<&[u8]>, ours: &[u8], theirs: &[u8], kind: Kind) -
     if ours == theirs || base == Some(ours) { return FileMerge::Clean(theirs.to_vec()) }
     if base == Some(theirs) { return FileMerge::Clean(ours.to_vec()) }
     let whole = || FileMerge::Conflicts { merged: ours.to_vec(), regions: vec![], theirs: theirs.to_vec() };
+    if crate::doc_crypto::is_encrypted_bytes(ours)
+        || crate::doc_crypto::is_encrypted_bytes(theirs)
+        || base.is_some_and(crate::doc_crypto::is_encrypted_bytes)
+    {
+        return whole();
+    }
     let Some(base) = base else { return whole() };
     let (Ok(b), Ok(o), Ok(t)) = (std::str::from_utf8(base), std::str::from_utf8(ours), std::str::from_utf8(theirs)) else { return whole() };
     let parse = |s: &str| match kind {
@@ -38,6 +44,7 @@ pub fn merge_file(base: Option<&[u8]>, ours: &[u8], theirs: &[u8], kind: Kind) -
 }
 
 pub fn parse_doc(bytes: &[u8], kind: Kind) -> Option<Document> {
+    if crate::doc_crypto::is_encrypted_bytes(bytes) { return None }
     let s = std::str::from_utf8(bytes).ok()?;
     match kind { Kind::Xml => docxml::parse(s).ok(), Kind::Markdown => Some(markdown::parse_file(s, "", None)), Kind::Other => None }
 }
@@ -121,6 +128,15 @@ mod tests {
         let theirs = MD.replace("second paragraph", "second paragraph (theirs)").replace("# 周报", "# 周报二");
         let FileMerge::Conflicts { merged, regions, theirs: t } = merge_file(Some(MD.as_bytes()), ours.as_bytes(), theirs.as_bytes(), Kind::Markdown) else { panic!() };
         assert_eq!((t, regions.len(), String::from_utf8(merged).unwrap()), (theirs.into_bytes(), 1, ours.replace("# 周报", "# 周报二")));
+
+        let enc_b = format!("{}\n{{\"v\":1}}\nAAAA\n", crate::doc_crypto::ENVELOPE_MAGIC_LINE).into_bytes();
+        let enc_o = format!("{}\n{{\"v\":1}}\nBBBB\n", crate::doc_crypto::ENVELOPE_MAGIC_LINE).into_bytes();
+        let enc_t = format!("{}\n{{\"v\":1}}\nCCCC\n", crate::doc_crypto::ENVELOPE_MAGIC_LINE).into_bytes();
+        let FileMerge::Conflicts { merged, regions, theirs } = merge_file(Some(&enc_b), &enc_o, &enc_t, Kind::Markdown) else {
+            panic!("encrypted markdown must never be line-merged");
+        };
+        assert!(regions.is_empty());
+        assert_eq!((merged, theirs), (enc_o, enc_t));
     }
 
     #[test]

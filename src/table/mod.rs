@@ -111,20 +111,7 @@ impl BaseState {
         let dir = dir.to_path_buf();
         let store = cx.try_global::<crate::shared_store::SharedStore>().cloned();
         let folder_locked = fdl_core::lock::lock_flag(&dir)
-            || store.as_ref().is_some_and(|st| {
-                let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-                let want = real(&dir);
-                if let Some((k, _)) = st.top_keys_dirs().into_iter().find(|(_, p)| real(p) == want) {
-                    return st.is_locked(&crate::shared_store::top_row(&k));
-                }
-                let found = st.listed(|tops| {
-                    tops.iter()
-                        .flat_map(|r| &r.1)
-                        .find(|e| e.meta.folder.is_some() && st.folder_dir(Some(&e.id)).is_some_and(|d| real(&d) == want))
-                        .map(|e| e.id.clone())
-                });
-                found.is_some_and(|id| st.is_locked(&id))
-            });
+            || store.as_ref().is_some_and(|st| store_folder_locked(st, &dir));
         let s = cx.new(|cx| {
             let src = FolderSource { map: Default::default(), name: name.to_string(), asked: HashSet::new(), views: views.unwrap_or_default(), cache: Default::default(), loading: None, store };
             let mut s = BaseState { doc: Doc::default(), path: dir.clone(), error: None, stamp: None, save: None, read_only: folder_locked, folder: Some(src) };
@@ -309,8 +296,34 @@ impl BaseState {
         self.save = None;
         if self.read_only || self.doc.dirty.is_clean() || self.path.as_os_str().is_empty() { self.doc.dirty = Dirty::default(); return; }
         if let Some(src) = self.folder.as_mut() {
+            let mut had_err = false;
             for c in folder::plan(&src.map, &self.doc.base, &self.doc.dirty) {
-                if let folder::Change::Props { file, renames, sets } = c && let Err(e) = write_props(src.store.as_ref(), &file, &renames, &sets) { log::error!("属性写入失败 {}: {e:#}", file.display()); }
+                if let folder::Change::Props { file, renames, sets } = c
+                    && let Err(e) = write_props(src.store.as_ref(), &file, &renames, &sets)
+                {
+                    had_err = true;
+                    log::error!("属性写入失败 {}: {e:#}", file.display());
+                    self.error = Some(format!("{}：{e}", crate::settings::label("保存失败")).into());
+                }
+            }
+            if had_err {
+                let mut cache = std::mem::take(&mut src.cache);
+                let views = folder::views_json(&self.doc.base, src.map.table);
+                src.views = views.clone();
+                if let Ok((mut base, map)) = folder::load_with(&self.path, &src.name, Some(&views), &mut cache, &Default::default()) {
+                    if let Some(f) = base.table_mut(map.table).and_then(|t| t.fields.iter_mut().find(|f| f.id == map.title)) {
+                        f.name = crate::settings::label("标题");
+                    }
+                    self.doc.replace(base);
+                    self.doc.dirty = Dirty::default();
+                    src.map = map;
+                    src.asked.clear();
+                } else {
+                    self.doc.dirty = Dirty::default();
+                }
+                src.cache = cache;
+                self.stamp = Self::folder_stamp(&self.path);
+                return;
             }
             src.map.settle(&self.doc.base, &[], &[]);
             self.doc.dirty = Dirty::default();
@@ -385,6 +398,22 @@ fn write_folder_body_file(store: Option<&crate::shared_store::SharedStore>, file
     let id = store.and_then(|st| store_doc_id_for_file(st, file));
     match (store, id) {
         (Some(st), Some(id)) => {
+            if folder::page_kind(&name) == Some(false) {
+                let mut changed = false;
+                st.with(Some(&id), |s| {
+                    let mut doc = s.load(&id)?;
+                    let empty = blocks_are_empty(&body.blocks);
+                    let next_blocks = if empty { vec![crate::model::Block::text("")] } else { body.blocks.clone() };
+                    if doc.blocks == next_blocks {
+                        return Ok(());
+                    }
+                    doc.blocks = next_blocks;
+                    s.save_editor(&id, &doc)?;
+                    changed = true;
+                    Ok(())
+                })?;
+                return Ok(changed);
+            }
             let mut changed = false;
             st.with(Some(&id), |s| s.rewrite_text(&id, |t| {
                 let next = folder::edit_page_body(&name, t, parent.as_deref(), body).ok().flatten();
@@ -460,6 +489,54 @@ pub fn reload(path: &Path, cx: &mut App) {
 pub fn flush_all(cx: &mut App) {
     let open: Vec<Entity<BaseState>> = cx.default_global::<Hub>().0.values().filter_map(|w| w.upgrade()).collect();
     for s in open { s.update(cx, |s, _| s.write()); }
+}
+
+fn store_folder_locked(st: &crate::shared_store::SharedStore, dir: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let want = real(dir);
+    if let Some((k, _)) = st.top_keys_dirs().into_iter().find(|(_, p)| real(p) == want) {
+        return st.is_locked(&crate::shared_store::top_row(&k));
+    }
+    let Some(key) = st.folder_of_path(dir).or_else(|| st.folder_of_path(&want)) else { return false };
+    if st.top_locked(&key) { return true; }
+    let Some(top) = st.top_path(&key) else { return false };
+    let rel_path = dir.strip_prefix(&top).ok().or_else(|| want.strip_prefix(real(&top)).ok());
+    let Some(rel_path) = rel_path else { return false };
+    let rel = rel_path.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    let found = st.listed(|tops| {
+        tops.iter()
+            .filter(|r| r.0 == key)
+            .flat_map(|r| &r.1)
+            .find(|e| e.meta.folder.is_some() && e.meta.rel == rel)
+            .map(|e| e.id.clone())
+    });
+    found.is_some_and(|id| st.is_locked(&id))
+}
+
+pub fn refresh_locks(cx: &mut App) {
+    let store = cx.try_global::<crate::shared_store::SharedStore>().cloned();
+    let open: Vec<Entity<BaseState>> = cx.default_global::<Hub>().0.values().filter_map(|w| w.upgrade()).collect();
+    for s in open {
+        s.update(cx, |s, cx| {
+            let locked = if s.folder.is_some() {
+                fdl_core::lock::lock_flag(&s.path)
+                    || store.as_ref().is_some_and(|st| store_folder_locked(st, &s.path))
+            } else {
+                let hist = s.path.components().any(|c| c.as_os_str() == ".ohmynote")
+                    && s.path.components().any(|c| c.as_os_str() == "history");
+                hist || fdl_core::lock::lock_flag(&s.path)
+                    || store
+                        .as_ref()
+                        .and_then(|st| store_doc_id_for_file(st, &s.path))
+                        .is_some_and(|id| store.as_ref().is_some_and(|st| st.is_locked(&id)))
+            };
+            if s.read_only != locked {
+                if locked { s.write(); }
+                s.read_only = locked;
+                cx.notify();
+            }
+        });
+    }
 }
 
 pub enum TableEvent {
@@ -697,6 +774,19 @@ impl TableView {
 
     pub(crate) fn is_read_only(&self, cx: &App) -> bool {
         self.host_read_only || self.state.read(cx).read_only
+    }
+
+    pub fn has_unsaved_editors(&self) -> bool {
+        self.record.has_dirty_body() || self.notes.has_dirty_note()
+    }
+
+    pub fn close_locked_crypto_editors(&mut self, cx: &mut Context<Self>) {
+        record::close_if_locked_encrypted(self, cx);
+        notes::close_if_locked_encrypted(self, cx);
+    }
+
+    pub fn has_locked_encrypted_editors(&self, store: &crate::shared_store::SharedStore) -> bool {
+        record::has_locked_encrypted(self, store) || notes::has_locked_encrypted(self, store)
     }
 
     pub fn set_custom_height(&mut self, height: Option<f32>, cx: &mut Context<Self>) {

@@ -378,7 +378,7 @@ impl Editor {
             }
         }
         let regex = crate::settings::prefs().find_regex;
-        self.find = Some(Find::new(replace, regex));
+        self.find = Some(Find::new(replace && !self.read_only, regex));
         self.slash = None;
         self.menu = None;
         for f in [&self.find_field, &self.replace_field] {
@@ -496,6 +496,9 @@ impl Editor {
     }
 
     fn replace_one(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return self.read_only_toast(cx);
+        }
         let Some((id, r)) = self.find.as_ref().and_then(|f| f.matches.get(f.current?).cloned()) else { return };
         let with = self.replace_field.read(cx).text.clone();
         let with = self.replacements(id, std::slice::from_ref(&r), &with, cx).pop().unwrap_or(with);
@@ -515,10 +518,14 @@ impl Editor {
     }
 
     fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return self.read_only_toast(cx);
+        }
         let Some(f) = &self.find else { return };
         if f.matches.is_empty() {
             return;
         }
+        let was_capped = f.capped;
         let matches = f.matches.clone();
         let with = self.replace_field.read(cx).text.clone();
         let mut edits = vec![];
@@ -532,6 +539,17 @@ impl Editor {
             self.replace_range(id, r, &s);
         }
         self.after_replace(window, cx);
+        if was_capped {
+            self.toast_kind(
+                crate::editor_ui::ToastKind::Info,
+                &crate::localized_format!(
+                    "匹配超过 {} 处，已替换首批结果，可再次点击“全部替换”处理剩余项",
+                    "More than {} matches found — replaced the first batch; click Replace All again for the rest",
+                    MAX_HITS
+                ),
+                cx,
+            );
+        }
     }
 
     pub(super) fn on_find_event(&mut self, ev: &crate::input::TextFieldEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -559,7 +577,7 @@ impl Editor {
             _ => "0 / 0".to_string(),
         };
         let (invalid, regex) = (f.invalid, f.regex);
-        let replace = f.replace;
+        let replace = f.replace && !self.read_only;
         let tab = |id: &'static str, label: &'static str, active: bool, to_replace: bool| {
             div()
                 .id(id)
@@ -671,7 +689,7 @@ impl Editor {
                     .border_b_1()
                     .border_color(Theme::line_divider())
                     .child(tab("find-tab", crate::settings::text("查找"), !replace, false))
-                    .child(tab("replace-tab", crate::settings::text("替换"), replace, true))
+                    .when(!self.read_only, |d| d.child(tab("replace-tab", crate::settings::text("替换"), replace, true)))
                     .child(
                         Button::ghost("find-close")
                             .sized(ButtonSize::Xs)

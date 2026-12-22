@@ -766,7 +766,10 @@ impl Workspace {
         let doc_ic_fg = if space_tinted { space_look.toolbar } else { Theme::icon() };
         let renaming = self.rename.as_ref().filter(|r| r.id == e.id).map(|r| r.field.clone());
         let is_renaming = renaming.is_some();
-        let row_lock = self.store.lock_of(note.unwrap_or(&e.id));
+        let target_id = note.unwrap_or(&e.id);
+        let row_lock = self.store.lock_of(target_id);
+        let row_enc = self.store.is_encrypted(target_id);
+        let row_enc_locked = row_enc && !self.store.is_unlocked(target_id);
         let title = match renaming {
             Some(field) => {
                 let a = self.folder_drag.rename_in(&e.id);
@@ -807,11 +810,12 @@ impl Workspace {
                 .mr(px(give))
                 .text_color(if heading { heading_fg } else if drop_target || selected { row_fg_on } else { row_fg })
                 .when(heading, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .when((key == "doc" && e.meta.folder_pinned) || row_lock.is_some(), |d| d.flex().items_center().gap(px(4.))
+                .when((key == "doc" && e.meta.folder_pinned) || row_lock.is_some() || row_enc, |d| d.flex().items_center().gap(px(4.))
                     .child(div().min_w_0().overflow_hidden().text_ellipsis().child(ui_text(display_title(&e.title))))
                     .when(key == "doc" && e.meta.folder_pinned, |d| d.child(icon("pin", 12., if space_tinted { space_look.muted } else { Theme::icon_muted() }).flex_none()))
+                    .when(row_enc, |d| d.child(icon("lock", 11., if row_enc_locked { crate::design::color::warning() } else { crate::design::color::muted_foreground() }).flex_none()))
                     .children(row_lock.as_ref().map(crate::lock_ui::render_sidebar_lock_icon)))
-                .when(!((key == "doc" && e.meta.folder_pinned) || row_lock.is_some()), |d| d.child(ui_text(display_title(&e.title))))
+                .when(!((key == "doc" && e.meta.folder_pinned) || row_lock.is_some() || row_enc), |d| d.child(ui_text(display_title(&e.title))))
                 .into_any_element(),
         };
         if heading && crate::cloud::Cloud::is_fake(cx) { crate::cloud::Cloud::lend_fake(&self.store.top_folders(), cx) }
@@ -862,6 +866,7 @@ impl Workspace {
                         w.folder_drag.icon_alt = ev.modifiers.alt;
                     }))
                     .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., chev_fg)))
+                .when(row_enc, |d| d.child(div().ml(px(4.)).flex_none().child(icon("lock", 11., if row_enc_locked { crate::design::color::warning() } else { crate::design::color::muted_foreground() }))))
                 .children(row_lock.as_ref().map(|by| div().ml(px(4.)).flex_none().child(crate::lock_ui::render_sidebar_lock_icon(by))))
                 .children(mark)
                 .into_any_element()

@@ -315,6 +315,9 @@ impl Session {
         let e = self.entry_by_id(&id).ok_or_else(|| fail("not_found", spec.to_string()))?;
         let (path, title, kind, top) = (self.label(e), e.title.clone(), kind_of(e), e.top.clone());
         let store = self.lib(&top)?;
+        if (store.is_encrypted(&id) || store.enclosing_vault(&id).is_some()) && !store.is_unlocked(&id) {
+            return Err(fail("encrypted", format!("{path}: 已加密且尚未解锁")));
+        }
         let file = store.file_path(&id).ok_or_else(|| fail("not_found", spec.to_string()))?;
         let disk = std::fs::read(&file)?;
         let doc = store.load_for_edit(&id, false).map_err(|e| {

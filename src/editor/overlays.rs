@@ -891,11 +891,14 @@ impl Editor {
                 let align = b.align;
                 let can_in = self.core.can_indent(block);
                 let can_out = self.core.can_outdent(block);
-                let align_row = |id: &'static str, ic: &'static str, label: &'static str, keys: &'static str, a: Align| {
-                    row(id, ic, label, false, false)
+                let align_row = |id: &'static str, ic: &'static str, label: &'static str, keys: Option<&'static str>, a: Align| {
+                    let r = row(id, ic, label, false, false)
                         .checked(align == a)
-                        .shortcut(keys)
-                        .on_mouse_down(MouseButton::Left, act(BlockAct::Align(a)))
+                        .on_mouse_down(MouseButton::Left, act(BlockAct::Align(a)));
+                    match keys {
+                        Some(k) => r.shortcut(k),
+                        None => r,
+                    }
                 };
                 let indent_row = |id: &'static str, ic: &'static str, label: &'static str, keys: Option<&'static str>, enabled: bool, a: BlockAct| {
                     if enabled {
@@ -917,11 +920,11 @@ impl Editor {
                         .submenu()
                         .w(px(MENU_W))
                         .when(shape == menus::MenuShape::Text && !self.markdown, |d| {
-                            d.child(align_row("al-l", "align-left", crate::settings::text("左对齐"), crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L"), Align::Left))
-                                .child(align_row("al-c", "align-center", crate::settings::text("居中对齐"), crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E"), Align::Center))
-                                .child(align_row("al-r", "align-right", crate::settings::text("右对齐"), crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R"), Align::Right))
+                            d.child(align_row("al-l", "align-left", crate::settings::text("左对齐"), Some(crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L")), Align::Left))
+                                .child(align_row("al-c", "align-center", crate::settings::text("居中对齐"), Some(crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E")), Align::Center))
+                                .child(align_row("al-r", "align-right", crate::settings::text("右对齐"), Some(crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R")), Align::Right))
                                 .when(offer_justify, |d| {
-                                    d.child(align_row("al-j", "align-justify", crate::settings::text("两端对齐"), crate::shortcuts::hint("editor::AlignJustify", "⌘ + Shift + J"), Align::Justify))
+                                    d.child(align_row("al-j", "align-justify", crate::settings::text("两端对齐"), None, Align::Justify))
                                 })
                                 .child(separator_h())
                         })
@@ -1717,7 +1720,7 @@ impl Editor {
                     .icon("sparkles")
                     .tip_above(
                         super::view::pick_loc("AI Rewrite", "AI 改写"),
-                        Some(crate::shortcuts::hint("editor::AiRewrite", "⌘ + Option + I")),
+                        Some(crate::shortcuts::hint("editor::AiRewrite", "⌘ + ⌥ + I")),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1730,7 +1733,7 @@ impl Editor {
             .when(on(Tool::Comment), |d| d.child(
                 Toggle::new("tb-comment")
                     .editor_icon("comment")
-                    .tip_above(crate::settings::text("评论"), Some(crate::shortcuts::hint("editor::AddComment", "⌘ + Option + M")))
+                    .tip_above(crate::settings::text("评论"), Some(crate::shortcuts::hint("editor::AddComment", "⌘ + ⌥ + M")))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|e, _, window, cx| {
@@ -1816,27 +1819,42 @@ impl Editor {
                 let folded_tools: Vec<Tool> = folded.iter().filter_map(|b| match b { BarItem::Tool(t) => Some(*t), _ => None }).collect();
                 let mut more = self.tb_more_menu(&folded_tools, head_block, f32::from(if more_up { more_above } else { more_below }), cx);
                 if folded.contains(&BarItem::FormatPainter) {
-                    more = more.child(
-                        MenuItem::new("tm-painter")
-                            .editor_icon("pen-line")
-                            .label(super::view::pick_loc("Format Painter", "格式刷"))
-                            .checked(self.format_painter.is_some())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|e, ev: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    e.menu = None;
-                                    e.click_format_painter(ev.click_count >= 2, window, cx);
-                                }),
-                            ),
-                    );
+                    more = more
+                        .child(
+                            MenuItem::new("tm-painter")
+                                .editor_icon("pen-line")
+                                .label(crate::settings::tr("格式刷", "Format Painter"))
+                                .checked(self.format_painter.as_ref().is_some_and(|p| !p.sticky))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|e, ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        e.menu = None;
+                                        e.click_format_painter(ev.click_count >= 2, window, cx);
+                                    }),
+                                ),
+                        )
+                        .child(
+                            MenuItem::new("tm-painter-sticky")
+                                .editor_icon("pen-line")
+                                .label(crate::settings::tr("连续格式刷", "Continuous Format Painter"))
+                                .checked(self.format_painter.as_ref().is_some_and(|p| p.sticky))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|e, _, window, cx| {
+                                        cx.stop_propagation();
+                                        e.menu = None;
+                                        e.click_format_painter(true, window, cx);
+                                    }),
+                                ),
+                        );
                 }
                 if folded.contains(&BarItem::AiRewrite) {
                     more = more.child(
                         MenuItem::new("tm-ai")
                             .icon("sparkles")
-                            .label(super::view::pick_loc("AI Rewrite", "AI 改写"))
-                            .shortcut(crate::shortcuts::hint("editor::AiRewrite", "⌘ + Option + I"))
+                            .label(crate::settings::tr("AI 改写", "AI Rewrite"))
+                            .shortcut(crate::shortcuts::hint("editor::AiRewrite", "⌘ + ⌥ + I"))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|e, _, window, cx| {
@@ -1862,19 +1880,23 @@ impl Editor {
 
     pub(super) fn align_row(&self, a: Align, cx: &Context<Self>) -> MenuItem {
         let (id, ic, label, keys) = match a {
-            Align::Left => ("ta-l", "align-left", crate::settings::text("左对齐"), crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L")),
-            Align::Center => ("ta-c", "align-center", crate::settings::text("居中对齐"), crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E")),
-            Align::Right => ("ta-r", "align-right", crate::settings::text("右对齐"), crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R")),
-            Align::Justify => ("ta-j", "align-justify", crate::settings::text("两端对齐"), crate::shortcuts::hint("editor::AlignJustify", "⌘ + Shift + J")),
+            Align::Left => ("ta-l", "align-left", crate::settings::text("左对齐"), Some(crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L"))),
+            Align::Center => ("ta-c", "align-center", crate::settings::text("居中对齐"), Some(crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E"))),
+            Align::Right => ("ta-r", "align-right", crate::settings::text("右对齐"), Some(crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R"))),
+            Align::Justify => ("ta-j", "align-justify", crate::settings::text("两端对齐"), None),
         };
-        row(id, ic, label, false, false).checked(self.current_align() == a).shortcut(keys).on_mouse_down(
+        let item = row(id, ic, label, false, false).checked(self.current_align() == a).on_mouse_down(
             MouseButton::Left,
             cx.listener(move |e, _, window, cx| {
                 cx.stop_propagation();
                 e.menu = None;
                 e.align(a, window, cx);
             }),
-        )
+        );
+        match keys {
+            Some(k) => item.shortcut(k),
+            None => item,
+        }
     }
 }
 

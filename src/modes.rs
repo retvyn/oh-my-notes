@@ -159,6 +159,7 @@ impl Workspace {
 
     pub fn toggle_outline(&mut self, cx: &mut Context<Self>) {
         if self.view != crate::app::View::Doc { return }
+        self.land_markdown_rest(cx);
         let (Some(id), Some(ed)) = (self.current.clone(), self.editor.clone()) else { return };
         let next = !ed.read(cx).cat_pinned;
         ed.update(cx, |e, cx| {

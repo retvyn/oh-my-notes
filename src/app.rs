@@ -392,6 +392,7 @@ pub struct Workspace {
     pub(crate) mdz: crate::export_formats::MdzRegistry,
     pub(crate) mdz_conflict: Option<String>,
     pub(crate) pending_search_hit: Option<(String, (String, String, usize))>,
+    pub(crate) pending_open_at: Option<(String, usize)>,
     pub(crate) refocus_editor: bool,
     pub(crate) autosave: crate::shared_store::autosave::Autosave,
     autosave_task: Option<Task<()>>,
@@ -577,17 +578,22 @@ impl Workspace {
         let crypto_idle_task = cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(30)).await;
             let alive = this.update_in(cx, |w, window, cx| {
-                let has_keys = w.store.key_cache().with(|c| c.unlocked_count() > 0);
-                if !has_keys { return; }
-                let all_clean = !w.has_any_unsaved() && Self::other_workspaces(cx).iter().all(|p| !p.read(cx).has_any_unsaved());
-                if !all_clean {
-                    w.flush_all_unsaved(cx);
-                    for peer in Self::other_workspaces(cx) {
-                        peer.update(cx, |pw, cx| { pw.flush_all_unsaved(cx); });
+                let has_expired = w.store.key_cache().with(|c| c.has_expired());
+                if has_expired {
+                    let all_clean = !w.has_any_unsaved(cx)
+                        && Self::other_workspaces(cx).iter().all(|p| !p.read(cx).has_any_unsaved(cx));
+                    if !all_clean {
+                        w.flush_all_unsaved(cx);
+                        for peer in Self::other_workspaces(cx) {
+                            peer.update(cx, |pw, cx| { pw.flush_all_unsaved(cx); });
+                        }
                     }
                 }
                 let evicted = w.store.key_cache().with(|c| c.evict_expired());
-                if evicted > 0 {
+                let stale = evicted > 0
+                    || w.has_stale_unlocked_view(cx)
+                    || Self::other_workspaces(cx).iter().any(|p| p.read(cx).has_stale_unlocked_view(cx));
+                if stale {
                     w.reconcile_locked_crypto(window, cx);
                     let me = window.window_handle().window_id();
                     for h in cx.windows().into_iter().filter(|win| win.window_id() != me).filter_map(|win| win.downcast::<Workspace>()) {
@@ -681,13 +687,17 @@ impl Workspace {
                 let busy = this.store.file_task_busy();
                 if !busy { this.settle_tree_writes(cx); }
                 if !busy { this.flush_all_unsaved(cx); }
+                this.land_markdown_rest(cx);
                 let mut seen = std::collections::HashSet::new();
+                let is_plaintext = |id: Option<&str>, store: &SharedStore| {
+                    id.is_none_or(|id| !store.is_encrypted(id) && store.enclosing_vault(id).is_none())
+                };
                 if this.preview.is_none() {
                     if let Some(id) = &this.current { seen.insert(id.clone()); }
                     if this.unsaved
-                        && this.current.as_deref().is_none_or(|id| !this.store.is_encrypted(id))
+                        && is_plaintext(this.current.as_deref(), &this.store)
                         && let Some(ed) = &this.editor
-                        && let Err(error) = this.store.recover_later(ed.read(cx).core.committed_doc().as_ref())
+                        && let Err(error) = this.store.recover_later(this.current.as_deref(), ed.read(cx).core.committed_doc().as_ref())
                     {
                         crate::logging::write(&format!("Could not preserve unsaved document: {error:#}"));
                     }
@@ -697,10 +707,10 @@ impl Workspace {
                         if let Some(st) = &tab.state
                             && st.unsaved
                             && st.preview.is_none()
-                            && st.current.as_deref().is_none_or(|id| !this.store.is_encrypted(id))
+                            && is_plaintext(st.current.as_deref(), &this.store)
                             && let Some(ed) = &st.editor
                             && st.current.as_ref().is_none_or(|id| seen.insert(id.clone()))
-                            && let Err(error) = this.store.recover_later(ed.read(cx).core.committed_doc().as_ref())
+                            && let Err(error) = this.store.recover_later(st.current.as_deref(), ed.read(cx).core.committed_doc().as_ref())
                         {
                             crate::logging::write(&format!("Could not preserve unsaved document: {error:#}"));
                         }
@@ -755,6 +765,7 @@ impl Workspace {
             mdz: crate::export_formats::MdzRegistry::shared(),
             mdz_conflict: None,
             pending_search_hit: None,
+            pending_open_at: None,
             refocus_editor: false,
             autosave: Default::default(),
             autosave_task: None,
@@ -1096,11 +1107,19 @@ impl Workspace {
                 self.sync_peers(cx, &self.entries.shared(), Some(&self.trash));
             }
             EditorEvent::NoteSaved(n) => {
+                let enc = self.store.is_encrypted(&n.id);
                 if let Some(e) = self.entries.edit().iter_mut().find(|e| e.id == n.id) {
-                    (e.title, e.icon, e.body) = (n.title.clone(), n.icon.clone(), n.body.clone());
+                    (e.title, e.icon, e.body) = (
+                        n.title.clone(),
+                        n.icon.clone(),
+                        if enc { std::sync::Arc::from("") } else { n.body.clone() },
+                    );
                     e.meta = self.store.as_row(&n.id, n.meta.clone());
                 }
-                if let Some(top) = self.store.top_of(&n.id) {
+                if !enc
+                    && self.store.enclosing_vault(&n.id).is_none()
+                    && let Some(top) = self.store.top_of(&n.id)
+                {
                     let _ = self.store.update_favorite_meta(&top, &n.id, n.title.clone(), n.icon.clone());
                 }
                 self.sort();
@@ -1215,6 +1234,11 @@ impl Workspace {
             }
             e
         });
+        for pw in Self::other_workspaces(cx) {
+            if pw.read(cx).markdown_rest.as_ref().is_some_and(|p| self.store.same_file(&p.id, id)) {
+                pw.update(cx, |w, cx| w.land_markdown_rest(cx));
+            }
+        }
         if let Some(peer) = self.document_peers(id, window, cx).first() {
             let core = peer.read(cx).core.clone();
             editor.update(cx, |e, cx| e.receive_document(&core, cx));
@@ -1293,6 +1317,9 @@ impl Workspace {
             if hit_id == id {
                 editor.update(cx, |e, cx| e.reveal_body_hit(&term, Some((&line, nth)), window, cx));
                 self.update_sidebar_here();
+                if md_rest.is_some() {
+                    self.pending_search_hit = Some((hit_id, (term, line, nth)));
+                }
             } else {
                 self.pending_search_hit = Some((hit_id, (term, line, nth)));
             }
@@ -1314,7 +1341,7 @@ impl Workspace {
         self.editor = Some(editor.clone());
         self.current = Some(id.to_string());
         if let Some(rest) = md_rest {
-            self.start_markdown_rest(id.to_string(), editor, first_blocks, rest, cx);
+            self.start_markdown_rest(id.to_string(), editor, first_blocks, rest, window, cx);
         }
         crate::disk_watch::look_again();
         if self.store.set_active(id) { cx.defer(crate::settings::top_switched); }
@@ -1364,12 +1391,18 @@ impl Workspace {
         let parked = self.tabs.close();
         if !self.unsaved && let Some(id) = self.current.clone() && self.document_peers(&id, window, cx).is_empty() {
             self.store.forget_loaded(&id);
-            let _ = self.mdz.close_doc(&id);
+            if self.mdz.get(&id).is_some() {
+                let _ = self.mdz.close_doc(&id);
+                self.store.remove_local_entry(&id);
+            }
         }
         for id in parked {
             if self.document_peers(&id, window, cx).is_empty() {
                 self.store.forget_loaded(&id);
-                let _ = self.mdz.close_doc(&id);
+                if self.mdz.get(&id).is_some() {
+                    let _ = self.mdz.close_doc(&id);
+                    self.store.remove_local_entry(&id);
+                }
             }
         }
     }
@@ -1617,7 +1650,13 @@ impl Workspace {
         self.tab_pending = None;
         if let Some(previous) = self.current.take() && self.document_peers(&previous, window, cx).is_empty() {
             self.store.forget_loaded(&previous);
-            let _ = self.mdz.close_doc(&previous);
+            if self.mdz.get(&previous).is_some() {
+                let _ = self.mdz.close_doc(&previous);
+                if self.store.remove_local_entry(&previous) {
+                    self.entries.set(self.store.list());
+                    self.sort();
+                }
+            }
         }
         self.editor = None;
         self.editor_sub = None;
@@ -2049,20 +2088,58 @@ impl Workspace {
         }).ok().flatten()).collect()
     }
 
-    pub(crate) fn mirror_note(id: &str, core: &crate::editor::core::Core, cx: &mut App) {
+    pub(crate) fn open_editor_for(id: &str, cx: &mut App) -> Option<Entity<Editor>> {
+        if let Some((_, ed)) = Self::showing(id, cx).into_iter().next() {
+            return Some(ed);
+        }
         for h in cx.windows().into_iter().filter_map(|h| h.downcast::<Workspace>()) {
-            let parked = h.update(cx, |ws, _, _| { ws.parked_unsaved(id, &[], true); ws.parked_editors(id) }).unwrap_or_default();
-            for ed in parked { ed.update(cx, |e, cx| e.receive_document(core, cx)); }
+            if let Ok(Some(ed)) = h.update(cx, |ws, _, _| ws.parked_editors(id).into_iter().next()) {
+                return Some(ed);
+            }
         }
-        for (ws, ed) in Self::showing(id, cx) {
-            ed.update(cx, |e, cx| e.receive_document(core, cx));
-            ws.update(cx, |ws, cx| {
-                let doc = core.committed_doc();
-                for entry in ws.entries.edit().iter_mut().filter(|e| e.id == id) { entry.title = doc.title.text.clone(); entry.icon = doc.icon.clone(); }
-                ws.unsaved = true;
-                cx.notify();
-            });
-        }
+        None
+    }
+
+    pub(crate) fn mark_note_saved(id: &str, modified: u64, cx: &mut App) {
+        let id = id.to_string();
+        cx.defer(move |cx| {
+            for h in cx.windows().into_iter().filter_map(|h| h.downcast::<Workspace>()) {
+                let _ = h.update(cx, |ws, _, cx| {
+                    let twins = ws.store.twin_ids(&id);
+                    if ws.current.as_deref().is_some_and(|c| ws.store.same_file(c, &id)) && ws.preview.is_none() {
+                        ws.unsaved = false;
+                        ws.dirty_since = None;
+                        ws.save_task = None;
+                        ws.status = SaveStatus::Saved;
+                        if let Some(ed) = &ws.editor {
+                            ed.update(cx, |e, cx| { e.modified = modified; cx.notify(); });
+                        }
+                    }
+                    ws.parked_unsaved(&id, &twins, false);
+                    cx.notify();
+                });
+            }
+        });
+    }
+
+    pub(crate) fn mirror_note(id: &str, core: &crate::editor::core::Core, cx: &mut App) {
+        let id = id.to_string();
+        let core = core.clone();
+        cx.defer(move |cx| {
+            for h in cx.windows().into_iter().filter_map(|h| h.downcast::<Workspace>()) {
+                let parked = h.update(cx, |ws, _, _| { ws.parked_unsaved(&id, &[], true); ws.parked_editors(&id) }).unwrap_or_default();
+                for ed in parked { ed.update(cx, |e, cx| e.receive_document(&core, cx)); }
+            }
+            for (ws, ed) in Self::showing(&id, cx) {
+                ed.update(cx, |e, cx| e.receive_document(&core, cx));
+                ws.update(cx, |ws, cx| {
+                    let doc = core.committed_doc();
+                    for entry in ws.entries.edit().iter_mut().filter(|e| e.id == id) { entry.title = doc.title.text.clone(); entry.icon = doc.icon.clone(); }
+                    ws.unsaved = true;
+                    cx.notify();
+                });
+            }
+        });
     }
 
     pub(crate) fn remember_scroll(&mut self, cx: &mut Context<Self>) {
@@ -2326,6 +2403,23 @@ impl Workspace {
                     self.unsaved = false;
                     self.dirty_since = None;
                     self.mdz_conflict = None;
+                    self.parked_unsaved(&id, &[], false);
+                    for peer in Self::other_workspaces(cx) {
+                        let same = peer.read(cx).current.as_deref() == Some(id.as_str());
+                        if same {
+                            peer.update(cx, |w, cx| {
+                                w.unsaved = false;
+                                w.dirty_since = None;
+                                w.status = SaveStatus::Saved;
+                                w.mdz_conflict = None;
+                                if let Some(ped) = &w.editor {
+                                    ped.update(cx, |e, cx| { e.modified = now; cx.notify(); });
+                                }
+                                cx.notify();
+                            });
+                        }
+                        peer.update(cx, |w, _| w.parked_unsaved(&id, &[], false));
+                    }
                     self.sort();
                 }
                 Some(Err(e)) => {
@@ -2494,7 +2588,22 @@ impl Workspace {
         let Some(ed) = &self.editor else { return };
         let mut doc = ed.read(cx).core.committed_doc().into_owned();
         doc.title = crate::model::RichText::plain(format!("{}{}", doc.title.text, crate::settings::tr("（恢复副本）", " (recovered copy)")));
-        match self.store.create_from(&doc) {
+        let cur_id = self.current.as_deref();
+        let create_res = if let Some(id) = cur_id.filter(|id| self.store.is_encrypted(id)) {
+            let in_unlocked_vault = self.store.enclosing_vault(id).is_some() && self.store.is_unlocked(id);
+            let parent = self.entries.iter().find(|e| e.id == id).and_then(|e| e.meta.parent.clone());
+            if in_unlocked_vault && parent.is_some() {
+                self.store.create_from_in(&doc, parent.as_deref())
+            } else {
+                Err(anyhow::anyhow!(
+                    "{}",
+                    crate::settings::tr("请先输入密码解锁后再操作", "Unlock with your password first")
+                ))
+            }
+        } else {
+            self.store.create_from(&doc)
+        };
+        match create_res {
             Ok(_) => {
                 self.entries.set(self.store.list());
                 self.sort();
@@ -2547,6 +2656,15 @@ impl Workspace {
         if !self.open_in(id, crate::tabs::OpenIn::Here, window, cx) {
             return;
         }
+        if self.markdown_rest.as_ref().is_some_and(|p| p.id == id) {
+            self.pending_open_at = Some((id.to_string(), ordinal));
+            self.land_markdown_rest_in(Some(window), cx);
+            return;
+        }
+        self.scroll_open_editor_to_ordinal(id, ordinal, window, cx);
+    }
+
+    fn scroll_open_editor_to_ordinal(&mut self, id: &str, ordinal: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ed) = self.editor.clone() else { return };
         if self.entries.iter().any(|e| e.id == id && e.meta.kind == crate::store::DocKind::Table) { return ed.update(cx, |e, cx| e.reveal_record(ordinal, window, cx)); }
         ed.update(cx, |e, cx| {
@@ -3032,7 +3150,25 @@ impl Workspace {
                             }))
                     });
                 let locked_screen = self.editor.is_none().then(|| self.render_locked_doc_screen(window, cx)).flatten();
-                let opening_ph = (self.editor.is_none() && self.locked_screen.is_none()).then(|| self.opening_placeholder(cx)).flatten();
+                let parked_locked = (self.editor.is_none() && locked_screen.is_none())
+                    .then_some(self.current.as_deref())
+                    .flatten()
+                    .filter(|id| self.store.is_encrypted(id) && !self.store.is_unlocked(id))
+                    .map(|id| {
+                        let title = self.entries.iter().find(|e| e.id == id).map(|e| display_title(&e.title)).unwrap_or_default();
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.))
+                            .child(icon("lock", 28., crate::design::color::warning()))
+                            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(ui_text(title)))
+                            .child(div().text_size(px(crate::theme::ui_font())).text_color(Theme::text_caption()).child(ui_text(crate::settings::tr("已加密，点击此分屏输入密码解锁", "Encrypted — click this pane to unlock"))))
+                            .into_any_element()
+                    });
+                let opening_ph = (self.editor.is_none() && locked_screen.is_none() && parked_locked.is_none()).then(|| self.opening_placeholder(cx)).flatten();
                 div()
                     .flex_1()
                     .min_w_0()
@@ -3054,6 +3190,7 @@ impl Workspace {
                                     .h_full()
                                     .children(self.editor.clone())
                                     .children(locked_screen)
+                                    .children(parked_locked)
                                     .children(opening_ph),
                             )
                             .children(self.render_shortcuts(cx)),
@@ -3514,7 +3651,8 @@ impl Workspace {
             self.unsaved = false;
             return;
         };
-        ed.update(cx, |e, cx| { e.save_table_notes(cx); e.save_embeds(cx); });
+        ed.update(cx, |e, cx| { e.save_table_notes(cx); e.save_board_notes(cx); e.save_embeds(cx); });
+        self.flush_folder_tables(cx);
         crate::table::flush_all(cx);
         match self.autosave.copy(&ed, slowly, cx) {
             crate::shared_store::autosave::Copied::Later(delay) => {
@@ -3676,6 +3814,7 @@ impl Workspace {
         editor: Entity<Editor>,
         first_blocks: usize,
         rest: crate::store::MarkdownRest,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let slot: MarkdownRestSlot = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
@@ -3685,14 +3824,18 @@ impl Workspace {
             *bg_slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(taken);
             bg_slot.1.notify_all();
         });
-        let fg = cx.spawn(async move |this, cx| {
+        let fg = cx.spawn_in(window, async move |this, cx| {
             bg.await;
-            let _ = this.update(cx, |w, cx| w.land_markdown_rest(cx));
+            let _ = this.update_in(cx, |w, window, cx| w.land_markdown_rest_in(Some(window), cx));
         });
         self.markdown_rest = Some(PendingMarkdownRest { id, editor, slot, first_blocks, _task: fg });
     }
 
     pub(crate) fn land_markdown_rest(&mut self, cx: &mut Context<Self>) {
+        self.land_markdown_rest_in(None, cx);
+    }
+
+    fn land_markdown_rest_in(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(pending) = self.markdown_rest.take() else { return };
         let taken = {
             let (lock, cvar) = &*pending.slot;
@@ -3730,6 +3873,38 @@ impl Workspace {
                 e.tight_blocks = crate::editor::tight_markdown_blocks(&core.doc.blocks, &whole_gaps);
                 e.receive_markdown(&core, cx);
             });
+        }
+        let core = pending.editor.read(cx).core.clone();
+        for ed in self.parked_editors(&pending.id) {
+            ed.update(cx, |e, cx| e.receive_markdown(&core, cx));
+        }
+        for pw in Self::other_workspaces(cx) {
+            let (cur_ed, parked) = pw.read_with(cx, |w, _| {
+                let cur = w.editor.clone().filter(|_| w.preview.is_none() && w.current.as_deref().is_some_and(|c| w.store.same_file(c, &pending.id)));
+                (cur, w.parked_editors(&pending.id))
+            });
+            if let Some(ed) = cur_ed {
+                ed.update(cx, |e, cx| e.receive_markdown(&core, cx));
+            }
+            for ed in parked {
+                ed.update(cx, |e, cx| e.receive_markdown(&core, cx));
+            }
+        }
+        if let Some(window) = window {
+            if let Some((hit_id, (term, line, nth))) = self.pending_search_hit.take() {
+                if hit_id == pending.id {
+                    pending.editor.update(cx, |e, cx| e.reveal_body_hit(&term, Some((&line, nth)), window, cx));
+                } else {
+                    self.pending_search_hit = Some((hit_id, (term, line, nth)));
+                }
+            }
+            if let Some((open_id, ord)) = self.pending_open_at.take() {
+                if open_id == pending.id {
+                    self.scroll_open_editor_to_ordinal(&open_id, ord, window, cx);
+                } else {
+                    self.pending_open_at = Some((open_id, ord));
+                }
+            }
         }
         cx.notify();
     }
@@ -3825,6 +4000,7 @@ impl Workspace {
                 self.sync_peers(cx, &entries, None);
                 self.entries.set(entries);
                 self.sort();
+                crate::table::refresh_locks(cx);
                 self.sync_active_editor_lock(cx);
                 for peer in Self::other_workspaces(cx) {
                     peer.update(cx, |w, cx| w.sync_active_editor_lock(cx));
@@ -3853,6 +4029,7 @@ impl Workspace {
                 self.sync_peers(cx, &entries, None);
                 self.entries.set(entries);
                 self.sort();
+                crate::table::refresh_locks(cx);
                 self.sync_active_editor_lock(cx);
                 for peer in Self::other_workspaces(cx) {
                     peer.update(cx, |w, cx| w.sync_active_editor_lock(cx));
@@ -3879,17 +4056,32 @@ impl Workspace {
     }
 
     pub(crate) fn sync_active_editor_lock(&mut self, cx: &mut Context<Self>) {
-        let (Some(id), Some(ed)) = (self.current.clone(), self.editor.clone()) else { return };
-        let locked = self.store.is_locked(&id);
-        let ro_meta = self.entries.iter().find(|e| e.id == id).is_some_and(|e| e.meta.reading || e.meta.html());
-        ed.update(cx, |e, cx| {
-            e.locked = locked;
-            if e.board_file || e.table_file {
-                e.set_read_only(locked, cx);
-            } else {
-                e.set_read_only(locked || ro_meta, cx);
-            }
-        });
+        if let (Some(id), Some(ed)) = (self.current.clone(), self.editor.clone()) {
+            let locked = self.store.is_locked(&id);
+            let ro_meta = self.entries.iter().find(|e| e.id == id).is_some_and(|e| e.meta.reading || e.meta.html());
+            ed.update(cx, |e, cx| {
+                e.locked = locked;
+                if e.board_file || e.table_file {
+                    e.set_read_only(locked, cx);
+                } else {
+                    e.set_read_only(locked || ro_meta, cx);
+                }
+                e.sync_aux_locks(cx);
+            });
+        }
+        for (pid, ped) in self.parked_pages_open() {
+            let locked = self.store.is_locked(&pid);
+            let ro_meta = self.entries.iter().find(|e| e.id == pid).is_some_and(|e| e.meta.reading || e.meta.html());
+            ped.update(cx, |e, cx| {
+                e.locked = locked;
+                if e.board_file || e.table_file {
+                    e.set_read_only(locked, cx);
+                } else {
+                    e.set_read_only(locked || ro_meta, cx);
+                }
+                e.sync_aux_locks(cx);
+            });
+        }
     }
 
     pub(crate) fn show_locked_refused(&mut self, id: &str, by: &fdl_core::lock::LockedBy, cx: &mut Context<Self>) {
@@ -4042,8 +4234,10 @@ impl Workspace {
     fn show_locked_doc_screen(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_save_job(cx);
         self.land_markdown_rest(cx);
+        if let Some(ed) = self.editor.as_ref() {
+            ed.update(cx, |e, cx| e.close_locked_crypto_aux(cx));
+        }
         if let Some(previous) = self.current.take()
-            && previous != id
             && self.document_peers(&previous, window, cx).is_empty()
         {
             self.store.forget_loaded(&previous);
@@ -4202,11 +4396,23 @@ impl Workspace {
             self.flush_all_unsaved(cx);
         }
         let dlg = crate::crypto_ui::CryptoDialog::open(kind, target, window, cx);
+        let fields = dlg.active_fields();
         let mut subs = vec![];
-        for f in dlg.active_fields() {
-            subs.push(cx.subscribe_in(&f, window, |this, _, ev: &TextFieldEvent, window, cx| match ev {
+        for (idx, f) in fields.iter().enumerate() {
+            let fields_tab = fields.clone();
+            subs.push(cx.subscribe_in(f, window, move |this, _, ev: &TextFieldEvent, window, cx| match ev {
                 TextFieldEvent::Submit => this.submit_crypto_dialog(window, cx),
                 TextFieldEvent::Cancel => this.close_crypto_dialog(window, cx),
+                TextFieldEvent::Tab if fields_tab.len() > 1 => {
+                    let next = &fields_tab[(idx + 1) % fields_tab.len()];
+                    window.focus(&next.focus_handle(cx), cx);
+                    cx.notify();
+                }
+                TextFieldEvent::ShiftTab if fields_tab.len() > 1 => {
+                    let prev = &fields_tab[(idx + fields_tab.len() - 1) % fields_tab.len()];
+                    window.focus(&prev.focus_handle(cx), cx);
+                    cx.notify();
+                }
                 TextFieldEvent::Changed => {
                     if let Some(d) = this.crypto_dialog.as_mut() { d.set_error(None); }
                     cx.notify();
@@ -4260,9 +4466,31 @@ impl Workspace {
             Ok(s) => s,
             Err(_) => { cx.notify(); return; }
         };
+        let target_id = match &submit {
+            crate::crypto_ui::CryptoSubmit::SetPassword { target, .. }
+            | crate::crypto_ui::CryptoSubmit::Unlock { target, .. }
+            | crate::crypto_ui::CryptoSubmit::ChangePassword { target, .. }
+            | crate::crypto_ui::CryptoSubmit::RemovePassword { target, .. } => target.id().to_string(),
+        };
+        let is_folder = match &submit {
+            crate::crypto_ui::CryptoSubmit::SetPassword { target, .. }
+            | crate::crypto_ui::CryptoSubmit::Unlock { target, .. }
+            | crate::crypto_ui::CryptoSubmit::ChangePassword { target, .. }
+            | crate::crypto_ui::CryptoSubmit::RemovePassword { target, .. } => target.is_folder(),
+        };
         let is_mutating = !matches!(submit, crate::crypto_ui::CryptoSubmit::Unlock { .. });
         let mut guard = None;
         if is_mutating {
+            if let Some(by) = self.store.lock_of(&target_id) {
+                self.show_locked_refused(&target_id, &by, cx);
+                return;
+            }
+            if is_folder
+                && let Err(e) = self.store.ensure_none_locked_in(&target_id)
+                && self.handle_lock_error(&e, &target_id, false, cx)
+            {
+                return;
+            }
             let mut ok = self.flush_all_unsaved(cx);
             for peer in Self::other_workspaces(cx) {
                 ok &= peer.update(cx, |w, cx| w.flush_all_unsaved(cx));
@@ -4277,18 +4505,6 @@ impl Workspace {
             let Some(g) = self.store.begin_file_task() else { return };
             guard = Some(g);
         }
-        let target_id = match &submit {
-            crate::crypto_ui::CryptoSubmit::SetPassword { target, .. }
-            | crate::crypto_ui::CryptoSubmit::Unlock { target, .. }
-            | crate::crypto_ui::CryptoSubmit::ChangePassword { target, .. }
-            | crate::crypto_ui::CryptoSubmit::RemovePassword { target, .. } => target.id().to_string(),
-        };
-        let is_folder = match &submit {
-            crate::crypto_ui::CryptoSubmit::SetPassword { target, .. }
-            | crate::crypto_ui::CryptoSubmit::Unlock { target, .. }
-            | crate::crypto_ui::CryptoSubmit::ChangePassword { target, .. }
-            | crate::crypto_ui::CryptoSubmit::RemovePassword { target, .. } => target.is_folder(),
-        };
         let file_path = (!is_folder).then(|| self.store.file_path(&target_id)).flatten();
         let doc_ctx = (!is_folder).then(|| self.store.doc_context(&target_id)).flatten();
         let vault = (!is_folder).then(|| self.store.enclosing_vault(&target_id)).flatten();
@@ -4450,11 +4666,17 @@ impl Workspace {
                     w.entries.set(entries);
                     w.folder_page.clear_thumbs();
                     w.search_cache.borrow_mut().clear();
+                    for ed in w.all_editors() {
+                        ed.update(cx, |e, cx| e.invalidate_embeds_cache(cx));
+                    }
                     w.sort();
                     for peer in Self::other_workspaces(cx) {
                         peer.update(cx, |pw, cx| {
                             pw.folder_page.clear_thumbs();
                             pw.search_cache.borrow_mut().clear();
+                            for ed in pw.all_editors() {
+                                ed.update(cx, |e, cx| e.invalidate_embeds_cache(cx));
+                            }
                             if let Some(pcur) = pw.current.clone() {
                                 let enc = pw.store.is_encrypted(&pcur);
                                 pw.current_encrypted = Some((pcur, enc));
@@ -4515,9 +4737,46 @@ impl Workspace {
         cx.notify();
     }
 
-    fn has_any_unsaved(&self) -> bool {
+    fn has_any_unsaved(&self, cx: &App) -> bool {
         self.unsaved
-            || self.tabs.panes.iter().any(|p| p.tabs.iter().any(|t| t.state.as_ref().is_some_and(|s| s.unsaved)))
+            || self.editor.as_ref().is_some_and(|e| e.read(cx).has_aux_unsaved(cx))
+            || self.has_unsaved_folder_tables(cx)
+            || self.tabs.panes.iter().any(|p| {
+                p.tabs.iter().any(|t| {
+                    t.state.as_ref().is_some_and(|s| {
+                        s.unsaved || s.editor.as_ref().is_some_and(|e| e.read(cx).has_aux_unsaved(cx))
+                    })
+                })
+            })
+    }
+
+    fn has_stale_unlocked_view(&self, cx: &App) -> bool {
+        if let Some(cur) = self.current.as_deref()
+            && self.editor.is_some()
+            && self.store.is_encrypted(cur)
+            && !self.store.is_unlocked(cur)
+        {
+            return true;
+        }
+        if self.editor.as_ref().is_some_and(|e| e.read(cx).has_locked_encrypted_aux(&self.store, cx)) {
+            return true;
+        }
+        for pane in &self.tabs.panes {
+            for tab in &pane.tabs {
+                let Some(st) = tab.state.as_ref() else { continue };
+                if let Some(pid) = st.current.as_deref()
+                    && st.editor.is_some()
+                    && self.store.is_encrypted(pid)
+                    && !self.store.is_unlocked(pid)
+                {
+                    return true;
+                }
+                if st.editor.as_ref().is_some_and(|e| e.read(cx).has_locked_encrypted_aux(&self.store, cx)) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn is_current_encrypted(&self) -> bool {
@@ -4558,19 +4817,29 @@ impl Workspace {
     pub(crate) fn reconcile_locked_crypto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.folder_page.clear_thumbs();
         self.search_cache.borrow_mut().clear();
+        self.preloaded = None;
+        self.close_locked_crypto_folder_tables(cx);
+        if let Some(ed) = self.editor.clone() {
+            ed.update(cx, |e, cx| e.close_locked_crypto_aux(cx));
+        }
         let fresh = self.store.list();
         self.entries.set(fresh);
         self.sort();
         for pane in &mut self.tabs.panes {
             for tab in &mut pane.tabs {
-                if let Some(st) = tab.state.as_mut()
-                    && !st.unsaved
-                    && let Some(pid) = &st.current
-                    && self.store.is_encrypted(pid)
-                    && !self.store.is_unlocked(pid)
-                {
-                    st.editor = None;
-                    st.editor_sub = None;
+                if let Some(st) = tab.state.as_mut() {
+                    if let Some(ed) = st.editor.clone() {
+                        ed.update(cx, |e, cx| e.close_locked_crypto_aux(cx));
+                    }
+                    if !st.unsaved
+                        && let Some(pid) = &st.current
+                        && self.store.is_encrypted(pid)
+                        && !self.store.is_unlocked(pid)
+                    {
+                        self.store.forget_loaded(pid);
+                        st.editor = None;
+                        st.editor_sub = None;
+                    }
                 }
             }
         }

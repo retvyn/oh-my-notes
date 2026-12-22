@@ -68,6 +68,7 @@ pub(crate) struct NotesUi {
 
 impl NotesUi {
     pub fn unseen(&self) -> bool { self.place.is_none() && self.index.is_empty() }
+    pub fn has_dirty_note(&self) -> bool { self.open.as_ref().is_some_and(|o| o.dirty) }
 }
 
 fn store(cx: &App) -> Option<SharedStore> { cx.has_global::<SharedStore>().then(|| cx.global::<SharedStore>().clone()) }
@@ -237,12 +238,20 @@ fn show(v: &mut TableView, cell: CellId, id: &str, window: &mut Window, cx: &mut
         Err(e) => { log::error!("笔记打不开 {id}: {e:#}"); return; }
     };
     let meta = store.listed(|tops| tops.iter().flat_map(|r| &r.1).find(|e| e.id == id).map(|e| e.meta.clone()));
-    let doc_dir = store.file_path(id).and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let file_path = store.file_path(id);
+    let doc_dir = file_path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let locked = store.is_locked(id);
+    let read_only = locked || meta.as_ref().is_some_and(|m| m.read_only_file() || m.reading);
+    let doc_id = id.to_string();
     let editor = cx.new(|cx| {
         let mut e = Editor::new(doc, meta.as_ref().map_or_else(crate::time::now, |m| m.modified), Default::default(), window, cx);
         if let Some(m) = &meta { e.created = m.created; }
+        e.doc_id = doc_id;
         e.doc_dir = doc_dir;
+        e.set_embed_self_path(file_path);
         e.cat_pinned = false;
+        e.locked = locked;
+        e.read_only = read_only;
         e
     });
     if let Some(p) = peer { let core = p.read(cx).core.clone(); editor.update(cx, |e, cx| e.receive_document(&core, cx)); }
@@ -250,6 +259,11 @@ fn show(v: &mut TableView, cell: CellId, id: &str, window: &mut Window, cx: &mut
     let sub = cx.subscribe_in(&editor, window, |v, _, ev: &EditorEvent, window, cx| match ev {
         EditorEvent::Changed => changed(v, cx),
         EditorEvent::Save => save(v, cx),
+        EditorEvent::LockedEdit => {
+            cx.emit(TableEvent::Toast(
+                crate::settings::tr("文档已锁定，请先解锁再编辑", "Document is locked — unlock it before editing"),
+            ));
+        }
         EditorEvent::OpenDoc(id) | EditorEvent::OpenDocAt(id, _) => { save(v, cx); cx.emit(TableEvent::OpenNote(id.clone())); }
         EditorEvent::Dismiss => { save(v, cx); v.close_record(window, cx); }
         _ => {}
@@ -293,11 +307,16 @@ pub(crate) fn save(v: &mut TableView, cx: &mut Context<TableView>) {
                 let stale = v.state.read(cx).doc.base.table(tid).and_then(|t| t.record(cell.0)).is_some_and(|r| matches!(r.get(cell.1), Value::Text(old) if *old != href));
                 if stale { v.edit(cx, |d| d.set_cells(tid, vec![(cell.0, cell.1, Value::Text(href))])); }
             }
-            let saved = NoteSaved { id, title: doc.title.text.clone(), icon: doc.icon.clone(), body: doc.plain_text().into(), meta };
+            let enc = store.is_encrypted(&id);
+            let body: std::sync::Arc<str> = if enc { std::sync::Arc::from("") } else { doc.plain_text().into() };
+            let saved = NoteSaved { id, title: doc.title.text.clone(), icon: doc.icon.clone(), body, meta };
             store.update_listed(&saved.id, |e| { (e.title, e.icon, e.body) = (saved.title.clone(), saved.icon.clone(), saved.body.clone()); e.meta.rel = saved.meta.rel.clone(); e.meta.modified = saved.meta.modified; });
             cx.emit(TableEvent::NoteSaved(Box::new(saved)));
         }
-        Err(e) => log::error!("笔记保存失败 {id}: {e:#}"),
+        Err(e) => {
+            log::error!("笔记保存失败 {id}: {e:#}");
+            cx.emit(TableEvent::Toast(crate::settings::text("保存失败")));
+        }
     }
     cx.notify();
 }
@@ -305,8 +324,35 @@ pub(crate) fn save(v: &mut TableView, cx: &mut Context<TableView>) {
 pub(crate) fn close(v: &mut TableView, cx: &mut Context<TableView>) {
     save(v, cx);
     if let Some(o) = v.notes.open.take() {
-        let shown = !crate::app::Workspace::showing(&o.id, cx).is_empty() || !editors(&o.id, Some(&o.editor)).is_empty();
-        if !shown && let Some(store) = store(cx) { store.forget_loaded(&o.id); }
+        let id = o.id.clone();
+        let ed = o.editor.clone();
+        cx.defer(move |cx| {
+            let shown = !crate::app::Workspace::showing(&id, cx).is_empty() || !editors(&id, Some(&ed)).is_empty();
+            if !shown && let Some(store) = store(cx) { store.forget_loaded(&id); }
+        });
+        cx.notify();
+    }
+}
+
+pub(crate) fn has_locked_encrypted(v: &TableView, store: &crate::shared_store::SharedStore) -> bool {
+    v.notes
+        .open
+        .as_ref()
+        .is_some_and(|o| store.is_encrypted(&o.id) && !store.is_unlocked(&o.id))
+}
+
+pub(crate) fn close_if_locked_encrypted(v: &mut TableView, cx: &mut Context<TableView>) {
+    let Some(st) = store(cx) else { return };
+    let should_close = v
+        .notes
+        .open
+        .as_ref()
+        .is_some_and(|o| st.is_encrypted(&o.id) && !st.is_unlocked(&o.id));
+    if !should_close {
+        return;
+    }
+    if let Some(o) = v.notes.open.take() {
+        st.forget_loaded(&o.id);
         cx.notify();
     }
 }
@@ -476,14 +522,24 @@ pub(crate) fn remove_records(v: &mut TableView, ids: Vec<RecId>, window: &mut Wi
     if v.state.read(cx).folder.is_some() {
         let (tid, n) = (v.table, ids.len());
         let body = crate::localized_format!("{} 篇文档会移进回收站，可以在回收站里恢复。", "{} documents go to the Trash; they can be restored from there.", n);
-        if v.expanded.is_some_and(|r| ids.contains(&r)) {
-            record::flush_body(v, cx);
-            record::drop_body_for_records(v, &ids);
-            v.expanded = None;
-        }
-        v.rows_sel.clear();
-        v.sel = None;
-        return v.ask_then(crate::settings::tr("删除文档", "Delete documents"), body, cx, move |d| { d.remove_records(tid, &ids); });
+        let ids_before = ids.clone();
+        return v.ask_then_with(
+            crate::settings::tr("删除文档", "Delete documents"),
+            body,
+            cx,
+            move |v, cx| {
+                if v.expanded.is_some_and(|r| ids_before.contains(&r)) {
+                    record::flush_body(v, cx);
+                    record::drop_body_for_records(v, &ids_before);
+                    v.expanded = None;
+                }
+                for r in &ids_before { v.rows_sel.remove(r); }
+                if v.sel.is_some_and(|s| ids_before.contains(&s.anchor.0) || ids_before.contains(&s.head.0)) {
+                    v.sel = None;
+                }
+            },
+            move |d| { d.remove_records(tid, &ids); },
+        );
     }
     refresh(v, cx);
     let notes = owned(v, &ids, &[], cx);

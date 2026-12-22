@@ -31,6 +31,12 @@ pub(crate) struct RecordUi {
     _subs: Vec<Subscription>,
 }
 
+impl RecordUi {
+    pub(crate) fn has_dirty_body(&self) -> bool {
+        self.body.as_ref().is_some_and(|b| b.dirty)
+    }
+}
+
 fn should_persist_body(last: &Option<String>, next: &Option<String>) -> bool {
     last != next
 }
@@ -66,18 +72,18 @@ pub(crate) fn sync_body_read_only(v: &mut TableView, cx: &mut Context<TableView>
     }
 }
 
-pub(crate) fn flush_body(v: &mut TableView, cx: &mut Context<TableView>) {
-    let Some((tid, rec)) = v.record.body.as_ref().filter(|b| b.dirty).map(|b| (b.table, b.rec)) else { return };
-    flush_body_for(v, tid, rec, cx);
+pub(crate) fn flush_body(v: &mut TableView, cx: &mut Context<TableView>) -> bool {
+    let Some((tid, rec)) = v.record.body.as_ref().filter(|b| b.dirty).map(|b| (b.table, b.rec)) else { return true };
+    flush_body_for(v, tid, rec, cx)
 }
 
-fn flush_body_for(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<TableView>) {
+fn flush_body_for(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<TableView>) -> bool {
     let view_ro = v.is_read_only(cx);
-    let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec && b.dirty) else { return };
+    let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec && b.dirty) else { return true };
     b.save = None;
     if b.locked_encrypted || b.target_read_only || view_ro {
         b.dirty = false;
-        return;
+        return true;
     }
     b.dirty = false;
     let editor = b.editor.clone();
@@ -85,7 +91,7 @@ fn flush_body_for(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<
     let last_xml = b.last_xml.clone();
     let doc = editor.read(cx).core.committed_doc().into_owned();
     let next_xml = serialize_body_doc(&doc);
-    if !should_persist_body(&last_xml, &next_xml) { return; }
+    if !should_persist_body(&last_xml, &next_xml) { return true; }
     if folder_page.is_some() {
         match v.state.update(cx, |s, cx| s.write_folder_body_in(rec, &doc, cx)) {
             Ok(wrote) => {
@@ -96,6 +102,7 @@ fn flush_body_for(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<
                     cx.emit(TableEvent::LibraryChanged);
                     cx.notify();
                 }
+                return true;
             }
             Err(e) => {
                 log::error!("记录正文写入失败: {e:#}");
@@ -104,15 +111,44 @@ fn flush_body_for(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<
                 }
                 cx.emit(TableEvent::Toast(crate::settings::text("保存失败")));
                 cx.notify();
+                return false;
             }
         }
-        return;
     }
     if let Some(b) = v.record.body.as_mut().filter(|b| b.table == tid && b.rec == rec) {
         b.last_xml = next_xml.clone();
     }
     v.edit(cx, |d| d.set_record_body(tid, rec, next_xml.as_deref()));
     cx.notify();
+    true
+}
+
+pub(crate) fn has_locked_encrypted(v: &TableView, store: &crate::shared_store::SharedStore) -> bool {
+    let Some(b) = v.record.body.as_ref().filter(|b| b.folder_page.is_some() && !b.locked_encrypted) else {
+        return false;
+    };
+    let doc_id = b.folder_page.as_deref().and_then(|p| store_doc_id_for_file(store, p));
+    doc_id.is_some_and(|id| store.is_encrypted(&id) && !store.is_unlocked(&id))
+}
+
+pub(crate) fn close_if_locked_encrypted(v: &mut TableView, cx: &mut Context<TableView>) {
+    let Some(rec) = v.record.body.as_ref().filter(|b| b.folder_page.is_some() && !b.locked_encrypted).map(|b| b.rec) else {
+        return;
+    };
+    let should_lock = {
+        let st = v.state.read(cx);
+        st.folder_doc_id(rec).is_some_and(|id| {
+            st.folder.as_ref().and_then(|f| f.store.as_ref()).is_some_and(|s| s.is_encrypted(&id) && !s.is_unlocked(&id))
+        })
+    };
+    if should_lock {
+        if let Some(b) = v.record.body.as_mut() {
+            b.dirty = false;
+            b.save = None;
+        }
+        sync_body_external(v, rec, cx);
+        cx.notify();
+    }
 }
 
 pub(crate) fn sync_body_external(v: &mut TableView, rec: RecId, cx: &mut Context<TableView>) {
@@ -190,7 +226,7 @@ fn body_changed(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<Ta
     b.dirty = true;
     b.save = Some(cx.spawn(async move |this, cx| {
         cx.background_executor().timer(Duration::from_millis(400)).await;
-        let _ = this.update(cx, |v, cx| flush_body_for(v, tid, rec, cx));
+        let _ = this.update(cx, |v, cx| { flush_body_for(v, tid, rec, cx); });
     }));
     cx.notify();
 }
@@ -215,12 +251,18 @@ fn mount_body(v: &mut TableView, rec: RecId, initial_xml: Option<String>, folder
     let last_xml = if locked_encrypted { None } else if folder_page.is_some() { serialize_body_doc(&doc) } else { initial_xml };
     let doc_dir = folder_page.as_ref().and_then(|p| p.parent().map(Path::to_path_buf))
         .or_else(|| v.state.read(cx).path.parent().map(Path::to_path_buf));
+    let folder_doc_id = folder_page.is_some().then(|| v.state.read(cx).folder_doc_id(rec)).flatten();
+    let embed_self_path = folder_page.clone();
     let target_read_only = target_locked || locked_encrypted;
     let read_only = v.is_read_only(cx) || target_read_only;
     let first_block = doc.blocks.first().map(|b| b.id);
     let editor = cx.new(|cx| {
         let mut e = Editor::new(doc, crate::time::now(), Some(crate::store::PageWidth::Full), window, cx);
+        if let Some(did) = folder_doc_id {
+            e.doc_id = did;
+        }
         e.doc_dir = doc_dir;
+        e.set_embed_self_path(embed_self_path);
         e.cat_pinned = false;
         e.locked = target_locked;
         e.read_only = read_only;
@@ -234,7 +276,7 @@ fn mount_body(v: &mut TableView, rec: RecId, initial_xml: Option<String>, folder
     let tid = v.table;
     let sub = cx.subscribe_in(&editor, window, move |v, _, ev: &EditorEvent, window, cx| match ev {
         EditorEvent::Changed => body_changed(v, tid, rec, cx),
-        EditorEvent::Save => flush_body_for(v, tid, rec, cx),
+        EditorEvent::Save => { flush_body_for(v, tid, rec, cx); }
         EditorEvent::LockedEdit => {
             cx.emit(TableEvent::Toast(pick("Document is locked — unlock it before editing", "文档已锁定，请先解锁再编辑")));
         }
@@ -242,8 +284,7 @@ fn mount_body(v: &mut TableView, rec: RecId, initial_xml: Option<String>, folder
             flush_body_for(v, tid, rec, cx);
             cx.emit(TableEvent::OpenNote(id.clone()));
         }
-        EditorEvent::Dismiss => {
-            flush_body_for(v, tid, rec, cx);
+        EditorEvent::Dismiss if flush_body_for(v, tid, rec, cx) => {
             window.focus(&v.focus, cx);
             cx.notify();
         }
@@ -290,7 +331,7 @@ pub(crate) fn open(v: &mut TableView, rec: RecId, window: &mut Window, cx: &mut 
     }
     v.commit_edit(true, window, cx);
     commit(v, true, window, cx);
-    flush_body(v, cx);
+    if !flush_body(v, cx) { return; }
     v.record.body = None;
     if v.record.input.is_none() {
         let input = cx.new(|cx| { let mut t = TextField::new("", cx); t.size = text_sm(); t.wrap = true; t });
@@ -319,7 +360,7 @@ pub(crate) fn open(v: &mut TableView, rec: RecId, window: &mut Window, cx: &mut 
 
 pub(crate) fn close(v: &mut TableView, window: &mut Window, cx: &mut Context<TableView>) {
     commit(v, true, window, cx);
-    flush_body(v, cx);
+    if !flush_body(v, cx) { return; }
     v.record.body = None;
     notes::close(v, cx);
     v.record.menu = None;

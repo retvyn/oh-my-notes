@@ -502,6 +502,25 @@ impl BoardView {
 
     pub fn flush_note_drawer(&mut self, cx: &mut Context<Self>) { note_card::save_drawer(self, cx); }
 
+    pub fn has_unsaved_drawer(&self) -> bool {
+        self.note_cards.drawer.as_ref().is_some_and(|d| d.dirty)
+    }
+
+    pub fn sync_drawer_lock(&mut self, cx: &mut Context<Self>) {
+        note_card::sync_drawer_lock(self, cx);
+    }
+
+    pub fn close_locked_encrypted_drawer(&mut self, cx: &mut Context<Self>) {
+        note_card::close_locked_encrypted_drawer(self, cx);
+    }
+
+    pub fn has_locked_encrypted_drawer(&self, store: &crate::shared_store::SharedStore) -> bool {
+        self.note_cards
+            .drawer
+            .as_ref()
+            .is_some_and(|d| d.persisted && store.is_encrypted(&d.doc_id) && !store.is_unlocked(&d.doc_id))
+    }
+
     pub fn drawer_editor_for(&self, id: &str, store: &crate::shared_store::SharedStore) -> Option<Entity<crate::editor::view::Editor>> {
         self.note_cards
             .drawer

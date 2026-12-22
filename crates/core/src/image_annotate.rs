@@ -1275,6 +1275,8 @@ pub struct ReferenceScan {
     pub asset_rel_path: String,
     pub references: Vec<ImageReference>,
     pub fingerprint: String,
+    pub locked_docs: Vec<String>,
+    pub encrypted_docs_in_vault: usize,
 }
 
 fn is_scannable_doc(name: &str) -> bool {
@@ -1472,6 +1474,8 @@ pub fn scan_image_references(vault_root: &Path, asset_rel_path: &str) -> Referen
     walk_vault_docs(vault_root, vault_root, &mut docs);
     docs.sort();
     let mut references = vec![];
+    let mut locked_docs = vec![];
+    let mut encrypted_docs_in_vault = 0usize;
     let mut hasher = Sha256::new();
     hasher.update(norm_asset.as_bytes());
     hasher.update([0]);
@@ -1479,9 +1483,16 @@ pub fn scan_image_references(vault_root: &Path, asset_rel_path: &str) -> Referen
     for rel in docs {
         let abs = vault_root.join(&rel);
         let Ok(bytes) = crate::vfs::read(&abs) else { continue };
+        if crate::doc_crypto::is_encrypted_bytes(&bytes) {
+            encrypted_docs_in_vault += 1;
+            continue;
+        }
         let text = String::from_utf8_lossy(&bytes);
         let count = count_asset_matches(&text, &norm_asset, &file_name);
         if count > 0 {
+            if crate::lock::lock_flag(&abs) {
+                locked_docs.push(rel.clone());
+            }
             let doc_title = Path::new(&rel)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1505,6 +1516,8 @@ pub fn scan_image_references(vault_root: &Path, asset_rel_path: &str) -> Referen
         asset_rel_path: norm_asset,
         references,
         fingerprint,
+        locked_docs,
+        encrypted_docs_in_vault,
     }
 }
 
@@ -1713,7 +1726,16 @@ pub fn overwrite_all_references(
     if encoded_bytes.is_empty() {
         return Err(OverwriteAllError::Io("Encoded image bytes are empty".into()));
     }
+    if crate::lock::lock_flag(original_abs_path) {
+        return Err(OverwriteAllError::Io("Target image file is locked".into()));
+    }
     let actual = scan_image_references(vault_root, &expected_scan.asset_rel_path);
+    if !actual.locked_docs.is_empty() {
+        return Err(OverwriteAllError::Io(format!(
+            "Cannot overwrite image referenced by locked document(s): {}",
+            actual.locked_docs.join(", ")
+        )));
+    }
     if actual.fingerprint != expected_scan.fingerprint || actual.references != expected_scan.references {
         return Err(OverwriteAllError::ConcurrentChange {
             expected: Box::new(expected_scan.clone()),

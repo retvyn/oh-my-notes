@@ -17,7 +17,7 @@
 ; What an install registers beyond its files ([Registry], [Icons], the PATH, the uninstaller), written to
 ; {app}\registration. Bump it when that changes: the in-app update swaps files in only between installs
 ; that agree on it (src/update.rs, Windows), and runs this installer otherwise.
-#define Registration "3"
+#define Registration "4"
 
 [Setup]
 AppId={{8F3B4A7E-2D91-4C6A-B5E0-91A2F4C83D17}
@@ -113,8 +113,10 @@ Root: HKA; Subkey: "Software\Classes\OhMyNotes.Markdown\DefaultIcon"; ValueType:
 Root: HKA; Subkey: "Software\Classes\OhMyNotes.Markdown\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\oh_my_notes.exe"" ""%1"""; Check: not IsStage
 Root: HKA; Subkey: "Software\Classes\.md\OpenWithProgids"; ValueType: string; ValueName: "OhMyNotes.Markdown"; ValueData: ""; Flags: uninsdeletevalue; Check: not IsStage
 Root: HKA; Subkey: "Software\Classes\.markdown\OpenWithProgids"; ValueType: string; ValueName: "OhMyNotes.Markdown"; ValueData: ""; Flags: uninsdeletevalue; Check: not IsStage
+Root: HKA; Subkey: "Software\Classes\.mdz\OpenWithProgids"; ValueType: string; ValueName: "OhMyNotes.Markdown"; ValueData: ""; Flags: uninsdeletevalue; Check: not IsStage
 Root: HKA; Subkey: "Software\Classes\Applications\oh_my_notes.exe\SupportedTypes"; ValueType: string; ValueName: ".md"; ValueData: ""; Flags: uninsdeletekey; Check: not IsStage
 Root: HKA; Subkey: "Software\Classes\Applications\oh_my_notes.exe\SupportedTypes"; ValueType: string; ValueName: ".markdown"; ValueData: ""; Flags: uninsdeletekey; Check: not IsStage
+Root: HKA; Subkey: "Software\Classes\Applications\oh_my_notes.exe\SupportedTypes"; ValueType: string; ValueName: ".mdz"; ValueData: ""; Flags: uninsdeletekey; Check: not IsStage
 ; Folders: "Open with Oh My Notes" in the Explorer's context menu, listed under 本机文件.
 Root: HKA; Subkey: "Software\Classes\Directory\shell\OhMyNotes"; ValueType: string; ValueName: ""; ValueData: "Open with Oh My Notes"; Flags: uninsdeletekey; Tasks: contextmenu; Check: not IsStage
 Root: HKA; Subkey: "Software\Classes\Directory\shell\OhMyNotes"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\oh_my_notes.exe,0"; Tasks: contextmenu; Check: not IsStage

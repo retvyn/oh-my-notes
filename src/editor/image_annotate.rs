@@ -380,7 +380,10 @@ pub(crate) fn bake_annotated_image_file(
 
 #[derive(Clone, Debug)]
 pub(super) enum SaveExecution {
-    SavedCopy(String),
+    SavedCopy {
+        new_path: PathBuf,
+        new_rel: String,
+    },
     OverwroteCurrent {
         new_path: PathBuf,
         new_rel: String,
@@ -408,7 +411,10 @@ pub(super) fn execute_save_mode(
     };
     match mode {
         SaveMode::Copy => match save_annotated_copy(vault_root, source_path, &encoded) {
-            Ok(res) => SaveExecution::SavedCopy(res.new_rel_path),
+            Ok(res) => SaveExecution::SavedCopy {
+                new_path: res.new_abs_path,
+                new_rel: res.new_rel_path,
+            },
             Err(e) => SaveExecution::Failed(e.to_string()),
         },
         SaveMode::CurrentRef => {
@@ -573,7 +579,8 @@ fn paint_item(item: &AnnotationItem, rect: (f32, f32, f32, f32), rot: Rotation, 
                 return;
             }
             let origin = norm_to_screen(*pos, rect, rot);
-            let font_px = (14. * font_scale.clamp(0.5, 4.)).round();
+            let display_scale = (sw.max(sh) / 800.).clamp(0.5, 4.);
+            let font_px = (14. * font_scale.clamp(0.5, 4.) * display_scale).round().max(10.);
             let mut style = window.text_style();
             style.font_family = theme::ui_family().into();
             style.color = hsla_of(*color);
@@ -955,10 +962,25 @@ pub(super) fn render_annotate_toolbar(state: &AnnotatorState, vw: f32, cx: &mut 
 pub(super) fn render_save_modal(state: &AnnotatorState, cx: &mut Context<Editor>) -> Option<AnyElement> {
     let modal = state.save_modal.as_ref()?;
     let ref_count = modal.scan.references.len();
-    let subtitle = if crate::settings::lang() == crate::settings::Lang::Zh {
-        format!("当前文档库中有 {ref_count} 篇文档引用此图片：")
+    let subtitle = crate::localized_format!(
+        "当前文档库中有 {} 篇文档引用此图片：",
+        "Referenced by {} document(s) in this library:",
+        ref_count
+    );
+    let has_locked_refs = !modal.scan.locked_docs.is_empty();
+    let has_encrypted_vault_docs = modal.scan.encrypted_docs_in_vault > 0;
+    let overwrite_block_note = if has_locked_refs {
+        Some(crate::settings::tr(
+            "存在已锁定的引用文档，已禁用“覆盖全部引用”，请保存副本或仅覆盖当前引用。",
+            "One or more referencing documents are locked; Overwrite All is disabled. Save a copy or overwrite current reference instead.",
+        ))
+    } else if has_encrypted_vault_docs {
+        Some(crate::settings::tr(
+            "文档库中存在加密文档（无法扫描其图片引用），已禁用“覆盖全部引用”。",
+            "This library contains encrypted documents whose image references cannot be scanned; Overwrite All is disabled.",
+        ))
     } else {
-        format!("Referenced by {ref_count} document(s) in this library:")
+        None
     };
 
     let mut list = div()
@@ -1043,6 +1065,17 @@ pub(super) fn render_save_modal(state: &AnnotatorState, cx: &mut Context<Editor>
         )
         .child(div().text_size(px(12.5)).text_color(Theme::text_caption()).child(subtitle))
         .child(list)
+        .when_some(overwrite_block_note, |d, note| {
+            d.child(
+                div()
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(crate::design::color::muted_half())
+                    .text_size(px(12.))
+                    .text_color(Theme::text_caption())
+                    .child(note),
+            )
+        })
         .when_some(modal.concurrent_warning.clone(), |d, warn| {
             d.child(
                 div()
@@ -1099,10 +1132,12 @@ pub(super) fn render_save_modal(state: &AnnotatorState, cx: &mut Context<Editor>
                         ),
                 )
                 .child({
-                    let allow_all = can_overwrite_in_place(&state.source_path, state.base_crop);
+                    let allow_all = can_overwrite_in_place(&state.source_path, state.base_crop)
+                        && !has_locked_refs
+                        && !has_encrypted_vault_docs;
                     Button::new("ann-save-all", ButtonVariant::Primary)
                         .sized(ButtonSize::Sm)
-                        .label(pick("Overwrite All Refs", "覆盖全部引用"))
+                        .label(crate::settings::tr("覆盖全部引用", "Overwrite All Refs"))
                         .disabled(modal.saving || !allow_all)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1229,7 +1264,7 @@ mod tests {
         assert_eq!(scan.references.len(), 2);
 
         let copy_res = execute_save_mode(SaveMode::Copy, r, &png_path, None, Some(&r.join("doc1.md")), &scan, &session.doc);
-        assert!(matches!(copy_res, SaveExecution::SavedCopy(..)));
+        assert!(matches!(copy_res, SaveExecution::SavedCopy { .. }));
 
         let cur_res = execute_save_mode(SaveMode::CurrentRef, r, &png_path, None, Some(&r.join("doc1.md")), &scan, &session.doc);
         assert!(matches!(cur_res, SaveExecution::OverwroteCurrent { .. }));

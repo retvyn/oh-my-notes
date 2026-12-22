@@ -245,6 +245,13 @@ impl Workspace {
         use fdl_core::remote::engine::Folder;
         let folder = fdl_core::remote::engine::Dir(dir);
         let current = folder.read(&c.path).unwrap_or_default();
+        if fdl_core::doc_crypto::is_encrypted_bytes(&current)
+            && !fdl_core::doc_crypto::is_encrypted_bytes(&c.theirs)
+            && pick != Pick::Mine
+        {
+            crate::logging::write(&format!("conflict: refusing plaintext overwrite of encrypted {}", c.path));
+            return true;
+        }
         if let Some(bytes) = conflict::apply(&current, &c, pick) && let Err(e) = folder.write(&c.path, &bytes) {
             crate::logging::write(&format!("conflict: writing {}: {e:#}", c.path));
             return true

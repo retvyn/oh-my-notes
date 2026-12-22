@@ -259,6 +259,9 @@ impl Folder for Dir {
 
     fn remove(&self, path: &str) -> Result<()> {
         let p = self.0.join(path);
+        if crate::lock::lock_flag(&p) {
+            return Err(Error::Local(format!("{}: file is locked", p.display())));
+        }
         if let Some(d) = marked_folder(path) && !p.fs_exists() {
             let d = self.0.join(d);
             let left: Vec<_> = vfs::read_dir(&d).into_iter().flatten().flatten().collect();
@@ -723,16 +726,47 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
                 state.strikes.remove(&p);
                 state.missing.insert(p, Missing { sha, why, tries, at: crate::time::now_ms() });
             }
-            Act::Take(None) => { folder.remove(&p)?; out.downloaded.push(p) }
+            Act::Take(None) => {
+                match folder.remove(&p) {
+                    Ok(()) => out.downloaded.push(p),
+                    Err(Error::Local(msg)) => {
+                        let tries = state.missing.get(&p).map_or(0, |m| m.tries) + 1;
+                        state.missing.insert(p, Missing { sha: String::new(), why: Why::Unwritable(msg), tries, at: crate::time::now_ms() });
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             Act::Push => { let bytes = if ours.contains_key(&p) { Some(folder.read(&p)?) } else { None }; push.insert(p, bytes); }
             Act::Merge(sha) => {
                 let mine = folder.read(&p)?;
                 let other = fetch(&sha, &mut known)?;
                 keep_base(dir, o, &p, &sha, &other);
+                let is_vault_manifest = p == crate::doc_crypto::FOLDER_MANIFEST_FILE
+                    || p.ends_with(&format!("/{}", crate::doc_crypto::FOLDER_MANIFEST_FILE));
+                let write_or_record = |folder: &dyn Folder, path: &str, bytes: &[u8], state: &mut State, sha: &str| -> Result<bool> {
+                    match folder.write(path, bytes) {
+                        Ok(()) => Ok(true),
+                        Err(Error::Local(msg)) => {
+                            let tries = state.missing.get(path).map_or(0, |m| m.tries) + 1;
+                            state.missing.insert(path.to_string(), Missing { sha: sha.to_string(), why: Why::Unwritable(msg), tries, at: crate::time::now_ms() });
+                            Ok(false)
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                if is_vault_manifest {
+                    let copy = free_name(folder, &(o.conflict_copy)(&p), &taken_copies);
+                    if write_or_record(folder, &copy, &other, state, &sha)? {
+                        taken_copies.insert(copy.clone());
+                        state.held.insert(copy.clone());
+                        out.conflicts.push((p, copy, 0));
+                    }
+                    continue;
+                }
                 if let Some(name) = o.both_kept && first && !base.contains_key(&p) && !p.starts_with(".ohmynote/") && !merges_itself(&p) {
                     let copy = free_name(folder, &name(&p), &taken_copies);
-                    folder.write(&copy, &mine)?;
-                    folder.write(&p, &other)?;
+                    if !write_or_record(folder, &copy, &mine, state, &sha)? { continue; }
+                    if !write_or_record(folder, &p, &other, state, &sha)? { continue; }
                     taken_copies.insert(copy.clone());
                     push.insert(copy.clone(), Some(mine));
                     out.merged.push(p);
@@ -740,7 +774,7 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
                 }
                 if merges_itself(&p) {
                     let m = merge_format(&mine, &other);
-                    if m != mine { folder.write(&p, &m)? }
+                    if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
                     if m != other { push.insert(p.clone(), Some(m)); }
                     out.merged.push(p);
                     continue;
@@ -748,11 +782,13 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
                 let b = match base.get(&p) { Some(s) if o.merger.mergeable(&p) => Some(base_blob(dir, remote, s)?), _ => None };
                 match o.merger.merge(&p, b.as_deref(), &mine, &other) {
                     Merged::Clean(m) => {
-                        if m != mine { folder.write(&p, &m)? }
+                        if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
                         if m != other { push.insert(p.clone(), Some(m)); }
                         out.merged.push(p);
                     }
                     Merged::Conflict { merged: m, theirs: t, regions, places } if let Some(f) = o.other
+                        && !crate::doc_crypto::is_encrypted_bytes(&mine)
+                        && !crate::doc_crypto::is_encrypted_bytes(&other)
                         && folder.root().is_some_and(|r| crate::objects::recording(r) && crate::objects::recorded(&p))
                         && let Some(side) = later(*maker.get_or_init(|| f(head.as_deref())), times.get(&p).copied().unwrap_or(started), offline, || both_many(&p, b.as_deref(), &mine, &other)) => {
                         let _ = (regions, places);
@@ -763,15 +799,15 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
                                 match o.merger.merge(&p, b.as_deref(), &other, &mine) { Merged::Clean(x) => x, Merged::Conflict { merged, .. } => merged }
                             }
                         };
-                        if m != mine { folder.write(&p, &m)? }
+                        if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
                         if m != other { push.insert(p.clone(), Some(m)); }
                         out.merged.push(p);
                     }
                     Merged::Conflict { merged: m, theirs: t, regions, places } => {
-                        if m != mine { folder.write(&p, &m)? }
+                        if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
                         let copy = match o.record_conflict {
-                            Some(record) => { record(&Found { path: &p, merged: &m, theirs: &t, places: &places, reverse: false, commit: head.as_deref() })?; kept.push(p.clone()); String::new() }
-                            None => {
+                            Some(record) if !crate::doc_crypto::is_encrypted_bytes(&mine) && !crate::doc_crypto::is_encrypted_bytes(&t) => { record(&Found { path: &p, merged: &m, theirs: &t, places: &places, reverse: false, commit: head.as_deref() })?; kept.push(p.clone()); String::new() }
+                            _ => {
                                 let copy = free_name(folder, &(o.conflict_copy)(&p), &taken_copies);
                                 folder.write(&copy, &t)?;
                                 taken_copies.insert(copy.clone());
@@ -910,9 +946,18 @@ fn follow_moves(folder: &dyn Folder, base: &mut BTreeMap<String, Sha>, ours: &mu
         }
     }
     for (from, to) in local {
+        let Ok(bytes) = folder.read(&from) else { continue };
+        if crate::doc_crypto::is_encrypted_bytes(&bytes) {
+            continue;
+        }
+        if folder.root().is_some_and(|r| crate::lock::lock_flag(&r.join(&from))) {
+            continue;
+        }
         let Some(sha) = ours.remove(&from) else { continue };
-        folder.write(&to, &folder.read(&from)?)?;
-        folder.remove(&from)?;
+        if folder.write(&to, &bytes).is_err() || folder.remove(&from).is_err() {
+            ours.insert(from, sha);
+            continue;
+        }
         ours.insert(to.clone(), sha);
         if let Some(b) = base.remove(&from) { base.insert(to.clone(), b); }
         out.downloaded.extend([from, to]);

@@ -70,6 +70,7 @@ fn yield_to_custom(base: &[KeyBinding], mut custom: BTreeMap<String, String>) ->
 fn pc_binding(binding: KeyBinding) -> Option<KeyBinding> {
     if !binding.action().name().contains("::ApplyColorPreset") && binding.predicate().is_some_and(|p| p.to_string().contains("EditorVim")) && !binding.keystrokes().iter().any(|k| k.modifiers().platform) { return Some(binding) }
     let keys = binding.keystrokes().iter().map(|k| unparse(k).replace("win-", "cmd-").replace("super-", "cmd-")).collect::<Vec<_>>().join(" ");
+    if binding.predicate().is_some_and(|p| p.to_string().contains("EditorVim")) && matches!(keys.as_str(), "cmd-i" | "cmd-u") { return None; }
     if matches!(keys.as_str(), "ctrl-a" | "ctrl-b" | "ctrl-d" | "ctrl-e" | "ctrl-f" | "ctrl-h" | "ctrl-n" | "ctrl-p" | "ctrl-backspace") { return None; }
     if keys == "cmd-backspace" { return None; }
     if binding.action().name().contains("nav_history::") && matches!(keys.as_str(), "alt-left" | "alt-right" | "alt-up") { return load(&keys, &binding); }
@@ -96,7 +97,7 @@ pub fn windows_keys(s: &str) -> String {
     const SYMBOLS: [(&str, usize); 4] = [("⌘", 0), ("⌃", 1), ("⌥", 2), ("⇧", 3)];
     let modifier = |t: &str, first: bool| -> Option<(usize, usize)> {
         SYMBOLS.iter().find(|(m, _)| t.starts_with(m)).map(|(m, i)| (*i, m.len()))
-            .or_else(|| if first { None } else { [("Control", 1), ("Shift", 3)].iter().find(|(w, _)| t.starts_with(w) && !t[w.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())).map(|(w, i)| (*i, w.len())) })
+            .or_else(|| if first { None } else { [("Control", 1), ("Option", 2), ("Shift", 3)].iter().find(|(w, _)| t.starts_with(w) && !t[w.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())).map(|(w, i)| (*i, w.len())) })
     };
     let mut out = String::new();
     let mut i = 0;
@@ -260,11 +261,16 @@ fn info(name: &str) -> Option<(usize, &'static str, &'static str)> {
         "MoveBlockDown" => (2, "下移当前块", "Move block down"),
         "ToggleTodo" => (2, "切换任务完成状态", "Check / uncheck to-do"),
         "AddComment" => (2, "评论", "Comment"),
+        "SelectNextOccurrence" => (2, "选中下一个相同词", "Select next occurrence"),
+        "AiRewrite" => (2, "AI 原地改写", "AI rewrite"),
         "Bold" => (3, "加粗", "Bold"),
         "Italic" => (3, "斜体", "Italic"),
         "Underline" => (3, "下划线", "Underline"),
         "Strike" => (3, "删除线", "Strikethrough"),
         "InlineCode" => (3, "行内代码", "Inline code"),
+        "CopyFormat" => (3, "复制格式", "Copy format"),
+        "PasteFormat" => (3, "粘贴格式", "Paste format"),
+        "Annotate" => (3, "应用上次标注", "Apply last annotation"),
         "ApplyLastColor" => (3, "应用上次的文字色和背景色", "Apply last colors"),
         "ApplyColorPreset1" => (3, "我的配色 1", "My colors 1"),
         "ApplyColorPreset2" => (3, "我的配色 2", "My colors 2"),
@@ -705,6 +711,17 @@ mod tests {
         assert!(s1 != map1(KeyBinding::new("cmd-1", SelectTab1, None)) && s9 != map1(KeyBinding::new("cmd-9", SelectLastTab, None)));
         assert!(s1 != map1(KeyBinding::new("cmd-alt-1", TurnH1, Some("Editor"))) && s1 != map1(KeyBinding::new("ctrl-alt-1", ApplyColorPreset1, Some("Editor"))));
         assert_eq!((super::info("workspace::ToggleVim").map(|i| i.0), super::info("workspace::ToggleOutline").map(|i| i.0), super::info("workspace::SwitchSpace1").map(|i| i.0)), (Some(2), Some(1), Some(0)));
+        assert!(pc_binding(KeyBinding::new("cmd-i", Italic, Some("EditorVim"))).is_none());
+        assert!(pc_binding(KeyBinding::new("cmd-u", Underline, Some("EditorVim"))).is_none());
+        for action in [
+            "editor::SelectNextOccurrence",
+            "editor::AiRewrite",
+            "editor::CopyFormat",
+            "editor::PasteFormat",
+            "editor::Annotate",
+        ] {
+            assert!(super::info(action).is_some(), "missing shortcut info for {action}");
+        }
         assert_eq!(super::keys("⌘ + Shift + J"), if cfg!(target_os = "macos") { "⌘ + Shift + J" } else { "Ctrl + Shift + J" });
     }
 
@@ -722,6 +739,8 @@ mod tests {
             ("⌘ + click", "Ctrl + click"),
             ("⌘ + 点击", "Ctrl + 点击"),
             ("⌘ + ⌥ + Home", "Ctrl + Alt + Home"),
+            ("⌘ + Option + I", "Ctrl + Alt + I"),
+            ("⌘ + Option + M", "Ctrl + Alt + M"),
             ("⌘C / ⌘X / ⌘V", "Ctrl+C / Ctrl+X / Ctrl+V"),
             ("⌘⇧← / ⌘⇧↓", "Shift+Home / Ctrl+Shift+End"),
             ("按 ⌘ N 新建，⌘ ,", "按 Ctrl+N 新建，Ctrl+,"),

@@ -135,6 +135,7 @@ pub struct AiRewritePopover {
     config: AiConfig,
     active_action: Option<RewriteAction>,
     phase: RewritePhase,
+    stream_error: Option<String>,
     proposal: String,
     diff_mode: bool,
     diff_segs: Vec<DiffSeg>,
@@ -196,6 +197,7 @@ impl AiRewritePopover {
             config,
             active_action: None,
             phase: RewritePhase::Idle,
+            stream_error: None,
             proposal: String::new(),
             diff_mode: true,
             diff_segs: Vec::new(),
@@ -244,6 +246,7 @@ impl AiRewritePopover {
         self.target = Some(target);
         self.anchor = Some(anchor);
         self.active_action = None;
+        self.stream_error = None;
         self.proposal.clear();
         self.diff_segs.clear();
         self.copied_at = None;
@@ -315,6 +318,7 @@ impl AiRewritePopover {
         req.preserve_markdown = true;
 
         self.active_action = Some(action);
+        self.stream_error = None;
         self.proposal.clear();
         self.diff_segs.clear();
         self.copied_at = None;
@@ -376,7 +380,13 @@ impl AiRewritePopover {
                                 me.poll_task = None;
                             }
                             Some(StreamEvent::Error(err)) => {
-                                me.phase = RewritePhase::Error(err.to_string());
+                                if me.proposal.trim().is_empty() {
+                                    me.phase = RewritePhase::Error(err.to_string());
+                                } else {
+                                    me.diff_segs = inline_diff(&orig_ref, &me.proposal);
+                                    me.stream_error = Some(err.to_string());
+                                    me.phase = RewritePhase::Ready;
+                                }
                                 me.cancel = None;
                                 me.poll_task = None;
                             }
@@ -514,6 +524,7 @@ impl AiRewritePopover {
     fn render_presets(&self, cx: &mut Context<Self>) -> Div {
         let presets = RewriteAction::quick_presets();
         let streaming = self.is_streaming();
+        let unconfigured = self.phase == RewritePhase::Unconfigured;
         let mut row = div().w_full().flex().flex_wrap().gap(px(6.));
         for (idx, preset) in presets.into_iter().enumerate() {
             let active = self.active_action.as_ref() == Some(&preset);
@@ -523,7 +534,7 @@ impl AiRewritePopover {
                 Button::outline(("ai-preset", idx))
                     .sized(ButtonSize::Xs)
                     .selected(active)
-                    .disabled(streaming)
+                    .disabled(streaming || unconfigured)
                     .label(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.run_action(run_preset.clone(), cx);
@@ -536,6 +547,7 @@ impl AiRewritePopover {
     fn render_prompt_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let focused = self.instruction_field.read(cx).is_focused(window);
         let streaming = self.is_streaming();
+        let unconfigured = self.phase == RewritePhase::Unconfigured;
         let has_input = !self.instruction_field.read(cx).text.trim().is_empty();
         div()
             .w_full()
@@ -562,7 +574,7 @@ impl AiRewritePopover {
                 d.child(
                     Button::primary("ai-rewrite-run")
                         .sized(ButtonSize::Sm)
-                        .disabled(!has_input)
+                        .disabled(!has_input || unconfigured)
                         .label(loc("Run", "生成"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let prompt = this.instruction_field.read(cx).text.trim().to_string();
@@ -670,6 +682,25 @@ impl AiRewritePopover {
                         .flex()
                         .flex_col()
                         .gap(px(space::S2))
+                        .when_some(self.stream_error.clone(), |d, err| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .px(px(space::S2))
+                                    .py(px(6.))
+                                    .rounded(px(g.field_r))
+                                    .bg(color::destructive_soft())
+                                    .border_1()
+                                    .border_color(alpha(color::destructive(), 0.35))
+                                    .text_size(px(g.text_xs))
+                                    .text_color(color::destructive())
+                                    .child(crate::localized_format!(
+                                        "流式生成中断（已保留部分结果）：{}",
+                                        "Stream interrupted (partial result kept): {}",
+                                        err
+                                    )),
+                            )
+                        })
                         .child(
                             div()
                                 .w_full()

@@ -39,7 +39,7 @@ pub fn page_files(dir: &Path) -> Vec<String> {
     v
 }
 
-fn page_kind(name: &str) -> Option<bool> {
+pub fn page_kind(name: &str) -> Option<bool> {
     let l = name.to_ascii_lowercase();
     if l.ends_with(".md") || l.ends_with(".markdown") { Some(true) } else if l.ends_with(".xml") { Some(false) } else { None }
 }
@@ -124,12 +124,17 @@ pub fn edit_page_body(name: &str, text: &str, base: Option<&Path>, body: &crate:
 }
 
 pub fn write_body_doc(path: &Path, body: &crate::model::Document) -> std::io::Result<bool> {
+    if crate::lock::lock_flag(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file is locked"));
+    }
+    let raw = std::fs::read(path)?;
+    if crate::doc_crypto::is_encrypted_bytes(&raw) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file is encrypted"));
+    }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let text = std::fs::read_to_string(path)?;
+    let text = String::from_utf8(raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let Some(out) = edit_page_body(name, &text, path.parent(), body)? else { return Ok(false) };
-    let tmp = path.with_file_name(format!(".{name}.omn-tmp"));
-    std::fs::write(&tmp, out.as_bytes())?;
-    std::fs::rename(&tmp, path)?;
+    crate::store::write_atomic(path, out.as_bytes()).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(true)
 }
 
@@ -347,12 +352,17 @@ pub fn plan(f: &Folder, base: &Base, dirty: &Dirty) -> Vec<Change> {
 }
 
 pub fn apply(file: &Path, renames: &[(String, String)], sets: &[(String, Option<PV>)]) -> std::io::Result<bool> {
+    if crate::lock::lock_flag(file) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file is locked"));
+    }
+    let raw = std::fs::read(file)?;
+    if crate::doc_crypto::is_encrypted_bytes(&raw) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file is encrypted"));
+    }
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let text = std::fs::read_to_string(file)?;
+    let text = String::from_utf8(raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let Some(out) = edit_page(name, &text, renames, sets)? else { return Ok(false) };
-    let tmp = file.with_file_name(format!(".{name}.omn-tmp"));
-    std::fs::write(&tmp, out.as_bytes())?;
-    std::fs::rename(&tmp, file)?;
+    crate::store::write_atomic(file, out.as_bytes()).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(true)
 }
 
@@ -643,5 +653,31 @@ mod tests {
         let cleared_xml = crate::docxml::parse(&std::fs::read_to_string(&xml_path).unwrap()).unwrap();
         assert_eq!(cleared_xml.title.text, "Spec");
         assert_eq!(cleared_xml.props.as_deref(), Some("owner: Alice\n"));
+    }
+
+    #[test]
+    fn folder_db_refuses_mutating_encrypted_and_locked_files() {
+        let enc_raw = format!(
+            "{}\n{{\"v\":1,\"alg\":\"xchacha20poly1305\"}}\nSECRET_PAYLOAD\n",
+            crate::doc_crypto::ENVELOPE_MAGIC_LINE
+        );
+        let d = dir(&[
+            ("secret.md", &enc_raw),
+            ("locked.md", "---\nstatus: keep\n---\n\nLocked body\n"),
+        ]);
+        let secret_path = d.path().join("secret.md");
+        let locked_path = d.path().join("locked.md");
+        crate::lock::set_lock_flag(&locked_path, true).unwrap();
+
+        assert!(write_page_body(&secret_path, Some("<title></title><p>clobber</p>")).is_err());
+        assert!(write_page_body(&locked_path, Some("<title></title><p>clobber</p>")).is_err());
+        assert_eq!(std::fs::read_to_string(&secret_path).unwrap(), enc_raw);
+        assert!(std::fs::read_to_string(&locked_path).unwrap().contains("Locked body"));
+
+        assert!(apply(&secret_path, &[], &[("status".into(), Some(PV::Text("pwn".into())))]).is_err());
+        assert!(apply(&locked_path, &[], &[("status".into(), Some(PV::Text("pwn".into())))]).is_err());
+        assert_eq!(std::fs::read_to_string(&secret_path).unwrap(), enc_raw);
+        assert!(std::fs::read_to_string(&locked_path).unwrap().contains("status: keep"));
+        let _ = crate::lock::set_lock_flag(&locked_path, false);
     }
 }

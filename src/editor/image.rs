@@ -62,7 +62,7 @@ fn svg_size(bytes: &[u8]) -> Option<(f32, f32)> {
     (s.width() >= 1. && s.height() >= 1.).then(|| (s.width(), s.height()))
 }
 
-fn svg_to_png(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn svg_to_png(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
     let tree = svg_tree(bytes).ok_or(BAD_DIMS)?;
     if !tree.root().has_children() { return Err(BAD_DIMS) }
     let size = tree.size();
@@ -1142,6 +1142,7 @@ impl R<'_> {
         let row_actions = (env.row
             && !self.ghost
             && !cropping
+            && !active
             && hovered
             && ed.block_drag.is_none()
             && ed.col_drag.is_none())
@@ -2358,6 +2359,7 @@ impl Editor {
             )
         };
         cx.notify();
+        let vault_root_cb = vault_root.clone();
         let bg = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = bg
@@ -2374,7 +2376,7 @@ impl Editor {
                 })
                 .await;
             let _ = this.update_in(cx, |e, window, cx| match result {
-                super::image_annotate::SaveExecution::SavedCopy(rel) => {
+                super::image_annotate::SaveExecution::SavedCopy { new_path, new_rel } => {
                     if let Some(lb) = &mut e.img.lightbox {
                         lb.annotator = None;
                         if lb.rot != 0 {
@@ -2384,21 +2386,20 @@ impl Editor {
                             lb.need_fit = true;
                         }
                     }
-                    let msg = if crate::settings::lang() == crate::settings::Lang::Zh {
-                        format!("已保存批注副本：{rel}")
-                    } else {
-                        format!("Saved annotated copy: {rel}")
-                    };
+                    let mdz = crate::export_formats::MdzRegistry::shared();
+                    if mdz.register_staged_asset(&e.doc_id, &new_path) {
+                        e.changed_preserving_viewport(window, cx);
+                    }
+                    let msg = crate::localized_format!("已保存批注副本：{}", "Saved annotated copy: {}", new_rel);
                     e.toast_kind(ToastKind::Success, &msg, cx);
                     cx.notify();
                 }
                 super::image_annotate::SaveExecution::OverwroteCurrent { new_path, new_rel } => {
                     e.core.checkpoint(EditKind::Other);
+                    let in_vault = new_path.starts_with(&vault_root_cb)
+                        || new_path.fs_canonicalize().ok().zip(vault_root_cb.fs_canonicalize().ok()).is_some_and(|(p, v)| p.starts_with(&v));
                     if let Some(BlockKind::Image { src, height, crop, .. }) = e.core.block_mut(block_id).map(|b| &mut b.kind) {
-                        *src = if !e.markdown
-                            && new_rel.contains('/')
-                            && new_path.starts_with(crate::store::Store::active_dir())
-                        {
+                        *src = if !e.markdown && new_rel.contains('/') && in_vault {
                             new_rel.clone()
                         } else {
                             new_path.to_string_lossy().into_owned()
@@ -2406,6 +2407,7 @@ impl Editor {
                         *crop = None;
                         *height = None;
                     }
+                    let _ = crate::export_formats::MdzRegistry::shared().register_staged_asset(&e.doc_id, &new_path);
                     e.img.dims.borrow_mut().remove(&new_path);
                     e.img.generation = e.img.generation.wrapping_add(1);
                     if let Some(lb) = &mut e.img.lightbox {
@@ -2422,7 +2424,7 @@ impl Editor {
                     e.changed_preserving_viewport(window, cx);
                     e.toast_kind(
                         ToastKind::Success,
-                        pick("Updated current document reference", "已保存并仅更新当前文档引用"),
+                        crate::settings::tr("已保存并仅更新当前文档引用", "Updated current document reference"),
                         cx,
                     );
                 }
@@ -2459,12 +2461,14 @@ impl Editor {
                             }
                         }
                         e.changed_preserving_viewport(window, cx);
+                    } else if crate::export_formats::MdzRegistry::shared().get(&e.doc_id).is_some() {
+                        e.changed_preserving_viewport(window, cx);
                     }
-                    let msg = if crate::settings::lang() == crate::settings::Lang::Zh {
-                        format!("已覆盖原图（原文件已备份至回收站，影响 {ref_count} 篇文档）")
-                    } else {
-                        format!("Overwrote image (original backed up to Trash; {ref_count} doc(s) affected)")
-                    };
+                    let msg = crate::localized_format!(
+                        "已覆盖原图（原文件已备份至回收站，影响 {} 篇文档）",
+                        "Overwrote image (original backed up to Trash; {} doc(s) affected)",
+                        ref_count
+                    );
                     e.toast_kind(ToastKind::Success, &msg, cx);
                     cx.notify();
                 }
@@ -3342,6 +3346,7 @@ impl Editor {
         let after = blocks.last().map(|b| super::file::FileInsert::At(b.id, DropPlace::After))
             .or_else(|| target.map(|(t, p)| super::file::FileInsert::At(t, p)))
             .unwrap_or(super::file::FileInsert::Menu);
+        self.core.begin_group();
         match target {
             _ if let Some((t, before)) = beside && self.core.insert_images_beside(blocks.clone(), t, before) => {}
             Some((t, place)) => self.core.insert_blocks_at(blocks, t, place),
@@ -3350,6 +3355,7 @@ impl Editor {
                 self.core.doc.blocks.extend(blocks);
             }
         }
+        self.core.end_group();
         if !others.is_empty() {
             self.import_files(others.into_iter().cloned().collect(), after, window, cx);
         }

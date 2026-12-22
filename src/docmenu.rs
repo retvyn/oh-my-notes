@@ -249,6 +249,7 @@ impl Workspace {
 
     pub fn find_in_doc(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.close_doc_menu(cx);
+        self.land_markdown_rest(cx);
         if let Some(bv) = self.editor.as_ref().and_then(|e| e.read(cx).board_view()) {
             let _ = bv.update(cx, |b, cx| b.open_find_in_drawer(replace, window, cx));
             return;

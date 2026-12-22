@@ -42,6 +42,8 @@ impl Session {
     pub(crate) fn restore(&mut self, a: &Value) -> R<Value> {
         let i = self.doc_arg(a)?;
         let id = self.saved_id(i)?;
+        let path = self.docs[i].path.clone();
+        self.lib_of(&id)?.ensure_unlocked(&id).map_err(|e| crate::fail::from_store(e, Some(&path)))?;
         let v = self.version(&id, need(a, "version")?)?;
         if self.docs[i].kind == "table" {
             self.pending.push(Pending::RestoreTable { id, version: v.name.clone() });
@@ -139,6 +141,9 @@ impl Session {
         let i = self.doc_arg(a)?;
         let id = self.saved_id(i)?;
         let (path, title) = (self.docs[i].path.clone(), self.docs[i].title.clone());
+        if op == "version_save" || op == "version_label" {
+            self.lib_of(&id)?.ensure_unlocked(&id).map_err(|e| crate::fail::from_store(e, Some(&path)))?;
+        }
         if op == "version_save" {
             if self.docs[i].dirty { return Err(fail("bad_args", "save the edits of this run first: a version keeps the file as it is on disk")); }
             self.pending.push(Pending::Version { id, what: VersionOp::Save(arg(a, "label").map(str::to_string)) });

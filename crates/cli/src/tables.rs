@@ -371,8 +371,26 @@ impl Session {
         let tref = self.table_ref(a)?;
         let i = self.doc_arg(a)?;
         let top = self.docs[i].top.clone();
-        let doc_id = self.docs[i].id.clone();
         let path = self.top_dir(&top).join(&tref.src);
+        let canon = fdl_core::top_folders::plain(path.canonicalize().unwrap_or_else(|_| path.clone()));
+        let candidates: Vec<String> = self.entries.iter().filter(|e| e.top == top).map(|e| e.id.clone()).collect();
+        let fallback_id = self.docs[i].id.clone();
+        let doc_id = {
+            let store = self.lib(&top)?;
+            let table_entry_id = candidates.into_iter().find(|id| {
+                store.file_path(id).is_some_and(|p| {
+                    fdl_core::top_folders::plain(p.canonicalize().unwrap_or(p)) == canon
+                })
+            });
+            let doc_id = table_entry_id.or(fallback_id);
+            if let Some(tid) = doc_id.as_deref()
+                && (store.is_encrypted(tid) || store.enclosing_vault(tid).is_some())
+                && !store.is_unlocked(tid)
+            {
+                return Err(fail("encrypted", format!("{}: 已加密且尚未解锁", tref.src)));
+            }
+            doc_id
+        };
         let k = match self.tables.iter().position(|t| t.path == path) {
             Some(k) => k,
             None => {
@@ -615,9 +633,13 @@ impl Session {
             .collect();
         for (top, doc_id, src, path) in dirty_targets {
             let store = self.lib(&top)?;
+            if store.top_locked() {
+                return Err(fail("locked", format!("{src} is in a locked library")));
+            }
             if let Some(id) = doc_id.as_deref() {
                 store.ensure_unlocked(id).map_err(|e| crate::fail::from_store(e, Some(&src)))?;
-            } else if fdl_core::lock::lock_flag(&path) {
+            }
+            if fdl_core::lock::lock_flag(&path) {
                 return Err(fail("locked", format!("{src} is locked")));
             }
         }

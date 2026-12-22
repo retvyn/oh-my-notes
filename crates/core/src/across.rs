@@ -236,6 +236,7 @@ impl Store {
             }
         }
         for (k, text, mut doc) in staying {
+            if self.is_locked(&k) { continue; }
             let dir = parent_rel(&self.index[&k].rel).to_string();
             let mut changed = doc.map_links(&mut |h| {
                 let target = layout::link_path(&dir, h)?;
@@ -263,8 +264,9 @@ impl Store {
             }
         }
         if crate::table::sqlite::available() {
-            let tables: Vec<String> = self.index.values().filter(|c| c.folder.is_none() && !c.local() && c.kind == DocKind::Table).map(|c| c.rel.clone()).collect();
-            for now in tables {
+            let tables: Vec<(String, String)> = self.index.iter().filter(|(_, c)| c.folder.is_none() && !c.local() && c.kind == DocKind::Table).map(|(k, c)| (k.clone(), c.rel.clone())).collect();
+            for (tid, now) in tables {
+                if self.is_locked(&tid) { continue; }
                 let dir = parent_rel(&now).to_string();
                 let r = crate::table::sqlite::rewrite_notes(&self.abs(&now), |href| {
                     let r = moved(&layout::resolve(&dir, href)?)?;

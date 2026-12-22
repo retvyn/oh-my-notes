@@ -70,6 +70,9 @@ fn blocks_of(xml: &str) -> Vec<Block> { if xml.is_empty() { vec![] } else { crat
 
 pub fn apply(current: &[u8], c: &Conflict, pick: Pick) -> Option<Vec<u8>> {
     if pick == Pick::Mine { return None }
+    if crate::doc_crypto::is_encrypted_bytes(current) || crate::doc_crypto::is_encrypted_bytes(&c.theirs) {
+        return (pick == Pick::Theirs && crate::doc_crypto::is_encrypted_bytes(&c.theirs)).then(|| c.theirs.clone());
+    }
     let kind = Kind::of_name(&c.path);
     let whole = c.regions.is_empty() || c.regions.iter().all(|r| r.head);
     if whole && pick == Pick::Theirs { return Some(c.theirs.clone()) }

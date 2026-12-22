@@ -31,12 +31,15 @@ const REL_FOOTNOTES: &str = "http://schemas.openxmlformats.org/officeDocument/20
 const REL_HYPERLINK: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 const REL_IMAGE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
 
-#[derive(Clone, Debug, Default)]
+pub type ImageTranscoder<'a> = &'a dyn Fn(&[u8], &str) -> Option<(Vec<u8>, u32, u32)>;
+
+#[derive(Clone, Default)]
 pub struct DocxOptions<'a> {
     pub library_dir: Option<&'a Path>,
     pub base_dir: Option<&'a Path>,
     pub sub_pages: &'a [String],
     pub author: Option<&'a str>,
+    pub transcode_to_png: Option<ImageTranscoder<'a>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -282,10 +285,27 @@ impl<'a> DocxBuilder<'a> {
         if let Some(cached) = self.media_cache.get(src) {
             return Some(cached.clone());
         }
-        let Some(loaded) = resolve_image(src, self.opts.library_dir, self.opts.base_dir, false) else {
+        let allow_svg = self.opts.transcode_to_png.is_some();
+        let Some(mut loaded) = resolve_image(src, self.opts.library_dir, self.opts.base_dir, allow_svg) else {
             self.missing_assets.insert(src.to_string());
             return None;
         };
+        if matches!(loaded.ext, "webp" | "svg") {
+            if let Some(transcode) = self.opts.transcode_to_png
+                && let Some((png_bytes, w, h)) = transcode(&loaded.bytes, loaded.ext)
+            {
+                loaded.bytes = png_bytes;
+                loaded.ext = "png";
+                loaded.mime = "image/png";
+                if w > 0 && h > 0 {
+                    loaded.width_px = w;
+                    loaded.height_px = h;
+                }
+            } else if loaded.ext == "svg" {
+                self.missing_assets.insert(src.to_string());
+                return None;
+            }
+        }
         let idx = self.media.len() + 1;
         let rel_target = format!("media/image{idx}.{}", loaded.ext);
         let archive_path = format!("word/{rel_target}");
@@ -736,7 +756,16 @@ impl<'a> DocxBuilder<'a> {
                     self.write_plain_run(&text, &RunOverride { default_color: Some("737477".into()), ..Default::default() }, out);
                     out.push_str("</w:p>");
                 }
-                _ => {}
+                _ => {
+                    if let Some(embed) = crate::docxml::parse_embed_xml(xml) {
+                        let label = embed.display_title();
+                        if !label.is_empty() {
+                            out.push_str("<w:p>");
+                            self.write_plain_run(&label, &RunOverride { default_color: Some("737477".into()), ..Default::default() }, out);
+                            out.push_str("</w:p>");
+                        }
+                    }
+                }
             },
         }
     }
@@ -904,6 +933,10 @@ impl<'a> DocxBuilder<'a> {
                     ensure_cell_has_paragraph(out);
                 }
                 out.push_str("</w:tc>");
+            }
+            for c in row.len()..ncols {
+                let w = col_twips[c];
+                let _ = write!(out, "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/></w:tcPr><w:p/></w:tc>");
             }
             out.push_str("</w:tr>");
         }
@@ -1404,11 +1437,11 @@ fn build_styles_xml() -> String {
         <w:style w:type=\"paragraph\" w:styleId=\"CodeBlock\">\
             <w:name w:val=\"Code Block\"/>\
             <w:basedOn w:val=\"Normal\"/>\
-            <w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:cs=\"Consolas\"/><w:sz w:val=\"19\"/><w:szCs w:val=\"19\"/></w:rPr>\
+            <w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:eastAsia=\"Microsoft YaHei\" w:cs=\"Consolas\"/><w:sz w:val=\"19\"/><w:szCs w:val=\"19\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"character\" w:styleId=\"InlineCode\">\
             <w:name w:val=\"Inline Code\"/>\
-            <w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:cs=\"Consolas\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F2F3F5\"/></w:rPr>\
+            <w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:eastAsia=\"Microsoft YaHei\" w:cs=\"Consolas\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F2F3F5\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"character\" w:styleId=\"Hyperlink\">\
             <w:name w:val=\"Hyperlink\"/>\
@@ -1483,6 +1516,7 @@ fn build_settings_xml() -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
         <w:settings xmlns:w=\"{W_NS}\">\
         <w:compat><w:compatSetting w:name=\"compatibilityMode\" w:uri=\"http://schemas.microsoft.com/office/word\" w:val=\"15\"/></w:compat>\
+        <w:themeFontLang w:val=\"en-US\" w:eastAsia=\"zh-CN\"/>\
         <w:updateFields w:val=\"true\"/>\
         </w:settings>"
     )
@@ -1725,7 +1759,7 @@ pub(crate) fn detect_image_format(bytes: &[u8], hint: Option<&str>, allow_svg: b
     }
 }
 
-pub(crate) fn sniff_dimensions(b: &[u8], ext: &str) -> Option<(u32, u32)> {
+pub fn sniff_dimensions(b: &[u8], ext: &str) -> Option<(u32, u32)> {
     match ext {
         "png" if b.len() >= 24 && &b[0..8] == b"\x89PNG\r\n\x1a\n" && &b[12..16] == b"IHDR" => {
             let w = u32::from_be_bytes(b[16..20].try_into().ok()?);
@@ -2231,9 +2265,18 @@ fn flatten_math_text(nodes: &[MathNode]) -> String {
 fn latex_to_omml(raw: &str, out: &mut String) {
     let nodes = parse_latex_math(raw);
     if nodes.is_empty() {
-        emit_omml_run(strip_math_delimiters(raw), true, out);
+        let cleaned = sanitize_xml(strip_math_delimiters(raw));
+        emit_omml_run(&cleaned, true, out);
     } else {
         emit_omml_nodes(&nodes, out);
+    }
+}
+
+fn emit_omml_base(base: &MathNode, out: &mut String) {
+    let before = out.len();
+    emit_omml_node(base, out);
+    if out.len() == before {
+        out.push_str("<m:r><m:t xml:space=\"preserve\"> </m:t></m:r>");
     }
 }
 
@@ -2279,7 +2322,7 @@ fn emit_omml_node(node: &MathNode, out: &mut String) {
         MathNode::Script { base, sub, sup } => match (sub, sup) {
             (Some(sb), Some(sp)) => {
                 out.push_str("<m:sSubSup><m:e>");
-                emit_omml_node(base, out);
+                emit_omml_base(base, out);
                 out.push_str("</m:e><m:sub>");
                 emit_omml_arg(sb, out);
                 out.push_str("</m:sub><m:sup>");
@@ -2288,14 +2331,14 @@ fn emit_omml_node(node: &MathNode, out: &mut String) {
             }
             (Some(sb), None) => {
                 out.push_str("<m:sSub><m:e>");
-                emit_omml_node(base, out);
+                emit_omml_base(base, out);
                 out.push_str("</m:e><m:sub>");
                 emit_omml_arg(sb, out);
                 out.push_str("</m:sub></m:sSub>");
             }
             (None, Some(sp)) => {
                 out.push_str("<m:sSup><m:e>");
-                emit_omml_node(base, out);
+                emit_omml_base(base, out);
                 out.push_str("</m:e><m:sup>");
                 emit_omml_arg(sp, out);
                 out.push_str("</m:sup></m:sSup>");
@@ -2522,6 +2565,7 @@ mod tests {
             base_dir: Some(&dir),
             sub_pages: &["Subpage A".into()],
             author: Some("Tester"),
+            ..Default::default()
         };
         let (bytes, report) = export_docx_bytes(&doc, &opts).unwrap();
         assert_eq!(report.embedded_images, 1);
@@ -2747,5 +2791,57 @@ mod tests {
         assert_eq!(rep.embedded_images, 0);
         assert!(rep.missing_assets.contains(&file_uri));
         assert!(rep.missing_assets.contains(&traversal));
+    }
+
+    #[test]
+    fn docx_export_sanitizes_math_and_pads_ragged_tables() {
+        let ragged = Table {
+            col_widths: vec![120., 120., 120.],
+            header_rows: 0,
+            header_col: false,
+            caption: None,
+            rows: vec![
+                vec![
+                    TableCell { blocks: vec![Block::text("A")], ..TableCell::empty() },
+                    TableCell { blocks: vec![Block::text("B")], ..TableCell::empty() },
+                    TableCell { blocks: vec![Block::text("C")], ..TableCell::empty() },
+                ],
+                vec![TableCell { blocks: vec![Block::text("Only1")], ..TableCell::empty() }],
+            ],
+            nowrap: vec![],
+        };
+        let eq_block = Block::new(
+            BlockKind::Text,
+            RichText {
+                text: "\u{fffc}".into(),
+                runs: vec![Run {
+                    len: "\u{fffc}".len(),
+                    marks: Marks {
+                        inline: Some(crate::docxml::to_inline(InlineKind::Equation(
+                            "x\x00 + \\frac{}{y} + \\sqrt{}".into(),
+                        ))),
+                        ..Default::default()
+                    },
+                }],
+            },
+        );
+        let doc = Document {
+            title: RichText::plain("Math & Ragged"),
+            blocks: vec![eq_block, Block::new(BlockKind::Table(ragged), RichText::default())],
+            ..Default::default()
+        };
+        let (bytes, _) = export_docx_bytes(&doc, &DocxOptions::default()).unwrap();
+        let mut arc = ZipArchive::open(std::io::Cursor::new(bytes.as_slice()), bytes.len() as u64).unwrap();
+        for e in arc.entries.clone() {
+            let data = arc.read_entry_bytes(&e, 10_000_000).unwrap();
+            if e.name.ends_with(".xml") || e.name.ends_with(".rels") {
+                assert_valid_xml(&e.name, &data);
+            }
+        }
+        let doc_entry = arc.entries.iter().find(|e| e.name == "word/document.xml").unwrap().clone();
+        let xml = String::from_utf8(arc.read_entry_bytes(&doc_entry, 10_000_000).unwrap()).unwrap();
+        assert!(!xml.contains('\x00'));
+        assert!(!xml.contains("<m:e></m:e>"), "empty <m:e> should contain placeholder run: {xml}");
+        assert_eq!(xml.matches("<w:tc>").count(), 6, "ragged row must be padded to 3 cells");
     }
 }

@@ -463,6 +463,7 @@ impl Workspace {
 
     fn install(&mut self, mut st: Box<TabState>, cx: &mut Context<Self>) -> Box<TabState> {
         if self.history.is_some() { self.close_history(cx); }
+        if let Some(ed) = self.editor.clone() { ed.update(cx, |e, cx| e.cancel_format_painter(cx)); }
         self.remember_scroll(cx);
         let reading = self.opening.take().or_else(|| self.downloading.take());
         self.preloaded = None;
@@ -551,7 +552,13 @@ impl Workspace {
         drop(st);
         if let Some(id) = id && self.document_peers(&id, window, cx).is_empty() && self.current.as_deref() != Some(id.as_str()) {
             self.store.forget_loaded(&id);
-            let _ = self.mdz.close_doc(&id);
+            if self.mdz.get(&id).is_some() {
+                let _ = self.mdz.close_doc(&id);
+                if self.store.remove_local_entry(&id) {
+                    self.entries.set(self.store.list());
+                    self.sort();
+                }
+            }
         }
     }
 

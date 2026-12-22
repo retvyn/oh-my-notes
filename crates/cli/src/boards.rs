@@ -56,6 +56,14 @@ impl Session {
         match &blocks::find(&self.docs[i].doc, id).unwrap().kind { BlockKind::Board(b) => Ok((id, (**b).clone())), _ => unreachable!() }
     }
 
+    fn ensure_board_editable(&mut self, i: usize) -> R<()> {
+        if let Some(id) = self.docs[i].id.clone() {
+            let (top, path) = (self.docs[i].top.clone(), self.docs[i].path.clone());
+            self.lib(&top)?.ensure_unlocked(&id).map_err(|e| crate::fail::from_store(e, Some(&path)))?;
+        }
+        Ok(())
+    }
+
     fn put_board(&mut self, i: usize, id: fdl_core::model::BlockId, board: Board) {
         fn walk(list: &mut [Block], id: fdl_core::model::BlockId, board: &mut Option<Board>) {
             for b in list {
@@ -83,6 +91,7 @@ impl Session {
 
     pub(crate) fn board_add(&mut self, a: &Value) -> R<Value> {
         let i = self.doc_arg(a)?;
+        self.ensure_board_editable(i)?;
         let (id, mut bd) = self.board_of(i, a)?;
         let skeletons = match a.get("elements") {
             Some(v @ Value::Array(_)) => v.clone(),
@@ -138,6 +147,7 @@ impl Session {
 
     pub(crate) fn board_remove(&mut self, a: &Value) -> R<Value> {
         let i = self.doc_arg(a)?;
+        self.ensure_board_editable(i)?;
         let (id, mut bd) = self.board_of(i, a)?;
         let ids: Vec<String> = match a.get("ids") { Some(Value::Array(l)) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(), Some(Value::String(s)) => s.split([',', ' ']).filter(|s| !s.is_empty()).map(str::to_string).collect(), _ => return Err(fail("bad_args", "ids: the elements to remove")) };
         if let Some(x) = ids.iter().find(|x| !bd.elements.iter().any(|e| &e.id == *x)) { return Err(fail("not_found", format!("no element {x:?} on the board")).hint("`omn board DOC` lists them")); }

@@ -1052,12 +1052,16 @@ pub fn is_embed_doc_path(p: &Path) -> bool {
 
 pub fn resolve_embed_target(raw: &str, page_dir: &Path, root: Option<&Path>) -> Option<PathBuf> {
     let inner = raw.trim().strip_prefix("![[").and_then(|r| r.strip_suffix("]]")).unwrap_or(raw.trim());
-    let (name, _) = wiki_parts(inner);
-    if name.is_empty() || name.contains("]]") || inner.contains('^') {
-        return None;
+    let unsplit = inner.split_once('|').map_or(inner, |(t, _)| t).trim();
+    let (split_name, _) = wiki_parts(inner);
+    let mut name_attempts = Vec::with_capacity(2);
+    if !unsplit.is_empty() && !unsplit.contains("]]") && !inner.contains('^') {
+        name_attempts.push(unsplit);
     }
-    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    if PICTURES.contains(&ext.as_str()) {
+    if !split_name.is_empty() && !split_name.contains("]]") && !inner.contains('^') && split_name != unsplit {
+        name_attempts.push(split_name);
+    }
+    if name_attempts.is_empty() {
         return None;
     }
     let vault = page_dir.ancestors().find(|d| d.join(".obsidian").fs_is_dir()).or(root);
@@ -1081,30 +1085,36 @@ pub fn resolve_embed_target(raw: &str, page_dir: &Path, root: Option<&Path>) -> 
             true
         }
     };
-    let explicit_doc = EMBED_DOCS.contains(&ext.as_str());
-    let candidates: Vec<String> = if explicit_doc {
-        vec![name.to_string()]
-    } else if ext.is_empty() || !name.ends_with(&format!(".{ext}")) {
-        vec![format!("{name}.md"), format!("{name}.xml"), format!("{name}.excalidraw"), format!("{name}.markdown")]
-    } else {
-        vec![format!("{name}.md"), format!("{name}.xml"), format!("{name}.excalidraw")]
-    };
-    for cand in &candidates {
-        let trimmed = cand.trim_start_matches('/');
-        for dir in [Some(page_dir), vault].into_iter().flatten() {
-            let p = dir.join(trimmed);
-            if p.fs_is_file() && is_embed_doc_path(&p) && safe_in_vault(&p) {
-                return Some(p);
+    for name in name_attempts {
+        let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if PICTURES.contains(&ext.as_str()) {
+            continue;
+        }
+        let explicit_doc = EMBED_DOCS.contains(&ext.as_str());
+        let candidates: Vec<String> = if explicit_doc {
+            vec![name.to_string()]
+        } else if ext.is_empty() || !name.ends_with(&format!(".{ext}")) {
+            vec![format!("{name}.md"), format!("{name}.xml"), format!("{name}.excalidraw"), format!("{name}.markdown")]
+        } else {
+            vec![format!("{name}.md"), format!("{name}.xml"), format!("{name}.excalidraw")]
+        };
+        for cand in &candidates {
+            let trimmed = cand.trim_start_matches('/');
+            for dir in [Some(page_dir), vault].into_iter().flatten() {
+                let p = dir.join(trimmed);
+                if p.fs_is_file() && is_embed_doc_path(&p) && safe_in_vault(&p) {
+                    return Some(p);
+                }
             }
         }
-    }
-    if let Some(v) = vault {
-        let dummy = page_dir.join("__embed__.md");
-        if let Some(found) = resolve_wiki(name, &dummy, v)
-            && is_embed_doc_path(&found)
-            && safe_in_vault(&found)
-        {
-            return Some(found);
+        if let Some(v) = vault {
+            let dummy = page_dir.join("__embed__.md");
+            if let Some(found) = resolve_wiki(name, &dummy, v)
+                && is_embed_doc_path(&found)
+                && safe_in_vault(&found)
+            {
+                return Some(found);
+            }
         }
     }
     None
@@ -1139,7 +1149,11 @@ pub fn wiki_embeds_resolve(blocks: &mut [Block], page_dir: &Path, root: Option<&
             .map(str::to_string)
             .or_else(|| path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).map(str::to_string))
             .unwrap_or_default();
-        let mut embed = EmbedBlock::new(path.to_string_lossy().into_owned(), EmbedView::Preview)
+        let portable = root
+            .and_then(|v| crate::paths::portable_in(&path, v))
+            .or_else(|| crate::paths::portable_in(&path, page_dir))
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let mut embed = EmbedBlock::new(portable, EmbedView::Preview)
             .with_raw_wiki(trimmed.to_string());
         if !title.is_empty() {
             embed = embed.with_title(title);

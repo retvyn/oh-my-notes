@@ -151,6 +151,11 @@ pub fn list_library_notes(cx: &App) -> Vec<LibraryNoteItem> {
             });
         }
     });
+    for item in &mut out {
+        if store.is_encrypted(&item.id) {
+            item.excerpt.clear();
+        }
+    }
     out.sort_by(|a, b| {
         b.modified
             .cmp(&a.modified)
@@ -817,10 +822,7 @@ pub fn open_drawer(
     };
     let target_id = resolve_store_note_id(&store, &data.doc_id, &data.rel_path).map(|(id, _)| id);
     let peer = target_id.as_deref().and_then(|id| {
-        crate::app::Workspace::showing(id, cx)
-            .into_iter()
-            .map(|(_, e)| e)
-            .next()
+        crate::app::Workspace::open_editor_for(id, cx)
     });
     let loaded = match load_note_from_store(&store, &data.doc_id, &data.rel_path, peer.is_some()) {
         NoteLookup::Loaded(l) => l,
@@ -878,7 +880,7 @@ pub fn open_drawer(
         window,
         |me, _, ev: &EditorEvent, window, cx| match ev {
             EditorEvent::Changed => drawer_changed(me, cx),
-            EditorEvent::Save => save_drawer(me, cx),
+            EditorEvent::Save => { save_drawer(me, cx); }
             EditorEvent::LockedEdit => {
                 cx.emit(BoardEvent::Toast(
                     ToastTone::Info,
@@ -975,10 +977,12 @@ fn drawer_changed(me: &mut BoardView, cx: &mut Context<BoardView>) {
             ed.core.clone(),
         )
     };
+    let encrypted = persisted && shared_store(cx).is_some_and(|s| s.is_encrypted(&doc_id) || s.enclosing_vault(&doc_id).is_some());
+    let card_excerpt = if encrypted { String::new() } else { excerpt };
     if persisted {
         crate::app::Workspace::mirror_note(&doc_id, &core_clone, cx);
     }
-    if sync_cards_for_doc(&mut me.scene, &doc_id, &card_id, &rel_path, &title, &excerpt) {
+    if sync_cards_for_doc(&mut me.scene, &doc_id, &card_id, &rel_path, &title, &card_excerpt) {
         me.commit(Some(CaptureUpdateAction::Never), cx);
     }
     if let Some(d) = me.note_cards.drawer.as_mut() {
@@ -986,7 +990,7 @@ fn drawer_changed(me: &mut BoardView, cx: &mut Context<BoardView>) {
             cx.background_executor()
                 .timer(Duration::from_millis(600))
                 .await;
-            let _ = this.update(cx, save_drawer);
+            let _ = this.update(cx, |me, cx| { save_drawer(me, cx); });
         }));
     }
     cx.notify();
@@ -999,9 +1003,9 @@ fn doc_preview_snapshot(doc: &Document) -> (String, String, String, Option<Strin
     (title, plain, excerpt, doc.icon.clone())
 }
 
-pub fn save_drawer(me: &mut BoardView, cx: &mut Context<BoardView>) {
+pub fn save_drawer(me: &mut BoardView, cx: &mut Context<BoardView>) -> bool {
     let Some(d) = me.note_cards.drawer.as_mut().filter(|d| d.dirty) else {
-        return;
+        return true;
     };
     d.save = None;
     let (card_id, doc_id, persisted, editor) = (
@@ -1013,8 +1017,11 @@ pub fn save_drawer(me: &mut BoardView, cx: &mut Context<BoardView>) {
     let doc = editor.read(cx).core.committed_doc().into_owned();
     let (mut title, mut plain, mut excerpt, mut icon) = doc_preview_snapshot(&doc);
     let mut next_rel = d.rel_path.clone();
+    let mut encrypted = false;
+    let mut ok = true;
 
     if persisted && let Some(store) = shared_store(cx) {
+        encrypted = store.is_encrypted(&doc_id) || store.enclosing_vault(&doc_id).is_some();
         match store.with(Some(&doc_id), |s| s.save_editor(&doc_id, &doc)) {
             Ok(meta) => {
                 if let Some(d) = me.note_cards.drawer.as_mut() {
@@ -1036,13 +1043,20 @@ pub fn save_drawer(me: &mut BoardView, cx: &mut Context<BoardView>) {
                 store.update_listed(&doc_id, |e| {
                     e.title = title.clone();
                     e.icon = icon.clone();
-                    e.body = plain.clone().into();
+                    if !encrypted {
+                        e.body = plain.clone().into();
+                    }
                     e.meta.rel = meta.rel.clone();
                     e.meta.modified = meta.modified;
                 });
+                if let Some(p) = store.file_path(&doc_id) {
+                    crate::cloud::Cloud::saved(&p, cx);
+                }
+                crate::app::Workspace::mark_note_saved(&doc_id, meta.modified, cx);
                 notify_workspaces_library_changed(cx);
             }
             Err(e) => {
+                ok = false;
                 log::error!("note card save failed {doc_id}: {e:#}");
                 cx.emit(BoardEvent::Toast(
                     ToastTone::Error,
@@ -1054,20 +1068,66 @@ pub fn save_drawer(me: &mut BoardView, cx: &mut Context<BoardView>) {
         d.dirty = false;
     }
 
-    if sync_cards_for_doc(&mut me.scene, &doc_id, &card_id, &next_rel, &title, &excerpt) {
+    let card_excerpt = if encrypted { String::new() } else { excerpt };
+    if sync_cards_for_doc(&mut me.scene, &doc_id, &card_id, &next_rel, &title, &card_excerpt) {
         me.commit(Some(CaptureUpdateAction::Never), cx);
     }
     cx.notify();
+    ok
+}
+
+pub fn sync_drawer_lock(me: &mut BoardView, cx: &mut Context<BoardView>) {
+    let Some(store) = shared_store(cx) else { return };
+    let Some(d) = me.note_cards.drawer.as_mut().filter(|d| d.persisted) else { return };
+    let target_locked = store.is_locked(&d.doc_id);
+    let meta_ro = store.listed(|tops| {
+        tops.iter()
+            .flat_map(|r| &r.1)
+            .find(|e| e.id == d.doc_id)
+            .is_some_and(|e| e.meta.read_only_file() || e.meta.reading)
+    });
+    d.target_read_only = target_locked || meta_ro;
+    let ro = me.app.view_mode_enabled || d.target_read_only;
+    let ed = d.editor.clone();
+    ed.update(cx, |e, cx| {
+        e.locked = target_locked;
+        if e.read_only != ro {
+            e.set_read_only(ro, cx);
+        }
+    });
+    cx.notify();
+}
+
+pub fn close_locked_encrypted_drawer(me: &mut BoardView, cx: &mut Context<BoardView>) {
+    let Some(store) = shared_store(cx) else { return };
+    let should_close = me
+        .note_cards
+        .drawer
+        .as_ref()
+        .is_some_and(|d| d.persisted && store.is_encrypted(&d.doc_id) && !store.is_unlocked(&d.doc_id));
+    if !should_close {
+        return;
+    }
+    if let Some(d) = me.note_cards.drawer.take() {
+        store.forget_loaded(&d.doc_id);
+        me.note_cards.drawer_grip = None;
+        me.refocus = true;
+        cx.notify();
+    }
 }
 
 pub fn close_drawer(me: &mut BoardView, cx: &mut Context<BoardView>) {
     save_drawer(me, cx);
     if let Some(d) = me.note_cards.drawer.take() {
-        if d.persisted
-            && crate::app::Workspace::showing(&d.doc_id, cx).is_empty()
-            && let Some(store) = shared_store(cx)
-        {
-            store.forget_loaded(&d.doc_id);
+        if d.persisted {
+            let doc_id = d.doc_id.clone();
+            cx.defer(move |cx| {
+                if crate::app::Workspace::showing(&doc_id, cx).is_empty()
+                    && let Some(store) = shared_store(cx)
+                {
+                    store.forget_loaded(&doc_id);
+                }
+            });
         }
         me.note_cards.drawer_grip = None;
         me.refocus = true;
@@ -1126,6 +1186,13 @@ pub fn extract_selection_to_card(
         ));
         return;
     }
+    if shared_store(cx).is_some_and(|s| s.is_encrypted(&doc_id) || s.enclosing_vault(&doc_id).is_some()) {
+        cx.emit(BoardEvent::Toast(
+            ToastTone::Info,
+            crate::settings::tr("加密文档不支持直接抽取为白板卡片，以避免摘要明文泄露", "Encrypted notes cannot be extracted to whiteboard cards to prevent plaintext excerpts").to_string(),
+        ));
+        return;
+    }
 
     let (selected, source_plain, prefer_markdown) = editor.update(cx, |e, _| {
         let plain = e.core.committed_doc().plain_text();
@@ -1166,7 +1233,15 @@ pub fn extract_selection_to_card(
     };
     let persisted_new = true;
 
-    let backlink_wikilink = payload.backlink_wikilink.clone();
+    let actual_stem = Path::new(&new_rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    let backlink_wikilink = match actual_stem {
+        Some(stem) if stem != payload.title => format!("[[{}|{}]]", stem, payload.title),
+        Some(stem) => format!("[[{}]]", stem),
+        None => payload.backlink_wikilink.clone(),
+    };
     let link_id = new_doc_id.clone();
     let link_title = payload.title.clone();
     editor.update(cx, |e, cx| {
@@ -1186,7 +1261,9 @@ pub fn extract_selection_to_card(
     if let Some(d) = me.note_cards.drawer.as_mut() {
         d.dirty = true;
     }
-    save_drawer(me, cx);
+    if !save_drawer(me, cx) {
+        return;
+    }
 
     let m = me.m.clone();
     let hooks = Hooks(&*m);

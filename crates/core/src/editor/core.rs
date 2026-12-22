@@ -522,6 +522,7 @@ struct Composition {
     block: BlockId,
     prev_text: RichText,
     prev_sel: Selection,
+    prev_extra_sels: Vec<Selection>,
     orig_range: Range<usize>,
     range: Range<usize>,
 }
@@ -1103,7 +1104,7 @@ impl Core {
             }
             let prev_text = self.text_of(block).unwrap().clone();
             let prev_sel = self.sel;
-            self.extra_sels.clear();
+            let prev_extra_sels = std::mem::take(&mut self.extra_sels);
             self.block_sel = None;
             self.cell_sel = None;
             let marks = self.pending_marks.clone().unwrap_or_else(|| prev_text.marks_at(start));
@@ -1116,6 +1117,7 @@ impl Core {
                 block,
                 prev_text,
                 prev_sel,
+                prev_extra_sels,
                 orig_range: start..end,
                 range: comp_range,
             });
@@ -1164,6 +1166,13 @@ impl Core {
             *t = comp.prev_text;
         }
         self.sel = comp.prev_sel;
+        if !comp.prev_extra_sels.is_empty() {
+            self.extra_sels = comp.prev_extra_sels;
+            self.block_sel = None;
+            self.cell_sel = None;
+            self.multi_insert_text(text);
+            return true;
+        }
         self.extra_sels.clear();
         self.block_sel = None;
         self.cell_sel = None;
@@ -1213,7 +1222,7 @@ impl Core {
             *t = comp.prev_text;
         }
         self.sel = comp.prev_sel;
-        self.extra_sels.clear();
+        self.extra_sels = comp.prev_extra_sels;
         self.block_sel = None;
         self.cell_sel = None;
         self.finish_text_edit(comp.block, TextFlags::default(), false);
@@ -1684,13 +1693,14 @@ impl Core {
         self.bump_structural();
         let now = Instant::now();
         let block = self.sel.head.block;
-        let coalesce = matches!(self.undo.back(), Some(HistoryEntry::Full(_)))
-            && self.extra_sels.is_empty()
-            && matches!(
-                self.last_edit,
-                Some((k, t, b)) if k == kind && kind != EditKind::Other && b == block
-                    && (kind == EditKind::Equation || now.duration_since(t) < Duration::from_millis(700))
-            );
+        let coalesce = matches!(
+            self.undo.back(),
+            Some(HistoryEntry::Full(snap)) if snap.extra_sels.len() == self.extra_sels.len()
+        ) && matches!(
+            self.last_edit,
+            Some((k, t, b)) if k == kind && kind != EditKind::Other && b == block
+                && (kind == EditKind::Equation || now.duration_since(t) < Duration::from_millis(700))
+        );
         if !coalesce && self.group.0 != Some(true) {
             self.push_undo(HistoryEntry::Full(std::sync::Arc::new(Snapshot::new(
                 self.doc.clone(),
@@ -5838,6 +5848,7 @@ impl Core {
             return false;
         }
         self.extra_sels.clear();
+        self.last_edit = None;
         true
     }
 
@@ -5946,6 +5957,7 @@ impl Core {
         }
         self.extra_sels.push(Selection::caret(target));
         self.normalize_extra_sels();
+        self.last_edit = None;
         true
     }
 
@@ -6014,17 +6026,24 @@ impl Core {
                 continue;
             }
             let Some(t) = self.text_of(u.id) else { continue };
+            let boundaries: std::collections::HashSet<usize> = unicode_segmentation::UnicodeSegmentation::grapheme_indices(t.text.as_str(), true)
+                .map(|(idx, _)| idx)
+                .chain(std::iter::once(t.text.len()))
+                .collect();
             let mut from = 0usize;
             while let Some(rel) = t.text[from..].find(&needle) {
                 let start = from + rel;
                 let end = start + needle.len();
+                let on_grapheme = boundaries.contains(&start) && boundaries.contains(&end);
                 let overlaps = existing
                     .iter()
                     .any(|&(eui, elo, ehi)| !Self::ranges_disjoint((eui, elo), (eui, ehi), (ui, start), (ui, end)));
-                if !overlaps {
+                if on_grapheme && !overlaps {
                     matches.push((ui, start, end));
+                    from = end;
+                } else {
+                    from = t.text.ceil_char_boundary(start + 1);
                 }
-                from = end;
             }
         }
         if matches.is_empty() {
@@ -6038,6 +6057,7 @@ impl Core {
         let b = us[chosen.0].id;
         self.extra_sels.push(Selection { anchor: Pos::new(b, chosen.1), head: Pos::new(b, chosen.2) });
         self.normalize_extra_sels();
+        self.last_edit = None;
         true
     }
 
@@ -6347,7 +6367,8 @@ impl Core {
                 let lo = sel.anchor.offset.min(sel.head.offset);
                 let hi = sel.anchor.offset.max(sel.head.offset);
                 let piece = if distribute { lines[i] } else { s };
-                (sel, primary, lo..hi, piece.to_string())
+                let text = if sel.head.block == TITLE { piece.replace(['\r', '\n'], "") } else { piece.to_string() };
+                (sel, primary, lo..hi, text)
             })
             .collect();
         self.break_coalescing();
@@ -6572,6 +6593,7 @@ impl Core {
 
     pub fn move_horizontal(&mut self, right: bool, word: bool, extend: bool) {
         self.pending_marks = None;
+        self.last_edit = None;
         let us = self.units();
         self.sel = self.step_sel_horizontal(self.sel, right, word, extend, &us);
         if !self.extra_sels.is_empty() {
@@ -6595,6 +6617,7 @@ impl Core {
 
     fn move_vertical(&mut self, down: bool, extend: bool) {
         self.pending_marks = None;
+        self.last_edit = None;
         let us = self.units();
         self.sel = self.step_sel_vertical(self.sel, down, extend, &us);
         if !self.extra_sels.is_empty() {
@@ -10270,5 +10293,52 @@ mod tests {
         c.insert_text("A\nB");
         assert!(!c.doc.title.text.contains('\n'), "TITLE must never receive newlines: {:?}", c.doc.title.text);
         assert_eq!(c.doc.title.text, "TitleAB");
+    }
+
+    #[test]
+    fn multi_cursor_undo_coalescing_ime_grapheme_and_paste_title() {
+        let mut doc = Document::default();
+        doc.title = RichText::plain("Head");
+        doc.blocks = vec![Block::text("foo bar"), Block::text("foo baz")];
+        let (b0, b1) = (doc.blocks[0].id, doc.blocks[1].id);
+        let mut c = Core::new(doc);
+
+        c.sel = Selection::caret(Pos::new(b0, 3));
+        c.add_cursor(Pos::new(b1, 3));
+        for ch in ["O", "M", "E", "G", "A"] {
+            c.insert_text(ch);
+        }
+        assert_eq!(c.doc.blocks[0].text.text, "fooOMEGA bar");
+        assert_eq!(c.doc.blocks[1].text.text, "fooOMEGA baz");
+        assert!(c.undo(), "consecutive multi-cursor typing coalesces into a single undo step");
+        assert_eq!(c.doc.blocks[0].text.text, "foo bar");
+        assert_eq!(c.doc.blocks[1].text.text, "foo baz");
+
+        c.clear_extra_cursors();
+        c.sel = Selection::caret(Pos::new(b0, 0));
+        c.add_cursor(Pos::new(b1, 0));
+        assert!(c.preview_composition(b0, 0..0, "ni", None));
+        assert!(c.cancel_composition());
+        assert_eq!(c.extra_sels.len(), 1, "canceling IME preedit must restore extra cursors");
+        assert!(c.preview_composition(b0, 0..0, "ni", None));
+        assert!(c.commit_composition("你"));
+        assert_eq!(c.extra_sels.len(), 1, "committing IME preedit must keep extra cursors");
+        assert_eq!(c.doc.blocks[0].text.text, "你foo bar");
+        assert_eq!(c.doc.blocks[1].text.text, "你foo baz");
+
+        let mut gdoc = Document::default();
+        gdoc.blocks = vec![Block::text("e\u{0301} ok e\u{0301} done")];
+        let gb = gdoc.blocks[0].id;
+        let mut gc = Core::new(gdoc);
+        gc.sel = Selection::caret(Pos::new(gb, 0));
+        assert!(gc.select_next_occurrence());
+        assert_eq!(gc.selected_text(), "e\u{0301}");
+        assert!(gc.select_next_occurrence());
+        assert_eq!(gc.extra_sels.len(), 1);
+
+        c.sel = Selection::caret(Pos::new(TITLE, 4));
+        c.add_cursor(Pos::new(b0, 0));
+        c.multi_paste_text("X\nY");
+        assert!(!c.doc.title.text.contains('\n'), "multi_paste_text must strip newlines in TITLE: {:?}", c.doc.title.text);
     }
 }

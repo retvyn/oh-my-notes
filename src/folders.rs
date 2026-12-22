@@ -369,15 +369,55 @@ impl Workspace {
         let id = self.folder_current.clone().unwrap_or_default();
         let header = self.topbar(&id, window, cx);
         let banner = self.e2ee_banner(24., cx);
+        let crypto_banner = (self.store.is_encrypted(&id) && !self.store.is_unlocked(&id)).then(|| {
+            let folder_name = self.entries.iter().find(|e| e.id == id).map(|e| display_title(&e.title)).unwrap_or_default();
+            let target = crate::crypto_ui::CryptoTarget::Folder { id: id.clone(), name: folder_name };
+            div()
+                .flex_none()
+                .mx(px(24.))
+                .mb(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(crate::design::R))
+                .bg(crate::design::color::muted_half())
+                .border_1()
+                .border_color(crate::design::color::border())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(crate::design::icon("lock", 14., crate::design::color::warning()).flex_none())
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::ui_font()))
+                                .text_color(crate::theme::Theme::text())
+                                .child(crate::ui::ui_text(tr("此文件夹已加密，解锁后可打开或新建加密文档", "This folder is encrypted — unlock to open or create documents"))),
+                        ),
+                )
+                .child(
+                    crate::design::Button::primary("folder-crypto-unlock")
+                        .sized(crate::design::ButtonSize::Sm)
+                        .label(tr("解锁", "Unlock"))
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            w.open_crypto_dialog(crate::crypto_ui::CryptoDialogKind::Unlock, target.clone(), window, cx);
+                        })),
+                )
+        });
         let children = self.level_entries(Some(&id));
         let view = self.page_view(&id, &children, cx);
         if view.is_none_or(|v| v == crate::masonry::PageView::Masonry) {
             let body = self.render_masonry(&id, &children, window, cx).unwrap_or_else(|| div().flex_1().into_any_element());
-            return div().size_full().flex().flex_col().child(header).children(banner).child(body).into_any_element();
+            return div().size_full().flex().flex_col().child(header).children(banner).children(crypto_banner).child(body).into_any_element();
         }
         if view == Some(crate::masonry::PageView::Table) {
             let body = self.render_folder_table(&id, window, cx);
-            return div().size_full().flex().flex_col().child(header).children(banner).child(body).into_any_element();
+            return div().size_full().flex().flex_col().child(header).children(banner).children(crypto_banner).child(body).into_any_element();
         }
         let grid = view == Some(crate::masonry::PageView::Grid) && !children.is_empty();
         let body = if children.is_empty() && self.first_downloading(&id, cx) {
@@ -391,7 +431,7 @@ impl Workspace {
             let items = if grid { self.render_page_grid(&children, window, cx) } else { self.render_page_list(&children, cx) };
             self.page_keys(items, children.iter().map(|e| e.id.clone()).collect(), window, cx)
         };
-        div().size_full().flex().flex_col().child(header).children(banner).when(!grid, |d| d.child(div().h(px(8.)).flex_none())).child(body).into_any_element()
+        div().size_full().flex().flex_col().child(header).children(banner).children(crypto_banner).when(!grid, |d| d.child(div().h(px(8.)).flex_none())).child(body).into_any_element()
     }
 
     pub(crate) fn folder_row_menu(&self, m: crate::app::RowMenu, cx: &mut Context<Self>) -> Vec<AnyElement> {

@@ -134,7 +134,12 @@ fn resolve_by_doc_id(id: &str, store: &SharedStore) -> Option<ResolvedTarget> {
 fn lookup_store_entry_for_path(path: &Path, store: &SharedStore) -> Option<(String, String, bool)> {
     let key = store.folder_of_path(path)?;
     let top = store.top_path(&key)?;
-    let rel = path.strip_prefix(&top).ok()?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    let rel_path = path.strip_prefix(&top).ok().map(Path::to_path_buf).or_else(|| {
+        let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let t = std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone());
+        p.strip_prefix(&t).ok().map(Path::to_path_buf)
+    })?;
+    let rel = rel_path.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
     store.listed(|tops| {
         tops.iter().filter(|r| r.0 == key).flat_map(|r| &r.1).find(|e| {
             e.meta.rel == rel && (e.meta.folder.is_some() || e.meta.kind == crate::store::DocKind::Table || e.meta.obsidian_base())
@@ -306,13 +311,23 @@ impl Editor {
                     return;
                 }
                 let Some(BlockKind::DataTable(old)) = ed.core.block(id).map(|b| b.kind.clone()) else { return };
-                let root = crate::store::Store::active_dir();
-                let next_src = ed
-                    .doc_dir
-                    .as_deref()
-                    .and_then(|d| next_t.path.strip_prefix(d).ok())
-                    .or_else(|| next_t.path.strip_prefix(&root).ok())
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                let fallback_root = crate::store::Store::active_dir();
+                let space_root = space_root_for(&ed.doc_id, ed.doc_dir.as_deref(), &fallback_root, Some(&store));
+                let target_root = store
+                    .folder_of_path(&next_t.path)
+                    .and_then(|k| store.top_path(&k))
+                    .unwrap_or(space_root);
+                let next_src = next_t
+                    .path
+                    .strip_prefix(&target_root)
+                    .ok()
+                    .map(Path::to_path_buf)
+                    .or_else(|| {
+                        let p = std::fs::canonicalize(&next_t.path).ok()?;
+                        let r = std::fs::canonicalize(&target_root).ok()?;
+                        p.strip_prefix(&r).ok().map(Path::to_path_buf)
+                    })
+                    .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
                     .unwrap_or_else(|| next_t.path.to_string_lossy().replace('\\', "/"));
                 if next_src != old.src && ed.core.set_table_ref(id, TableRef { src: next_src, ..old }) {
                     ed.changed_preserving_viewport(window, cx);
@@ -497,6 +512,17 @@ impl Editor {
 
     pub fn turn_link_into_datatable(&mut self, pos: Pos, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
         if self.read_only { return None; }
+        if self.markdown {
+            self.toast_kind(
+                crate::ui::ToastKind::Info,
+                crate::settings::tr(
+                    "Markdown 文档暂不支持嵌入数据库视图，请先转换为富文本文档",
+                    "Markdown files do not support embedded database views yet — convert to a rich document first",
+                ),
+                cx,
+            );
+            return None;
+        }
         let link = self.core.doc_link_at(pos)?;
         let tref = embeddable_table_ref(&link.id, cx)?;
         let nid = link_to_datatable_in_core(&mut self.core, pos, tref)?;
@@ -506,6 +532,17 @@ impl Editor {
 
     pub fn embed_database_doc(&mut self, doc_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
         if self.read_only { return None; }
+        if self.markdown {
+            self.toast_kind(
+                crate::ui::ToastKind::Info,
+                crate::settings::tr(
+                    "Markdown 文档暂不支持嵌入数据库视图，请先转换为富文本文档",
+                    "Markdown files do not support embedded database views yet — convert to a rich document first",
+                ),
+                cx,
+            );
+            return None;
+        }
         let tref = embeddable_table_ref(doc_id, cx)?;
         let nid = self.core.insert_block(Block::new(BlockKind::DataTable(tref), RichText::default()));
         let p = self.core.ensure_paragraph_after(nid);
@@ -696,6 +733,21 @@ impl Editor {
 
     pub fn save_table_notes(&mut self, cx: &mut Context<Self>) {
         for (view, _) in self.datatables.views.values() { view.update(cx, crate::table::save_notes); }
+    }
+
+    pub fn has_unsaved_table_editors(&self, cx: &App) -> bool {
+        self.datatables.views.values().any(|(view, _)| view.read(cx).has_unsaved_editors())
+    }
+
+    pub fn close_locked_crypto_tables(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<Entity<TableView>> = self.datatables.views.values().map(|(v, _)| v.clone()).collect();
+        for view in views {
+            view.update(cx, |v, cx| v.close_locked_crypto_editors(cx));
+        }
+    }
+
+    pub fn has_locked_encrypted_tables(&self, store: &SharedStore, cx: &App) -> bool {
+        self.datatables.views.values().any(|(view, _)| view.read(cx).has_locked_encrypted_editors(store))
     }
 
     pub fn find_in_table(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

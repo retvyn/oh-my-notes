@@ -671,7 +671,7 @@ impl SharedStore {
         self.on_res(id, |s| Ok(s.finish_markdown_rest(id, doc)))
     }
     pub fn forget_loaded(&self, id: &str) { self.on(id, |s| s.forget_loaded(id)); }
-    pub fn recover_later(&self, doc: &Document) -> Result<()> { self.put(None, |s, _| s.recover_later(doc)) }
+    pub fn recover_later(&self, id: Option<&str>, doc: &Document) -> Result<()> { self.put(id, |s, _| s.recover_later(doc)) }
     pub fn save(&mut self, id: &str, doc: &Document) -> Result<Meta> { self.on_res(id, |s| s.save(id, doc)).map(|m| self.as_row(id, m)) }
     pub fn create(&mut self) -> Result<(String, Document)> { self.put(None, |s, _| s.create()) }
     pub fn create_from(&mut self, doc: &Document) -> Result<String> { self.put(None, |s, _| s.create_from(doc)) }
@@ -850,6 +850,9 @@ impl SharedStore {
                 s.open_local(path)
             }
         }
+    }
+    pub fn remove_local_entry(&mut self, id: &str) -> bool {
+        self.put(Some(id), |s, _| Ok(s.remove_local_entry(id))).unwrap_or(false)
     }
     pub fn local_path(&self, id: &str) -> Option<PathBuf> { self.on(id, |s| s.local_path(id)).flatten() }
     pub fn folder_dir(&self, id: Option<&str>) -> Option<PathBuf> {

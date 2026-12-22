@@ -22,6 +22,7 @@ fn ext(path: &str) -> String { path.rsplit_once('.').map(|(_, e)| e.to_ascii_low
 fn markdown(path: &str) -> bool { crate::shown::kind_of_name(path).is_some_and(|(_, md)| md) }
 
 pub fn page(path: &str, bytes: &[u8]) -> Option<crate::model::Document> {
+    if crate::doc_crypto::is_encrypted_bytes(bytes) { return None }
     let text = std::str::from_utf8(bytes).ok()?;
     let name = path.rsplit('/').next().unwrap_or(path);
     let title = name.rsplit_once('.').map_or(name, |(t, _)| t);
@@ -37,6 +38,10 @@ fn text_file(path: &str) -> bool { matches!(ext(path).as_str(), "txt" | "json" |
 pub fn file_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> FileDiff {
     let status = match (before, after) { (None, _) => Status::Added, (_, None) => Status::Removed, _ => Status::Changed };
     let mut d = FileDiff { path: path.to_string(), status, blocks: vec![], lines: vec![], sizes: None };
+    if before.is_some_and(crate::doc_crypto::is_encrypted_bytes) || after.is_some_and(crate::doc_crypto::is_encrypted_bytes) {
+        d.sizes = Some((before.map_or(0, |b| b.len() as u64), after.map_or(0, |b| b.len() as u64)));
+        return d;
+    }
     let empty = crate::model::Document::default();
     let (pa, pb) = (before.map(|b| page(path, b)), after.map(|b| page(path, b)));
     if pa.as_ref().is_none_or(Option::is_some) && pb.as_ref().is_none_or(Option::is_some) && (pa.is_some() || pb.is_some()) {

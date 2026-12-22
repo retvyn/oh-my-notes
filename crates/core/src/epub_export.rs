@@ -834,7 +834,14 @@ impl EpubBuilder<'_> {
                 (text, _) if !text.trim().is_empty() => {
                     let _ = write!(out, "<div class=\"note-box\">{}</div>", esc(&text).replace('\n', "<br/>"));
                 }
-                _ => {}
+                _ => {
+                    if let Some(embed) = crate::docxml::parse_embed_xml(xml) {
+                        let label = embed.display_title();
+                        if !label.is_empty() {
+                            let _ = write!(out, "<div class=\"note-box\">{}</div>", esc(&label));
+                        }
+                    }
+                }
             },
             BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => {
                 self.write_blocks(std::slice::from_ref(b), depth, out);

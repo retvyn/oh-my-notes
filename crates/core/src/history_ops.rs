@@ -221,7 +221,20 @@ pub fn write(root: &Path, writes: &[(String, Option<Vec<u8>>)]) -> Result<()> {
     if let Some(l) = crate::writers::library_of(root) { crate::writers::watch(root, &l) }
     let dir = crate::remote::engine::Dir(root.to_path_buf());
     for (p, b) in writes {
-        match b { Some(b) => crate::remote::engine::Folder::write(&dir, p, b), None => crate::remote::engine::Folder::remove(&dir, p) }.map_err(|e| anyhow::anyhow!("{p}: {e}"))?;
+        let abs = root.join(p);
+        let is_vault = p == crate::doc_crypto::FOLDER_MANIFEST_FILE
+            || p.ends_with(&format!("/{}", crate::doc_crypto::FOLDER_MANIFEST_FILE));
+        if is_vault && b.is_none() {
+            anyhow::bail!("{p}: refusing to delete encrypted folder manifest");
+        }
+        if let Some(bytes) = b {
+            if abs.exists() && crate::doc_crypto::is_encrypted_file(&abs) && !crate::doc_crypto::is_encrypted_bytes(bytes) {
+                anyhow::bail!("{p}: refusing to overwrite encrypted file with plaintext history");
+            }
+            crate::remote::engine::Folder::write(&dir, p, bytes).map_err(|e| anyhow::anyhow!("{p}: {e}"))?;
+        } else {
+            crate::remote::engine::Folder::remove(&dir, p).map_err(|e| anyhow::anyhow!("{p}: {e}"))?;
+        }
     }
     crate::writers::flush(root);
     Ok(())

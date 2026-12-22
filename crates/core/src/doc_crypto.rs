@@ -27,7 +27,7 @@ const ALG_XCHACHA20POLY1305: &str = "xchacha20poly1305";
 const KDF_ARGON2ID: &str = "argon2id";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
-const KEY_LEN: usize = 32;
+pub(crate) const KEY_LEN: usize = 32;
 const CHECK_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 
@@ -439,6 +439,14 @@ impl SessionKeyCache {
         let n = self.keys.len();
         self.keys.clear();
         n
+    }
+
+    pub fn has_expired(&self) -> bool {
+        self.has_expired_at(Instant::now())
+    }
+
+    pub fn has_expired_at(&self, now: Instant) -> bool {
+        self.keys.values().any(|entry| self.is_entry_expired(entry, now))
     }
 
     pub fn evict_expired(&mut self) -> usize {
@@ -1154,6 +1162,7 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), CryptoError> {
     if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
         std::fs::create_dir_all(parent)?;
@@ -1271,7 +1280,17 @@ fn is_encryptable_note_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case(ENCRYPTED_EXT)
+    ext.eq_ignore_ascii_case("md")
+        || ext.eq_ignore_ascii_case("markdown")
+        || ext.eq_ignore_ascii_case("mdown")
+        || ext.eq_ignore_ascii_case("mdx")
+        || ext.eq_ignore_ascii_case("xml")
+        || ext.eq_ignore_ascii_case("excalidraw")
+        || ext.eq_ignore_ascii_case(ENCRYPTED_EXT)
+}
+
+fn is_sync_conflict_rel(rel: &str) -> bool {
+    rel.contains(" (conflict ") || rel.contains("（冲突 ") || rel.contains(".conflict-")
 }
 
 fn collect_note_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), CryptoError> {
@@ -1325,13 +1344,18 @@ pub fn encrypt_folder_recursive(
     password: &str,
     params: KdfParams,
 ) -> Result<(FolderOpReport, Zeroizing<[u8; KEY_LEN]>), CryptoError> {
+    let mut files = Vec::new();
+    collect_note_files(folder_dir, folder_dir, &mut files)?;
+    for (path, _) in &files {
+        if crate::lock::lock_flag(path) {
+            return Err(CryptoError::Io(format!("file is locked: {}", path.display())));
+        }
+    }
     let (manifest, fmk) = if is_folder_encrypted(folder_dir) {
         unlock_folder_vault(folder_dir, password)?
     } else {
         create_folder_vault(folder_dir, folder_id, password, params)?
     };
-    let mut files = Vec::new();
-    collect_note_files(folder_dir, folder_dir, &mut files)?;
     let mut report = FolderOpReport::default();
     for (path, rel) in files {
         let raw = Zeroizing::new(std::fs::read(&path)?);
@@ -1392,7 +1416,13 @@ pub fn decrypt_folder_recursive_permanently(
     let (manifest, fmk) = unlock_folder_vault(folder_dir, password)?;
     let mut files = Vec::new();
     collect_note_files(folder_dir, folder_dir, &mut files)?;
+    for (path, _) in &files {
+        if crate::lock::lock_flag(path) {
+            return Err(CryptoError::Io(format!("file is locked: {}", path.display())));
+        }
+    }
     let mut report = FolderOpReport::default();
+    let mut decrypted_plan: Vec<(PathBuf, Zeroizing<Vec<u8>>)> = Vec::new();
     for (path, rel) in files {
         let raw = read_bounded_envelope(&path)?;
         if !is_encrypted_bytes(&raw) {
@@ -1405,7 +1435,17 @@ pub fn decrypt_folder_recursive_permanently(
             continue;
         }
         let expected = DocContext::new(&info.doc_id, &rel, &info.orig_ext);
-        let plain = decrypt_folder_doc_bytes(&raw, &manifest.folder_id, &fmk, Some(&expected))?;
+        let plain = match decrypt_folder_doc_bytes(&raw, &manifest.folder_id, &fmk, Some(&expected)) {
+            Ok(plain) => plain,
+            Err(CryptoError::ContextMismatch { .. }) if is_sync_conflict_rel(&rel) => {
+                let stored_ctx = DocContext::new(&info.doc_id, &info.rel, &info.orig_ext);
+                decrypt_folder_doc_bytes(&raw, &manifest.folder_id, &fmk, Some(&stored_ctx))?
+            }
+            Err(e) => return Err(e),
+        };
+        decrypted_plan.push((path, plain));
+    }
+    for (path, plain) in decrypted_plan {
         write_atomic_bytes(&path, &plain)?;
         report.processed_files.push(path);
     }
@@ -1837,5 +1877,65 @@ mod tests {
         assert!(is_encrypted_file(&standalone_note));
         let (own_plain, _) = decrypt_file_to_memory(&standalone_note, "standalone-only-pass", Some(&standalone_ctx)).unwrap();
         assert_eq!(own_plain.as_slice(), b"# Own standalone secret");
+    }
+
+    #[test]
+    fn folder_encryption_covers_excalidraw_and_cache_reports_expiry() {
+        let dir = crate::vfs::TestDir::new("fdl-crypto-board-expiry");
+        let vault = dir.join("BoardVault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let board = vault.join("Canvas.excalidraw");
+        let raw_board = r#"{"type":"excalidraw","elements":[{"id":"1","text":"SECRET_BOARD"}]}"#;
+        std::fs::write(&board, raw_board).unwrap();
+
+        let (enc_rep, _) = encrypt_folder_recursive(&vault, "bv-1", "board-vault-pass", test_kdf()).unwrap();
+        assert_eq!(enc_rep.processed_files.len(), 1);
+        assert!(is_encrypted_file(&board));
+        assert!(!String::from_utf8_lossy(&std::fs::read(&board).unwrap()).contains("SECRET_BOARD"));
+
+        let dec_rep = decrypt_folder_recursive_permanently(&vault, "board-vault-pass").unwrap();
+        assert_eq!(dec_rep.processed_files.len(), 1);
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), raw_board);
+
+        let now = std::time::Instant::now();
+        let mut cache = SessionKeyCache::new(Some(std::time::Duration::from_secs(30)));
+        cache.unlock_document("d-exp", Zeroizing::new([7u8; KEY_LEN]));
+        assert!(!cache.has_expired_at(now));
+        assert!(cache.has_expired_at(now + std::time::Duration::from_secs(31)));
+        assert_eq!(cache.evict_expired_at(now + std::time::Duration::from_secs(31)), 1);
+        assert!(!cache.has_expired_at(now + std::time::Duration::from_secs(32)));
+    }
+
+    #[test]
+    fn folder_decrypt_covers_markdown_extensions_conflict_copies_and_is_all_or_nothing() {
+        let dir = crate::vfs::TestDir::new("fdl-crypto-r2-folder-dec");
+        let vault = dir.join("Vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let mdx = vault.join("Guide.mdx");
+        let markdown = vault.join("Long.markdown");
+        std::fs::write(&mdx, "# MDX secret").unwrap();
+        std::fs::write(&markdown, "# Markdown secret").unwrap();
+
+        let (enc_rep, _) = encrypt_folder_recursive(&vault, "vf-ext", "vault-pass-ext", test_kdf()).unwrap();
+        assert_eq!(enc_rep.processed_files.len(), 2);
+        assert!(is_encrypted_file(&mdx) && is_encrypted_file(&markdown));
+
+        let conflict = vault.join("Guide (conflict · iPad · 11-22 14.30).mdx");
+        std::fs::copy(&mdx, &conflict).unwrap();
+
+        let bogus = vault.join("Tampered.md");
+        std::fs::copy(&mdx, &bogus).unwrap();
+        assert!(decrypt_folder_recursive_permanently(&vault, "vault-pass-ext").is_err());
+        assert!(is_encrypted_file(&mdx), "failed decrypt must not partially decrypt earlier files");
+        assert!(is_encrypted_file(&markdown));
+        assert!(is_folder_encrypted(&vault), "manifest must remain on failure");
+        std::fs::remove_file(&bogus).unwrap();
+
+        let dec_rep = decrypt_folder_recursive_permanently(&vault, "vault-pass-ext").unwrap();
+        assert_eq!(dec_rep.processed_files.len(), 3);
+        assert!(!is_folder_encrypted(&vault));
+        assert_eq!(std::fs::read_to_string(&mdx).unwrap(), "# MDX secret");
+        assert_eq!(std::fs::read_to_string(&markdown).unwrap(), "# Markdown secret");
+        assert_eq!(std::fs::read_to_string(&conflict).unwrap(), "# MDX secret");
     }
 }

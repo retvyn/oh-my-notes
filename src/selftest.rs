@@ -583,7 +583,7 @@ impl Run {
             let mut doc = fdl_core::model::Document::default();
             doc.title = fdl_core::model::RichText::plain(RECOVERY_TITLE);
             doc.blocks.push(fdl_core::model::Block::text(RECOVERY_BODY));
-            w.store.recover_later(&doc).map_err(|e| format!("{e:#}"))
+            w.store.recover_later(None, &doc).map_err(|e| format!("{e:#}"))
         })??;
         Ok(())
     }
