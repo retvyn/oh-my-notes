@@ -1,6 +1,6 @@
 {
   "name": "oh-my-notes",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "description": "Oh My Notes itself in the side panel: your notes, editable, beside the conversation; send a selection or a comment to the thread.",
   "mcpServers": "./.mcp.json",
   "interface": {
