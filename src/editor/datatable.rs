@@ -32,6 +32,28 @@ struct ResolvedTarget {
     title: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebindAction {
+    None,
+    UpdateMeta,
+    MoveInPlace,
+    Reopen,
+}
+
+fn rebind_action(prev: &ResolvedTarget, next: &ResolvedTarget) -> RebindAction {
+    if prev.path == next.path && prev.kind == next.kind {
+        if prev.title == next.title && prev.doc_id == next.doc_id {
+            RebindAction::None
+        } else {
+            RebindAction::UpdateMeta
+        }
+    } else if prev.kind == ResolvedKind::Sqlite && next.kind == ResolvedKind::Sqlite {
+        RebindAction::MoveInPlace
+    } else {
+        RebindAction::Reopen
+    }
+}
+
 #[derive(Default)]
 pub struct DataTablesUi {
     views: HashMap<BlockId, (Entity<TableView>, Subscription)>,
@@ -257,7 +279,7 @@ impl R<'_> {
 }
 
 impl Editor {
-    fn rebind_moved_targets(&mut self, cx: &mut Context<Self>) {
+    fn rebind_moved_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.datatables.targets.is_empty() { return; }
         let Some(store) = store_opt(cx) else { return };
         let ids: Vec<BlockId> = self.datatables.targets.keys().copied().collect();
@@ -265,25 +287,80 @@ impl Editor {
             let Some(prev) = self.datatables.targets.get(&id).cloned() else { continue };
             let Some(did) = prev.doc_id.as_deref() else { continue };
             let Some(next) = resolve_by_doc_id(did, &store) else { continue };
-            if next.path == prev.path && next.title == prev.title { continue; }
-            if let Some(view) = self.datatables.views.get(&id).map(|v| v.0.clone()) {
-                if next.path != prev.path && next.kind == ResolvedKind::Sqlite {
-                    let state = view.read(cx).state.clone();
-                    state.update(cx, |s, cx| s.moved(&next.path, cx));
+            match rebind_action(&prev, &next) {
+                RebindAction::None => continue,
+                RebindAction::UpdateMeta => {
+                    if let Some(view) = self.datatables.views.get(&id).map(|v| v.0.clone()) {
+                        view.update(cx, |v, cx| {
+                            v.linked_doc_id = next.doc_id.clone();
+                            v.linked_title = next.title.clone();
+                            cx.notify();
+                        });
+                    }
+                    self.datatables.targets.insert(id, next);
                 }
-                view.update(cx, |v, cx| {
-                    v.linked_doc_id = next.doc_id.clone();
-                    v.linked_title = next.title.clone();
+                RebindAction::MoveInPlace => {
+                    if let Some(view) = self.datatables.views.get(&id).map(|v| v.0.clone()) {
+                        let state = view.read(cx).state.clone();
+                        state.update(cx, |s, cx| s.moved(&next.path, cx));
+                        view.update(cx, |v, cx| {
+                            v.linked_doc_id = next.doc_id.clone();
+                            v.linked_title = next.title.clone();
+                            cx.notify();
+                        });
+                    }
+                    self.datatables.targets.insert(id, next);
+                }
+                RebindAction::Reopen => {
+                    let was_open = self.datatables.open == Some(id);
+                    let mut custom_height = None;
+                    let mut prev_shown = None;
+                    if let Some((old_view, _)) = self.datatables.views.remove(&id) {
+                        old_view.update(cx, |v, cx| v.finish(window, cx));
+                        let vr = old_view.read(cx);
+                        custom_height = vr.custom_height;
+                        prev_shown = Some(vr.shown(cx));
+                    }
+                    self.datatables.folder_subs.remove(&id);
+                    self.datatables.reading.remove(&id);
+                    let Some(BlockKind::DataTable(mut tref)) = self.core.block(id).map(|b| b.kind.clone()) else {
+                        self.datatables.targets.remove(&id);
+                        continue;
+                    };
+                    if let Some(h) = custom_height { tref.height = h; }
+                    if let Some((table, view_name)) = prev_shown {
+                        if table.is_some() { tref.table = table; }
+                        if view_name.is_some() { tref.view = view_name; }
+                    }
+                    self.datatables.targets.insert(id, next.clone());
+                    match next.kind {
+                        ResolvedKind::Folder => self.open_folder_target(id, &tref, next, window, cx),
+                        ResolvedKind::BaseFile => self.read_base(id, next, window, cx),
+                        ResolvedKind::Sqlite => {
+                            let state = BaseState::open(&next.path, cx);
+                            let standalone = self.table_file;
+                            let view = cx.new(|cx| {
+                                let mut v = TableView::new(state, &tref, standalone, standalone, window, cx);
+                                v.linked_doc_id = next.doc_id.clone();
+                                v.linked_title = next.title.clone();
+                                v
+                            });
+                            let sub = self.subscribe_table_view(id, &view, window, cx);
+                            self.datatables.views.insert(id, (view, sub));
+                        }
+                    }
+                    if was_open && let Some(view) = self.datatables.views.get(&id).map(|v| v.0.clone()) {
+                        view.update(cx, |v, cx| { v.full = true; v.focus(window, cx); cx.notify(); });
+                    }
                     cx.notify();
-                });
+                }
             }
-            self.datatables.targets.insert(id, next);
         }
     }
 
     pub(super) fn sync_tables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.datatables.synced_gen == Some(self.core.struct_gen) && !self.datatables.reopen {
-            self.rebind_moved_targets(cx);
+            self.rebind_moved_targets(window, cx);
             return;
         }
         self.datatables.synced_gen = Some(self.core.struct_gen);
@@ -293,13 +370,15 @@ impl Editor {
         self.datatables.views.retain(|id, _| blocks.iter().any(|b| b.0 == *id));
         self.datatables.targets.retain(|id, _| blocks.iter().any(|b| b.0 == *id));
         self.datatables.folder_subs.retain(|id, _| blocks.iter().any(|b| b.0 == *id));
+        self.datatables.reading.retain(|id| blocks.iter().any(|b| b.0 == *id));
+        self.rebind_moved_targets(window, cx);
         let lost = self.datatables.open.is_some_and(|id| !self.datatables.views.contains_key(&id) && !blocks.iter().any(|b| b.0 == id)) || std::mem::take(&mut self.datatables.reopen);
         if lost { self.datatables.open = None; }
         if lost && self.table_file && let Some(&(id, _)) = blocks.first() { cx.defer_in(window, move |e, window, cx| e.open_table(id, window, cx)); }
         let root = crate::store::Store::active_dir();
         let store = store_opt(cx);
         for (id, t) in blocks {
-            if self.datatables.views.contains_key(&id) { continue; }
+            if self.datatables.views.contains_key(&id) || self.datatables.reading.contains(&id) { continue; }
             let target = resolve_table_target(&t, &self.doc_id, self.doc_dir.as_deref(), &root, store.as_ref());
             self.datatables.targets.insert(id, target.clone());
             match target.kind {
@@ -417,7 +496,7 @@ impl Editor {
         let sub = self.subscribe_table_view(id, &view, window, cx);
         self.datatables.folder_subs.insert(id, folder_sub);
         self.datatables.views.insert(id, (view, sub));
-        if self.table_file { self.open_table(id, window, cx); }
+        if self.table_file && self.datatables.open != Some(id) { self.open_table(id, window, cx); }
     }
 
     fn read_base(&mut self, id: BlockId, target: ResolvedTarget, window: &mut Window, cx: &mut Context<Self>) {
@@ -427,11 +506,12 @@ impl Editor {
             let p = path.clone();
             let r = cx.background_spawn(async move { fdl_core::table::obsidian_base::views_for(&p) }).await;
             let _ = e.update_in(cx, |e, window, cx| {
+                let still = e.core.block(id).is_some_and(|b| matches!(&b.kind, BlockKind::DataTable(_)))
+                    && e.datatables.targets.get(&id).is_some_and(|cur| cur.path == target.path);
+                if !still { return; }
                 e.datatables.reading.remove(&id);
-                let still = e.core.block(id).is_some_and(|b| matches!(&b.kind, BlockKind::DataTable(_)));
                 match r {
-                    Ok((dir, views, skipped)) if still => e.open_base(id, &target, &dir, views, &skipped, window, cx),
-                    Ok(_) => {}
+                    Ok((dir, views, skipped)) => e.open_base(id, &target, &dir, views, &skipped, window, cx),
                     Err(err) => e.toast_kind(crate::ui::ToastKind::Error, &crate::localized_format!("无法读取 .base：{}", "Could not read the .base: {}", crate::settings::diagnostic(&err.to_string())), cx),
                 }
             });
@@ -465,7 +545,7 @@ impl Editor {
             let more = if skipped.len() > 3 { "…" } else { "" };
             self.toast_kind(crate::ui::ToastKind::Info, &crate::localized_format!(".base 里有 {} 项没有用上：{}{}", "Not used from the .base ({}): {}{}", skipped.len(), some, more), cx);
         }
-        if self.table_file { self.open_table(id, window, cx); }
+        if self.table_file || self.datatables.open == Some(id) { self.open_table(id, window, cx); }
         cx.notify();
     }
 
@@ -604,6 +684,8 @@ impl Editor {
     pub fn reset_tables(&mut self) {
         self.datatables.views.clear();
         self.datatables.targets.clear();
+        self.datatables.folder_subs.clear();
+        self.datatables.reading.clear();
         self.datatables.synced_gen = None;
         if self.datatables.open.take().is_some() { self.datatables.reopen = true; }
     }
@@ -681,5 +763,23 @@ mod tests {
         assert_eq!(clamp_inline_height(500.), 500.);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[core::prelude::v1::test]
+    fn rebind_action_distinguishes_meta_sqlite_move_and_folder_or_base_reopen() {
+        let sql_a = ResolvedTarget { path: PathBuf::from("/lib/a.sqlite"), kind: ResolvedKind::Sqlite, doc_id: Some("d1".into()), title: Some("A".into()) };
+        let sql_a_renamed_title = ResolvedTarget { title: Some("A2".into()), ..sql_a.clone() };
+        let sql_b = ResolvedTarget { path: PathBuf::from("/lib/b.sqlite"), ..sql_a.clone() };
+        let folder_a = ResolvedTarget { path: PathBuf::from("/lib/proj"), kind: ResolvedKind::Folder, doc_id: Some("f1".into()), title: Some("proj".into()) };
+        let folder_b = ResolvedTarget { path: PathBuf::from("/lib/proj2"), title: Some("proj2".into()), ..folder_a.clone() };
+        let base_a = ResolvedTarget { path: PathBuf::from("/lib/v.base"), kind: ResolvedKind::BaseFile, doc_id: Some("b1".into()), title: Some("v".into()) };
+        let base_b = ResolvedTarget { path: PathBuf::from("/lib/sub/v2.base"), title: Some("v2".into()), ..base_a.clone() };
+
+        assert_eq!(rebind_action(&sql_a, &sql_a), RebindAction::None);
+        assert_eq!(rebind_action(&sql_a, &sql_a_renamed_title), RebindAction::UpdateMeta);
+        assert_eq!(rebind_action(&sql_a, &sql_b), RebindAction::MoveInPlace);
+        assert_eq!(rebind_action(&folder_a, &folder_b), RebindAction::Reopen);
+        assert_eq!(rebind_action(&base_a, &base_b), RebindAction::Reopen);
+        assert_eq!(rebind_action(&sql_a, &folder_a), RebindAction::Reopen);
     }
 }

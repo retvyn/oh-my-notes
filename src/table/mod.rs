@@ -940,8 +940,8 @@ impl TableView {
         cx.notify();
     }
 
-    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) { let before = notes::pointed(self, cx); self.edit(cx, |d| d.undo()); notes::after_history(self, before, cx); }
-    pub(crate) fn redo(&mut self, cx: &mut Context<Self>) { let before = notes::pointed(self, cx); self.edit(cx, |d| d.redo()); notes::after_history(self, before, cx); }
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) { record::flush_body(self, cx); let before = notes::pointed(self, cx); self.edit(cx, |d| d.undo()); notes::after_history(self, before, cx); }
+    pub(crate) fn redo(&mut self, cx: &mut Context<Self>) { record::flush_body(self, cx); let before = notes::pointed(self, cx); self.edit(cx, |d| d.redo()); notes::after_history(self, before, cx); }
 
     pub fn commit_pending(&mut self, cx: &mut Context<Self>) {
         notes::save(self, cx);
@@ -1077,12 +1077,16 @@ impl Render for TableView {
         self.sync(cx);
         panels::sync_desc(self, cx);
         if self.editing.is_none() && self.input.read(cx).is_focused(window) { window.focus(&self.focus, cx); }
-        match self.view_kind(cx) {
+        let kind = self.view_kind(cx);
+        match kind {
             ViewKind::Kanban => kanban::prepare(self, window, cx),
             ViewKind::Calendar => calendar::prepare(self, window, cx),
             ViewKind::Gantt => gantt::prepare(self, window, cx),
             ViewKind::Form => form::prepare(self, window, cx),
             ViewKind::Grid => {}
+        }
+        if kind != ViewKind::Form && let Some(rid) = self.expanded {
+            record::ensure_body_mounted(self, rid, window, cx);
         }
         let state = self.state.clone();
         let st = state.read(cx);

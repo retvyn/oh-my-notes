@@ -33,6 +33,10 @@ fn should_persist_body(last: &Option<String>, next: &Option<String>) -> bool {
     last != next
 }
 
+fn needs_external_body_mount(mounted: Option<(TableId, RecId)>, cur: (TableId, RecId), has_body: bool) -> bool {
+    has_body && mounted != Some(cur)
+}
+
 pub(crate) fn typing(v: &TableView, window: &Window, cx: &App) -> bool {
     v.record.body.as_ref().is_some_and(|b| b.editor.read(cx).focus.contains_focused(window, cx))
 }
@@ -94,6 +98,21 @@ pub(crate) fn sync_body_external(v: &mut TableView, rec: RecId, cx: &mut Context
     b.last_xml = disk_xml.clone();
     let next_doc = disk_xml.as_deref().map(parse_body_doc).unwrap_or_default();
     editor.update(cx, |e, cx| e.receive_external(&next_doc, cx));
+}
+
+pub(crate) fn ensure_body_mounted(v: &mut TableView, rec: RecId, window: &mut Window, cx: &mut Context<TableView>) {
+    let cur = (v.table, rec);
+    let mounted = v.record.body.as_ref().map(|b| (b.table, b.rec));
+    if mounted == Some(cur) { return; }
+    let (existing_xml, folder_page, folder_has_body) = {
+        let st = v.state.read(cx);
+        if st.doc.base.table(v.table).and_then(|t| t.record(rec)).is_none() { return; }
+        (st.doc.get_record_body(v.table, rec).map(str::to_string), st.folder_page(rec), st.folder_row_has_body(rec))
+    };
+    let has_body = existing_xml.is_some() || (folder_page.is_some() && folder_has_body);
+    if needs_external_body_mount(mounted, cur, has_body) {
+        mount_body(v, rec, existing_xml, folder_page, false, window, cx);
+    }
 }
 
 fn body_changed(v: &mut TableView, tid: TableId, rec: RecId, cx: &mut Context<TableView>) {
@@ -472,7 +491,7 @@ fn value(base: &Base, f: &Field, v: &Value) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::should_persist_body;
+    use super::{needs_external_body_mount, should_persist_body};
 
     #[core::prelude::v1::test]
     fn lazy_body_persistence_skips_unchanged_and_blank_noops() {
@@ -480,5 +499,15 @@ mod tests {
         assert!(should_persist_body(&None, &Some("<title></title><p>Hello</p>".into())));
         assert!(!should_persist_body(&Some("<title></title><p>Hello</p>".into()), &Some("<title></title><p>Hello</p>".into())));
         assert!(should_persist_body(&Some("<title></title><p>Hello</p>".into()), &None));
+    }
+
+    #[core::prelude::v1::test]
+    fn external_body_mount_activates_only_when_unmounted_or_switched_and_non_empty() {
+        assert!(!needs_external_body_mount(None, (1, 10), false));
+        assert!(needs_external_body_mount(None, (1, 10), true));
+        assert!(!needs_external_body_mount(Some((1, 10)), (1, 10), true));
+        assert!(!needs_external_body_mount(Some((1, 10)), (1, 10), false));
+        assert!(needs_external_body_mount(Some((1, 9)), (1, 10), true));
+        assert!(needs_external_body_mount(Some((2, 10)), (1, 10), true));
     }
 }
