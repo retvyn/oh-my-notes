@@ -58,6 +58,10 @@ actions!(
         InlineCode,
         Link,
         Annotate,
+        CopyFormat,
+        PasteFormat,
+        SelectNextOccurrence,
+        AiRewrite,
         ApplyLastColor,
         ApplyColorPreset1,
         ApplyColorPreset2,
@@ -175,6 +179,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-ctrl-c", InlineCode, c),
         KeyBinding::new("cmd-k", Link, c),
         KeyBinding::new("cmd-shift-k", Annotate, c),
+        KeyBinding::new("cmd-d", SelectNextOccurrence, c),
+        KeyBinding::new("cmd-shift-i", AiRewrite, c),
         KeyBinding::new("cmd-alt-h", ApplyLastColor, c),
         KeyBinding::new("ctrl-alt-1", ApplyColorPreset1, c),
         KeyBinding::new("ctrl-alt-2", ApplyColorPreset2, c),
@@ -222,6 +228,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-x", Strike, v),
         KeyBinding::new("cmd-ctrl-c", InlineCode, v),
         KeyBinding::new("cmd-shift-k", Annotate, v),
+        KeyBinding::new("cmd-shift-i", AiRewrite, v),
         KeyBinding::new("cmd-alt-h", ApplyLastColor, v),
         KeyBinding::new("ctrl-alt-1", ApplyColorPreset1, v),
         KeyBinding::new("ctrl-alt-2", ApplyColorPreset2, v),
@@ -238,6 +245,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-o", VimCtrlO, v),
         KeyBinding::new("ctrl-i", VimCtrlI, v),
     ]);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-ctrl-shift-c", CopyFormat, c),
+        KeyBinding::new("cmd-ctrl-shift-v", PasteFormat, c),
+        KeyBinding::new("cmd-ctrl-shift-c", CopyFormat, v),
+        KeyBinding::new("cmd-ctrl-shift-v", PasteFormat, v),
+    ]);
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new("shift-delete", Cut, c), KeyBinding::new("cmd-insert", Copy, c), KeyBinding::new("shift-insert", Paste, c)]);
+    cx.bind_keys([
+        KeyBinding::new("shift-delete", Cut, c),
+        KeyBinding::new("cmd-insert", Copy, c),
+        KeyBinding::new("shift-insert", Paste, c),
+        KeyBinding::new("ctrl-alt-shift-c", CopyFormat, c),
+        KeyBinding::new("ctrl-alt-shift-v", PasteFormat, c),
+        KeyBinding::new("ctrl-alt-shift-c", CopyFormat, v),
+        KeyBinding::new("ctrl-alt-shift-v", PasteFormat, v),
+    ]);
 }

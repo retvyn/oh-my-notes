@@ -38,15 +38,11 @@ pub(super) struct Frame {
     focused: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Item {
-    Header,
-    Block { path: Vec<usize>, gap: f32 },
-    Below,
-}
+pub(super) use fdl_core::editor::perf_trail::RowItem as Item;
 
 #[derive(Clone, Debug)]
 pub(super) struct ItemsSync {
+    generation: u64,
     struct_gen: u64,
     display_gen: u64,
     seed: u64,
@@ -182,19 +178,57 @@ pub(super) const TYPEWRITER_LINE: f32 = 0.5;
 const FOCUS_DIM: f32 = 0.3;
 const FOCUS_FADE: f32 = 0.15;
 
+#[derive(Clone, Copy)]
+struct GapCache {
+    key: (u64, bool, u32),
+    block: f32,
+    table: (f32, f32),
+    headings: [(f32, f32); 9],
+}
+
+impl GapCache {
+    fn current() -> Self {
+        let key = (crate::themes::generation(), crate::settings::feishu(), crate::editor_theme::body_size().to_bits());
+        let block = theme::block_gap();
+        let table = if key.1 { (29.5, 22.) } else { (16., 16.) };
+        let headings = std::array::from_fn(|i| {
+            let m = theme::heading_metrics((i + 1) as u8);
+            (m.mt, m.mb)
+        });
+        GapCache { key, block, table, headings }
+    }
+
+    fn margins(&self, b: &Block) -> (f32, f32) {
+        match &b.kind {
+            BlockKind::Heading { level, .. } => self.headings[((*level).clamp(1, 9) - 1) as usize],
+            BlockKind::Code { .. } | BlockKind::Callout { .. } => (16., 16.),
+            BlockKind::Table(_) => self.table,
+            _ => (self.block, self.block),
+        }
+    }
+}
+
+thread_local! {
+    static GAP_CACHE: std::cell::Cell<Option<GapCache>> = const { std::cell::Cell::new(None) };
+}
+
+fn gap_cache() -> GapCache {
+    let key = (crate::themes::generation(), crate::settings::feishu(), crate::editor_theme::body_size().to_bits());
+    GAP_CACHE.with(|c| match c.get() {
+        Some(g) if g.key == key => g,
+        _ => {
+            let g = GapCache::current();
+            c.set(Some(g));
+            g
+        }
+    })
+}
+
 pub(super) fn margins(b: &Block, env: Env) -> (f32, f32) {
     if env.cell {
         return (0., 0.);
     }
-    let (mt, mb) = match &b.kind {
-        BlockKind::Heading { level, .. } => {
-            let m = theme::heading_metrics(*level);
-            (m.mt, m.mb)
-        }
-        BlockKind::Code { .. } | BlockKind::Callout { .. } => (16., 16.),
-        BlockKind::Table(_) => if crate::settings::feishu() { (29.5, 22.) } else { (16., 16.) },
-        _ => (theme::block_gap(), theme::block_gap()),
-    };
+    let (mt, mb) = gap_cache().margins(b);
     (mt, if env.column { 0. } else { mb })
 }
 
@@ -310,6 +344,12 @@ impl R<'_> {
         let visual = !bm && self.ed.vim_in_visual();
         let selection = if bm { None } else if visual { self.ed.vim_visual_range_in(id, &self.units) } else if sel.is_collapsed() { None } else { core.range_in(id, &self.units) };
         let caret_here = !bm && core.cell_sel.is_none() && sel.head.block == id && (sel.is_collapsed() || visual);
+        if !bm && core.cell_sel.is_none() && core.has_extra_cursors() {
+            spec.extra_selections = core.extra_ranges_in(id);
+            if self.focused && self.ed.caret_visible && !self.ed.read_only {
+                spec.extra_carets = core.extra_carets_in(id);
+            }
+        }
         RichTextElement {
             id,
             text: text.clone(),
@@ -871,6 +911,8 @@ impl R<'_> {
             shift: Point::default(),
             caption_math: false,
             ellipsis: false,
+            extra_selections: vec![],
+            extra_carets: vec![],
         };
         let rows_per_line: Vec<usize> = {
             let hard = b.text.text.split('\n').count();
@@ -1584,6 +1626,8 @@ pub(super) const TOP: Env = Env { depth: 0, cell: false, color: None, in_callout
 struct ItemsState<'a> {
     items: &'a mut Vec<Item>,
     item_keys: &'a mut Vec<u64>,
+    item_base_keys: &'a mut Vec<u64>,
+    item_tops: &'a mut Vec<BlockId>,
     item_by_block: &'a mut rustc_hash::FxHashMap<BlockId, usize>,
     heading_orders: &'a mut rustc_hash::FxHashMap<BlockId, String>,
     heading_orders_gen: &'a mut Option<u64>,
@@ -1633,23 +1677,36 @@ fn sync_items_state(
     links: u64,
     nonces: Vec<(BlockId, u64)>,
     st: &mut ItemsState<'_>,
-) -> Option<(std::ops::Range<usize>, usize)> {
+) -> (Option<(std::ops::Range<usize>, usize)>, Option<fdl_core::editor::perf_trail::SpliceSpan>) {
     if let Some(prev) = st.items_synced.as_ref()
         && prev.struct_gen == core.struct_gen
         && prev.seed == seed
         && st.items.len() >= 2
         && st.items.len() == st.item_keys.len()
-        && let Some(dirty_log) = core.dirty_text_log_since(prev.display_gen)
+        && st.items.len() == st.item_base_keys.len()
+        && (core.text_edits_since(prev.generation).is_some() || core.dirty_text_log_since(prev.display_gen).is_some())
     {
         let last = st.item_keys.len() - 1;
-        let mut dirty_rows: Vec<usize> = Vec::with_capacity(dirty_log.len() + 2);
-        for &(_, bid) in dirty_log {
-            if bid != TITLE
-                && let Some(&ix) = st.item_by_block.get(&bid)
-                && ix > 0 && ix < last
-                && !dirty_rows.contains(&ix)
-            {
-                dirty_rows.push(ix);
+        let mut dirty_rows: Vec<usize> = Vec::new();
+        if let Some(trail_ids) = core.text_edits_since(prev.generation) {
+            for &bid in trail_ids {
+                if bid != TITLE
+                    && let Some(&ix) = st.item_by_block.get(&bid)
+                    && ix > 0 && ix < last
+                    && !dirty_rows.contains(&ix)
+                {
+                    dirty_rows.push(ix);
+                }
+            }
+        } else if let Some(dirty_log) = core.dirty_text_log_since(prev.display_gen) {
+            for &(_, bid) in dirty_log {
+                if bid != TITLE
+                    && let Some(&ix) = st.item_by_block.get(&bid)
+                    && ix > 0 && ix < last
+                    && !dirty_rows.contains(&ix)
+                {
+                    dirty_rows.push(ix);
+                }
             }
         }
         if prev.nonces != nonces {
@@ -1669,16 +1726,20 @@ fn sync_items_state(
                 None => (ix, ix),
             });
         };
+        st.item_base_keys[0] = header_key;
         if st.item_keys[0] != header_key {
             st.item_keys[0] = header_key;
             mark(0);
         }
+        st.item_base_keys[last] = links;
         if st.item_keys[last] != links {
             st.item_keys[last] = links;
             mark(last);
         }
         for ix in dirty_rows {
-            if let Some(mut key) = row_base_key(&core.doc.blocks, &st.items[ix], st.heading_orders, seed) {
+            if let Some(base) = row_base_key(&core.doc.blocks, &st.items[ix], st.heading_orders, seed) {
+                st.item_base_keys[ix] = base;
+                let mut key = base;
                 for &(nid, nonce) in &nonces {
                     if st.item_by_block.get(&nid) == Some(&ix) {
                         key ^= nonce;
@@ -1693,12 +1754,166 @@ fn sync_items_state(
         #[cfg(debug_assertions)]
         check_items_invariants(&core.doc.blocks, st.items, st.item_keys, st.item_by_block, st.heading_orders, seed, &nonces);
         *st.items_synced = Some(ItemsSync {
+            generation: core.generation,
             struct_gen: core.struct_gen,
             display_gen: core.display_gen,
             seed,
             nonces,
         });
-        return changed.map(|(lo, hi)| (lo..hi + 1, hi + 1 - lo));
+        return (changed.map(|(lo, hi)| (lo..hi + 1, hi + 1 - lo)), None);
+    }
+
+    if let Some(prev) = st.items_synced.as_ref()
+        && prev.seed == seed
+        && tight_blocks.is_empty()
+        && st.items.len() >= 2
+        && st.items.len() == st.item_keys.len()
+        && st.items.len() == st.item_base_keys.len()
+        && *st.heading_orders_gen == Some(prev.struct_gen)
+        && let Some(ch) = core.changes_since(prev.generation)
+        && !ch.headings
+    {
+        let gaps = gap_cache();
+        let orders = &*st.heading_orders;
+        let old_len = st.item_keys.len();
+        let old_nonce_rows: Vec<usize> = prev
+            .nonces
+            .iter()
+            .filter_map(|(bid, _)| st.item_by_block.get(bid).copied())
+            .collect();
+        if let Some(span) = fdl_core::editor::perf_trail::splice_rows(
+            &core.doc.blocks,
+            st.items,
+            st.item_base_keys,
+            st.item_tops,
+            &ch,
+            header_key,
+            links,
+            &|id| core.path(id),
+            &|b| gaps.margins(b),
+            &flattens,
+            &|gap, depth, b| {
+                let mut h = FxHasher::default();
+                seed.hash(&mut h);
+                gap.to_bits().hash(&mut h);
+                depth.hash(&mut h);
+                hash_block(b, orders, &mut h);
+                h.finish()
+            },
+        ) {
+            *st.heading_orders_gen = Some(core.struct_gen);
+            let delta = span.new_end as isize - span.old_end as isize;
+            st.item_by_block.retain(|_, ix| {
+                if *ix >= span.start && *ix < span.old_end {
+                    false
+                } else {
+                    if *ix >= span.old_end {
+                        *ix = (*ix as isize + delta) as usize;
+                    }
+                    true
+                }
+            });
+            for row_ix in span.start..span.new_end {
+                if let Item::Block { path, .. } = &st.items[row_ix]
+                    && let Some(b) = block_by_path(&core.doc.blocks, path)
+                {
+                    if flattens(b) {
+                        st.item_by_block.insert(b.id, row_ix);
+                    } else {
+                        index_subtree(b, row_ix, st.item_by_block);
+                    }
+                }
+            }
+            let new_len = st.item_base_keys.len();
+            let mut new_span: Vec<u64> = st.item_base_keys[span.start..span.new_end].to_vec();
+            for &(nid, nonce) in &nonces {
+                if let Some(&ix) = st.item_by_block.get(&nid)
+                    && ix >= span.start
+                    && ix < span.new_end
+                {
+                    new_span[ix - span.start] ^= nonce;
+                }
+            }
+            let old_span = &st.item_keys[span.start..span.old_end];
+            let pre = old_span.iter().zip(&new_span).take_while(|(a, b)| a == b).count();
+            let room = old_span.len().min(new_span.len()) - pre;
+            let suf = old_span.iter().rev().zip(new_span.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+            let mut diff_old: Option<(usize, usize)> = if pre < old_span.len() || old_span.len() != new_span.len() {
+                Some((span.start + pre, span.old_end - suf))
+            } else {
+                None
+            };
+            let mut include_old = |old_ix: usize| {
+                diff_old = Some(match diff_old {
+                    Some((lo, hi)) => (lo.min(old_ix), hi.max(old_ix + 1)),
+                    None => (old_ix, old_ix + 1),
+                });
+            };
+            if st.item_keys[0] != header_key {
+                st.item_keys[0] = header_key;
+                include_old(0);
+            }
+            if st.item_keys[old_len - 1] != links {
+                st.item_keys[old_len - 1] = links;
+                include_old(old_len - 1);
+            }
+            st.item_keys.splice(span.start..span.old_end, new_span);
+            let mut outside_rows: Vec<usize> = Vec::new();
+            for old_ix in old_nonce_rows {
+                let mapped = if old_ix < span.start {
+                    Some(old_ix)
+                } else if old_ix >= span.old_end {
+                    Some((old_ix as isize + delta) as usize)
+                } else {
+                    None
+                };
+                if let Some(ix) = mapped
+                    && ix > 0
+                    && ix + 1 < new_len
+                    && !outside_rows.contains(&ix)
+                {
+                    outside_rows.push(ix);
+                }
+            }
+            for &(nid, _) in &nonces {
+                if let Some(&ix) = st.item_by_block.get(&nid)
+                    && (ix < span.start || ix >= span.new_end)
+                    && ix > 0
+                    && ix + 1 < new_len
+                    && !outside_rows.contains(&ix)
+                {
+                    outside_rows.push(ix);
+                }
+            }
+            for ix in outside_rows {
+                let mut key = st.item_base_keys[ix];
+                for &(nid, nonce) in &nonces {
+                    if st.item_by_block.get(&nid) == Some(&ix) {
+                        key ^= nonce;
+                    }
+                }
+                if st.item_keys[ix] != key {
+                    st.item_keys[ix] = key;
+                    let old_ix = if ix < span.start { ix } else { (ix as isize - delta) as usize };
+                    include_old(old_ix);
+                }
+            }
+            let list_splice = diff_old.map(|(lo, old_hi)| {
+                let suf_after = old_len - old_hi;
+                let new_hi = new_len - suf_after;
+                (lo..old_hi, new_hi - lo)
+            });
+            #[cfg(debug_assertions)]
+            check_items_invariants(&core.doc.blocks, st.items, st.item_keys, st.item_by_block, st.heading_orders, seed, &nonces);
+            *st.items_synced = Some(ItemsSync {
+                generation: core.generation,
+                struct_gen: core.struct_gen,
+                display_gen: core.display_gen,
+                seed,
+                nonces,
+            });
+            return (list_splice, Some(span));
+        }
     }
 
     if *st.heading_orders_gen != Some(core.struct_gen) {
@@ -1708,8 +1923,8 @@ fn sync_items_state(
     let orders = &*st.heading_orders;
     let mut items = Vec::with_capacity(st.items.len().max(core.doc.blocks.len() + 2));
     items.push(Item::Header);
-    let mut keys = Vec::with_capacity(items.capacity());
-    keys.push(header_key);
+    let mut base_keys = Vec::with_capacity(items.capacity());
+    base_keys.push(header_key);
     let mut by_block = std::mem::take(st.item_by_block);
     by_block.clear();
     fn rows(
@@ -1748,9 +1963,10 @@ fn sync_items_state(
             path.pop();
         }
     }
-    rows(&core.doc.blocks, orders, tight_blocks, &mut vec![], 0., seed, &mut items, &mut keys, &mut by_block);
+    rows(&core.doc.blocks, orders, tight_blocks, &mut vec![], 0., seed, &mut items, &mut base_keys, &mut by_block);
     items.push(Item::Below);
-    keys.push(links);
+    base_keys.push(links);
+    let mut keys = base_keys.clone();
     for &(id, nonce) in &nonces {
         if let Some(&ix) = by_block.get(&id) {
             keys[ix] ^= nonce;
@@ -1768,16 +1984,19 @@ fn sync_items_state(
     };
     *st.items = items;
     *st.item_keys = keys;
+    *st.item_base_keys = base_keys;
+    *st.item_tops = core.doc.blocks.iter().map(|b| b.id).collect();
     *st.item_by_block = by_block;
     #[cfg(debug_assertions)]
     check_items_invariants(&core.doc.blocks, st.items, st.item_keys, st.item_by_block, st.heading_orders, seed, &nonces);
     *st.items_synced = Some(ItemsSync {
+        generation: core.generation,
         struct_gen: core.struct_gen,
         display_gen: core.display_gen,
         seed,
         nonces,
     });
-    splice
+    (splice, None)
 }
 
 impl Editor {
@@ -1809,15 +2028,24 @@ impl Editor {
         }
         self.items_key = Some(frame_key);
 
+        let prev_struct = self.items_synced.as_ref().map(|s| s.struct_gen);
         let mut state = ItemsState {
             items: &mut self.items,
             item_keys: &mut self.item_keys,
+            item_base_keys: &mut self.item_base_keys,
+            item_tops: &mut self.item_tops,
             item_by_block: &mut self.item_by_block,
             heading_orders: &mut self.heading_orders,
             heading_orders_gen: &mut self.heading_orders_gen,
             items_synced: &mut self.items_synced,
         };
-        if let Some((range, count)) = sync_items_state(&self.core, &self.tight_blocks, seed, header_key, links, nonces, &mut state) {
+        let (list_splice, row_span) = sync_items_state(&self.core, &self.tight_blocks, seed, header_key, links, nonces, &mut state);
+        if let Some(span) = row_span {
+            self.settle_catalogue_items(span);
+        } else if prev_struct != Some(self.core.struct_gen) {
+            self.sync_catalogue_items_from_map();
+        }
+        if let Some((range, count)) = list_splice {
             let top = self.list.logical_scroll_top();
             self.list.splice(range.clone(), count);
             if range.contains(&top.item_ix) {
@@ -2441,18 +2669,18 @@ impl Editor {
                 }
                 if dragging {
                     let e = entity.clone();
-                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble {
                             e.update(cx, |ed, cx| match ev.pressed_button {
                                 Some(MouseButton::Left) => ed.drag_to(ev.position, cx),
-                                _ => ed.end_drag(None, cx),
+                                _ => ed.end_drag(None, window, cx),
                             });
                         }
                     });
                     let e = entity.clone();
-                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble {
-                            e.update(cx, |ed, cx| ed.end_drag(Some(ev.position), cx));
+                            e.update(cx, |ed, cx| ed.end_drag(Some(ev.position), window, cx));
                         }
                     });
                 }
@@ -2583,7 +2811,7 @@ impl Editor {
                     ed.end_block_drag(Some(ev.position), window, cx);
                     ed.button_release(ev.position, cx);
                     ed.gap_release(ev.position, window, cx);
-                    ed.end_drag(Some(ev.position), cx);
+                    ed.end_drag(Some(ev.position), window, cx);
                 }),
             );
         let ed_pinch = cx.entity().downgrade();
@@ -2606,7 +2834,7 @@ impl Editor {
                     .relative()
                     .size_full()
                     .font_family(theme::DOC_UI_FONT)
-                    .cursor(CursorStyle::IBeam)
+                    .cursor(if self.format_painter.is_some() { CursorStyle::PointingHand } else { CursorStyle::IBeam })
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
                     .on_hover(cx.listener(|ed, on: &bool, window, cx| if !*on { ed.hover_left(window.mouse_position(), cx) }))
@@ -2996,6 +3224,8 @@ mod rtl_tests {
         let tight = rustc_hash::FxHashSet::default();
         let mut items = vec![];
         let mut item_keys = vec![];
+        let mut item_base_keys = vec![];
+        let mut item_tops = vec![];
         let mut item_by_block = rustc_hash::FxHashMap::default();
         let mut heading_orders = rustc_hash::FxHashMap::default();
         let mut heading_orders_gen = None;
@@ -3004,6 +3234,8 @@ mod rtl_tests {
         let check_against_full = |core: &super::core::Core,
                                   items: &mut Vec<super::Item>,
                                   item_keys: &mut Vec<u64>,
+                                  item_base_keys: &mut Vec<u64>,
+                                  item_tops: &mut Vec<crate::model::BlockId>,
                                   item_by_block: &mut rustc_hash::FxHashMap<crate::model::BlockId, usize>,
                                   heading_orders: &mut rustc_hash::FxHashMap<crate::model::BlockId, String>,
                                   heading_orders_gen: &mut Option<u64>,
@@ -3015,15 +3247,19 @@ mod rtl_tests {
                                   label: &str| {
             let mut full_items = items.clone();
             let mut full_keys = item_keys.clone();
+            let mut full_base = item_base_keys.clone();
+            let mut full_tops = item_tops.clone();
             let mut full_by_block = item_by_block.clone();
             let mut full_orders = heading_orders.clone();
             let mut full_orders_gen = *heading_orders_gen;
             let mut full_synced = None;
 
-            let inc_splice = {
+            let (inc_splice, row_span) = {
                 let mut st = super::ItemsState {
                     items,
                     item_keys,
+                    item_base_keys,
+                    item_tops,
                     item_by_block,
                     heading_orders,
                     heading_orders_gen,
@@ -3031,10 +3267,12 @@ mod rtl_tests {
                 };
                 super::sync_items_state(core, &tight, seed, header_key, links, nonces.clone(), &mut st)
             };
-            let full_splice = {
+            let (full_splice, _) = {
                 let mut st = super::ItemsState {
                     items: &mut full_items,
                     item_keys: &mut full_keys,
+                    item_base_keys: &mut full_base,
+                    item_tops: &mut full_tops,
                     item_by_block: &mut full_by_block,
                     heading_orders: &mut full_orders,
                     heading_orders_gen: &mut full_orders_gen,
@@ -3046,6 +3284,8 @@ mod rtl_tests {
             assert_eq!(inc_splice, full_splice, "{label}: splice mismatch");
             assert_eq!(*items, full_items, "{label}: items mismatch");
             assert_eq!(*item_keys, full_keys, "{label}: keys mismatch");
+            assert_eq!(*item_base_keys, full_base, "{label}: base keys mismatch");
+            assert_eq!(*item_tops, full_tops, "{label}: tops mismatch");
             assert_eq!(*item_by_block, full_by_block, "{label}: item_by_block mismatch");
             super::check_items_invariants(&core.doc.blocks, items, item_keys, item_by_block, heading_orders, seed, &nonces);
             core.doc.for_each_block(|b| {
@@ -3056,6 +3296,7 @@ mod rtl_tests {
                     b.id
                 );
             });
+            row_span
         };
 
         let p_id = core.doc.blocks[3].id;
@@ -3067,12 +3308,12 @@ mod rtl_tests {
         };
         let heading_id = core.doc.blocks[0].id;
 
-        check_against_full(&core, &mut items, &mut item_keys, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 100, 200, vec![], "initial");
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 100, 200, vec![], "initial");
         assert!(items_synced.is_some());
 
         core.sel = super::core::Selection::caret(super::core::Pos::new(p_id, 0));
         core.insert_text("edited ");
-        check_against_full(&core, &mut items, &mut item_keys, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 100, 200, vec![], "single_block_edit");
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 100, 200, vec![], "single_block_edit");
 
         core.sel = super::core::Selection::caret(super::core::Pos::new(nested_id, 0));
         core.insert_text("deep ");
@@ -3080,18 +3321,25 @@ mod rtl_tests {
         core.insert_text("quoted ");
         core.sel = super::core::Selection::caret(super::core::Pos::new(cell_id, 0));
         core.insert_text("cell ");
-        check_against_full(&core, &mut items, &mut item_keys, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 100, 200, vec![], "multi_nested_edit");
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 100, 200, vec![], "multi_nested_edit");
 
-        check_against_full(&core, &mut items, &mut item_keys, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![(p_id, 0x55aa)], "header_links_nonce_add");
-        check_against_full(&core, &mut items, &mut item_keys, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![(quote_child_id, 0x1234)], "nonce_swap");
-        check_against_full(&core, &mut items, &mut item_keys, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "nonce_clear");
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![(p_id, 0x55aa)], "header_links_nonce_add");
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![(quote_child_id, 0x1234)], "nonce_swap");
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "nonce_clear");
 
         core.toggle_fold(heading_id);
-        check_against_full(&core, &mut items, &mut item_keys, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "structural_unfold");
+        check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "structural_unfold");
 
+        let mut outline_before: Vec<(crate::model::BlockId, usize)> =
+            super::super::catalogue::entries(&core.doc).into_iter().skip(1).map(|e| (e.id, e.item)).collect();
         core.sel = super::core::Selection::caret(super::core::Pos::new(p_id, 0));
         core.enter();
-        check_against_full(&core, &mut items, &mut item_keys, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "structural_split");
+        let span = check_against_full(&core, &mut items, &mut item_keys, &mut item_base_keys, &mut item_tops, &mut item_by_block, &mut heading_orders, &mut heading_orders_gen, &mut items_synced, 7, 101, 202, vec![], "structural_split");
+        let span = span.expect("non-heading split must take splice_rows fast path");
+        assert!(fdl_core::editor::perf_trail::settle_outline_items(&mut outline_before, &core.doc.blocks, &items, span));
+        let outline_after: Vec<(crate::model::BlockId, usize)> =
+            super::super::catalogue::entries(&core.doc).into_iter().skip(1).map(|e| (e.id, e.item)).collect();
+        assert_eq!(outline_before, outline_after);
     }
 
     #[test]

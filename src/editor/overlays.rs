@@ -23,37 +23,50 @@ const TABLE_HANDLE_DY: f32 = 16.5 + 13.;
 pub(super) enum Tool { Turn, Align, Bold, Strike, Italic, Underline, Link, Code, Equation, Color, Comment, Search, WebSearch, More, Rule }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum BarItem { Tool(Tool), Annotate }
+enum BarItem { Tool(Tool), FormatPainter, Annotate, AiRewrite }
 
-const TOOL_FOLDS: [Tool; 11] = [Tool::WebSearch, Tool::Search, Tool::Equation, Tool::Code, Tool::Link, Tool::Underline, Tool::Strike, Tool::Align, Tool::Comment, Tool::Italic, Tool::Bold];
+const BAR_FOLDS: [BarItem; 13] = [
+    BarItem::Tool(Tool::WebSearch),
+    BarItem::Tool(Tool::Search),
+    BarItem::Tool(Tool::Equation),
+    BarItem::Tool(Tool::Code),
+    BarItem::Tool(Tool::Link),
+    BarItem::Tool(Tool::Underline),
+    BarItem::Tool(Tool::Strike),
+    BarItem::Tool(Tool::Align),
+    BarItem::Tool(Tool::Comment),
+    BarItem::FormatPainter,
+    BarItem::AiRewrite,
+    BarItem::Tool(Tool::Italic),
+    BarItem::Tool(Tool::Bold),
+];
 
-fn toolbar_items(md: bool, room: f32) -> (Vec<(BarItem, f32)>, Vec<Tool>) {
+fn toolbar_items(md: bool, room: f32) -> (Vec<(BarItem, f32)>, Vec<BarItem>) {
     use crate::design::toolbar::w;
-    use BarItem::{Annotate, Tool as T};
+    use BarItem::{AiRewrite, Annotate, FormatPainter, Tool as T};
     use Tool::*;
     let all = [(T(Turn), w::DROPDOWN), (T(Rule), w::SEPARATOR), (T(Align), w::DROPDOWN), (T(Rule), w::SEPARATOR), (T(Bold), w::TOGGLE), (T(Strike), w::TOGGLE), (T(Italic), w::TOGGLE),
-        (T(Underline), w::TOGGLE), (T(Link), w::TOGGLE), (T(Code), w::TOGGLE), (T(Equation), w::TOGGLE), (T(Color), w::SPLIT), (Annotate, w::SPLIT), (T(Rule), w::SEPARATOR),
-        (T(Comment), w::TOGGLE), (T(Search), w::BUTTON), (T(WebSearch), w::BUTTON), (T(More), w::BUTTON)];
+        (T(Underline), w::TOGGLE), (T(Link), w::TOGGLE), (T(Code), w::TOGGLE), (T(Equation), w::TOGGLE), (T(Color), w::SPLIT), (FormatPainter, w::TOGGLE), (Annotate, w::SPLIT), (T(Rule), w::SEPARATOR),
+        (AiRewrite, w::BUTTON), (T(Comment), w::TOGGLE), (T(Search), w::BUTTON), (T(WebSearch), w::BUTTON), (T(More), w::BUTTON)];
     let has_item = |b: BarItem, any_folded: bool| match b {
-        Annotate => true,
+        FormatPainter | Annotate | AiRewrite => true,
         T(More) => any_folded,
         T(t) => !md || !matches!(t, Align | Color),
     };
-    let has_tool = |t: Tool| !md || !matches!(t, Align | Color);
-    let mut folded: Vec<Tool> = vec![];
+    let mut folded: Vec<BarItem> = vec![];
     loop {
         let any_folded = !folded.is_empty();
         let mut v: Vec<(BarItem, f32)> = all
             .iter()
             .copied()
-            .filter(|(b, _)| has_item(*b, any_folded) && !matches!(b, T(t) if folded.contains(t)))
+            .filter(|(b, _)| has_item(*b, any_folded) && !folded.contains(b))
             .collect();
         v.dedup_by(|b, a| a.0 == T(Rule) && b.0 == T(Rule));
-        let next = TOOL_FOLDS.into_iter().find(|t| has_tool(*t) && !folded.contains(t));
+        let next = BAR_FOLDS.into_iter().find(|b| has_item(*b, false) && !folded.contains(b));
         match next {
-            Some(t) if toolbar_layout(&v.iter().map(|i| i.1).collect::<Vec<_>>()).1 > room => folded.push(t),
+            Some(b) if toolbar_layout(&v.iter().map(|i| i.1).collect::<Vec<_>>()).1 > room => folded.push(b),
             _ => {
-                let ordered = all.iter().filter_map(|(b, _)| match b { T(t) if folded.contains(t) => Some(*t), _ => None }).collect();
+                let ordered = all.iter().filter_map(|(b, _)| folded.contains(b).then_some(*b)).collect();
                 return (v, ordered);
             }
         }
@@ -380,6 +393,15 @@ impl Editor {
         out.extend(self.callout_bar(cx));
         if let Some(t) = self.toolbar(window, cx) {
             out.push(t);
+        }
+        if let Some(p) = self.format_painter_pill(cx) {
+            out.push(p);
+        }
+        if let Some(anchor) = self.ai_rewrite.read(cx).anchor_bounds() {
+            let rel = Bounds::new(self.rel(anchor.origin), anchor.size);
+            if let Some(el) = self.ai_rewrite.read(cx).render_anchored(&self.ai_rewrite, rel) {
+                out.push(el);
+            }
         }
         out.extend(self.table_toolbar(window, cx));
         out.extend(self.image_toolbar(window, cx));
@@ -1423,6 +1445,31 @@ impl Editor {
         toolbar_may_show(self.focus.is_focused(window), self.color_field.focus_handle(cx).is_focused(window), self.custom_pick.is_some())
     }
 
+    fn format_painter_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let fp = self.format_painter.as_ref()?;
+        let label = if fp.sticky {
+            super::view::pick_loc("Format Painter (Locked · Esc)", "格式刷（连续中 · Esc 退出）")
+        } else {
+            super::view::pick_loc("Format Painter (Esc)", "格式刷（Esc 取消）")
+        };
+        let pill = Toolbar::new("format-painter-pill")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Toggle::new("format-painter-active")
+                    .editor_icon("pen-line")
+                    .label(label)
+                    .pressed(true)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|e, _, _, cx| {
+                            cx.stop_propagation();
+                            e.cancel_format_painter(cx);
+                        }),
+                    ),
+            );
+        Some(div().absolute().top(px(12.)).right(px(28.)).child(deferred(pill).with_priority(2)).into_any_element())
+    }
+
     fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dropdown = match &self.menu {
             None => None,
@@ -1431,7 +1478,15 @@ impl Editor {
         };
         let sel = self.core.sel;
         let block_mode = self.core.in_block_mode();
-        if self.core.cell_sel.is_some() || self.toolbar_hidden || matches!(self.menu, Some(Menu::Equation { .. })) || self.dragging || (!block_mode && sel.is_collapsed()) || self.slash.is_some() {
+        if self.core.cell_sel.is_some()
+            || self.toolbar_hidden
+            || self.format_painter.as_ref().is_some_and(|p| p.sticky)
+            || self.ai_rewrite.read(cx).is_open()
+            || matches!(self.menu, Some(Menu::Equation { .. }))
+            || self.dragging
+            || (!block_mode && sel.is_collapsed())
+            || self.slash.is_some()
+        {
             return None;
         }
         if !self.toolbar_focused(window, cx) {
@@ -1522,7 +1577,8 @@ impl Editor {
         };
         let (items, folded) = toolbar_items(self.markdown, f32::from(viewport.size.width) - 16.);
         let (at_x, tw) = toolbar_layout(&items.iter().map(|i| i.1).collect::<Vec<_>>());
-        let on = |t: Tool| items.iter().any(|i| i.0 == BarItem::Tool(t));
+        let on_item = |b: BarItem| items.iter().any(|i| i.0 == b);
+        let on = |t: Tool| on_item(BarItem::Tool(t));
         let x_of = |b: BarItem| items.iter().position(|i| i.0 == b).map_or(0., |i| at_x[i]);
         let x = bar_left(anchor_x, px(tw), viewport, px(8.));
         let pos = point(x, toolbar_y(top, bottom, viewport));
@@ -1554,8 +1610,8 @@ impl Editor {
         let turn_above = (pos.y - px(8.)).max(px(0.));
         let turn_up = turn_below < px(338.) && turn_above > turn_below;
         let turn_height = if turn_up { turn_above } else { turn_below }.min(px(338.));
-        let more_rows = folded.iter().map(|t| if *t == Tool::Align { self.align_rows(head_block).len() } else { 1 }).sum::<usize>();
-        let more_sep = folded.iter().any(|t| !matches!(t, Tool::Search | Tool::WebSearch)) && folded.iter().any(|t| matches!(t, Tool::Search | Tool::WebSearch));
+        let more_rows = folded.iter().map(|b| if *b == BarItem::Tool(Tool::Align) { self.align_rows(head_block).len() } else { 1 }).sum::<usize>();
+        let more_sep = folded.iter().any(|b| !matches!(b, BarItem::Tool(Tool::Search | Tool::WebSearch))) && folded.iter().any(|b| matches!(b, BarItem::Tool(Tool::Search | Tool::WebSearch)));
         let more_height = px(2. * PAD + more_rows as f32 * ROW_H + if more_sep { SEP_H } else { 0. });
         let more_above = (pos.y - px(10.)).max(px(0.));
         let more_below = (window.viewport_size().height - pos.y - px(52.)).max(px(0.));
@@ -1622,8 +1678,43 @@ impl Editor {
                     ),
             ))
             .when(on(Tool::Color), |d| d.child(self.color_split("tb-color", matches!(dropdown, Some(Menu::Color)), cx)))
+            .when(on_item(BarItem::FormatPainter), |d| d.child(
+                Toggle::new("tb-painter")
+                    .editor_icon("pen-line")
+                    .pressed(self.format_painter.is_some())
+                    .tip_above(
+                        super::view::pick_loc("Format Painter (double-click to lock)", "格式刷（双击连续使用）"),
+                        Some(crate::shortcuts::hint(
+                            "editor::CopyFormat",
+                            if cfg!(target_os = "macos") { "⌘ + Control + Shift + C" } else { "Ctrl + Alt + Shift + C" },
+                        )),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|e, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            e.click_format_painter(ev.click_count >= 2, window, cx);
+                        }),
+                    ),
+            ))
             .child(self.annotate_split("tb-annotate", matches!(dropdown, Some(Menu::Annotate)), cx))
             .child(sep())
+            .when(on_item(BarItem::AiRewrite), |d| d.child(
+                Button::ghost("tb-ai")
+                    .sized(ButtonSize::Sm)
+                    .icon("sparkles")
+                    .tip_above(
+                        super::view::pick_loc("AI Rewrite", "AI 改写"),
+                        Some(crate::shortcuts::hint("editor::AiRewrite", "⌘ + Shift + I")),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|e, _, window, cx| {
+                            cx.stop_propagation();
+                            e.open_ai_rewrite(window, cx);
+                        }),
+                    ),
+            ))
             .when(on(Tool::Comment), |d| d.child(
                 Toggle::new("tb-comment")
                     .editor_icon("comment")
@@ -1709,7 +1800,43 @@ impl Editor {
             }
             Some(Menu::Color) => Some(drop(Menu::Color, x_color).child(self.color_panel(None, cx)).into_any_element()),
             Some(Menu::Annotate) => Some(drop(Menu::Annotate, x_annotate).child(self.annotation_panel(None, cx)).into_any_element()),
-            Some(Menu::TbMore) if !folded.is_empty() => Some(div().absolute().when(more_up, |d| d.bottom(px(TOOLBAR_H + 4.))).when(!more_up, |d| d.top(px(TOOLBAR_H + 4.))).right_0().child(self.tb_more_menu(&folded, head_block, f32::from(if more_up { more_above } else { more_below }), cx)).into_any_element()),
+            Some(Menu::TbMore) if !folded.is_empty() => {
+                let folded_tools: Vec<Tool> = folded.iter().filter_map(|b| match b { BarItem::Tool(t) => Some(*t), _ => None }).collect();
+                let mut more = self.tb_more_menu(&folded_tools, head_block, f32::from(if more_up { more_above } else { more_below }), cx);
+                if folded.contains(&BarItem::FormatPainter) {
+                    more = more.child(
+                        MenuItem::new("tm-painter")
+                            .editor_icon("pen-line")
+                            .label(super::view::pick_loc("Format Painter", "格式刷"))
+                            .checked(self.format_painter.is_some())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|e, ev: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    e.menu = None;
+                                    e.click_format_painter(ev.click_count >= 2, window, cx);
+                                }),
+                            ),
+                    );
+                }
+                if folded.contains(&BarItem::AiRewrite) {
+                    more = more.child(
+                        MenuItem::new("tm-ai")
+                            .icon("sparkles")
+                            .label(super::view::pick_loc("AI Rewrite", "AI 改写"))
+                            .shortcut(crate::shortcuts::hint("editor::AiRewrite", "⌘ + Shift + I"))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|e, _, window, cx| {
+                                    cx.stop_propagation();
+                                    e.menu = None;
+                                    e.open_ai_rewrite(window, cx);
+                                }),
+                            ),
+                    );
+                }
+                Some(div().absolute().when(more_up, |d| d.bottom(px(TOOLBAR_H + 4.))).when(!more_up, |d| d.top(px(TOOLBAR_H + 4.))).right_0().child(more).into_any_element())
+            }
             _ => None,
         };
         Some(at(self.rel(pos), Anchor::TopLeft, bar.overlays(drop_el)))
@@ -2422,7 +2549,7 @@ fn bar_left(at: Pixels, w: Pixels, pane: Bounds<Pixels>, margin: Pixels) -> Pixe
 
 #[cfg(test)]
 mod tests {
-    use super::{BarItem::{self, Annotate, Tool as T}, Tool::{self, *}, bar_left, toolbar_items, toolbar_may_show};
+    use super::{BarItem::{self, AiRewrite, Annotate, FormatPainter, Tool as T}, Tool::*, bar_left, toolbar_items, toolbar_may_show};
     use crate::design::toolbar::toolbar_layout;
     use gpui::{point, px, size, Bounds};
 
@@ -2434,24 +2561,24 @@ mod tests {
             (v.into_iter().map(|i| i.0).collect::<Vec<BarItem>>(), folded, w)
         };
         let (all, none, full) = at(false, 2000.);
-        assert_eq!(all, [T(Turn), T(Rule), T(Align), T(Rule), T(Bold), T(Strike), T(Italic), T(Underline), T(Link), T(Code), T(Equation), T(Color), Annotate, T(Rule), T(Comment), T(Search), T(WebSearch)]);
+        assert_eq!(all, [T(Turn), T(Rule), T(Align), T(Rule), T(Bold), T(Strike), T(Italic), T(Underline), T(Link), T(Code), T(Equation), T(Color), FormatPainter, Annotate, T(Rule), AiRewrite, T(Comment), T(Search), T(WebSearch)]);
         assert!(none.is_empty());
         assert!(!all.contains(&T(More)));
         assert_eq!(at(false, full).0, all, "just enough");
         let (narrow_v, narrow_f, _) = at(false, full - 1.);
-        assert_eq!(narrow_f, [Search, WebSearch], "one point short: search actions fold into more");
+        assert_eq!(narrow_f, [T(Search), T(WebSearch)], "one point short: search actions fold into more");
         assert!(narrow_v.last() == Some(&T(More)));
         let (v, folded, w) = at(false, 480. - 16.);
-        assert!(folded.contains(&Search) && folded.contains(&WebSearch) && folded.contains(&Equation) && folded.contains(&Code) && folded.contains(&Link), "{folded:?}");
+        assert!(folded.contains(&T(Search)) && folded.contains(&T(WebSearch)) && folded.contains(&T(Equation)) && folded.contains(&T(Code)) && folded.contains(&T(Link)), "{folded:?}");
         assert!(w <= 464. && v.contains(&T(Bold)) && v.contains(&Annotate) && v.contains(&T(More)));
         for md in [false, true] {
             let (all, ..) = at(md, 2000.);
             let least = at(md, 0.).2;
-            for room in (least.ceil() as i32)..760 {
+            for room in (least.ceil() as i32)..860 {
                 let (v, folded, w) = at(md, room as f32);
                 assert!(w <= room as f32, "{w} in {room}");
                 assert_eq!(v.contains(&T(More)), !folded.is_empty(), "more matches folded at {room}");
-                let mut both: Vec<BarItem> = v.iter().copied().filter(|b| *b != T(More)).chain(folded.iter().copied().map(T)).filter(|b| *b != T(Rule)).collect();
+                let mut both: Vec<BarItem> = v.iter().copied().filter(|b| *b != T(More)).chain(folded.iter().copied()).filter(|b| *b != T(Rule)).collect();
                 both.sort_by_key(|b| all.iter().position(|a| a == b));
                 assert_eq!(both, all.iter().copied().filter(|b| *b != T(Rule)).collect::<Vec<_>>());
                 assert!(v[0] == T(Turn) && *v.last().unwrap() != T(Rule) && v.windows(2).all(|p| p != [T(Rule), T(Rule)]), "{v:?}");
@@ -2470,12 +2597,13 @@ mod tests {
                 .filter(|b| !(md && *b == T(Color)))
                 .collect();
             assert_eq!(stay, want);
-            assert!(!md || !folded.contains(&Align), "a Markdown page never had it");
+            assert!(!md || !folded.contains(&T(Align)), "a Markdown page never had it");
+            assert!(folded.contains(&FormatPainter) && folded.contains(&AiRewrite));
             for room in [-50., f32::NEG_INFINITY] { assert_eq!(toolbar_items(md, room).1, folded, "{room}"); }
-            let mut gone: Vec<Tool> = vec![];
-            for room in (0..900).rev() {
+            let mut gone: Vec<BarItem> = vec![];
+            for room in (0..960).rev() {
                 let now = toolbar_items(md, room as f32).1;
-                assert!(gone.iter().all(|t| now.contains(t)), "{room}: {gone:?} then {now:?}");
+                assert!(gone.iter().all(|b| now.contains(b)), "{room}: {gone:?} then {now:?}");
                 gone = now;
             }
         }

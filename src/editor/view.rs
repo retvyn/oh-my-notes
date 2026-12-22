@@ -111,6 +111,27 @@ pub type BoundsMap = Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrollIntent { RevealCaret, PreserveViewport }
 
+pub(super) fn pick_loc(en: &'static str, zh: &'static str) -> &'static str {
+    match crate::settings::lang() {
+        crate::settings::Lang::Zh => zh,
+        crate::settings::Lang::En => en,
+        other => crate::l10n::get(other, zh).unwrap_or(en),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FormatPainter {
+    pub format: core::CopiedFormat,
+    pub sticky: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ColumnDrag {
+    pub anchor_pos: Pos,
+    pub anchor_x: Pixels,
+    pub anchor_y: Pixels,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Marquee {
     pub from: Point<Pixels>,
@@ -129,9 +150,15 @@ pub struct Editor {
     pub list: ListState,
     pub(super) items: Vec<super::render::Item>,
     pub(super) item_keys: Vec<u64>,
+    pub(super) item_base_keys: Vec<u64>,
+    pub(super) item_tops: Vec<BlockId>,
     pub(super) items_key: Option<u64>,
     pub(super) item_by_block: rustc_hash::FxHashMap<BlockId, usize>,
     pub(super) items_synced: Option<super::render::ItemsSync>,
+    pub(super) ai_rewrite: Entity<crate::ai_rewrite::AiRewritePopover>,
+    pub(super) format_painter: Option<FormatPainter>,
+    pub(super) copied_format: Option<core::CopiedFormat>,
+    pub(super) col_sel_drag: Option<ColumnDrag>,
     pub(super) reveal: Option<(super::render::Reveal, u8)>,
     pub(super) frame: super::render::Frame,
     pub(super) code_rows: HashMap<BlockId, Vec<usize>>,
@@ -206,6 +233,8 @@ pub struct Editor {
     pub(super) cat_entries: Rc<Vec<super::catalogue::CatEntry>>,
     pub(super) tocs: (Option<(u64, u64)>, Vec<BlockId>),
     pub(super) cat_generation: Option<(u64, u64, crate::settings::Lang)>,
+    pub(super) cat_doc_gen: Option<u64>,
+    pub(super) cat_text_w: fdl_core::editor::perf_trail::OutlineWidthCache,
     pub(super) cat_icon: Option<String>,
     pub(super) cat_has_rich: bool,
     pub(super) cat_width: (Option<(u64, u64, &'static str, u32)>, f32),
@@ -380,9 +409,41 @@ impl Editor {
             f.max_len = Some(10000);
             f
         });
+        let ai_rewrite = cx.new(crate::ai_rewrite::AiRewritePopover::new);
         super::text::sync_emoji_style();
         let focus = cx.focus_handle().tab_stop(true);
         let mut subs = vec![
+            cx.subscribe_in(&ai_rewrite, window, |this, _, ev: &crate::ai_rewrite::AiRewriteEvent, window, cx| {
+                if crate::ai_rewrite::apply_event_to_core(&mut this.core, ev) {
+                    this.changed(window, cx);
+                }
+                match ev {
+                    crate::ai_rewrite::AiRewriteEvent::Accept { .. }
+                    | crate::ai_rewrite::AiRewriteEvent::InsertBelow { .. }
+                    | crate::ai_rewrite::AiRewriteEvent::Closed => {
+                        window.focus(&this.focus, cx);
+                        this.restart_blink(window, cx);
+                        cx.notify();
+                    }
+                    crate::ai_rewrite::AiRewriteEvent::OpenSettings => {
+                        window.dispatch_action(Box::new(crate::app::OpenSettings), cx);
+                        this.toast_kind(
+                            crate::editor_ui::ToastKind::Info,
+                            pick_loc("Configure an AI provider in Settings", "请在设置中配置 AI 服务商"),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    crate::ai_rewrite::AiRewriteEvent::Copied => {
+                        this.toast_kind(
+                            crate::editor_ui::ToastKind::Success,
+                            pick_loc("Copied AI rewrite", "已复制 AI 改写结果"),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+            }),
             cx.on_focus(&focus, window, |e, window, cx| e.restart_blink(window, cx)),
             cx.observe_window_activation(window, |e, window, cx| { e.restart_blink(window, cx); cx.notify(); }),
             cx.subscribe_in(&number_field, window, |this, _, ev: &TextFieldEvent, window, cx| {
@@ -462,9 +523,15 @@ impl Editor {
             list: ListState::new(0, ListAlignment::Top, px(super::scrollbar::OVERDRAW)),
             items: vec![],
             item_keys: vec![],
+            item_base_keys: vec![],
+            item_tops: vec![],
             items_key: None,
             item_by_block: Default::default(),
             items_synced: None,
+            ai_rewrite,
+            format_painter: None,
+            copied_format: None,
+            col_sel_drag: None,
             reveal: None,
             frame: Default::default(),
             code_rows: HashMap::new(),
@@ -537,6 +604,8 @@ impl Editor {
             cat_entries: Rc::default(),
             tocs: Default::default(),
             cat_generation: None,
+            cat_doc_gen: None,
+            cat_text_w: Default::default(),
             cat_icon: None,
             cat_has_rich: false,
             cat_width: (None, 0.),
@@ -741,14 +810,20 @@ impl Editor {
         self.sync_marked();
         self.menu = None;
         self.slash = None;
+        self.format_painter = None;
+        self.col_sel_drag = None;
+        self.ai_rewrite.update(cx, |p, cx| p.close(cx));
         self.explicit_code_lang.clear();
         self.md_preview_hold = None;
         self.items_key = None;
         self.items_synced = None;
         self.item_by_block.clear();
+        self.item_base_keys.clear();
+        self.item_tops.clear();
         self.heading_orders_gen = None;
         self.tocs.0 = None;
         self.cat_generation = None;
+        self.cat_doc_gen = None;
         self.cat_width.0 = None;
         self.ro_doc = self.read_only.then(|| self.core.committed_doc().into_owned());
         self.vim.reset_for_document();
@@ -756,6 +831,24 @@ impl Editor {
         self.follow_open_board(board_at, cx);
         self.refresh_find(false, cx);
         cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn append_loaded_blocks(&mut self, blocks: Vec<Block>) {
+        if blocks.is_empty() {
+            return;
+        }
+        self.core.append_loaded(blocks);
+        self.items_key = None;
+        self.items_synced = None;
+        self.item_by_block.clear();
+        self.item_base_keys.clear();
+        self.item_tops.clear();
+        self.heading_orders_gen = None;
+        self.tocs.0 = None;
+        self.cat_generation = None;
+        self.cat_doc_gen = None;
+        self.cat_width.0 = None;
     }
 
     pub fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -862,6 +955,7 @@ impl Editor {
         }
         self.dismiss_mark_bar();
         self.core.cell_sel = None;
+        self.core.clear_extra_cursors();
         self.caret_row_end = None;
         if extend {
             self.core.sel.head = p;
@@ -1711,6 +1805,11 @@ impl Editor {
     }
 
     fn move_h(&mut self, right: bool, word: bool, extend: bool) {
+        if self.core.has_extra_cursors() {
+            self.caret_row_end = None;
+            self.core.move_horizontal(right, word, extend);
+            return;
+        }
         let s = self.core.sel;
         let rtl = self.core.text_of(s.head.block).is_some_and(|t| {
             let o = s.head.offset.min(t.text.len());
@@ -1763,6 +1862,15 @@ impl Editor {
     pub(super) fn move_v_vim(&mut self, down: bool, extend: bool) { self.move_v_in(down, extend, true) }
 
     fn move_v_in(&mut self, down: bool, extend: bool, vim: bool) {
+        if !vim && self.core.has_extra_cursors() {
+            self.caret_row_end = None;
+            if down {
+                self.core.move_down(extend);
+            } else {
+                self.core.move_up(extend);
+            }
+            return;
+        }
         let h = self.core.sel.head;
         let us = self.core.units();
         let Some(i) = us.iter().position(|u| u.id == h.block) else { return };
@@ -1841,6 +1949,28 @@ impl Editor {
     }
 
     fn line_edge(&mut self, end: bool, extend: bool) {
+        if self.core.has_extra_cursors() {
+            let cache = self.cache.borrow();
+            let step_one = |s: Selection| -> Selection {
+                let h = s.head;
+                let o = match cache.get(&h.block) {
+                    Some(l) if !l.rows.is_empty() => {
+                        let ri = l.row_index_for_caret(h.offset, false);
+                        let r = &l.rows[ri];
+                        if end { r.range.end } else { r.range.start }
+                    }
+                    _ => if end { self.core.len_of(h.block) } else { 0 },
+                };
+                let next = Pos::new(h.block, o.min(self.core.len_of(h.block)));
+                if extend { Selection { anchor: s.anchor, head: next } } else { Selection::caret(next) }
+            };
+            let primary = step_one(self.core.sel);
+            let extras: Vec<Selection> = self.core.extra_sels.iter().copied().map(step_one).collect();
+            drop(cache);
+            self.caret_row_end = None;
+            self.core.set_multi_selections(primary, extras);
+            return;
+        }
         let h = self.core.sel.head;
         let (o, at_row_end) = {
             let cache = self.cache.borrow();
@@ -2162,6 +2292,8 @@ impl Editor {
             self.core.table_clear_cells();
         } else if self.core.in_block_mode() {
             self.core.delete_selected_blocks();
+        } else if self.core.has_extra_cursors() {
+            self.core.backspace();
         } else {
             self.sync_typing();
             if !self.core.unpair_backspace() {
@@ -2265,6 +2397,8 @@ impl Editor {
         }
         if self.core.in_block_mode() {
             self.core.enter_from_block_sel();
+        } else if self.core.has_extra_cursors() {
+            self.core.enter();
         } else if self.core.is_code(self.core.sel.head.block) && self.core.sel.is_collapsed() {
             let h = self.core.sel.head;
             let text = self.core.text_of(h.block).map(|t| t.text.clone()).unwrap_or_default();
@@ -2478,6 +2612,10 @@ impl Editor {
             self.close_inline_popup(window, cx);
             return true;
         }
+        if self.ai_rewrite.read(cx).is_open() {
+            self.ai_rewrite.update(cx, |p, cx| p.close(cx));
+            return true;
+        }
         if self.mention.is_some() {
             self.mention = None;
             cx.notify();
@@ -2497,12 +2635,20 @@ impl Editor {
             cx.notify();
             return true;
         }
+        if self.format_painter.take().is_some() {
+            cx.notify();
+            return true;
+        }
         if self.find.is_some() {
             self.close_find(window, cx);
             return true;
         }
         if self.has_comment_overlay() {
             self.close_comment_overlay(cx);
+            return true;
+        }
+        if self.core.clear_extra_cursors() {
+            cx.notify();
             return true;
         }
         false
@@ -2514,7 +2660,31 @@ impl Editor {
             return;
         }
         let keep_md_preview = self.md_preview_held();
-        let action = resolve_editor_escape(self.escape_state());
+        let step = resolve_editor_escape_with_pro(
+            self.escape_state(),
+            self.ai_rewrite.read(cx).is_open(),
+            self.format_painter.is_some(),
+            self.core.has_extra_cursors(),
+        );
+        let action = match step {
+            EditorEscapeStep::CloseAiRewrite => {
+                self.ai_rewrite.update(cx, |p, cx| p.close(cx));
+                return;
+            }
+            EditorEscapeStep::CancelFormatPainter => {
+                self.format_painter = None;
+                self.toolbar_hidden = true;
+                self.changed_preserving_viewport(window, cx);
+                return;
+            }
+            EditorEscapeStep::ClearExtraCursors => {
+                self.core.clear_extra_cursors();
+                self.toolbar_hidden = true;
+                self.changed(window, cx);
+                return;
+            }
+            EditorEscapeStep::Base(action) => action,
+        };
         match action {
             EditorEscapeAction::CloseMenu => {
                 self.menu = None;
@@ -2635,7 +2805,7 @@ impl Editor {
         if self.core.in_block_mode() || self.core.cell_sel.is_some() {
             return self.core.copied().map(|(text, _)| text);
         }
-        if self.core.sel.is_collapsed() {
+        if self.core.sel.is_collapsed() && !self.core.has_extra_cursors() {
             return None;
         }
         Some(self.core.selected_text())
@@ -2776,6 +2946,14 @@ impl Editor {
         }));
         let originals = file_refs.is_some_and(|f| !f.is_empty() && f.iter().all(|p| super::image::is_local_image_file(p)));
         let over_blocks = self.core.in_block_mode();
+        if !over_blocks && self.core.has_extra_cursors() {
+            if let Some(s) = text.filter(|s| !s.is_empty()) {
+                self.core.paste_text(&s);
+                self.slash = None;
+                self.changed(window, cx);
+            }
+            return;
+        }
         if over_blocks {
             self.core.begin_group();
             self.core.paste_over_block_sel();
@@ -2998,6 +3176,159 @@ impl Editor {
         }
     }
 
+    pub(super) fn click_format_painter(&mut self, sticky: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return self.read_only_toast(cx);
+        }
+        if sticky {
+            if let Some(fp) = &mut self.format_painter {
+                fp.sticky = true;
+                self.menu = None;
+                self.toolbar_hidden = true;
+                self.toast_kind(
+                    crate::editor_ui::ToastKind::Info,
+                    pick_loc("Continuous format painter active (Esc to exit)", "已开启连续格式刷（按 Esc 退出）"),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        } else if self.format_painter.is_some() {
+            self.format_painter = None;
+            cx.notify();
+            return;
+        }
+        let Some(fmt) = self.core.pick_format() else {
+            return self.toast_kind(
+                crate::editor_ui::ToastKind::Info,
+                pick_loc("No copyable formatting in selection", "当前选区没有可复制的格式"),
+                cx,
+            );
+        };
+        self.copied_format = Some(fmt.clone());
+        self.format_painter = Some(FormatPainter { format: fmt, sticky });
+        if sticky {
+            self.menu = None;
+            self.toolbar_hidden = true;
+            self.toast_kind(
+                crate::editor_ui::ToastKind::Info,
+                pick_loc("Continuous format painter active (Esc to exit)", "已开启连续格式刷（按 Esc 退出）"),
+                cx,
+            );
+        } else {
+            self.menu = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_format_painter(&mut self, cx: &mut Context<Self>) {
+        if self.format_painter.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn apply_format_painter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fp) = self.format_painter.clone() else { return };
+        if self.read_only {
+            self.format_painter = None;
+            return;
+        }
+        let painted = self.core.paint_format(&fp.format);
+        if !fp.sticky {
+            self.format_painter = None;
+        } else {
+            self.toolbar_hidden = true;
+        }
+        if painted {
+            self.changed(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn on_copy_format(&mut self, _: &k::CopyFormat, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(window, cx) {
+            return;
+        }
+        if let Some(fmt) = self.core.pick_format() {
+            self.copied_format = Some(fmt);
+            self.toast_kind(crate::editor_ui::ToastKind::Success, pick_loc("Copied format", "已复制格式"), cx);
+        }
+    }
+
+    fn on_paste_format(&mut self, _: &k::PasteFormat, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(window, cx) || self.md_preview_held() {
+            return;
+        }
+        if self.read_only {
+            return self.read_only_toast(cx);
+        }
+        let fmt = self.format_painter.as_ref().map(|p| p.format.clone()).or_else(|| self.copied_format.clone());
+        if let Some(fmt) = fmt
+            && self.core.paint_format(&fmt)
+        {
+            self.changed(window, cx);
+        }
+    }
+
+    fn on_select_next_occurrence(&mut self, _: &k::SelectNextOccurrence, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(window, cx) || self.md_preview_held() {
+            return;
+        }
+        self.list_menu_key(ListKey::CloseAndPass, window, cx);
+        self.finish_marked();
+        if self.core.select_next_occurrence() {
+            self.goal_x = None;
+            self.toolbar_hidden = false;
+            self.changed(window, cx);
+        }
+    }
+
+    pub(super) fn open_ai_rewrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return self.read_only_toast(cx);
+        }
+        self.menu = None;
+        self.slash = None;
+        self.format_painter = None;
+        let viewport = self.list.viewport_bounds();
+        let fallback = Bounds::new(
+            point(viewport.left() + px(32.), viewport.top() + px(64.)),
+            size(px(200.), px(28.)),
+        );
+        let anchor = if self.core.in_block_mode() {
+            let ids = self.core.selected_blocks();
+            ids.first().and_then(|id| self.block_bounds.borrow().get(id).copied()).unwrap_or(fallback)
+        } else {
+            let (s, e) = self.core.ordered();
+            let cache = self.cache.borrow();
+            let sp = cache.get(&s.block).map(|l| (l.position_for(s.offset), l.line_height));
+            let ep = cache.get(&e.block).map(|l| (l.position_for(e.offset), l.line_height));
+            match (sp, ep) {
+                (Some((p0, h0)), Some((p1, h1))) => {
+                    Bounds::from_corners(point(p0.x.min(p1.x), p0.y.min(p1.y)), point(p0.x.max(p1.x) + px(2.), (p0.y + h0).max(p1.y + h1)))
+                }
+                (Some((p0, h0)), None) | (None, Some((p0, h0))) => Bounds::new(p0, size(px(2.), h0)),
+                (None, None) => self.block_bounds.borrow().get(&s.block).copied().unwrap_or(fallback),
+            }
+        };
+        let opened = self.ai_rewrite.update(cx, |pop, cx| pop.open_for_core(&self.core, anchor, window, cx));
+        if !opened {
+            self.toast_kind(
+                crate::editor_ui::ToastKind::Info,
+                pick_loc("Select text or place cursor in a paragraph to rewrite", "请先选中文字或将光标置于段落中"),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn on_ai_rewrite(&mut self, _: &k::AiRewrite, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard(window, cx) {
+            self.open_ai_rewrite(window, cx);
+        }
+    }
+
     fn on_annotate(&mut self, _: &k::Annotate, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.toggle_last_annotation(window, cx);
@@ -3206,6 +3537,10 @@ impl Editor {
             .on_action(guard(cx, Self::on_inline_code))
             .on_action(guard(cx, Self::on_link))
             .on_action(guard(cx, Self::on_annotate))
+            .on_action(guard(cx, Self::on_copy_format))
+            .on_action(guard(cx, Self::on_paste_format))
+            .on_action(guard(cx, Self::on_select_next_occurrence))
+            .on_action(guard(cx, Self::on_ai_rewrite))
             .on_action(guard(cx, Self::on_apply_last_color))
             .on_action(guard(cx, |e, _: &k::ApplyColorPreset1, w, cx| e.preset_key(0, w, cx)))
             .on_action(guard(cx, |e, _: &k::ApplyColorPreset2, w, cx| e.preset_key(1, w, cx)))
@@ -3300,6 +3635,10 @@ impl Editor {
         self.menu = None;
         self.menu_hovered = false;
         self.slash = None;
+        if self.ai_rewrite.read(cx).is_open() {
+            self.ai_rewrite.update(cx, |p, cx| p.close(cx));
+        }
+        self.col_sel_drag = None;
         self.toolbar_hidden = false;
         self.finish_marked();
         self.tables.danger = false;
@@ -3310,11 +3649,11 @@ impl Editor {
         self.gap_press = None;
         self.marquee = None;
         self.tw_centred = false;
-        if !ev.modifiers.shift && self.button_press(ev.position) {
+        if self.format_painter.is_none() && !ev.modifiers.shift && self.button_press(ev.position) {
             window.prevent_default();
             return cx.notify();
         }
-        if ev.click_count == 1 && !ev.modifiers.shift && self.gap_at(ev.position).is_some() {
+        if self.format_painter.is_none() && ev.click_count == 1 && !ev.modifiers.shift && self.gap_at(ev.position).is_some() {
             self.gap_press = Some(ev.position);
             self.core.clear_block_sel();
             return cx.notify();
@@ -3324,23 +3663,41 @@ impl Editor {
             && !ev.modifiers.shift
             && let Some(s) = self.cell_edge_at(pos.block, ev.position)
         {
+            self.core.clear_extra_cursors();
             self.core.select_cells(s);
             self.goal_x = None;
             self.dragging = false;
             self.restart_blink(window, cx);
             return cx.notify();
         }
+        if ev.click_count == 1 && ev.modifiers.alt && !self.read_only && self.format_painter.is_none() {
+            self.core.clear_block_sel();
+            self.goal_x = None;
+            if ev.modifiers.shift {
+                self.set_caret(pos, false);
+                self.col_sel_drag = Some(ColumnDrag { anchor_pos: pos, anchor_x: ev.position.x, anchor_y: ev.position.y });
+                self.dragging = true;
+                self.toolbar_hidden = true;
+            } else {
+                self.core.add_cursor(pos);
+                self.caret_row_end = at_row_end.then_some((pos.block, pos.offset));
+                self.dragging = false;
+            }
+            self.restart_blink(window, cx);
+            return cx.notify();
+        }
         let eq = self.cache.borrow().get(&pos.block).and_then(|l| l.equation_at(ev.position));
         if let Some(ix) = eq
+            && self.format_painter.is_none()
             && !ev.modifiers.shift
             && !self.read_only
         {
             window.prevent_default();
             return self.open_equation_editor(Pos::new(pos.block, ix), window, cx);
         }
-        if ev.click_count == 1 && !ev.modifiers.shift && self.link_under(ev.position).is_some() {
+        if self.format_painter.is_none() && ev.click_count == 1 && !ev.modifiers.shift && self.link_under(ev.position).is_some() {
             self.link_press(pos);
-        } else if ev.click_count == 1 && !ev.modifiers.shift && let Some((_, tag)) = self.tag_under(ev.position) {
+        } else if self.format_painter.is_none() && ev.click_count == 1 && !ev.modifiers.shift && let Some((_, tag)) = self.tag_under(ev.position) {
             self.tag_press(tag);
         }
         self.core.clear_block_sel();
@@ -3362,6 +3719,10 @@ impl Editor {
         }
         if self.core.equation_on_leave() { self.changed_preserving_viewport(window, cx); }
         self.dragging = ev.click_count == 1;
+        if ev.click_count >= 2 && self.format_painter.is_some() {
+            self.apply_format_painter(window, cx);
+            return;
+        }
         if self.dragging && !ev.modifiers.shift && self.beside_column(ev.position) {
             self.marquee = self.top_block_near(ev.position.y).map(|anchor| Marquee { from: ev.position, scroll: self.list.scroll_px_offset_for_scrollbar().y, anchor, on: false, at: ev.position });
         }
@@ -3446,6 +3807,10 @@ impl Editor {
 
     pub fn drag_to(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
         self.drag_at = Some(p);
+        if let Some(cd) = self.col_sel_drag {
+            self.column_drag_to(cd, p, cx);
+            return;
+        }
         if self.marquee.is_some() {
             return self.marquee_to(p, cx);
         }
@@ -3560,7 +3925,47 @@ impl Editor {
         window.request_animation_frame();
     }
 
-    pub fn end_drag(&mut self, p: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+    fn column_drag_to(&mut self, cd: ColumnDrag, p: Point<Pixels>, cx: &mut Context<Self>) {
+        let lo_y = cd.anchor_y.min(p.y);
+        let hi_y = cd.anchor_y.max(p.y);
+        let us = self.core.units();
+        let mut sels: Vec<Selection> = Vec::new();
+        {
+            let cache = self.cache.borrow();
+            for u in &us {
+                if !u.text {
+                    continue;
+                }
+                let Some(l) = cache.get(&u.id) else { continue };
+                let len = self.core.len_of(u.id);
+                for (ri, r) in l.rows.iter().enumerate() {
+                    let top = l.bounds.top() + r.y;
+                    let bot = top + r.h;
+                    if bot >= lo_y && top <= hi_y {
+                        let a = l.index_in_row(ri, cd.anchor_x).min(len);
+                        let b = l.index_in_row(ri, p.x).min(len);
+                        sels.push(Selection { anchor: Pos::new(u.id, a), head: Pos::new(u.id, b) });
+                    }
+                }
+            }
+        }
+        if sels.is_empty() {
+            if let Some((head, _)) = self.pos_at(p) {
+                let lo = cd.anchor_pos.offset.min(head.offset);
+                let hi = cd.anchor_pos.offset.max(head.offset);
+                self.core.set_column_selection(cd.anchor_pos.block, head.block, lo..hi);
+            }
+        } else if p.y < cd.anchor_y {
+            let primary = sels.remove(0);
+            self.core.set_multi_selections(primary, sels);
+        } else {
+            let primary = sels.pop().unwrap();
+            self.core.set_multi_selections(primary, sels);
+        }
+        cx.notify();
+    }
+
+    pub fn end_drag(&mut self, p: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         if self.dragging {
             let clicked_link = self.link_ui.click.is_some();
             if let Some(p) = p {
@@ -3570,6 +3975,7 @@ impl Editor {
             let was_marquee = self.marquee.as_ref().is_some_and(|m| m.on);
             self.link_ui.click = None;
             self.dragging = false;
+            self.col_sel_drag = None;
             self.marquee = None;
             self.drag_at = None;
             self.drag_scrolled = None;
@@ -3579,6 +3985,10 @@ impl Editor {
                 self.toolbar_hidden = false;
             }
             self.vim_after_pointer();
+            if p.is_some() && !clicked_link && self.format_painter.is_some() {
+                self.apply_format_painter(window, cx);
+                return;
+            }
             if p.is_some()
                 && !clicked_link
                 && !self.read_only
@@ -3623,7 +4033,7 @@ impl Editor {
         if self.dragging {
             match ev.pressed_button {
                 Some(MouseButton::Left) => self.drag_to(ev.position, cx),
-                _ => self.end_drag(None, cx),
+                _ => self.end_drag(None, window, cx),
             }
         }
         let p = ev.position;
@@ -3848,6 +4258,12 @@ impl Editor {
         let s: &str = s.as_ref();
         if s == "\n" {
             return;
+        }
+        if self.core.has_extra_cursors() {
+            self.core.insert_text(s);
+            self.toolbar_hidden = true;
+            self.goal_x = None;
+            return self.changed(window, cx);
         }
         if let Some(first) = s.chars().next().filter(|c| matches!(c, '`' | '~')) && s.len() > first.len_utf8() && !s.contains('\n') {
             let (mark, rest) = s.split_at(first.len_utf8());
@@ -4119,7 +4535,10 @@ impl Editor {
         self.board_theme_dirty = true;
         self.items_key = None;
         self.items_synced = None;
+        self.item_base_keys.clear();
+        self.item_tops.clear();
         self.cat_generation = None;
+        self.cat_doc_gen = None;
         self.cat_width.0 = None;
         self.menu = None;
     }
@@ -4607,6 +5026,17 @@ mod marquee_tests {
         assert_eq!(resolve_editor_escape(S { slash_or_menu: true, find: true, ..clean }), A::CloseSlashOrMenu);
         assert_eq!(resolve_editor_escape(S { mention: true, slash_or_menu: true, ..clean }), A::CloseMention);
         assert_eq!(resolve_editor_escape(S { inline_popup: true, mention: true, ..clean }), A::CloseInlinePopup);
+
+        use super::{EditorEscapeStep as P, resolve_editor_escape_with_pro};
+        assert_eq!(resolve_editor_escape_with_pro(S { inline_popup: true, ..clean }, true, true, true), P::Base(A::CloseInlinePopup));
+        assert_eq!(resolve_editor_escape_with_pro(S { mention: true, ..clean }, true, true, true), P::CloseAiRewrite);
+        assert_eq!(resolve_editor_escape_with_pro(S { slash_or_menu: true, ..clean }, false, true, true), P::Base(A::CloseSlashOrMenu));
+        assert_eq!(resolve_editor_escape_with_pro(S { find: true, ..clean }, false, true, true), P::CancelFormatPainter);
+        assert_eq!(resolve_editor_escape_with_pro(S { block_mode: true, ..clean }, false, false, true), P::Base(A::ClearBlockSel));
+        assert_eq!(resolve_editor_escape_with_pro(S { has_selection: true, ..clean }, false, false, true), P::ClearExtraCursors);
+        assert_eq!(resolve_editor_escape_with_pro(clean, false, false, true), P::ClearExtraCursors);
+        assert_eq!(resolve_editor_escape_with_pro(clean, false, true, false), P::CancelFormatPainter);
+        assert_eq!(resolve_editor_escape_with_pro(clean, true, false, false), P::CloseAiRewrite);
         assert_eq!(resolve_editor_escape(S { cropping: true, inline_popup: true, ..clean }), A::CancelCrop);
         assert_eq!(resolve_editor_escape(S { table_block_open: true, cropping: true, ..clean }), A::CloseTableBlock);
         assert_eq!(resolve_editor_escape(S { board_block_open: true, table_block_open: true, ..clean }), A::CloseBoardBlock);
@@ -4805,6 +5235,67 @@ pub(crate) fn resolve_editor_escape(state: EditorEscapeState) -> EditorEscapeAct
     } else {
         EditorEscapeAction::DismissDoc
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorEscapeStep {
+    Base(EditorEscapeAction),
+    CloseAiRewrite,
+    CancelFormatPainter,
+    ClearExtraCursors,
+}
+
+fn resolve_editor_escape_with_pro(
+    state: EditorEscapeState,
+    ai_rewrite: bool,
+    format_painter: bool,
+    extra_cursors: bool,
+) -> EditorEscapeStep {
+    let base = resolve_editor_escape(state);
+    if ai_rewrite
+        && !matches!(
+            base,
+            EditorEscapeAction::CloseMenu
+                | EditorEscapeAction::HistoryEscape
+                | EditorEscapeAction::CloseLightbox
+                | EditorEscapeAction::CloseBoardBlock
+                | EditorEscapeAction::CloseTableBlock
+                | EditorEscapeAction::CancelCrop
+                | EditorEscapeAction::CloseInlinePopup
+        )
+    {
+        return EditorEscapeStep::CloseAiRewrite;
+    }
+    if format_painter
+        && !matches!(
+            base,
+            EditorEscapeAction::CloseMenu
+                | EditorEscapeAction::HistoryEscape
+                | EditorEscapeAction::CloseLightbox
+                | EditorEscapeAction::CloseBoardBlock
+                | EditorEscapeAction::CloseTableBlock
+                | EditorEscapeAction::CancelCrop
+                | EditorEscapeAction::CloseInlinePopup
+                | EditorEscapeAction::CloseMention
+                | EditorEscapeAction::CloseSlashOrMenu
+        )
+    {
+        return EditorEscapeStep::CancelFormatPainter;
+    }
+    if extra_cursors
+        && matches!(
+            base,
+            EditorEscapeAction::VimNormal
+                | EditorEscapeAction::CancelComposing
+                | EditorEscapeAction::CollapseSelection
+                | EditorEscapeAction::LeaveFocus
+                | EditorEscapeAction::HoldMarkdownPreview
+                | EditorEscapeAction::DismissDoc
+        )
+    {
+        return EditorEscapeStep::ClearExtraCursors;
+    }
+    EditorEscapeStep::Base(base)
 }
 
 pub(super) fn clamp_code_viewport_x(x: Pixels, viewport: Bounds<Pixels>) -> Pixels {

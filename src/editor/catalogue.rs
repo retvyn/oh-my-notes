@@ -84,6 +84,7 @@ pub(super) fn handle_occludes_outline(handle: Bounds<Pixels>, outline: Option<Bo
     outline.is_some_and(|r| r.dilate(px(2.)).intersects(&handle))
 }
 
+#[cfg(test)]
 fn cat_width(w: f32) -> f32 {
     ((w / CAT_STEP).ceil() * CAT_STEP).clamp(CAT_MIN, UNFOLD)
 }
@@ -299,15 +300,75 @@ impl Editor {
         bleed(&self.layout, self.layout.column)
     }
 
-    pub(super) fn update_catalogue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cat_key = (self.core.struct_gen, self.core.toc_gen, crate::settings::lang());
-        if self.cat_generation != Some(cat_key) || self.cat_icon != self.core.doc.icon {
-            self.cat_generation = Some(cat_key);
-            self.cat_icon = self.core.doc.icon.clone();
+    pub(super) fn settle_catalogue_items(&mut self, span: fdl_core::editor::perf_trail::SpliceSpan) {
+        if self.cat_entries.len() <= 1 {
+            return;
+        }
+        let mut pairs: Vec<(BlockId, usize)> = self.cat_entries.iter().skip(1).map(|e| (e.id, e.item)).collect();
+        if fdl_core::editor::perf_trail::settle_outline_items(&mut pairs, &self.core.doc.blocks, &self.items, span) {
+            let entries = Rc::make_mut(&mut self.cat_entries);
+            for (e, (_, item)) in entries.iter_mut().skip(1).zip(pairs) {
+                e.item = item;
+            }
+        } else {
             let list = entries(&self.core.doc);
             self.cat_has_rich = list.iter().any(|e| e.rich.is_some());
             self.cat_entries = Rc::new(list);
             self.cat_width.0 = None;
+            self.cat_doc_gen = Some(self.core.generation);
+        }
+    }
+
+    pub(super) fn sync_catalogue_items_from_map(&mut self) {
+        if self.cat_entries.len() <= 1 {
+            return;
+        }
+        let mut resolved = Vec::with_capacity(self.cat_entries.len() - 1);
+        let mut all_found = true;
+        for e in self.cat_entries.iter().skip(1) {
+            if let Some(&ix) = self.item_by_block.get(&e.id) {
+                resolved.push(ix);
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found {
+            if self.cat_entries.iter().skip(1).zip(&resolved).any(|(e, &ix)| e.item != ix) {
+                let entries = Rc::make_mut(&mut self.cat_entries);
+                for (e, ix) in entries.iter_mut().skip(1).zip(resolved) {
+                    e.item = ix;
+                }
+            }
+        } else {
+            let list = entries(&self.core.doc);
+            self.cat_has_rich = list.iter().any(|e| e.rich.is_some());
+            self.cat_entries = Rc::new(list);
+            self.cat_width.0 = None;
+            self.cat_doc_gen = Some(self.core.generation);
+        }
+    }
+
+    pub(super) fn update_catalogue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = crate::settings::lang();
+        let cat_key = (self.core.struct_gen, self.core.toc_gen, lang);
+        let unchanged_outline = self.cat_generation.is_some_and(|(_, _, prev_lang)| prev_lang == lang)
+            && self.cat_icon == self.core.doc.icon
+            && self.cat_doc_gen.is_some_and(|g| {
+                self.core.changes_since(g).is_some_and(|ch| !ch.headings && !ch.ids.contains(&TITLE))
+            });
+        if self.cat_generation != Some(cat_key) || self.cat_icon != self.core.doc.icon {
+            self.cat_generation = Some(cat_key);
+            self.cat_icon = self.core.doc.icon.clone();
+            self.cat_doc_gen = Some(self.core.generation);
+            if !unchanged_outline {
+                let list = entries(&self.core.doc);
+                self.cat_has_rich = list.iter().any(|e| e.rich.is_some());
+                self.cat_entries = Rc::new(list);
+                self.cat_width.0 = None;
+            }
+        } else if self.cat_doc_gen.is_some() {
+            self.cat_doc_gen = Some(self.core.generation);
         }
         if self.cat_has_rich {
             let ws = rich_widths(&self.cat_entries, window, cx);
@@ -317,8 +378,16 @@ impl Editor {
                 self.cat_width.0 = None;
             }
         }
-        let key = (self.core.struct_gen, self.core.toc_gen, theme::ui_family(), crate::theme::ui_font().to_bits());
-        if self.cat_width.0 != Some(key) {
+        let family = theme::ui_family();
+        let font_bits = crate::theme::ui_font().to_bits();
+        let key = (self.core.struct_gen, self.core.toc_gen, family, font_bits);
+        if unchanged_outline
+            && let Some((_, _, prev_family, prev_font)) = self.cat_width.0
+            && prev_family == family
+            && prev_font == font_bits
+        {
+            self.cat_width.0 = Some(key);
+        } else if self.cat_width.0 != Some(key) {
             self.cat_width = (Some(key), self.measure_catalogue(window));
         }
         let column = if self.comment_column() { super::comments::COLUMN } else { 0. };
@@ -330,20 +399,27 @@ impl Editor {
         self.layout.column = column;
     }
 
-    fn measure_catalogue(&self, window: &mut Window) -> f32 {
+    fn measure_catalogue(&mut self, window: &mut Window) -> f32 {
         let mut style = window.text_style();
-        style.font_family = theme::ui_family().into();
+        let family = theme::ui_family();
+        style.font_family = family.into();
         style.font_weight = FontWeight::SEMIBOLD;
         let u = crate::theme::ui_font();
-        let widest = self.cat_entries.iter().map(|e| {
-            let size = if e.id == TITLE { u + 1. } else { u };
-            let w = if e.rich.is_some() { e.w.1 } else {
-                let runs = crate::editor_ui::ui_runs(&e.text, &TextStyle { font_size: px(size).into(), ..style.clone() }, &[], style.color);
-                f32::from(window.text_system().shape_line(e.text.clone(), px(size), &runs, None).width)
-            };
-            INDENT * (e.level - 1) as f32 + w
-        }).fold(0., f32::max);
-        cat_width(widest + 33.)
+        let rows: Vec<fdl_core::markdown_split::OutlineRow<'_>> = self.cat_entries.iter().map(|e| {
+            fdl_core::markdown_split::OutlineRow {
+                id: e.id,
+                text: e.text.as_ref(),
+                level: e.level.min(u8::MAX as usize) as u8,
+                font_size: if e.id == TITLE { u + 1. } else { u },
+                premeasured: e.rich.is_some().then_some(e.w.1),
+            }
+        }).collect();
+        self.cat_text_w
+            .measure_widest(family, &rows, INDENT, 33., 0., UNFOLD, CAT_STEP, |text, size| {
+                let runs = crate::editor_ui::ui_runs(text, &TextStyle { font_size: px(size).into(), ..style.clone() }, &[], style.color);
+                f32::from(window.text_system().shape_line(SharedString::from(text.to_string()), px(size), &runs, None).width)
+            })
+            .max(CAT_MIN)
     }
 
     pub(super) fn update_active(&mut self) -> bool {

@@ -95,6 +95,7 @@ fn random_selection(c: &mut Core, rng: &mut Rng) {
     let b = if rng.chance(60) { a } else { *rng.pick(&same) };
     c.block_sel = None;
     c.cell_sel = None;
+    c.extra_sels.clear();
     let anchor = Pos::new(a.id, offset_in(c, a.id, rng));
     let head = Pos::new(b.id, offset_in(c, b.id, rng));
     c.sel = Selection { anchor, head };
@@ -140,7 +141,7 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(36) {
+    match rng.below(39) {
         0..=2 => {
             let s = *rng.pick(TEXTS);
             c.insert_text(s);
@@ -400,6 +401,67 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
                     "clear_annotation".into()
                 }
             }
+        }
+        36 => {
+            let fmt = c.pick_format();
+            random_selection(c, rng);
+            let painted = fmt.as_ref().is_some_and(|f| c.paint_format(f));
+            format!("format_painter(painted={painted})")
+        }
+        37 => {
+            let text_units: Vec<BlockId> = us.iter().filter(|u| u.text).map(|u| u.id).collect();
+            if text_units.len() >= 2 {
+                let a = *rng.pick(&text_units);
+                let b = *rng.pick(&text_units);
+                match rng.below(4) {
+                    0 => {
+                        let pos = Pos::new(a, offset_in(c, a, rng));
+                        c.add_cursor(pos);
+                        if rng.chance(60) {
+                            let pos2 = Pos::new(b, offset_in(c, b, rng));
+                            c.add_cursor(pos2);
+                        }
+                    }
+                    1 => {
+                        c.select_next_occurrence();
+                        if rng.chance(60) {
+                            c.select_next_occurrence();
+                        }
+                    }
+                    2 => {
+                        let col0 = rng.below(4);
+                        let col1 = col0 + rng.below(4);
+                        c.set_column_selection(a, b, col0..col1);
+                    }
+                    _ => {
+                        let p1 = Selection::caret(Pos::new(a, offset_in(c, a, rng)));
+                        let p2 = Selection::caret(Pos::new(b, offset_in(c, b, rng)));
+                        c.set_multi_selections(p1, vec![p2]);
+                    }
+                }
+                match rng.below(7) {
+                    0 => c.insert_text(rng.pick(TEXTS)),
+                    1 => c.backspace(),
+                    2 => c.delete_forward(),
+                    3 => {
+                        let extend = rng.chance(40);
+                        c.move_left(extend);
+                        c.move_right(extend);
+                        c.move_up(extend);
+                        c.move_down(extend);
+                        c.move_horizontal(rng.chance(50), rng.chance(50), extend);
+                    }
+                    4 => c.paste_text(rng.pick(PASTES)),
+                    5 => {
+                        let _ = c.copied();
+                        c.delete_selection();
+                    }
+                    _ => {
+                        c.clear_extra_cursors();
+                    }
+                }
+            }
+            "multi_cursor_step".into()
         }
         _ => {
             c.trailing_line();
@@ -1678,6 +1740,8 @@ fn run(seed: u64, steps: usize) {
     };
     for i in 0..steps {
         let before_doc = c.doc.clone();
+        let before_kept = super::perf_trail::Kept::of(&c.doc, None, None).0;
+        let before_composing = c.is_composing();
         let before_committed = c.committed_doc().into_owned();
         let before_gens = (c.generation, c.display_gen, c.struct_gen, c.eq_gen, c.toc_gen, c.comment_gen);
         let before_units = c.units();
@@ -1687,6 +1751,49 @@ fn run(seed: u64, steps: usize) {
         let before_cm = (before_committed.comments.clone(), crate::comments::spans(&before_committed));
         log.push(step(&mut c, &mut rng, &mut vim, &mut base));
         let after_committed = c.committed_doc().into_owned();
+        if !before_composing && !c.is_composing()
+            && let Some(ch) = c.changes_since(before_gens.0)
+            && let Some((_, full)) = super::perf_trail::diff_documents(&c.doc, &before_kept, None)
+        {
+            let got_ids: HashSet<BlockId> = ch.ids.iter().copied().collect();
+            let got_gone: HashSet<BlockId> = ch.gone.iter().copied().collect();
+            let want_gone: HashSet<BlockId> = full.gone.iter().copied().collect();
+            if got_gone != want_gone {
+                fail(&log, &c, format!("changes_since gone mismatch: want {want_gone:?}, got {got_gone:?}"));
+            }
+            if ch.shape {
+                let want_ids: HashSet<BlockId> = full.ids.iter().copied().collect();
+                if !want_ids.is_subset(&got_ids) {
+                    fail(&log, &c, format!("changes_since missed changed ids: want {want_ids:?}, got {got_ids:?}"));
+                }
+                if full.headings && !ch.headings {
+                    fail(&log, &c, format!("changes_since missed heading change: ch={ch:?}, full={full:?}"));
+                }
+            } else {
+                for bid in changed_text_blocks(&before_doc, &c.doc) {
+                    if !got_ids.contains(&bid) {
+                        fail(&log, &c, format!("changes_since text trail missed {bid:?}: got {got_ids:?}"));
+                    }
+                    if bid != TITLE && matches!(c.kind_of(bid), Some(BlockKind::Heading { .. })) && !ch.headings {
+                        fail(&log, &c, format!("changes_since text trail missed heading {bid:?}"));
+                    }
+                }
+                let top_of = |id: BlockId| -> BlockId {
+                    if id == TITLE {
+                        return TITLE;
+                    }
+                    match c.path(id).and_then(|p| p.first().copied()) {
+                        Some(Seg::Child(k)) => c.doc.blocks.get(k).map_or(id, |b| b.id),
+                        _ => id,
+                    }
+                };
+                let got_tops: HashSet<BlockId> = got_ids.iter().copied().map(top_of).collect();
+                let want_tops: HashSet<BlockId> = full.ids.iter().copied().map(top_of).collect();
+                if !want_tops.is_subset(&got_tops) {
+                    fail(&log, &c, format!("changes_since text trail missed top blocks: want {want_tops:?}, got {got_tops:?}"));
+                }
+            }
+        }
         if c.display_gen == before_gens.1 && c.doc != before_doc {
             fail(&log, &c, "the document changed without bumping `display_gen`".into());
         }
@@ -1875,6 +1982,17 @@ fn random_edits_keep_the_model_valid() {
     let steps = std::env::var("FDL_FUZZ_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
     let fails = run_seeds(seeds_from_env(40), |seed| run(seed, steps));
     assert!(fails.is_empty(), "{}", report(&fails));
+}
+
+#[test]
+fn append_loaded_appends_without_polluting_undo() {
+    let mut c = Core::new(seed_doc(0));
+    let before = c.doc.blocks.len();
+    c.append_loaded(vec![Block::text("chunk-a"), Block::text("chunk-b")]);
+    assert_eq!(c.doc.blocks.len(), before + 2);
+    assert!(!c.dirty);
+    assert!(!c.undo());
+    c.check_invariants();
 }
 
 #[test]
