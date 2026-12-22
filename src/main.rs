@@ -60,6 +60,10 @@ mod html;
 mod input;
 mod logging;
 mod crash;
+#[allow(dead_code)]
+mod crypto_ui;
+#[allow(dead_code)]
+mod lock_ui;
 mod modes;
 mod spelling;
 mod typewriter;

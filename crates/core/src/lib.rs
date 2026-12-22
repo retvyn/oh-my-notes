@@ -14,6 +14,7 @@ pub mod comments;
 pub(crate) mod data_images;
 pub mod diagram;
 pub mod diff;
+pub mod doc_crypto;
 pub mod doc_stats;
 pub mod drop_later;
 pub mod docxml;
@@ -35,6 +36,7 @@ pub mod html_page;
 pub mod lang;
 #[cfg(not(target_family = "wasm"))]
 pub mod local_backup;
+pub mod lock;
 pub mod markdown;
 pub mod markdown_split;
 pub(crate) mod merge;
