@@ -49,6 +49,8 @@ mod copy_path;
 mod docmenu;
 mod editor;
 mod emoji_style;
+#[allow(dead_code)]
+mod export_formats;
 mod highlight;
 mod history;
 mod history_folder;

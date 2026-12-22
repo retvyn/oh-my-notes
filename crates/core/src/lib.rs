@@ -18,8 +18,10 @@ pub mod doc_crypto;
 pub mod doc_stats;
 pub mod drop_later;
 pub mod docxml;
+pub mod docx_export;
 pub mod editor;
 pub mod emoji;
+pub mod epub_export;
 pub(crate) mod file_ids;
 pub mod file_diff;
 pub mod find;
@@ -39,6 +41,7 @@ pub mod local_backup;
 pub mod lock;
 pub mod markdown;
 pub mod markdown_split;
+pub mod mdz;
 pub(crate) mod merge;
 pub mod merge_file;
 #[cfg(not(target_family = "wasm"))]
