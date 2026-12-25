@@ -42,11 +42,35 @@ pub fn portable() -> Option<PathBuf> {
     }).clone()
 }
 
-pub fn data_local() -> Option<PathBuf> { portable().or_else(dirs::data_local_dir) }
+static ANDROID_DIRS: std::sync::OnceLock<(PathBuf, PathBuf, PathBuf)> = std::sync::OnceLock::new();
 
-pub fn data_roaming() -> Option<PathBuf> { portable().or_else(dirs::data_dir).or_else(dirs::data_local_dir) }
+pub fn set_android_dirs(config: PathBuf, local: PathBuf, cache: PathBuf) {
+    let _ = ANDROID_DIRS.set((config, local, cache));
+}
 
-pub fn cache() -> Option<PathBuf> { portable().map(|d| d.join("cache")).or_else(dirs::cache_dir) }
+pub fn data_local() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    if let Some((_, local, _)) = ANDROID_DIRS.get() {
+        return Some(local.clone());
+    }
+    portable().or_else(dirs::data_local_dir)
+}
+
+pub fn data_roaming() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    if let Some((config, _, _)) = ANDROID_DIRS.get() {
+        return Some(config.clone());
+    }
+    portable().or_else(dirs::data_dir).or_else(dirs::data_local_dir)
+}
+
+pub fn cache() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    if let Some((_, _, cache)) = ANDROID_DIRS.get() {
+        return Some(cache.clone());
+    }
+    portable().map(|d| d.join("cache")).or_else(dirs::cache_dir)
+}
 
 fn copy_missing_tree(from: &Path, to: &Path) {
     let Ok(rd) = std::fs::read_dir(from) else { return };
@@ -100,6 +124,10 @@ pub(crate) fn migrate_local_tree(from: &Path, to: &Path) {
 }
 
 pub fn config_root() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some((config, _, _)) = ANDROID_DIRS.get() {
+        return config.clone();
+    }
     let dst = data_roaming().unwrap_or_else(crate::vfs::temp_dir).join(APP_DIR);
     static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     MIGRATED.get_or_init(|| {
@@ -120,6 +148,10 @@ pub fn config_root() -> PathBuf {
 }
 
 pub fn local_root() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some((_, local, _)) = ANDROID_DIRS.get() {
+        return local.clone();
+    }
     let dst = data_local().unwrap_or_else(crate::vfs::temp_dir).join(APP_DIR);
     static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     MIGRATED.get_or_init(|| {
@@ -132,6 +164,10 @@ pub fn local_root() -> PathBuf {
 }
 
 pub fn cache_root() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some((_, _, cache)) = ANDROID_DIRS.get() {
+        return cache.clone();
+    }
     cache().unwrap_or_else(crate::vfs::temp_dir).join(APP_DIR)
 }
 

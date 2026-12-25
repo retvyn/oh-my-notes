@@ -3153,4 +3153,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("非常强", "Çok güçlü"),
     ("验证当前密码后，为「{}」重新加密并更新密码。", "“{}” öğesini yeni bir parolayla yeniden şifrelemek için geçerli parolanızı doğrulayın."),
     ("默认关闭且严格按需触发。除非你在选区上主动调用 AI 改写，否则任何笔记内容都不会发出网络请求。", "Varsayılan olarak kapalıdır ve yalnızca isteğe bağlıdır. Yapay zeka yeniden yazmayı açıkça tetiklemedikçe hiçbir not metni cihazınızdan çıkmaz."),
+    ("工作台氛围", "Çalışma alanı atmosferi"),
+    ("日光草甸", "Güneşli Çayır"),
+    ("青岚晨雾", "Seladon Sisi"),
+    ("暖白宣纸", "Sıcak Kâğıt"),
+    ("纯净画室", "Duru Stüdyo"),
+    ("黑曜夜读", "Obsidyen Gece"),
+    ("星夜林岚", "Gece Sırtı"),
 ];

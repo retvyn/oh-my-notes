@@ -296,7 +296,7 @@ def gate_version_lockstep() -> tuple[bool, list[str]]:
     versions: dict[str, str] = {}
     errors: list[str] = []
 
-    for rel in ("Cargo.toml", "crates/core/Cargo.toml", "crates/cli/Cargo.toml"):
+    for rel in ("Cargo.toml", "crates/core/Cargo.toml", "crates/cli/Cargo.toml", "crates/android/Cargo.toml"):
         p = ROOT / rel
         if not p.is_file():
             errors.append(f"missing {rel}")

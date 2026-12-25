@@ -5,8 +5,8 @@
 <h1 align="center">Oh-My-Notes</h1>
 
 <p align="center">
-  <b>ローカルファーストで高速な、実ファイルベースのデスクトップノート。</b><br>
-  macOS と Windows 向けのネイティブ Rust + GPUI ワークスペース。リッチな Markdown、手描き風注釈、Excalidraw ホワイトボード、マルチビュー SQLite データベース、Web クリッパー、AI エージェント連携をひとつに。無料・オープンソース・テレメトリゼロ。
+  <b>ローカルファーストで高速な、実ファイルベースのクロスプラットフォームノート。</b><br>
+  macOS と Windows 向けのネイティブ Rust + GPUI ワークスペースに加え、同じ Rust コアで動く軽量な Android スマートフォン／タブレット版を提供。リッチな Markdown、手描き風注釈、Excalidraw ホワイトボード、マルチビュー SQLite データベース、Web クリッパー、AI エージェント連携をひとつに。無料・オープンソース・テレメトリゼロ。
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 <p align="center">
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="https://img.shields.io/github/v/release/retvyn/oh-my-notes?label=release&color=2f6feb" alt="最新リリース"></a>
   <a href="https://github.com/retvyn/oh-my-notes/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/retvyn/oh-my-notes/ci.yml?branch=main&label=CI" alt="CI ステータス"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20arm64%20%26%20Intel%20%7C%20Windows%20x64%20%26%20ARM64-lightgrey" alt="macOS arm64 と Intel、Windows x64 と ARM64">
+  <img src="https://img.shields.io/badge/platform-macOS%20arm64%20%26%20Intel%20%7C%20Windows%20x64%20%26%20ARM64%20%7C%20Android%20arm64--v8a%20%26%20Universal-lightgrey" alt="macOS arm64 と Intel、Windows x64 と ARM64、Android arm64-v8a と Universal">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="Rust と GPUI で構築">
   <a href="../../LICENSE"><img src="https://img.shields.io/github/license/retvyn/oh-my-notes?color=green" alt="MIT ライセンス"></a>
 </p>
@@ -25,6 +25,8 @@
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="../../docs/images/download-macos.svg" height="54" alt="macOS 版をダウンロード（Apple Silicon・Intel）"></a>
   &nbsp;
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="../../docs/images/download-windows.svg" height="54" alt="Windows 版をダウンロード（x64・ARM64）"></a>
+  &nbsp;
+  <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="../../docs/images/download-android.svg" height="54" alt="Android 版をダウンロード（arm64-v8a・Universal）"></a>
 </p>
 
 <p align="center">
@@ -86,7 +88,7 @@ Excalidraw 互換ホワイトボードをノート内に埋め込むことも、
 
 - **空間、タブ、分割ペイン：** 色分けできる**空間**（`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`）と**グローバルお気に入り**、ピン留めタブ（`⌘T` / `⌘⇧T`）、ドラッグ調整可能な左右・上下分割、複数ウィンドウ、最前面固定、macOS クイックノート（`⌥ Space`）。
 - **実フォルダ・検索・保護機能：** 紙束風のノートカード表示またはソート可能なリスト表示、取り消し可能なドラッグ移動、単独 `.md`／`.mdz` のその場編集、現在の空間に絞った全文検索（`⌘J`）とサイドバー連動表示、正規表現の検索・置換、**ドキュメント／フォルダのロック**（OS 読み取り専用保護付き）、**XChaCha20-Poly1305 ドキュメント／フォルダ暗号化**（ロック中は検索・プレビューから除外、アイドル自動ロック対応）、保持期間を指定できるゴミ箱。
-- **ネイティブグラス、テーマ、10 言語 UI：** macOS Liquid Glass / Vibrancy と Windows DWM 透過、4 テーマ（**Feishu**、**Craft**、**Notion**、**Obsidian**）、5 種の**紙の色調**、自動ダークモード（`⌃⌘D`）、ホットリロード対応カスタム CSS（[docs/THEMES.md](../../docs/THEMES.md)）、10 言語 UI（RTL アラビア語含む）、変更可能なショートカット（`⌘ /`）。
+- **ネイティブグラス、雰囲気テーマ、10 言語 UI：** macOS Liquid Glass / Vibrancy と Windows DWM 透過、デスクトップと Android 共通の 6 種の**ワークスペース雰囲気**（**陽だまりの草原**、**青嵐の朝霧**、**温かみのある紙**、**クリアスタジオ**、**オブシディアンナイト**、**星夜の稜線**、実写風景背景対応）、4 種のドキュメントテーマ（**Feishu**、**Craft**、**Notion**、**Obsidian**）、5 種の**紙の色調**、自動ダークモード（`⌃⌘D`）、ホットリロード対応カスタム CSS（[docs/THEMES.md](../../docs/THEMES.md)）、10 言語 UI（RTL アラビア語含む）、変更可能なショートカット（`⌘ /`）。
 - **読み込み、書き出し、履歴：** **Obsidian**、**Logseq**、**iA Writer**、**Typora**、**SiYuan** および任意の Markdown フォルダからの非破壊インポート；**Word（`.docx`）**、**EPUB（`.epub`）**、自己完結型 **`.mdz`** アーカイブ、Markdown、HTML、SVG、PDF、印刷への書き出し；自動ローカルスナップショット（最大 30 件）の差分比較・復元と `omn assets clean`。
 
 ## ダウンロード
@@ -97,10 +99,13 @@ Excalidraw 互換ホワイトボードをノート内に埋め込むことも、
 | **macOS** | Intel (`x86_64`) | `macos-x86_64.dmg` · `macos-x86_64.zip` | macOS 13+ |
 | **Windows** | `x64` | `windows-x64-setup.exe` · `windows-x64-portable.zip` | Windows 10 (1809)+ |
 | **Windows** | `ARM64` | `windows-arm64-setup.exe` · `windows-arm64-portable.zip` | Windows 10/11 ARM64 |
+| **Android** | `arm64-v8a`（推奨） | `android-arm64-v8a.apk` | Android 8.0+ (API 26+) |
+| **Android** | Universal（`arm64-v8a`・`armeabi-v7a`・`x86_64`） | `android-universal.apk` | Android 8.0+ (API 26+) |
 
 - **macOS：** 対応する `.dmg` を開き、**Oh My Notes** を「アプリケーション」へドラッグします（`.zip` にも同じ `.app` を同梱）。
 - **Windows インストーラー（`-setup.exe`）：** ユーザー単位で導入され、`omn.exe` を自動で `PATH` に追加し、アンインストールしてもノートは消しません（SmartScreen が表示された場合は **詳細情報 → 実行**）。
 - **Windows ポータブル版（`-portable.zip`）：** 展開して `oh_my_notes.exe` を実行すると、設定とキャッシュが同じ階層の `data/` に保存されます。
+- **Android（`.apk`）：** 最新の 64 ビット ARM スマートフォン／タブレットには軽量な `android-arm64-v8a.apk`（約 8.6 MB）、32 ビット ARM や `x86_64` 端末・エミュレータには `android-universal.apk`（約 21 MB）をご利用ください。同じ `fdl_core` Rust コアで動作し、縦横自動レイアウト、リッチノート、ホワイトボード、SQLite データベース、WebDAV/S3/Cloudflare 同期、ローカル Zip64 バックアップを備えます。
 
 バイナリと `SHA256SUMS.txt` は [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases) で公開し、ソースビルドは [docs/BUILD_PLATFORMS.md](../../docs/BUILD_PLATFORMS.md) にまとめています。初回起動時は書類フォルダ内に **Oh My Notes** フォルダとインタラクティブな **Getting started** ガイドを開き、既存ファイルには一切触れません。
 
@@ -152,7 +157,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | Backspace | **4.99 ms** | 5.55 ms |
 | スクロール | **2.08 ms** | 4.14 ms |
 
-**フットプリント：** macOS パッケージ約 18 MB · Windows インストーラー約 14 MB · 常駐デーモンなし。
+**フットプリント：** macOS パッケージ約 18 MB · Windows インストーラー約 14 MB · Android `arm64-v8a` APK 約 8.6 MB · 常駐デーモンなし。
 
 **コアエンジンと検証：** ゼロアロケーション SIMD 検索（1.35 MB 文書で約 0.09–0.11 ms、CJK 26× / ASCII 5× 高速化）、Myers 差分（最大 35× 高速化）、単一ブロックのマーク切替（1,000× 超高速化）、約 1.3 GB/s のローカル Zip64 バックアップに加え、**69 件の Z3 形式的不変条件証明**（`formal/z3/verify.sh`）と不具合履歴ベースのプロパティテストを備えます。
 
@@ -166,6 +171,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | `fdl_core` | `crates/core` | GPUI 非依存のドキュメント・Markdown/DocxXML・SQLite データベース・ボード・Mermaid・Web クリッパー・同期／バックアップコア |
 | `oh_my_notes_cli` | `crates/cli` | スタンドアロン `omn` CLI、JS スクリプト実行環境、MCP サーバー |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows コンソール用シム（`omn.exe` として同梱） |
+| `oh_my_notes_android` | `crates/android` | Android スマートフォン／タブレット版（`android/` + `android-web/`）を支える JNI ネイティブコア（`cdylib`） |
 
 ## コントリビュート
 

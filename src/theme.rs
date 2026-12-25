@@ -174,6 +174,9 @@ pub fn window_background_for(opacity: f32, dragging: bool, has_glass: bool, liqu
 }
 
 pub fn desired_window_background_for_fs(opacity: f32, dragging: bool, is_fullscreen: bool) -> WindowBackgroundAppearance {
+    if crate::themes::workbench_atmosphere().is_active() {
+        return WindowBackgroundAppearance::Opaque;
+    }
     window_background_for(opacity, dragging, glass(), crate::native_header::has_liquid_glass(), is_fullscreen)
 }
 

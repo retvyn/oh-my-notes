@@ -3205,11 +3205,18 @@ impl Workspace {
     }
 
     pub(crate) fn page_color(&self) -> Hsla {
-        match self.view {
+        let base = match self.view {
             View::Doc => Theme::note_surface_with(crate::editor_theme::Theme::bg_body()),
             View::Settings => Theme::settings_surface(),
             _ => Theme::note_surface(),
+        };
+        let atmo = crate::themes::workbench_atmosphere();
+        if atmo.is_active() {
+            let is_gallery = matches!(self.view, View::Default | View::Folder);
+            let custom_paper = self.view == View::Doc && crate::themes::paper_preset() != crate::themes::PaperPreset::Default;
+            return atmo.page_surface(base, crate::theme::dark(), is_gallery, custom_paper, crate::theme::glass_opacity(), crate::theme::glass_whole_app());
         }
+        base
     }
 }
 
@@ -3283,9 +3290,15 @@ impl Workspace {
         }
         let sidebar_visible = self.sidebar_open || slide.is_some();
         let sidebar_w = if sidebar_visible { self.sidebar_w(window) * slide.unwrap_or(1.) } else { 0. };
+        let atmo = crate::themes::workbench_atmosphere();
+        let atmo_active = atmo.is_active();
         let whole_app = crate::theme::glass_whole_app();
         let glass_opacity = crate::theme::glass_opacity();
-        let (glass_w, hidden) = crate::theme::native_glass_region(whole_app, vw, sidebar_w, sidebar_visible, false, is_fs, glass_opacity);
+        let (glass_w, hidden) = if atmo_active {
+            (0., true)
+        } else {
+            crate::theme::native_glass_region(whole_app, vw, sidebar_w, sidebar_visible, false, is_fs, glass_opacity)
+        };
         if self.sync_active_space_theme_atomics() {
             let me = cx.entity().downgrade();
             cx.defer(move |cx| {
@@ -3378,10 +3391,10 @@ impl Workspace {
                 .on_drop(cx.listener(|w, paths: &ExternalPaths, window, cx| w.file_drop_paths(paths.paths().to_vec(), window, cx)))
         });
         let note = crate::regions::part(div().id("note"), &self.parts.page, &self.focus).relative().flex_1().min_w_0().h_full().pt(px(inset_top)).flex()
-            .when(!(whole_glass && paned && inset_top <= 0.), |d| d.bg(page))
+            .when(atmo_active || !(whole_glass && paned && inset_top <= 0.), |d| d.bg(page))
             .shadow(crate::design::shadow::plane())
             .child(main)
-            .when(whole_glass && sidebar_visible, |d| d.child(div().absolute().top_0().bottom_0().left_0().w(px(1.)).bg(Theme::note_glass_divider())))
+            .when((whole_glass || atmo_active) && sidebar_visible, |d| d.child(div().absolute().top_0().bottom_0().left_0().w(px(1.)).bg(Theme::note_glass_divider())))
             .when_some(slide, |d, x| d.left(px(x)))
             .on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| {
                 if w.view == View::Doc && w.sidebar_keys(window, cx) && let Some(ed) = &w.editor { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
@@ -3409,7 +3422,18 @@ impl Workspace {
             .size_full()
             .pb(px(keyboard))
             .flex()
-            .when(!whole_glass, |d| d.bg(win_bg))
+            .when(atmo_active, |d| d.bg(rgb(atmo.backdrop_hex(glass_dark))))
+            .when(!atmo_active && !whole_glass, |d| d.bg(win_bg))
+            .when_some(atmo.image_path(), |d, path| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
+                        .child(img(path).size_full().object_fit(ObjectFit::Cover))
+                        .children(atmo.scrim_color(glass_dark).map(|scrim| div().absolute().inset_0().bg(scrim))),
+                )
+            })
             .font_family(theme::ui_family())
             .text_color(Theme::text())
             .on_mouse_move(cx.listener(|w, ev: &MouseMoveEvent, window, cx| w.track_sidebar_press(ev, window, cx)))
@@ -3546,7 +3570,8 @@ impl Workspace {
             }))
             .children(under_keyboard)
             .children(sidebar.map(|s| crate::regions::part(div().flex_none().h_full(), &self.parts.sidebar, &self.focus)
-                .when(whole_glass, |d| d.bg(Theme::window()))
+                .when(atmo_active, |d| d.bg(atmo.sidebar_surface(glass_dark, glass_opacity)))
+                .when(!atmo_active && whole_glass, |d| d.bg(Theme::window()))
                 .when_some(slide, |d, x| if self.sidebar_open { d.relative().left(px(x)) } else { d.absolute().top_0().left(px(x - self.sidebar_w(window))) })
                 .child(s)))
             .when_some(slide.filter(|x| *x < 0.), |d, x| d.child(div().absolute().top_0().right_0().h_full().w(px(-x)).bg(page)))

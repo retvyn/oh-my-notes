@@ -5,8 +5,8 @@
 <h1 align="center">Oh-My-Notes</h1>
 
 <p align="center">
-  <b>本地优先、快到跟手的桌面笔记工作台。</b><br>
-  基于 Rust + GPUI 原生绘制，面向 macOS 与 Windows：实时排版 Markdown、手绘批注、Excalidraw 画板、多视图 SQLite 数据库、网页剪藏与 AI Agent 工具链。免费开源，默认零遥测。
+  <b>本地优先、快到跟手的跨平台笔记工作台。</b><br>
+  桌面端基于 Rust + GPUI 原生绘制（macOS 与 Windows），移动端提供同源 Rust 内核的轻量化 Android 手机/平板工作台：实时排版 Markdown、手绘批注、Excalidraw 画板、多视图 SQLite 数据库、网页剪藏与 AI Agent 工具链。免费开源，默认零遥测。
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 <p align="center">
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="https://img.shields.io/github/v/release/retvyn/oh-my-notes?label=release&color=2f6feb" alt="最新版本"></a>
   <a href="https://github.com/retvyn/oh-my-notes/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/retvyn/oh-my-notes/ci.yml?branch=main&label=CI" alt="CI 状态"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20arm64%20%26%20Intel%20%7C%20Windows%20x64%20%26%20ARM64-lightgrey" alt="支持 macOS arm64 与 Intel、Windows x64 与 ARM64">
+  <img src="https://img.shields.io/badge/platform-macOS%20arm64%20%26%20Intel%20%7C%20Windows%20x64%20%26%20ARM64%20%7C%20Android%20arm64--v8a%20%26%20Universal-lightgrey" alt="支持 macOS arm64 与 Intel、Windows x64 与 ARM64、Android arm64-v8a 与通用版">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="使用 Rust 和 GPUI 构建">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/retvyn/oh-my-notes?color=green" alt="MIT 许可"></a>
 </p>
@@ -25,6 +25,8 @@
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="docs/images/download-macos.svg" height="54" alt="下载 macOS 版（Apple Silicon 与 Intel）"></a>
   &nbsp;
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="docs/images/download-windows.svg" height="54" alt="下载 Windows 版（x64 与 ARM64）"></a>
+  &nbsp;
+  <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="docs/images/download-android.svg" height="54" alt="下载 Android 版（arm64-v8a 与通用版）"></a>
 </p>
 
 <p align="center">
@@ -86,7 +88,7 @@
 
 - **空间、标签页与分屏：** 为顶层文件夹自定义多彩**空间**（`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`）与跨空间**全局收藏**；支持固定标签页（`⌘T` / `⌘⇧T`）、可拖拽水平/垂直分屏、多窗口、窗口置顶与 macOS 全局快速笔记（`⌥ Space`）。
 - **真实文件夹、检索与保护：** 叠放笔记卡片或可排序列表视图，多层嵌套与可撤销拖拽、原地编辑独立 `.md` 与 `.mdz`、`⌘J` 当前空间正文搜索并联动定位侧栏、正则查找替换、**文档与文件夹锁定**（含系统只读保护）、**XChaCha20-Poly1305 文档/文件夹密码加密**（锁定时屏蔽搜索与预览并支持空闲自动锁定）与自定义保留天数的回收站。
-- **原生液态玻璃、主题与 10 种语言：** macOS Liquid Glass / Vibrancy 与 Windows DWM 窗口材质、4 套主题（**飞书**、**Craft**、**Notion**、**Obsidian**）、5 种**纸张预设**、自适应深色模式（`⌃⌘D`）、热重载自定义 CSS（[docs/THEMES.md](docs/THEMES.md)）、10 种界面语言（含阿拉伯语 RTL）与全自定义快捷键（`⌘ /`）。
+- **原生液态玻璃、工作台氛围、主题与 10 种语言：** macOS Liquid Glass / Vibrancy 与 Windows DWM 窗口材质，桌面端与 Android 共享 6 套**工作台氛围**（**日光草甸**、**青岚晨雾**、**暖白宣纸**、**纯净画室**、**黑曜夜读**、**星夜林岚**，含写实风景底图），4 套文档主题（**飞书**、**Craft**、**Notion**、**Obsidian**）、5 种**纸张预设**、自适应深色模式（`⌃⌘D`）、热重载自定义 CSS（[docs/THEMES.md](docs/THEMES.md)）、10 种界面语言（含阿拉伯语 RTL）与全自定义快捷键（`⌘ /`）。
 - **导入、导出与版本历史：** 无损迁移 **Obsidian**、**Logseq**、**iA Writer**、**Typora**、**思源笔记**及任意 Markdown 文件夹；导出 **Word（`.docx`）**、**EPUB（`.epub`）**、自包含 **`.mdz`** 归档、Markdown、HTML、SVG、PDF 或打印；自动本地快照（最高 30 份）支持原地对比还原，并可用 `omn assets clean` 清理无引用附件。
 
 ## 下载
@@ -97,10 +99,13 @@
 | **macOS** | Intel (`x86_64`) | `macos-x86_64.dmg` · `macos-x86_64.zip` | macOS 13+ |
 | **Windows** | `x64` | `windows-x64-setup.exe` · `windows-x64-portable.zip` | Windows 10 (1809)+ |
 | **Windows** | `ARM64` | `windows-arm64-setup.exe` · `windows-arm64-portable.zip` | Windows 10/11 ARM64 |
+| **Android** | `arm64-v8a`（推荐） | `android-arm64-v8a.apk` | Android 8.0+ (API 26+) |
+| **Android** | 通用版（`arm64-v8a`、`armeabi-v7a`、`x86_64`） | `android-universal.apk` | Android 8.0+ (API 26+) |
 
 - **macOS：** 打开对应 `.dmg` 并将 **Oh My Notes** 拖入「应用程序」（`.zip` 包含同一个 `.app`）。
 - **Windows 安装版（`-setup.exe`）：** 默认仅安装至当前用户、自动将 `omn.exe` 加入 `PATH`，卸载不删笔记（如遇 SmartScreen 请点 **更多信息 → 仍要运行**）。
 - **Windows 便携版（`-portable.zip`）：** 解压后直接运行 `oh_my_notes.exe`，配置与缓存保存在程序旁的 `data/` 目录。
+- **Android（`.apk`）：** 现代 64 位 ARM 手机与平板推荐安装精简版 `android-arm64-v8a.apk`（约 8.6 MB）；旧 32 位 ARM 或 `x86_64` 设备/模拟器可安装 `android-universal.apk`（约 21 MB）。与桌面端共用 `fdl_core` Rust 引擎，自适应平板横竖屏与手机布局，支持富文档、画板、SQLite 数据库、WebDAV/S3/Cloudflare 同步与本地 Zip64 备份。
 
 发行版与 `SHA256SUMS.txt` 见 [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases)，源码构建见 [docs/BUILD_PLATFORMS.md](docs/BUILD_PLATFORMS.md)。首次启动会打开「文稿」中的 **Oh My Notes** 文件夹并附带交互式**开始指南**，绝不覆盖已有笔记。
 
@@ -152,7 +157,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | 连续退格 | **4.99 ms** | 5.55 ms |
 | 连续滚动 | **2.08 ms** | 4.14 ms |
 
-**体量：** macOS 安装包约 18 MB · Windows 安装包约 14 MB · 无后台常驻服务。
+**体量：** macOS 安装包约 18 MB · Windows 安装包约 14 MB · Android `arm64-v8a` APK 约 8.6 MB · 无后台常驻服务。
 
 **核心引擎与验证：** 零分配 SIMD 检索（1.35 MB 文档约 0.09–0.11 ms，CJK 提速 26× / ASCII 提速 5×）、Myers 差异计算（最高提速 35×）、单块格式切换（提速 >1,000×）、约 1.3 GB/s 本地 Zip64 备份，并配备 **69 项 Z3 形式化不变量证明**（`formal/z3/verify.sh`）与历史缺陷属性测试。
 
@@ -166,6 +171,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | `fdl_core` | `crates/core` | 零 GPUI 依赖的文档、Markdown/DocxXML、SQLite 数据库、画板、Mermaid、网页剪藏与同步/备份核心 |
 | `oh_my_notes_cli` | `crates/cli` | 独立 `omn` CLI、JS 事务脚本引擎与 MCP 服务 |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows 控制台垫片（打包为 `omn.exe`） |
+| `oh_my_notes_android` | `crates/android` | Android JNI 原生核心（`cdylib`），驱动 Android 手机/平板应用（`android/` + `android-web/`） |
 
 ## 参与贡献
 

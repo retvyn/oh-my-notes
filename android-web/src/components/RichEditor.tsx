@@ -1,0 +1,1715 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { api } from '../bridge';
+import { CALLOUT_COLORS, COVER_SERIES, DOC_ICONS, HIGHLIGHT_COLORS, INK_COLORS } from '../covers';
+import type { Dict } from '../i18n';
+import {
+  IconArrowDown,
+  IconArrowUp,
+  IconCheck,
+  IconClose,
+  IconCode,
+  IconCopy,
+  IconImage,
+  IconKeyboardHide,
+  IconLink,
+  IconPalette,
+  IconPlus,
+  IconRedo,
+  IconSearch,
+  IconSparkle,
+  IconTrash,
+  IconUndo,
+} from '../icons';
+import type { CoverDto, RichBlockDto, RichDocumentDto, RichRunDto } from '../types';
+import { cloneBlocks, createBlock, domToRuns, runsPlainText, runsToHtml } from './RichTextUtils';
+
+const CODE_LANGS = [
+  'Plain Text',
+  'Mermaid',
+  'Rust',
+  'TypeScript',
+  'JavaScript',
+  'Kotlin',
+  'Python',
+  'SQL',
+  'Bash',
+  'JSON',
+  'HTML',
+  'CSS',
+  'Markdown',
+];
+
+interface EditableSpanProps {
+  runs: RichRunDto[];
+  placeholder?: string;
+  className?: string;
+  readOnly?: boolean;
+  onChange: (nextRuns: RichRunDto[]) => void;
+  onFocus?: () => void;
+  onEnter?: () => void;
+  onBackspaceEmpty?: () => void;
+  onSlashTrigger?: () => void;
+  autoFocus?: boolean;
+  elRef?: (el: HTMLDivElement | null) => void;
+}
+
+const EditableSpan: React.FC<EditableSpanProps> = ({
+  runs,
+  placeholder,
+  className,
+  readOnly,
+  onChange,
+  onFocus,
+  onEnter,
+  onBackspaceEmpty,
+  onSlashTrigger,
+  autoFocus,
+  elRef,
+}) => {
+  const localRef = useRef<HTMLDivElement | null>(null);
+  const lastHtmlRef = useRef<string>('');
+  const desiredHtml = useMemo(() => runsToHtml(runs), [runs]);
+
+  useEffect(() => {
+    const el = localRef.current;
+    if (!el) return;
+    if (desiredHtml !== lastHtmlRef.current && document.activeElement !== el) {
+      el.innerHTML = desiredHtml;
+      lastHtmlRef.current = desiredHtml;
+    } else if (!el.innerHTML && desiredHtml) {
+      el.innerHTML = desiredHtml;
+      lastHtmlRef.current = desiredHtml;
+    }
+  }, [desiredHtml]);
+
+  useEffect(() => {
+    const el = localRef.current;
+    if (!el) return;
+    el.innerHTML = desiredHtml;
+    lastHtmlRef.current = desiredHtml;
+    if (autoFocus) {
+      el.focus();
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      } catch {
+        // ignore selection error
+      }
+    }
+  }, []);
+
+  const handleInput = () => {
+    const el = localRef.current;
+    if (!el) return;
+    const nextRuns = domToRuns(el);
+    lastHtmlRef.current = runsToHtml(nextRuns);
+    onChange(nextRuns);
+    const plain = el.textContent || '';
+    if (plain === '/' && onSlashTrigger) {
+      onSlashTrigger();
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey && onEnter) {
+      e.preventDefault();
+      onEnter();
+      return;
+    }
+    if (e.key === 'Backspace' && onBackspaceEmpty) {
+      const el = localRef.current;
+      if (el && (el.textContent || '').length === 0) {
+        e.preventDefault();
+        onBackspaceEmpty();
+      }
+    }
+  };
+
+  return (
+    <div
+      ref={(node) => {
+        localRef.current = node;
+        if (elRef) elRef(node);
+      }}
+      className={`rich-editable ${className || ''}`}
+      contentEditable={!readOnly}
+      suppressContentEditableWarning
+      data-placeholder={placeholder || ''}
+      onInput={handleInput}
+      onFocus={onFocus}
+      onKeyDown={handleKeyDown}
+    />
+  );
+};
+
+interface MermaidBlockViewProps {
+  source: string;
+  isDark: boolean;
+  dict: Dict;
+  readOnly?: boolean;
+  onChangeSource: (next: string) => void;
+}
+
+const MermaidBlockView: React.FC<MermaidBlockViewProps> = ({
+  source,
+  isDark,
+  dict,
+  readOnly,
+  onChangeSource,
+}) => {
+  const [mode, setMode] = useState<'diagram' | 'code'>('diagram');
+  const [svg, setSvg] = useState<string>('');
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    if (!source.trim()) {
+      setSvg('');
+      setErr(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      api
+        .renderMermaid(source, isDark, 680)
+        .then((res) => {
+          if (!alive) return;
+          setSvg(res.svg);
+          setErr(null);
+        })
+        .catch((e) => {
+          if (!alive) return;
+          setErr(e instanceof Error ? e.message : String(e));
+        });
+    }, 180);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [source, isDark]);
+
+  return (
+    <div className="block-code-card">
+      <div className="block-code-header">
+        <span style={{ fontWeight: 650, color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <IconSparkle size={14} /> Mermaid
+        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <button
+            className={`pill-btn subtle ${mode === 'diagram' ? 'active' : ''}`}
+            style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+            onClick={() => setMode('diagram')}
+          >
+            {dict.diagramMode}
+          </button>
+          <button
+            className={`pill-btn subtle ${mode === 'code' ? 'active' : ''}`}
+            style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+            onClick={() => setMode('code')}
+          >
+            {dict.codeMode}
+          </button>
+        </div>
+      </div>
+      {mode === 'diagram' ? (
+        <div className="mermaid-stage">
+          {svg ? (
+            <div dangerouslySetInnerHTML={{ __html: svg }} style={{ width: '100%', textAlign: 'center' }} />
+          ) : err ? (
+            <div style={{ color: 'var(--danger)', fontSize: 13, padding: 8 }}>{err}</div>
+          ) : (
+            <div style={{ color: 'var(--ink-muted)', fontSize: 13 }}>Rendering diagram…</div>
+          )}
+        </div>
+      ) : (
+        <textarea
+          className="code-textarea"
+          value={source}
+          readOnly={readOnly}
+          onChange={(e) => onChangeSource(e.target.value)}
+          rows={Math.max(4, source.split('\n').length)}
+          spellCheck={false}
+        />
+      )}
+    </div>
+  );
+};
+
+export interface RichEditorProps {
+  doc: RichDocumentDto;
+  dict: Dict;
+  isDark: boolean;
+  haptics: boolean;
+  autoSave: boolean;
+  railCollapsed: boolean;
+  inspectorOpen: boolean;
+  onDocUpdated: (next: RichDocumentDto) => void;
+  onSaveStatus: (status: 'saved' | 'saving' | 'unsaved') => void;
+  onToast: (msg: string) => void;
+  onRequestPrompt: (title: string, initial: string, onSubmit: (val: string) => void) => void;
+  registerFlush: (fn: () => void) => void;
+}
+
+export const RichEditor: React.FC<RichEditorProps> = ({
+  doc,
+  dict,
+  isDark,
+  haptics,
+  autoSave,
+  railCollapsed,
+  inspectorOpen,
+  onDocUpdated,
+  onSaveStatus,
+  onToast,
+  onRequestPrompt,
+  registerFlush,
+}) => {
+  const [title, setTitle] = useState(doc.title);
+  const [icon, setIcon] = useState<string | null>(doc.icon);
+  const [cover, setCover] = useState<CoverDto | null>(doc.cover);
+  const [blocks, setBlocks] = useState<RichBlockDto[]>(doc.blocks.length ? doc.blocks : [createBlock('text')]);
+  const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
+  const [sourceMode, setSourceMode] = useState(false);
+  const [sourceText, setSourceText] = useState(doc.markdownBody);
+
+  const [showCoverPicker, setShowCoverPicker] = useState(false);
+  const [showIconPicker, setShowIconPicker] = useState(false);
+  const [showInsertSheet, setShowInsertSheet] = useState(false);
+  const [showTurnInto, setShowTurnInto] = useState(false);
+  const [showColorSheet, setShowColorSheet] = useState(false);
+  const [showFindBar, setShowFindBar] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [repositioningCover, setRepositioningCover] = useState(false);
+
+  const [undoStack, setUndoStack] = useState<RichBlockDto[][]>([]);
+  const [redoStack, setRedoStack] = useState<RichBlockDto[][]>([]);
+  const [justAddedId, setJustAddedId] = useState<string | null>(null);
+
+  const dirtyRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+  const latestRef = useRef({ id: doc.id, title, icon, cover, blocks, sourceMode, sourceText, markdown: doc.markdown });
+  const editableRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const titleRef = useRef<HTMLTextAreaElement | null>(null);
+
+  latestRef.current = { id: doc.id, title, icon, cover, blocks, sourceMode, sourceText, markdown: doc.markdown };
+
+  useEffect(() => {
+    setTitle(doc.title);
+    setIcon(doc.icon);
+    setCover(doc.cover);
+    setBlocks(doc.blocks.length ? doc.blocks : [createBlock('text')]);
+    setSourceText(doc.markdownBody);
+    setSourceMode(false);
+    setUndoStack([]);
+    setRedoStack([]);
+    setFocusedBlockId(null);
+    dirtyRef.current = false;
+    onSaveStatus('saved');
+  }, [doc.id]);
+
+  useEffect(() => {
+    const el = titleRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [title]);
+
+  const flushSave = useCallback(async () => {
+    if (!dirtyRef.current || doc.readOnly) return;
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const snap = latestRef.current;
+    dirtyRef.current = false;
+    onSaveStatus('saving');
+    try {
+      if (snap.sourceMode && snap.markdown) {
+        await api.saveDocumentMarkdown(snap.id, snap.title || dict.untitled, snap.sourceText);
+        const reloaded = await api.loadRichDocument(snap.id);
+        onDocUpdated(reloaded);
+      } else {
+        const saved = await api.saveRichDocument({
+          id: snap.id,
+          title: snap.title || dict.untitled,
+          icon: snap.icon,
+          cover: snap.cover,
+          blocks: snap.blocks,
+        });
+        onDocUpdated(saved);
+      }
+      onSaveStatus('saved');
+    } catch (e) {
+      dirtyRef.current = true;
+      onSaveStatus('unsaved');
+      onToast(e instanceof Error ? e.message : String(e));
+    }
+  }, [doc.readOnly, dict.untitled, onDocUpdated, onSaveStatus, onToast]);
+
+  useEffect(() => {
+    registerFlush(() => {
+      void flushSave();
+    });
+  }, [registerFlush, flushSave]);
+
+  const scheduleSave = useCallback(() => {
+    if (doc.readOnly) return;
+    dirtyRef.current = true;
+    onSaveStatus('unsaved');
+    if (!autoSave) return;
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      void flushSave();
+    }, 650);
+  }, [autoSave, doc.readOnly, flushSave, onSaveStatus]);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    };
+  }, []);
+
+  const pushHistory = useCallback((prev: RichBlockDto[]) => {
+    setUndoStack((s) => [...s.slice(-30), cloneBlocks(prev)]);
+    setRedoStack([]);
+  }, []);
+
+  const commitBlocks = useCallback(
+    (updater: (prev: RichBlockDto[]) => RichBlockDto[], recordUndo = true) => {
+      setBlocks((prev) => {
+        if (recordUndo) pushHistory(prev);
+        const next = updater(prev);
+        return next.length > 0 ? next : [createBlock('text')];
+      });
+      scheduleSave();
+    },
+    [pushHistory, scheduleSave]
+  );
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    setRedoStack((r) => [...r, cloneBlocks(blocks)]);
+    setUndoStack((u) => u.slice(0, -1));
+    setBlocks(prev);
+    scheduleSave();
+    if (haptics) void api.haptic('tick');
+  };
+
+  const handleRedo = () => {
+    if (redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setUndoStack((u) => [...u, cloneBlocks(blocks)]);
+    setRedoStack((r) => r.slice(0, -1));
+    setBlocks(next);
+    scheduleSave();
+    if (haptics) void api.haptic('tick');
+  };
+
+  const updateBlock = useCallback(
+    (id: string, patch: Partial<RichBlockDto>, recordUndo = false) => {
+      commitBlocks(
+        (prev) => prev.map((b) => (b.id === id ? { ...b, ...patch } : b)),
+        recordUndo
+      );
+    },
+    [commitBlocks]
+  );
+
+  const insertBlockAfter = useCallback(
+    (afterId: string | null, kind: string, extra: Partial<RichBlockDto> = {}) => {
+      const nb = createBlock(kind, extra);
+      setJustAddedId(nb.id);
+      setFocusedBlockId(nb.id);
+      commitBlocks((prev) => {
+        if (!afterId) return [...prev, nb];
+        const idx = prev.findIndex((b) => b.id === afterId);
+        if (idx < 0) return [...prev, nb];
+        const copy = [...prev];
+        copy.splice(idx + 1, 0, nb);
+        return copy;
+      }, true);
+      if (haptics) void api.haptic('light');
+      return nb;
+    },
+    [commitBlocks, haptics]
+  );
+
+  const removeBlock = useCallback(
+    (id: string) => {
+      commitBlocks((prev) => {
+        if (prev.length <= 1) return [createBlock('text')];
+        const idx = prev.findIndex((b) => b.id === id);
+        if (idx > 0) setFocusedBlockId(prev[idx - 1].id);
+        return prev.filter((b) => b.id !== id);
+      }, true);
+      if (haptics) void api.haptic('light');
+    },
+    [commitBlocks, haptics]
+  );
+
+  const moveFocusedBlock = (dir: -1 | 1) => {
+    if (!focusedBlockId) return;
+    commitBlocks((prev) => {
+      const idx = prev.findIndex((b) => b.id === focusedBlockId);
+      const target = idx + dir;
+      if (idx < 0 || target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(target, 0, item);
+      return copy;
+    }, true);
+    if (haptics) void api.haptic('tick');
+  };
+
+  const turnFocusedBlockInto = (newKind: string, level?: number) => {
+    if (!focusedBlockId) {
+      insertBlockAfter(null, newKind, level ? { level } : {});
+      setShowTurnInto(false);
+      return;
+    }
+    commitBlocks((prev) =>
+      prev.map((b) => {
+        if (b.id !== focusedBlockId) return b;
+        const plainRuns =
+          b.runs.length > 0
+            ? b.runs
+            : b.children.length > 0
+            ? b.children[0].runs
+            : [];
+        if (newKind === 'callout') {
+          return createBlock('callout', {
+            id: b.id,
+            children: [createBlock('text', { runs: plainRuns })],
+          });
+        }
+        if (newKind === 'quote') {
+          return createBlock('quote', {
+            id: b.id,
+            children: [createBlock('text', { runs: plainRuns })],
+          });
+        }
+        if (newKind === 'code') {
+          return createBlock('code', {
+            id: b.id,
+            runs: [{ text: runsPlainText(plainRuns), marks: {} }],
+            lang: 'Plain Text',
+          });
+        }
+        return {
+          ...b,
+          kind: newKind,
+          level: newKind === 'heading' ? level || 2 : undefined,
+          done: newKind === 'todo' ? false : undefined,
+          runs: plainRuns,
+          children: [],
+        };
+      })
+    );
+    setShowTurnInto(false);
+    if (haptics) void api.haptic('light');
+  };
+
+  const applyInlineCommand = (cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough' | 'code' | 'link') => {
+    if (cmd === 'code') {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+        const range = sel.getRangeAt(0);
+        const codeEl = document.createElement('code');
+        codeEl.textContent = range.toString();
+        range.deleteContents();
+        range.insertNode(codeEl);
+        syncActiveEditable();
+      }
+      return;
+    }
+    if (cmd === 'link') {
+      onRequestPrompt(dict.linkPrompt, 'https://', (url) => {
+        const clean = url.trim();
+        if (!clean) return;
+        document.execCommand('createLink', false, clean);
+        syncActiveEditable();
+      });
+      return;
+    }
+    document.execCommand(cmd, false);
+    syncActiveEditable();
+    if (haptics) void api.haptic('tick');
+  };
+
+  const applySpanColor = (kind: 'tc' | 'bg', colorKey: string) => {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+      setShowColorSheet(false);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const span = document.createElement('span');
+    if (kind === 'tc' && colorKey) {
+      span.setAttribute('data-tc', colorKey);
+      span.style.color = `var(--c-${colorKey})`;
+    }
+    if (kind === 'bg' && colorKey) {
+      span.setAttribute('data-bg', colorKey);
+      span.style.background = `var(--hl-${colorKey})`;
+      span.style.borderRadius = '4px';
+      span.style.padding = '0 2px';
+    }
+    span.textContent = range.toString();
+    range.deleteContents();
+    range.insertNode(span);
+    syncActiveEditable();
+    setShowColorSheet(false);
+  };
+
+  const syncActiveEditable = () => {
+    if (!focusedBlockId) return;
+    const el = editableRefs.current.get(focusedBlockId);
+    if (!el) return;
+    const nextRuns = domToRuns(el);
+    updateBlock(focusedBlockId, { runs: nextRuns }, false);
+  };
+
+  const handleApplyPresetCover = async (name: string) => {
+    setShowCoverPicker(false);
+    try {
+      const imported = await api.importPresetCover(name);
+      const nextCover: CoverDto = {
+        src: imported.relPath,
+        x: 0,
+        y: 0,
+        resolvedUrl: imported.url,
+      };
+      setCover(nextCover);
+      await api.updateDocumentMeta({ id: doc.id, coverSrc: imported.relPath, coverX: 0, coverY: 0 });
+      if (haptics) void api.haptic('light');
+    } catch {
+      const nextCover: CoverDto = {
+        src: `preset:${name}`,
+        x: 0,
+        y: 0,
+        resolvedUrl: name.startsWith('studio-') ? `/canvases/${name}.webp` : `/covers/${name}.jpg`,
+      };
+      setCover(nextCover);
+      scheduleSave();
+    }
+  };
+
+  const handlePickCoverPhoto = async () => {
+    setShowCoverPicker(false);
+    try {
+      const saved = await api.pickImage();
+      const nextCover: CoverDto = { src: saved.relPath, x: 0, y: 0, resolvedUrl: saved.url };
+      setCover(nextCover);
+      await api.updateDocumentMeta({ id: doc.id, coverSrc: saved.relPath, coverX: 0, coverY: 0 });
+      if (haptics) void api.haptic('confirm');
+    } catch (e) {
+      if (e instanceof Error && !e.message.includes('cancelled')) {
+        onToast(e.message);
+      }
+    }
+  };
+
+  const handleInsertPhotoBlock = async () => {
+    setShowInsertSheet(false);
+    try {
+      const saved = await api.pickImage();
+      insertBlockAfter(focusedBlockId, 'image', {
+        src: saved.relPath,
+        srcKind: 'src',
+        resolvedUrl: saved.url,
+        caption: '',
+      });
+      if (haptics) void api.haptic('confirm');
+    } catch (e) {
+      if (e instanceof Error && !e.message.includes('cancelled')) {
+        onToast(e.message);
+      }
+    }
+  };
+
+  const handleSelectDocIcon = async (emoji: string | null) => {
+    setIcon(emoji);
+    setShowIconPicker(false);
+    try {
+      if (emoji) {
+        await api.updateDocumentMeta({ id: doc.id, icon: emoji });
+      } else {
+        await api.updateDocumentMeta({ id: doc.id, clearIcon: true });
+      }
+      if (haptics) void api.haptic('tick');
+    } catch {
+      scheduleSave();
+    }
+  };
+
+  const toggleSourceMode = async () => {
+    if (!sourceMode) {
+      await flushSave();
+      try {
+        const md = await api.exportMarkdown(doc.id);
+        setSourceText(md);
+      } catch {
+        setSourceText(doc.markdownBody);
+      }
+      setSourceMode(true);
+    } else {
+      if (doc.markdown && dirtyRef.current) {
+        await flushSave();
+      }
+      setSourceMode(false);
+    }
+  };
+
+  const findMatches = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!q) return new Set<string>();
+    const ids = new Set<string>();
+    for (const b of blocks) {
+      const text =
+        runsPlainText(b.runs) +
+        ' ' +
+        b.children.map((c) => runsPlainText(c.runs)).join(' ');
+      if (text.toLowerCase().includes(q)) ids.add(b.id);
+    }
+    return ids;
+  }, [blocks, findQuery]);
+
+  const presetName = cover?.src?.startsWith('preset:') ? cover.src.slice(7) : null;
+  const coverUrl =
+    cover?.resolvedUrl ||
+    (presetName ? (presetName.startsWith('studio-') ? `/canvases/${presetName}.webp` : `/covers/${presetName}.jpg`) : null);
+  const coverPosY = Math.round(50 + (cover?.y || 0) * 100);
+
+  const renderBlock = (b: RichBlockDto, index: number) => {
+    const isFocused = focusedBlockId === b.id;
+    const isFindHit = findMatches.has(b.id);
+    const orderedNum =
+      b.kind === 'ordered'
+        ? (() => {
+            let n = 1;
+            for (let i = index - 1; i >= 0; i--) {
+              if (blocks[i].kind === 'ordered') n++;
+              else break;
+            }
+            return n;
+          })()
+        : 1;
+
+    const commonProps = {
+      readOnly: doc.readOnly,
+      autoFocus: justAddedId === b.id,
+      onFocus: () => setFocusedBlockId(b.id),
+      onEnter: () => {
+        const nextKind =
+          b.kind === 'bullet' || b.kind === 'ordered' || b.kind === 'todo' ? b.kind : 'text';
+        insertBlockAfter(b.id, nextKind);
+      },
+      onBackspaceEmpty: () => {
+        if (b.kind !== 'text') {
+          updateBlock(b.id, { kind: 'text', level: undefined, done: undefined }, true);
+        } else {
+          removeBlock(b.id);
+        }
+      },
+      onSlashTrigger: () => {
+        setFocusedBlockId(b.id);
+        setShowInsertSheet(true);
+      },
+      elRef: (el: HTMLDivElement | null) => {
+        if (el) editableRefs.current.set(b.id, el);
+        else editableRefs.current.delete(b.id);
+      },
+    };
+
+    return (
+      <div
+        key={b.id}
+        id={`block-${b.id}`}
+        className={`block-row ${isFocused ? 'focused' : ''}`}
+        style={isFindHit ? { background: 'var(--hl-light-yellow)', borderRadius: 8 } : undefined}
+        onClick={() => setFocusedBlockId(b.id)}
+      >
+        {b.kind === 'text' && (
+          <EditableSpan
+            {...commonProps}
+            runs={b.runs}
+            placeholder={index === 0 ? "Write something, or type '/' to insert…" : ''}
+            onChange={(runs) => updateBlock(b.id, { runs })}
+          />
+        )}
+
+        {b.kind === 'heading' && (
+          <EditableSpan
+            {...commonProps}
+            runs={b.runs}
+            className={b.level === 1 ? 'block-h1' : b.level === 2 ? 'block-h2' : 'block-h3'}
+            placeholder={`Heading ${b.level || 2}`}
+            onChange={(runs) => updateBlock(b.id, { runs })}
+          />
+        )}
+
+        {b.kind === 'bullet' && (
+          <div className="block-list-wrap">
+            <span className="block-bullet-dot" />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <EditableSpan
+                {...commonProps}
+                runs={b.runs}
+                placeholder="List item"
+                onChange={(runs) => updateBlock(b.id, { runs })}
+              />
+            </div>
+          </div>
+        )}
+
+        {b.kind === 'ordered' && (
+          <div className="block-list-wrap">
+            <span className="block-order-num">{orderedNum}.</span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <EditableSpan
+                {...commonProps}
+                runs={b.runs}
+                placeholder="List item"
+                onChange={(runs) => updateBlock(b.id, { runs })}
+              />
+            </div>
+          </div>
+        )}
+
+        {b.kind === 'todo' && (
+          <div className="block-list-wrap">
+            <button
+              type="button"
+              className={`block-todo-box ${b.done ? 'checked' : ''}`}
+              aria-label="Toggle task"
+              onClick={(e) => {
+                e.stopPropagation();
+                updateBlock(b.id, { done: !b.done }, true);
+                if (haptics) void api.haptic('light');
+              }}
+            >
+              {b.done && <IconCheck size={13} strokeWidth={2.8} />}
+            </button>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <EditableSpan
+                {...commonProps}
+                runs={b.runs}
+                className={b.done ? 'block-todo-done' : ''}
+                placeholder="To-do"
+                onChange={(runs) => updateBlock(b.id, { runs })}
+              />
+            </div>
+          </div>
+        )}
+
+        {b.kind === 'quote' && (
+          <div className="block-quote">
+            {(b.children.length > 0 ? b.children : [createBlock('text', { runs: b.runs })]).map(
+              (child, ci) => (
+                <EditableSpan
+                  key={child.id}
+                  runs={child.runs}
+                  readOnly={doc.readOnly}
+                  placeholder="Quote"
+                  onFocus={() => setFocusedBlockId(b.id)}
+                  onChange={(runs) => {
+                    const nextChildren = (b.children.length > 0 ? b.children : [child]).map((c, idx) =>
+                      idx === ci ? { ...c, runs } : c
+                    );
+                    updateBlock(b.id, { children: nextChildren });
+                  }}
+                />
+              )
+            )}
+          </div>
+        )}
+
+        {b.kind === 'callout' && (() => {
+          const bgKey = b.bg || 'light-blue';
+          const borderKey = b.border || 'blue';
+          const bgVar = `var(--callout-${bgKey.startsWith('light-') ? bgKey : `light-${bgKey}`}, var(--callout-light-blue))`;
+          const bdVar = `var(--border-${borderKey}, var(--border-blue))`;
+          const childList = b.children.length > 0 ? b.children : [createBlock('text', { runs: b.runs })];
+          return (
+            <div className="block-callout" style={{ background: bgVar, borderColor: bdVar }}>
+              <button
+                type="button"
+                className="callout-emoji-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const emojis = ['💡', '🌿', '📌', '⚡', '⚠️', '🎯', '📝', '✨'];
+                  const next = emojis[(emojis.indexOf(b.emoji || '💡') + 1) % emojis.length];
+                  updateBlock(b.id, { emoji: next }, true);
+                  if (haptics) void api.haptic('tick');
+                }}
+              >
+                {b.emoji || '💡'}
+              </button>
+              <div className="callout-body">
+                {childList.map((child, ci) => (
+                  <EditableSpan
+                    key={child.id}
+                    runs={child.runs}
+                    readOnly={doc.readOnly}
+                    placeholder="Callout note…"
+                    onFocus={() => setFocusedBlockId(b.id)}
+                    onChange={(runs) => {
+                      const nextChildren = childList.map((c, idx) => (idx === ci ? { ...c, runs } : c));
+                      updateBlock(b.id, { children: nextChildren });
+                    }}
+                  />
+                ))}
+                {isFocused && !doc.readOnly && (
+                  <div className="callout-palette-row">
+                    {CALLOUT_COLORS.map((c) => (
+                      <button
+                        key={c.key}
+                        type="button"
+                        className={`swatch-dot ${bgKey === c.key ? 'active' : ''}`}
+                        style={{ background: c.dot }}
+                        aria-label={c.label}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          updateBlock(b.id, { bg: c.key, border: c.border }, true);
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {b.kind === 'code' &&
+          (b.lang?.toLowerCase() === 'mermaid' ? (
+            <MermaidBlockView
+              source={runsPlainText(b.runs)}
+              isDark={isDark}
+              dict={dict}
+              readOnly={doc.readOnly}
+              onChangeSource={(txt) => updateBlock(b.id, { runs: [{ text: txt, marks: {} }] })}
+            />
+          ) : (
+            <div className="block-code-card">
+              <div className="block-code-header">
+                <select
+                  className="code-lang-select"
+                  value={b.lang || 'Plain Text'}
+                  disabled={doc.readOnly}
+                  onChange={(e) => updateBlock(b.id, { lang: e.target.value }, true)}
+                >
+                  {CODE_LANGS.map((l) => (
+                    <option key={l} value={l}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="pill-btn subtle"
+                  style={{ height: 26, padding: '0 9px', fontSize: 12 }}
+                  onClick={() => {
+                    void api.copyText(runsPlainText(b.runs));
+                    onToast(dict.copiedToast);
+                  }}
+                >
+                  <IconCopy size={13} /> {dict.copyLabel}
+                </button>
+              </div>
+              <textarea
+                className="code-textarea"
+                value={runsPlainText(b.runs)}
+                readOnly={doc.readOnly}
+                spellCheck={false}
+                rows={Math.max(3, runsPlainText(b.runs).split('\n').length)}
+                onChange={(e) => updateBlock(b.id, { runs: [{ text: e.target.value, marks: {} }] })}
+              />
+            </div>
+          ))}
+
+        {b.kind === 'divider' && <hr className="block-divider" />}
+
+        {b.kind === 'image' && (
+          <div className="block-image-card">
+            {b.resolvedUrl ? (
+              <img
+                src={b.resolvedUrl}
+                alt={b.caption || 'Image'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLightboxUrl(b.resolvedUrl || null);
+                }}
+              />
+            ) : (
+              <div style={{ padding: 24, color: 'var(--ink-muted)', fontSize: 13 }}>
+                Image unavailable ({b.src})
+              </div>
+            )}
+            <input
+              className="block-image-caption"
+              value={b.caption || ''}
+              readOnly={doc.readOnly}
+              placeholder="Add caption…"
+              onChange={(e) => updateBlock(b.id, { caption: e.target.value })}
+            />
+          </div>
+        )}
+
+        {b.kind === 'table' && b.table && (
+          <div className="block-table-wrap">
+            <table className="rich-table">
+              <tbody>
+                {b.table.rows.map((row, ri) => (
+                  <tr key={ri}>
+                    {row.map((cell, ci) => {
+                      if (cell.covered) return null;
+                      const isHeader = ri < (b.table?.headerRows || 0);
+                      const CellTag = isHeader ? 'th' : 'td';
+                      const firstBlock = cell.blocks[0] || createBlock('text');
+                      return (
+                        <CellTag key={ci} colSpan={cell.colspan || 1} rowSpan={cell.rowspan || 1}>
+                          <EditableSpan
+                            runs={firstBlock.runs}
+                            readOnly={doc.readOnly}
+                            onFocus={() => setFocusedBlockId(b.id)}
+                            onChange={(runs) => {
+                              if (!b.table) return;
+                              const nextRows = b.table.rows.map((r, rIdx) =>
+                                rIdx !== ri
+                                  ? r
+                                  : r.map((c, cIdx) =>
+                                      cIdx !== ci
+                                        ? c
+                                        : {
+                                            ...c,
+                                            blocks: [{ ...firstBlock, runs }, ...c.blocks.slice(1)],
+                                          }
+                                    )
+                              );
+                              updateBlock(b.id, { table: { ...b.table, rows: nextRows } });
+                            }}
+                          />
+                        </CellTag>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {!doc.readOnly && (
+              <div className="table-mini-controls">
+                <button
+                  type="button"
+                  className="pill-btn subtle"
+                  style={{ height: 26, fontSize: 11.5, padding: '0 9px' }}
+                  onClick={() => {
+                    if (!b.table) return;
+                    const cols = b.table.rows[0]?.length || 2;
+                    const newRow = Array.from({ length: cols }, () => ({
+                      blocks: [createBlock('text')],
+                      colspan: 1,
+                      rowspan: 1,
+                      covered: false,
+                    }));
+                    updateBlock(b.id, { table: { ...b.table, rows: [...b.table.rows, newRow] } }, true);
+                  }}
+                >
+                  {dict.addRow}
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn subtle"
+                  style={{ height: 26, fontSize: 11.5, padding: '0 9px' }}
+                  onClick={() => {
+                    if (!b.table) return;
+                    const nextRows = b.table.rows.map((r) => [
+                      ...r,
+                      { blocks: [createBlock('text')], colspan: 1, rowspan: 1, covered: false },
+                    ]);
+                    updateBlock(
+                      b.id,
+                      {
+                        table: {
+                          ...b.table,
+                          colWidths: [...b.table.colWidths, 140],
+                          rows: nextRows,
+                        },
+                      },
+                      true
+                    );
+                  }}
+                >
+                  {dict.addCol}
+                </button>
+                {b.table.rows.length > 1 && (
+                  <button
+                    type="button"
+                    className="pill-btn subtle"
+                    style={{ height: 26, fontSize: 11.5, padding: '0 9px' }}
+                    onClick={() => {
+                      if (!b.table || b.table.rows.length <= 1) return;
+                      updateBlock(
+                        b.id,
+                        { table: { ...b.table, rows: b.table.rows.slice(0, -1) } },
+                        true
+                      );
+                    }}
+                  >
+                    {dict.delRow}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {b.kind === 'grid' && (
+          <div className="block-grid-cols">
+            {b.children.map((col, ci) => (
+              <div key={col.id || ci} className="block-grid-col" style={{ flex: col.ratio || 1 }}>
+                {col.children.map((cb) => (
+                  <div key={cb.id} style={{ marginBottom: 4 }}>
+                    {cb.kind === 'image' && cb.resolvedUrl ? (
+                      <img
+                        src={cb.resolvedUrl}
+                        alt={cb.caption || ''}
+                        style={{ width: '100%', borderRadius: 8 }}
+                        onClick={() => setLightboxUrl(cb.resolvedUrl || null)}
+                      />
+                    ) : (
+                      <div dangerouslySetInnerHTML={{ __html: runsToHtml(cb.runs) }} />
+                    )}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {b.kind === 'board' && b.boardSvg && (
+          <div
+            className="block-code-card"
+            style={{ padding: 12, background: 'var(--bg-surface)', textAlign: 'center' }}
+            dangerouslySetInnerHTML={{ __html: b.boardSvg }}
+          />
+        )}
+
+        {b.kind === 'countdown' && (
+          <div className="block-callout" style={{ background: 'var(--callout-light-orange)', borderColor: 'var(--border-orange)' }}>
+            <span style={{ fontSize: 20 }}>⏳</span>
+            <div>
+              <strong>{b.countdownDate || 'Countdown'}</strong>
+            </div>
+          </div>
+        )}
+
+        {b.kind === 'file' && (
+          <div className="block-callout" style={{ background: 'var(--callout-light-gray)', borderColor: 'var(--border-gray)' }}>
+            <span style={{ fontSize: 19 }}>📎</span>
+            <div>
+              <strong>{b.fileName || b.src || 'Attachment'}</strong>
+            </div>
+          </div>
+        )}
+
+        {b.kind === 'dataTable' && (
+          <div className="block-callout" style={{ background: 'var(--callout-light-purple)', borderColor: 'var(--border-purple)' }}>
+            <span style={{ fontSize: 19 }}>🗂️</span>
+            <div>
+              <strong>{b.src || 'Embedded Database'}</strong>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <>
+      <div className="workspace-scroll">
+        {showFindBar && (
+          <div
+            style={{
+              maxWidth: 'var(--doc-max-width)',
+              margin: '0 auto 12px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '8px 12px',
+              borderRadius: 14,
+              background: 'var(--bg-sheet)',
+              border: '1px solid var(--line-strong)',
+              boxShadow: 'var(--shadow-card)',
+            }}
+          >
+            <IconSearch size={16} />
+            <input
+              className="field-input"
+              style={{ border: 'none', padding: '4px 6px', boxShadow: 'none' }}
+              value={findQuery}
+              onChange={(e) => setFindQuery(e.target.value)}
+              placeholder={dict.findPlaceholder}
+              autoFocus
+            />
+            <span style={{ fontSize: 12, color: 'var(--ink-muted)', whiteSpace: 'nowrap' }}>
+              {findMatches.size} {dict.matchesCount}
+            </span>
+            <button
+              className="icon-btn"
+              style={{ width: 30, height: 30 }}
+              onClick={() => {
+                setShowFindBar(false);
+                setFindQuery('');
+              }}
+            >
+              <IconClose size={15} />
+            </button>
+          </div>
+        )}
+
+        <article className="doc-paper">
+          {coverUrl && (
+            <div className="doc-cover-wrap">
+              <img
+                src={coverUrl}
+                alt="Document cover"
+                className="doc-cover-img"
+                style={{ objectPosition: `50% ${coverPosY}%` }}
+              />
+              <div className="doc-cover-scrim" />
+              {!doc.readOnly && (
+                <div className="doc-cover-actions">
+                  <button
+                    type="button"
+                    className="doc-cover-pill"
+                    onClick={() => setShowCoverPicker(true)}
+                  >
+                    {dict.changeCover}
+                  </button>
+                  <button
+                    type="button"
+                    className="doc-cover-pill"
+                    onClick={() => setRepositioningCover((v) => !v)}
+                  >
+                    {dict.repositionCover}
+                  </button>
+                  <button
+                    type="button"
+                    className="doc-cover-pill"
+                    onClick={async () => {
+                      setCover(null);
+                      setRepositioningCover(false);
+                      await api.updateDocumentMeta({ id: doc.id, clearCover: true }).catch(() => scheduleSave());
+                    }}
+                  >
+                    {dict.removeCover}
+                  </button>
+                </div>
+              )}
+              {repositioningCover && cover && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: 16,
+                    right: 16,
+                    bottom: 12,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    padding: '6px 12px',
+                    borderRadius: 99,
+                    background: 'rgba(18,20,22,0.7)',
+                    color: '#fff',
+                  }}
+                >
+                  <span style={{ fontSize: 12 }}>Y</span>
+                  <input
+                    type="range"
+                    min={-0.5}
+                    max={0.5}
+                    step={0.02}
+                    value={cover.y}
+                    style={{ flex: 1 }}
+                    onChange={(e) => {
+                      const nextY = parseFloat(e.target.value);
+                      setCover({ ...cover, y: nextY });
+                      scheduleSave();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="doc-cover-pill"
+                    onClick={() => {
+                      setRepositioningCover(false);
+                      void flushSave();
+                    }}
+                  >
+                    {dict.done}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="doc-inner">
+            <div className="doc-header-controls">
+              {icon && (
+                <button
+                  type="button"
+                  className={`doc-icon-badge ${coverUrl ? '' : 'no-cover'}`}
+                  onClick={() => !doc.readOnly && setShowIconPicker(true)}
+                  aria-label="Document icon"
+                >
+                  {icon}
+                </button>
+              )}
+              {!doc.readOnly && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginLeft: icon ? 4 : 0 }}>
+                  {!icon && (
+                    <button type="button" className="doc-meta-trigger" onClick={() => setShowIconPicker(true)}>
+                      <IconSparkle size={14} /> {dict.addIcon}
+                    </button>
+                  )}
+                  {!coverUrl && (
+                    <button type="button" className="doc-meta-trigger" onClick={() => setShowCoverPicker(true)}>
+                      <IconImage size={14} /> {dict.addCover}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="doc-meta-trigger"
+                    onClick={() => setShowFindBar((v) => !v)}
+                  >
+                    <IconSearch size={14} /> {dict.findInDoc}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <textarea
+              ref={titleRef}
+              className="doc-title-input"
+              value={title}
+              readOnly={doc.readOnly}
+              rows={1}
+              placeholder={dict.untitled}
+              onChange={(e) => {
+                setTitle(e.target.value);
+                scheduleSave();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  const first = blocks[0];
+                  if (first) editableRefs.current.get(first.id)?.focus();
+                }
+              }}
+            />
+
+            <div className="doc-meta-line">
+              <span>{doc.markdown ? dict.mdDocKind : dict.richDocKind}</span>
+              <span>·</span>
+              <span>
+                {doc.wordCount} {dict.wordsUnit}
+              </span>
+              {doc.tags.map((tag) => (
+                <span key={tag} className="doc-tag">
+                  #{tag}
+                </span>
+              ))}
+            </div>
+
+            {sourceMode ? (
+              <textarea
+                className="md-source-editor"
+                value={sourceText}
+                readOnly={!doc.markdown || doc.readOnly}
+                onChange={(e) => {
+                  setSourceText(e.target.value);
+                  scheduleSave();
+                }}
+                spellCheck={false}
+              />
+            ) : (
+              <div className="blocks-canvas">
+                {blocks.map((b, i) => renderBlock(b, i))}
+                {!doc.readOnly && (
+                  <button
+                    type="button"
+                    onClick={() => insertBlockAfter(blocks[blocks.length - 1]?.id ?? null, 'text')}
+                    style={{
+                      marginTop: 12,
+                      padding: '10px 4px',
+                      textAlign: 'left',
+                      color: 'var(--ink-muted)',
+                      fontSize: 13.5,
+                      opacity: 0.72,
+                    }}
+                  >
+                    + {dict.addBlock}…
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </article>
+      </div>
+
+      {!doc.readOnly && (
+        <div
+          className={`format-dock ${railCollapsed ? 'rail-collapsed' : ''} ${inspectorOpen ? 'inspector-open' : ''}`}
+          role="toolbar"
+          aria-label="Formatting toolbar"
+        >
+          <button
+            type="button"
+            className="dock-btn active"
+            onClick={() => setShowInsertSheet(true)}
+            aria-label={dict.addBlock}
+          >
+            <IconPlus size={17} />
+          </button>
+          <button
+            type="button"
+            className="dock-btn"
+            onClick={() => setShowTurnInto(true)}
+            style={{ fontSize: 12.5 }}
+          >
+            Aa
+          </button>
+          <span className="dock-sep" />
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('bold')}>
+            <strong>B</strong>
+          </button>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('italic')}>
+            <em>I</em>
+          </button>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('underline')}>
+            <u>U</u>
+          </button>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('strikeThrough')}>
+            <s>S</s>
+          </button>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('code')}>
+            <IconCode size={16} />
+          </button>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => setShowColorSheet(true)}>
+            <IconPalette size={16} />
+          </button>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('link')}>
+            <IconLink size={16} />
+          </button>
+          <span className="dock-sep" />
+          <button type="button" className="dock-btn" onClick={() => moveFocusedBlock(-1)} aria-label="Move up">
+            <IconArrowUp size={15} />
+          </button>
+          <button type="button" className="dock-btn" onClick={() => moveFocusedBlock(1)} aria-label="Move down">
+            <IconArrowDown size={15} />
+          </button>
+          {focusedBlockId && (
+            <button type="button" className="dock-btn" onClick={() => removeBlock(focusedBlockId)} aria-label={dict.delete}>
+              <IconTrash size={15} />
+            </button>
+          )}
+          <span className="dock-sep" />
+          <button
+            type="button"
+            className="dock-btn"
+            disabled={undoStack.length === 0}
+            style={{ opacity: undoStack.length ? 1 : 0.35 }}
+            onClick={handleUndo}
+            aria-label="Undo"
+          >
+            <IconUndo size={16} />
+          </button>
+          <button
+            type="button"
+            className="dock-btn"
+            disabled={redoStack.length === 0}
+            style={{ opacity: redoStack.length ? 1 : 0.35 }}
+            onClick={handleRedo}
+            aria-label="Redo"
+          >
+            <IconRedo size={16} />
+          </button>
+          <span className="dock-sep" />
+          <button
+            type="button"
+            className={`dock-btn ${sourceMode ? 'active' : ''}`}
+            style={{ fontSize: 12 }}
+            onClick={() => void toggleSourceMode()}
+          >
+            {sourceMode ? dict.richMode : dict.sourceMode}
+          </button>
+          <button
+            type="button"
+            className="dock-btn"
+            style={{ marginLeft: 'auto' }}
+            onClick={() => {
+              (document.activeElement as HTMLElement | null)?.blur?.();
+              void flushSave();
+            }}
+            aria-label="Hide keyboard"
+          >
+            <IconKeyboardHide size={17} />
+          </button>
+        </div>
+      )}
+
+      {/* PORTALED OVERLAYS (COVER, ICON, INSERT, TURN INTO, COLOR, LIGHTBOX) */}
+      {(showCoverPicker || showIconPicker || showInsertSheet || showTurnInto || showColorSheet || lightboxUrl) &&
+        createPortal(
+          <>
+            {showCoverPicker && (
+              <div className="modal-overlay" onClick={() => setShowCoverPicker(false)}>
+                <div className="modal-panel wide" onClick={(e) => e.stopPropagation()}>
+                  <div className="modal-head">
+                    <h3 className="modal-title">{dict.coverPickerTitle}</h3>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button type="button" className="pill-btn primary" onClick={() => void handlePickCoverPhoto()}>
+                        <IconImage size={15} /> {dict.uploadPhoto}
+                      </button>
+                      <button type="button" className="icon-btn" onClick={() => setShowCoverPicker(false)}>
+                        <IconClose size={18} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="modal-body">
+                    {COVER_SERIES.map((series) => (
+                      <div key={series.id}>
+                        <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink-muted)', letterSpacing: '0.04em' }}>
+                          {dict[series.labelKey]}
+                        </div>
+                        <div className="cover-thumb-grid">
+                          {series.items.map((name) => (
+                            <button
+                              key={name}
+                              type="button"
+                              className={`cover-thumb-btn ${cover?.src?.includes(name) ? 'active' : ''}`}
+                              onClick={() => void handleApplyPresetCover(name)}
+                            >
+                              <img
+                                src={name.startsWith('studio-') ? `/canvases/${name}.webp` : `/covers/thumb/${name}.jpg`}
+                                alt={name}
+                                loading="lazy"
+                              />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {showIconPicker && (
+              <div className="sheet-overlay" onClick={() => setShowIconPicker(false)}>
+                <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
+                  <div className="sheet-handle" />
+                  <div className="modal-head">
+                    <h3 className="modal-title">{dict.addIcon}</h3>
+                    {icon && (
+                      <button type="button" className="pill-btn danger" onClick={() => void handleSelectDocIcon(null)}>
+                        {dict.removeIcon}
+                      </button>
+                    )}
+                  </div>
+                  <div className="modal-body">
+                    <div className="emoji-grid">
+                      {DOC_ICONS.map((em) => (
+                        <button
+                          key={em}
+                          type="button"
+                          className="emoji-cell"
+                          onClick={() => void handleSelectDocIcon(em)}
+                        >
+                          {em}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {showInsertSheet && (
+              <div className="sheet-overlay" onClick={() => setShowInsertSheet(false)}>
+                <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
+                  <div className="sheet-handle" />
+                  <div className="modal-head">
+                    <h3 className="modal-title">{dict.addBlock}</h3>
+                    <button type="button" className="icon-btn" onClick={() => setShowInsertSheet(false)}>
+                      <IconClose size={18} />
+                    </button>
+                  </div>
+                  <div className="modal-body">
+                    <div className="tile-grid">
+                      {[
+                        { label: dict.blockParagraph, badge: '¶', action: () => insertBlockAfter(focusedBlockId, 'text') },
+                        { label: dict.blockH1, badge: 'H1', action: () => insertBlockAfter(focusedBlockId, 'heading', { level: 1 }) },
+                        { label: dict.blockH2, badge: 'H2', action: () => insertBlockAfter(focusedBlockId, 'heading', { level: 2 }) },
+                        { label: dict.blockH3, badge: 'H3', action: () => insertBlockAfter(focusedBlockId, 'heading', { level: 3 }) },
+                        { label: dict.blockTodo, badge: '☑', action: () => insertBlockAfter(focusedBlockId, 'todo', { done: false }) },
+                        { label: dict.blockBullet, badge: '•', action: () => insertBlockAfter(focusedBlockId, 'bullet') },
+                        { label: dict.blockOrdered, badge: '1.', action: () => insertBlockAfter(focusedBlockId, 'ordered') },
+                        { label: dict.blockCallout, badge: '💡', action: () => insertBlockAfter(focusedBlockId, 'callout') },
+                        { label: dict.blockQuote, badge: '❝', action: () => insertBlockAfter(focusedBlockId, 'quote') },
+                        { label: dict.blockCode, badge: '</>', action: () => insertBlockAfter(focusedBlockId, 'code', { lang: 'TypeScript' }) },
+                        {
+                          label: dict.blockMermaid,
+                          badge: '✦',
+                          action: () =>
+                            insertBlockAfter(focusedBlockId, 'code', {
+                              lang: 'Mermaid',
+                              runs: [{ text: 'flowchart LR\n  A[Idea] --> B[Draft]\n  B --> C[Ship]', marks: {} }],
+                            }),
+                        },
+                        { label: dict.blockTable, badge: '⊞', action: () => insertBlockAfter(focusedBlockId, 'table') },
+                        { label: dict.blockImage, badge: '🖼', action: () => void handleInsertPhotoBlock() },
+                        { label: dict.blockDivider, badge: '—', action: () => insertBlockAfter(focusedBlockId, 'divider') },
+                      ].map((tile) => (
+                        <button
+                          key={tile.label}
+                          type="button"
+                          className="tile-btn"
+                          onClick={() => {
+                            tile.action();
+                            setShowInsertSheet(false);
+                          }}
+                        >
+                          <span style={{ width: 24, textAlign: 'center', fontWeight: 700, color: 'var(--accent)' }}>
+                            {tile.badge}
+                          </span>
+                          <span>{tile.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {showTurnInto && (
+              <div className="sheet-overlay" onClick={() => setShowTurnInto(false)}>
+                <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
+                  <div className="sheet-handle" />
+                  <div className="modal-head">
+                    <h3 className="modal-title">{dict.turnInto}</h3>
+                    <button type="button" className="icon-btn" onClick={() => setShowTurnInto(false)}>
+                      <IconClose size={18} />
+                    </button>
+                  </div>
+                  <div className="modal-body">
+                    <div className="tile-grid">
+                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('text')}>¶ {dict.blockParagraph}</button>
+                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('heading', 1)}>H1 {dict.blockH1}</button>
+                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('heading', 2)}>H2 {dict.blockH2}</button>
+                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('heading', 3)}>H3 {dict.blockH3}</button>
+                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('todo')}>☑ {dict.blockTodo}</button>
+                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('bullet')}>• {dict.blockBullet}</button>
+                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('ordered')}>1. {dict.blockOrdered}</button>
+                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('quote')}>❝ {dict.blockQuote}</button>
+                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('callout')}>💡 {dict.blockCallout}</button>
+                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('code')}>{'</>'} {dict.blockCode}</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {showColorSheet && (
+              <div className="sheet-overlay" onClick={() => setShowColorSheet(false)}>
+                <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
+                  <div className="sheet-handle" />
+                  <div className="modal-head">
+                    <h3 className="modal-title">{dict.textColorLabel} &amp; {dict.highlightLabel}</h3>
+                    <button type="button" className="icon-btn" onClick={() => setShowColorSheet(false)}>
+                      <IconClose size={18} />
+                    </button>
+                  </div>
+                  <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                    <div>
+                      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 8 }}>
+                        {dict.textColorLabel}
+                      </div>
+                      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                        {INK_COLORS.map((c) => (
+                          <button
+                            key={c.key || 'def'}
+                            type="button"
+                            className="pill-btn"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => applySpanColor('tc', c.key)}
+                          >
+                            <span
+                              style={{
+                                width: 14,
+                                height: 14,
+                                borderRadius: '50%',
+                                background: c.key ? `var(--c-${c.key})` : 'var(--ink-primary)',
+                              }}
+                            />
+                            {c.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 8 }}>
+                        {dict.highlightLabel}
+                      </div>
+                      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                        {HIGHLIGHT_COLORS.map((c) => (
+                          <button
+                            key={c.key || 'none'}
+                            type="button"
+                            className="pill-btn"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => applySpanColor('bg', c.key)}
+                          >
+                            <span
+                              style={{
+                                width: 14,
+                                height: 14,
+                                borderRadius: 4,
+                                background: c.key ? `var(--hl-${c.key})` : 'transparent',
+                                border: '1px solid var(--line-strong)',
+                              }}
+                            />
+                            {c.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {lightboxUrl && (
+              <div className="lightbox-overlay" onClick={() => setLightboxUrl(null)}>
+                <img src={lightboxUrl} alt="Full preview" onClick={(e) => e.stopPropagation()} />
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ marginTop: 18, background: 'rgba(255,255,255,0.16)', color: '#fff', borderColor: 'rgba(255,255,255,0.28)' }}
+                  onClick={() => setLightboxUrl(null)}
+                >
+                  <IconClose size={15} /> {dict.done}
+                </button>
+              </div>
+            )}
+          </>,
+          document.body
+        )}
+    </>
+  );
+};

@@ -24,9 +24,14 @@ if s != 1: win = win.resize((round(win.width * s), round(win.height * s)), Image
 ww, wh = win.size; R = round(R * s)
 if a.flat:
     canvas = Image.new('RGB', (W, H), a.flat)
-else:  # the meadow keeps its pixels: nearest-neighbour, cover, centred
-    bg = Image.open(os.path.join(repo, 'assets', 'branding', 'meadow-bg.png')).convert('RGB'); k = max(W / bg.width, H / bg.height)
-    big = bg.resize((round(bg.width * k), round(bg.height * k)), Image.NEAREST)
+else:
+    photo = os.path.join(repo, 'assets', 'branding', 'readme-backdrop.webp')
+    if os.path.isfile(photo):
+        bg = Image.open(photo).convert('RGB'); k = max(W / bg.width, H / bg.height)
+        big = bg.resize((round(bg.width * k), round(bg.height * k)), Image.LANCZOS)
+    else:
+        bg = Image.open(os.path.join(repo, 'assets', 'branding', 'meadow-bg.png')).convert('RGB'); k = max(W / bg.width, H / bg.height)
+        big = bg.resize((round(bg.width * k), round(bg.height * k)), Image.NEAREST)
     ox, oy = (big.width - W) // 2, (big.height - H) // 2
     canvas = big.crop((ox, oy, ox + W, oy + H))
 if a.sidebar:

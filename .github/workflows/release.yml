@@ -447,16 +447,110 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  build-android:
+    name: Build Android (arm64-v8a & universal APKs)
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OH_MY_NOTES_COMMIT: ${{ github.sha }}
+      RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure Java 21, Android SDK/NDK & Rust targets
+        run: |
+          set -euo pipefail
+          if [ -n "${JAVA_HOME_21_X64:-}" ] && [ -x "$JAVA_HOME_21_X64/bin/java" ]; then
+            echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          fi
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then
+            sdkmanager="$(find "$sdk/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -n "$sdkmanager" ] && [ -x "$sdkmanager" ]; then
+            yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+            "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.3.13750724"
+          fi
+          if [ -d "$sdk/ndk/27.3.13750724" ]; then
+            echo "ANDROID_NDK_HOME=$sdk/ndk/27.3.13750724" >> "$GITHUB_ENV"
+          fi
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          java -version
+          node -v
+          npm -v
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-android-dist
+          cache-on-failure: true
+
+      - name: Configure Android release signing (optional)
+        id: sign
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && \
+             [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            ks_path="$RUNNER_TEMP/android-release.keystore"
+            (umask 077; printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks_path")
+            {
+              echo "ANDROID_KEYSTORE_PATH=$ks_path"
+              echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+              echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+              echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Android release keystore signing configured."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Android keystore secrets not configured; falling back to debug keystore signing."
+          fi
+
+      - name: Run Android Rust & Kotlin unit tests
+        run: |
+          set -euo pipefail
+          cargo test -p oh_my_notes_android
+          ./android/gradlew -p android testDebugUnitTest
+
+      - name: Build slimmed Android APKs (arm64-v8a + universal)
+        run: scripts/build-android.sh --release-apks --online
+
+      - name: Clean up Android signing keystore
+        if: always()
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_PATH:-}" ] && [ -f "$ANDROID_KEYSTORE_PATH" ]; then
+            rm -f "$ANDROID_KEYSTORE_PATH"
+          fi
+
+      - name: Upload Android release APKs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android
+          path: |
+            dist/android/oh-my-notes-${{ needs.preflight.outputs.version }}-android-arm64-v8a.apk
+            dist/android/oh-my-notes-${{ needs.preflight.outputs.version }}-android-universal.apk
+          if-no-files-found: error
+          retention-days: 30
+
   publish:
     name: Publish GitHub Release
-    needs: [preflight, build-macos, build-windows]
+    needs: [preflight, build-macos, build-windows, build-android]
     if: needs.preflight.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
     steps:
-      - name: Download all 4 platform release bundles
+      - name: Download all platform release bundles
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
@@ -469,6 +563,7 @@ jobs:
           TAG: ${{ needs.preflight.outputs.tag }}
           MACOS_SIGNED: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' && secrets.APPLE_NOTARY_KEY_BASE64 != '' && secrets.APPLE_NOTARY_KEY_ID != '' && secrets.APPLE_NOTARY_ISSUER_ID != '' }}
           WINDOWS_SIGNED: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' && secrets.WINDOWS_CERT_PASSWORD != '' }}
+          ANDROID_SIGNED: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
         run: |
           set -euo pipefail
           find release-assets -mindepth 2 -type f -exec mv -t release-assets {} +
@@ -481,6 +576,8 @@ jobs:
             "oh-my-notes-${VERSION}-windows-x64-portable.zip"
             "oh-my-notes-${VERSION}-windows-arm64-setup.exe"
             "oh-my-notes-${VERSION}-windows-arm64-portable.zip"
+            "oh-my-notes-${VERSION}-android-arm64-v8a.apk"
+            "oh-my-notes-${VERSION}-android-universal.apk"
           )
           for f in "${expected[@]}"; do
             if [ ! -f "release-assets/$f" ]; then
@@ -492,18 +589,20 @@ jobs:
           (cd release-assets && LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
-          python3 - "$VERSION" "$TAG" "$MACOS_SIGNED" "$WINDOWS_SIGNED" <<'PY'
+          python3 - "$VERSION" "$TAG" "$MACOS_SIGNED" "$WINDOWS_SIGNED" "$ANDROID_SIGNED" <<'PY'
           import sys
-          version, tag, mac_signed, win_signed = sys.argv[1:5]
+          version, tag, mac_signed, win_signed, android_signed = sys.argv[1:6]
           lines = [
               f"## Downloads — Oh-My-Notes {tag}",
               "",
-              "| Platform | Architecture | Installer | Archive / Portable |",
+              "| Platform | Architecture | Installer / Package | Archive / Portable |",
               "|---|---|---|---|",
               f"| **macOS** | Apple Silicon (`arm64`) | `oh-my-notes-{version}-macos-arm64.dmg` | `oh-my-notes-{version}-macos-arm64.zip` |",
               f"| **macOS** | Intel (`x86_64`) | `oh-my-notes-{version}-macos-x86_64.dmg` | `oh-my-notes-{version}-macos-x86_64.zip` |",
               f"| **Windows** | `x64` | `oh-my-notes-{version}-windows-x64-setup.exe` | `oh-my-notes-{version}-windows-x64-portable.zip` |",
               f"| **Windows** | `ARM64` | `oh-my-notes-{version}-windows-arm64-setup.exe` | `oh-my-notes-{version}-windows-arm64-portable.zip` |",
+              f"| **Android** | `arm64-v8a` (Recommended) | `oh-my-notes-{version}-android-arm64-v8a.apk` | — |",
+              f"| **Android** | Universal (`arm64-v8a`, `armeabi-v7a`, `x86_64`) | `oh-my-notes-{version}-android-universal.apk` | — |",
               "",
               "Verify downloads against `SHA256SUMS.txt`:",
               "- macOS / Linux: `shasum -a 256 -c SHA256SUMS.txt`",
@@ -518,6 +617,11 @@ jobs:
               lines += [
                   "",
                   "> **Windows note:** This build is unsigned. If SmartScreen prompts on first launch, choose **More info → Run anyway**.",
+              ]
+          if android_signed != "true":
+              lines += [
+                  "",
+                  "> **Android note:** This build is signed with a temporary debug keystore. Configure `ANDROID_KEYSTORE_*` repository secrets for persistent release signatures.",
               ]
           with open("release-notes.md", "w", encoding="utf-8") as fh:
               fh.write("\n".join(lines) + "\n")
@@ -542,4 +646,6 @@ jobs:
             release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-x64-portable.zip
             release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-arm64-setup.exe
             release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-windows-arm64-portable.zip
+            release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-android-arm64-v8a.apk
+            release-assets/oh-my-notes-${{ needs.preflight.outputs.version }}-android-universal.apk
             release-assets/SHA256SUMS.txt

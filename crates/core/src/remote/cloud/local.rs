@@ -15,9 +15,9 @@ use std::sync::Arc;
 pub const DEFAULT_API: &str = "";
 pub const BATCH_FILES: usize = if cfg!(test) { 50 } else { 500 };
 pub const BATCH_BYTES: u64 = 200 * 1024 * 1024;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
 const KEYCHAIN_SERVICE: &str = "app.ohmynotes.cloud";
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
 const LEGACY_KEYCHAIN_SERVICE: &str = "app.ohmynote.cloud";
 pub const LOCKED: &str = "this folder is end-to-end encrypted: unlock it on this device (pair it with another device, or enter the recovery key)";
 const PAIR_MS: u64 = 10 * 60_000;
@@ -389,9 +389,9 @@ impl Home {
     #[cfg(target_os = "ios")]
     fn legacy_entry_for(&self, account: &str) -> Option<keyring_core::Entry> { self.entry_in(LEGACY_KEYCHAIN_SERVICE, account) }
     #[cfg(target_os = "android")]
-    fn entry_for(&self, account: &str) -> Option<keyring_core::Entry> { if self.keychain { keyring_core::Entry::new(KEYCHAIN_SERVICE, account).ok() } else { None } }
+    fn entry_for(&self, _account: &str) -> Option<NoKeychain> { None }
     #[cfg(target_os = "android")]
-    fn legacy_entry_for(&self, account: &str) -> Option<keyring_core::Entry> { if self.keychain { keyring_core::Entry::new(LEGACY_KEYCHAIN_SERVICE, account).ok() } else { None } }
+    fn legacy_entry_for(&self, _account: &str) -> Option<NoKeychain> { None }
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     fn entry_for(&self, account: &str) -> Option<keyring::Entry> { if self.keychain { keyring::Entry::new(KEYCHAIN_SERVICE, account).ok() } else { None } }
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
@@ -663,8 +663,18 @@ impl Home {
 
 impl Default for Home { fn default() -> Self { Home::new() } }
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(target_os = "ios")]
 type KeychainEntry = keyring_core::Entry;
+#[cfg(target_os = "android")]
+type KeychainEntry = NoKeychain;
+#[cfg(target_os = "android")]
+struct NoKeychain;
+#[cfg(target_os = "android")]
+impl NoKeychain {
+    fn get_password(&self) -> std::result::Result<String, ()> { Err(()) }
+    fn set_password(&self, _: &str) -> std::result::Result<(), ()> { Err(()) }
+    fn delete_credential(&self) -> std::result::Result<(), ()> { Ok(()) }
+}
 #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
 type KeychainEntry = keyring::Entry;
 #[cfg(target_family = "wasm")]

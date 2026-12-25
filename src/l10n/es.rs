@@ -3153,4 +3153,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("非常强", "Muy fuerte"),
     ("验证当前密码后，为「{}」重新加密并更新密码。", "Verifica tu contraseña actual para volver a cifrar «{}» con una nueva contraseña."),
     ("默认关闭且严格按需触发。除非你在选区上主动调用 AI 改写，否则任何笔记内容都不会发出网络请求。", "Desactivado por defecto y bajo demanda. Ningún texto de tus notas sale del dispositivo salvo que actives explícitamente la reescritura con IA."),
+    ("工作台氛围", "Ambiente del espacio"),
+    ("日光草甸", "Pradera soleada"),
+    ("青岚晨雾", "Niebla celadón"),
+    ("暖白宣纸", "Papel cálido"),
+    ("纯净画室", "Estudio limpio"),
+    ("黑曜夜读", "Noche obsidiana"),
+    ("星夜林岚", "Cresta nocturna"),
 ];

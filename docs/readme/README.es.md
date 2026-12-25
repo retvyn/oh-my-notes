@@ -5,8 +5,8 @@
 <h1 align="center">Oh-My-Notes</h1>
 
 <p align="center">
-  <b>Notas rápidas y locales que viven como archivos reales en tu equipo.</b><br>
-  Un espacio de trabajo nativo en Rust + GPUI para macOS y Windows: Markdown enriquecido, anotaciones a mano alzada, pizarras Excalidraw, bases de datos SQLite multivista, Web Clipper y herramientas para agentes de IA. Gratis, de código abierto y sin telemetría.
+  <b>Notas rápidas y locales que viven como archivos reales en tu dispositivo.</b><br>
+  Un espacio de trabajo nativo en Rust + GPUI para macOS y Windows, acompañado de un estudio ligero para teléfonos y tabletas Android impulsado por el mismo núcleo Rust: Markdown enriquecido, anotaciones a mano alzada, pizarras Excalidraw, bases de datos SQLite multivista, Web Clipper y herramientas para agentes de IA. Gratis, de código abierto y sin telemetría.
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 <p align="center">
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="https://img.shields.io/github/v/release/retvyn/oh-my-notes?label=release&color=2f6feb" alt="Última versión"></a>
   <a href="https://github.com/retvyn/oh-my-notes/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/retvyn/oh-my-notes/ci.yml?branch=main&label=CI" alt="Estado de CI"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20arm64%20%26%20Intel%20%7C%20Windows%20x64%20%26%20ARM64-lightgrey" alt="macOS arm64 e Intel, Windows x64 y ARM64">
+  <img src="https://img.shields.io/badge/platform-macOS%20arm64%20%26%20Intel%20%7C%20Windows%20x64%20%26%20ARM64%20%7C%20Android%20arm64--v8a%20%26%20Universal-lightgrey" alt="macOS arm64 e Intel, Windows x64 y ARM64, Android arm64-v8a y Universal">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="Construido con Rust y GPUI">
   <a href="../../LICENSE"><img src="https://img.shields.io/github/license/retvyn/oh-my-notes?color=green" alt="Licencia MIT"></a>
 </p>
@@ -25,6 +25,8 @@
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="../../docs/images/download-macos.svg" height="54" alt="Descargar para macOS — Apple Silicon e Intel"></a>
   &nbsp;
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="../../docs/images/download-windows.svg" height="54" alt="Descargar para Windows — x64 y ARM64"></a>
+  &nbsp;
+  <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="../../docs/images/download-android.svg" height="54" alt="Descargar para Android — arm64-v8a y Universal"></a>
 </p>
 
 <p align="center">
@@ -86,7 +88,7 @@ Inserta pizarras compatibles con Excalidraw en cualquier nota o guarda archivos 
 
 - **Espacios, pestañas y paneles divididos:** **Espacios** con color (`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`) y **Favoritos globales**, pestañas fijadas (`⌘T` / `⌘⇧T`), división horizontal y vertical ajustable, multiventana, Siempre visible (Always-on-Top) y Notas rápidas en macOS (`⌥ Space`).
 - **Carpetas reales, búsqueda y protección:** Pilas de tarjetas o listas ordenables, carpetas anidadas con arrastre reversible, edición directa de `.md` y `.mdz`, búsqueda de texto completo en el espacio activo (`⌘J`) con revelación automática en la barra lateral, buscar y reemplazar con expresiones regulares, **bloqueo de documentos y carpetas** (protección de solo lectura del sistema), **cifrado XChaCha20-Poly1305 para documentos y carpetas** (ocultos en búsquedas y vistas previas mientras estén bloqueados, con autobloqueo por inactividad) y retención configurable de la papelera.
-- **Cristal nativo, temas y 10 idiomas:** Translucidez nativa de macOS Liquid Glass / Vibrancy y Windows DWM, 4 temas (**Feishu**, **Craft**, **Notion**, **Obsidian**), 5 **tonos de papel**, modo oscuro adaptativo (`⌃⌘D`), CSS personalizado con recarga en vivo ([docs/THEMES.md](../../docs/THEMES.md)), 10 idiomas de interfaz (incluido árabe RTL) y atajos reasignables (`⌘ /`).
+- **Cristal nativo, ambientes, temas y 10 idiomas:** Translucidez nativa de macOS Liquid Glass / Vibrancy y Windows DWM, 6 **ambientes del espacio** (**Pradera soleada**, **Niebla celadón**, **Papel cálido**, **Estudio limpio**, **Noche obsidiana**, **Cresta nocturna**) con paisajes fotorrealistas en escritorio y Android, 4 temas de documento (**Feishu**, **Craft**, **Notion**, **Obsidian**), 5 **tonos de papel**, modo oscuro adaptativo (`⌃⌘D`), CSS personalizado con recarga en vivo ([docs/THEMES.md](../../docs/THEMES.md)), 10 idiomas de interfaz (incluido árabe RTL) y atajos reasignables (`⌘ /`).
 - **Importación, exportación e historial:** Importación no destructiva desde **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** o cualquier carpeta Markdown; exportación a **Word (`.docx`)**, **EPUB (`.epub`)**, paquetes autocontenidos **`.mdz`**, Markdown, HTML, SVG, PDF o impresión; instantáneas locales automáticas (hasta 30) con vista de diferencias/restauración en línea y `omn assets clean`.
 
 ## Descargas
@@ -97,10 +99,13 @@ Inserta pizarras compatibles con Excalidraw en cualquier nota o guarda archivos 
 | **macOS** | Intel (`x86_64`) | `macos-x86_64.dmg` · `macos-x86_64.zip` | macOS 13+ |
 | **Windows** | `x64` | `windows-x64-setup.exe` · `windows-x64-portable.zip` | Windows 10 (1809)+ |
 | **Windows** | `ARM64` | `windows-arm64-setup.exe` · `windows-arm64-portable.zip` | Windows 10/11 ARM64 |
+| **Android** | `arm64-v8a` *(Recomendado)* | `android-arm64-v8a.apk` | Android 8.0+ (API 26+) |
+| **Android** | Universal (`arm64-v8a`, `armeabi-v7a`, `x86_64`) | `android-universal.apk` | Android 8.0+ (API 26+) |
 
 - **macOS:** Abre el `.dmg` correspondiente y arrastra **Oh My Notes** a Aplicaciones (el `.zip` contiene la misma `.app`).
 - **Instalador de Windows (`-setup.exe`):** Instala por usuario, añade `omn.exe` al `PATH` y nunca borra tus notas al desinstalar (pulsa **Más información → Ejecutar de todas formas** si aparece SmartScreen).
 - **Windows portátil (`-portable.zip`):** Descomprime y ejecuta `oh_my_notes.exe`; los ajustes y cachés se guardan al lado en `data/`.
+- **Android (`.apk`):** Instala `android-arm64-v8a.apk` (~8.6 MB) en teléfonos y tabletas ARM de 64 bits modernos, o `android-universal.apk` (~21 MB) en dispositivos ARM de 32 bits o `x86_64` y emuladores. Comparte el mismo motor Rust `fdl_core` con diseño adaptable automático para tableta/móvil, documentos enriquecidos, pizarras, bases de datos SQLite, sincronización WebDAV/S3/Cloudflare y copia local Zip64.
 
 Los binarios y `SHA256SUMS.txt` se publican en [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases); la compilación desde el código fuente se detalla en [docs/BUILD_PLATFORMS.md](../../docs/BUILD_PLATFORMS.md). En el primer inicio se abre una carpeta **Oh My Notes** en Documentos con una guía interactiva **Getting started** sin modificar archivos existentes.
 
@@ -152,7 +157,7 @@ Tiempo de fotograma en 100 operaciones consecutivas sobre un documento mixto de 
 | Retroceso | **4.99 ms** | 5.55 ms |
 | Desplazamiento | **2.08 ms** | 4.14 ms |
 
-**Tamaño:** paquete macOS de ~18 MB · instalador Windows de ~14 MB · sin demonio en segundo plano.
+**Tamaño:** paquete macOS de ~18 MB · instalador Windows de ~14 MB · APK Android `arm64-v8a` de ~8.6 MB · sin demonio en segundo plano.
 
 **Motor central y verificación:** Búsqueda SIMD sin asignaciones (~0.09–0.11 ms en documentos de 1.35 MB; 26× más rápida en CJK / 5× en ASCII), Myers diff (hasta 35× más rápido), alternancia de marcas en un bloque (>1 000× más rápida), copias locales Zip64 a ~1.3 GB/s, además de **69 pruebas formales de invariantes en Z3** (`formal/z3/verify.sh`) y pruebas basadas en propiedades del historial de errores.
 
@@ -166,6 +171,7 @@ Tiempo de fotograma en 100 operaciones consecutivas sobre un documento mixto de 
 | `fdl_core` | `crates/core` | Núcleo sin GPUI para documentos, Markdown/DocxXML, bases de datos SQLite, pizarras, Mermaid, Web Clipper y sincronización/copias |
 | `oh_my_notes_cli` | `crates/cli` | CLI `omn` independiente, motor de scripts JS y servidor MCP |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Adaptador de consola de Windows empaquetado como `omn.exe` |
+| `oh_my_notes_android` | `crates/android` | Núcleo nativo JNI (`cdylib`) para la aplicación de teléfonos y tabletas Android (`android/` + `android-web/`) |
 
 ## Contribuir
 

@@ -2,7 +2,7 @@
 # disk, import and export. No GPUI, so it builds and tests on its own.
 [package]
 name = "fdl_core"
-version = "0.0.7"
+version = "0.0.8"
 edition = "2024"
 description = "The document engine behind Oh My Notes: model, DocxXML, editing core, library"
 license = "MIT"
@@ -78,7 +78,7 @@ icu_provider = { version = "2.4.0", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp"] }
 # Which agent runs the CLI: the processes above it (`provenance::ancestors`).
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "android"))'.dependencies]
 libc = "0.2"
 
 [lints]

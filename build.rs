@@ -49,7 +49,7 @@ END
     println!("cargo:rustc-link-arg-bin=oh_my_notes={}", resource.display());
 }
 
-const SKIP: &[&str] = &["branding/app-icon-dev.png", "branding/app-icon.png", "branding/app-icon.ico", "branding/meadow-bg.png", "themes/"];
+const SKIP: &[&str] = &["branding/app-icon-dev.png", "branding/app-icon.png", "branding/app-icon.ico", "branding/meadow-bg.png", "branding/readme-backdrop.webp", "themes/"];
 
 fn embed(source: &str, output: &str, skip: &[&str]) {
     let root = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join(source);

@@ -257,6 +257,234 @@ pub fn with_paper_preset<R>(p: PaperPreset, f: impl FnOnce() -> R) -> R {
     r
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkbenchAtmosphere {
+    #[default]
+    Default,
+    Meadow,
+    Mist,
+    Paper,
+    Studio,
+    Obsidian,
+    Nocturne,
+}
+
+impl WorkbenchAtmosphere {
+    pub const ALL: [Self; 7] = [
+        Self::Default,
+        Self::Meadow,
+        Self::Mist,
+        Self::Paper,
+        Self::Studio,
+        Self::Obsidian,
+        Self::Nocturne,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Default => "",
+            Self::Meadow => "meadow",
+            Self::Mist => "mist",
+            Self::Paper => "paper",
+            Self::Studio => "studio",
+            Self::Obsidian => "obsidian",
+            Self::Nocturne => "nocturne",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "meadow" => Self::Meadow,
+            "mist" => Self::Mist,
+            "paper" => Self::Paper,
+            "studio" => Self::Studio,
+            "obsidian" | "obsidian-dark" => Self::Obsidian,
+            "nocturne" | "midnight" => Self::Nocturne,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Default, false) => "默认",
+            (Self::Default, true) => "Default",
+            (Self::Meadow, false) => "日光草甸",
+            (Self::Meadow, true) => "Sunlit Meadow",
+            (Self::Mist, false) => "青岚晨雾",
+            (Self::Mist, true) => "Celadon Mist",
+            (Self::Paper, false) => "暖白宣纸",
+            (Self::Paper, true) => "Warm Paper",
+            (Self::Studio, false) => "纯净画室",
+            (Self::Studio, true) => "Crisp Studio",
+            (Self::Obsidian, false) => "黑曜夜读",
+            (Self::Obsidian, true) => "Obsidian Night",
+            (Self::Nocturne, false) => "星夜林岚",
+            (Self::Nocturne, true) => "Nocturne Ridge",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self != Self::Default
+    }
+
+    pub fn image_path(self) -> Option<&'static str> {
+        match self {
+            Self::Meadow => Some("canvases/studio-meadow.webp"),
+            Self::Mist => Some("canvases/studio-mist.webp"),
+            Self::Nocturne => Some("canvases/studio-nocturne.webp"),
+            _ => None,
+        }
+    }
+
+    pub fn preferred_appearance(self) -> Option<&'static str> {
+        match self {
+            Self::Meadow | Self::Mist | Self::Paper | Self::Studio => Some("light"),
+            Self::Obsidian | Self::Nocturne => Some("dark"),
+            Self::Default => None,
+        }
+    }
+
+    pub fn backdrop_hex(self, dark: bool) -> u32 {
+        match (self, dark) {
+            (Self::Meadow, false) => 0xE3EBD8,
+            (Self::Meadow, true) => 0x141B17,
+            (Self::Mist, false) => 0xE3ECE9,
+            (Self::Mist, true) => 0x131B1C,
+            (Self::Paper, false) => 0xF2EEE5,
+            (Self::Paper, true) => 0x1D1A16,
+            (Self::Studio, false) => 0xF4F5F7,
+            (Self::Studio, true) => 0x15171B,
+            (Self::Obsidian, false) => 0xE6E9F0,
+            (Self::Obsidian, true) => 0x101216,
+            (Self::Nocturne, false) => 0xDCE3ED,
+            (Self::Nocturne, true) => 0x0F1722,
+            (Self::Default, false) => 0xF5F5F7,
+            (Self::Default, true) => 0x1B1B1D,
+        }
+    }
+
+    pub fn preview_sheet_hex(self, dark: bool) -> u32 {
+        match (self, dark) {
+            (Self::Meadow, false) => 0xFDFCF8,
+            (Self::Meadow, true) => 0x181F1C,
+            (Self::Mist, false) => 0xFCFDFC,
+            (Self::Mist, true) => 0x161E20,
+            (Self::Paper, false) => 0xFCFBF7,
+            (Self::Paper, true) => 0x25211C,
+            (Self::Studio, false) => 0xFFFFFF,
+            (Self::Studio, true) => 0x1C1E24,
+            (Self::Obsidian, false) => 0xF8F9FB,
+            (Self::Obsidian, true) => 0x191C23,
+            (Self::Nocturne, false) => 0xF6F8FC,
+            (Self::Nocturne, true) => 0x161C26,
+            (Self::Default, false) => 0xFFFFFF,
+            (Self::Default, true) => 0x232326,
+        }
+    }
+
+    pub fn scrim_color(self, dark: bool) -> Option<Hsla> {
+        match (self, dark) {
+            (Self::Meadow, false) => Some(crate::theme::rgbaf(251, 250, 246, 0.24)),
+            (Self::Meadow, true) => Some(crate::theme::rgbaf(12, 17, 15, 0.48)),
+            (Self::Mist, false) => Some(crate::theme::rgbaf(246, 251, 249, 0.24)),
+            (Self::Mist, true) => Some(crate::theme::rgbaf(12, 18, 20, 0.46)),
+            (Self::Nocturne, false) => Some(crate::theme::rgbaf(245, 248, 252, 0.32)),
+            (Self::Nocturne, true) => Some(crate::theme::rgbaf(10, 15, 24, 0.28)),
+            _ => None,
+        }
+    }
+
+    pub fn sidebar_surface(self, dark: bool, glass_opacity: f32) -> Hsla {
+        let t = if glass_opacity.is_finite() { glass_opacity.clamp(0., 1.) } else { crate::theme::DEFAULT_GLASS_OPACITY };
+        let alpha = if t >= 0.999 { 1. } else { (0.54 + 0.46 * t.powf(0.60)).clamp(0.54, 1.) };
+        match (self, dark) {
+            (Self::Meadow, false) => crate::theme::rgbaf(253, 251, 246, alpha),
+            (Self::Meadow, true) => crate::theme::rgbaf(18, 23, 21, (alpha + 0.04).min(1.)),
+            (Self::Mist, false) => crate::theme::rgbaf(247, 252, 250, alpha),
+            (Self::Mist, true) => crate::theme::rgbaf(17, 23, 25, (alpha + 0.04).min(1.)),
+            (Self::Nocturne, false) => crate::theme::rgbaf(245, 248, 252, (alpha + 0.04).min(1.)),
+            (Self::Nocturne, true) => crate::theme::rgbaf(16, 22, 32, alpha),
+            _ => paper_rgb(self.backdrop_hex(dark)),
+        }
+    }
+
+    pub fn page_surface(self, base: Hsla, dark: bool, is_gallery: bool, custom_paper: bool, glass_opacity: f32, whole_app: bool) -> Hsla {
+        if !self.is_active() {
+            return base;
+        }
+        if self.image_path().is_some() {
+            let t = if glass_opacity.is_finite() { glass_opacity.clamp(0., 1.) } else { crate::theme::DEFAULT_GLASS_OPACITY };
+            let alpha = if t >= 0.999 {
+                1.
+            } else if is_gallery {
+                let floor = if dark { 0.54 } else { 0.50 };
+                (floor + (1. - floor) * t.powf(0.65)).clamp(floor, 1.)
+            } else if whole_app {
+                let floor = if dark { 0.68 } else { 0.66 };
+                (floor + (1. - floor) * t.powf(0.62)).clamp(floor, 1.)
+            } else {
+                let floor = 0.84;
+                (floor + (1. - floor) * t.powf(0.60)).clamp(floor, 1.)
+            };
+            let surface = if custom_paper { base } else { paper_rgb(self.preview_sheet_hex(dark)) };
+            return Hsla { a: alpha, ..surface };
+        }
+        if custom_paper {
+            return base;
+        }
+        paper_rgb(self.preview_sheet_hex(dark))
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Default => 0,
+            Self::Meadow => 1,
+            Self::Mist => 2,
+            Self::Paper => 3,
+            Self::Studio => 4,
+            Self::Obsidian => 5,
+            Self::Nocturne => 6,
+        }
+    }
+
+    fn from_code(v: u32) -> Self {
+        match v {
+            1 => Self::Meadow,
+            2 => Self::Mist,
+            3 => Self::Paper,
+            4 => Self::Studio,
+            5 => Self::Obsidian,
+            6 => Self::Nocturne,
+            _ => Self::Default,
+        }
+    }
+}
+
+static WORKBENCH_ATMOSPHERE: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+thread_local! { static TEST_ATMOSPHERE: std::cell::Cell<Option<WorkbenchAtmosphere>> = const { std::cell::Cell::new(None) }; }
+
+pub fn workbench_atmosphere() -> WorkbenchAtmosphere {
+    #[cfg(test)]
+    if let Some(a) = TEST_ATMOSPHERE.with(|t| t.get()) { return a }
+    WorkbenchAtmosphere::from_code(WORKBENCH_ATMOSPHERE.load(Ordering::Relaxed))
+}
+
+pub fn set_workbench_atmosphere(pref: &str) {
+    let code = WorkbenchAtmosphere::parse(pref).code();
+    if WORKBENCH_ATMOSPHERE.swap(code, Ordering::Relaxed) != code {
+        touch();
+    }
+}
+
+#[cfg(test)]
+pub fn with_workbench_atmosphere<R>(a: WorkbenchAtmosphere, f: impl FnOnce() -> R) -> R {
+    let was = TEST_ATMOSPHERE.with(|t| t.replace(Some(a)));
+    let r = f();
+    TEST_ATMOSPHERE.with(|t| t.set(was));
+    r
+}
+
 fn paper_rgb(v: u32) -> Hsla {
     gpui::rgb(v).into()
 }
@@ -1421,5 +1649,33 @@ mod tests {
         });
         crate::theme::set_space_dark_override(prev_dark);
         crate::theme::set_active_space_theme(prev_tint.map(|c| (c, prev_int)));
+    }
+
+    #[test]
+    fn workbench_atmosphere_assets_and_surfaces() {
+        assert_eq!(WorkbenchAtmosphere::ALL.len(), 7);
+        assert!(!WorkbenchAtmosphere::Default.is_active());
+        assert_eq!(WorkbenchAtmosphere::parse("obsidian-dark"), WorkbenchAtmosphere::Obsidian);
+        assert_eq!(WorkbenchAtmosphere::parse("midnight"), WorkbenchAtmosphere::Nocturne);
+        for atmo in WorkbenchAtmosphere::ALL {
+            assert_eq!(WorkbenchAtmosphere::parse(atmo.id()), atmo);
+            assert!(!atmo.label(false).is_empty() && !atmo.label(true).is_empty());
+            if let Some(path) = atmo.image_path() {
+                assert!(crate::assets::get(path).is_some(), "missing embedded atmosphere asset {path}");
+                assert!(atmo.scrim_color(false).is_some() && atmo.scrim_color(true).is_some());
+                let gallery = atmo.page_surface(paper_rgb(0xFFFFFF), false, true, false, 0.25, false);
+                let doc = atmo.page_surface(paper_rgb(0xFFFFFF), false, false, false, 0.25, false);
+                let doc_whole = atmo.page_surface(paper_rgb(0xFFFFFF), false, false, false, 0.25, true);
+                let doc_solid = atmo.page_surface(paper_rgb(0xFFFFFF), false, false, false, 1.0, true);
+                let sb_clear = atmo.sidebar_surface(false, 0.0);
+                let sb_mid = atmo.sidebar_surface(false, 0.25);
+                let sb_solid = atmo.sidebar_surface(false, 1.0);
+                assert!(gallery.a < doc.a && doc_whole.a < doc.a && (doc_solid.a - 1.0).abs() < 1e-4);
+                assert!(sb_clear.a < sb_mid.a && sb_mid.a < sb_solid.a && (sb_solid.a - 1.0).abs() < 1e-4);
+            }
+        }
+        with_workbench_atmosphere(WorkbenchAtmosphere::Meadow, || {
+            assert_eq!(workbench_atmosphere(), WorkbenchAtmosphere::Meadow);
+        });
     }
 }

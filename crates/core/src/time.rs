@@ -94,7 +94,19 @@ pub fn local_offset() -> i64 {
 #[cfg(target_family = "wasm")]
 fn system_offset() -> i64 { -(js_sys::Date::new_0().get_timezone_offset() as i64) * 60 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(target_os = "android")]
+fn system_offset() -> i64 {
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return 8 * 3600;
+        }
+        tm.tm_gmtoff as i64
+    }
+}
+
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
 fn system_offset() -> i64 {
     let mut date = std::process::Command::new("date");
     #[cfg(target_os = "windows")]

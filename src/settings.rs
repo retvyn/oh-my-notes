@@ -116,6 +116,8 @@ pub struct Preferences {
     #[serde(default)]
     pub paper_preset: String,
     #[serde(default)]
+    pub workbench_atmosphere: String,
+    #[serde(default)]
     pub sidebar_density: String,
     #[serde(default)]
     pub emoji_style: String,
@@ -315,7 +317,7 @@ fn system_lang() -> Lang {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), update_offered: String::new(), close_to_tray: true, tray_hinted: false, motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, folder_name_unfolds: true, browser: String::new(), opaque_window: false, glass_opacity: None, glass_whole_app: false, paper_preset: String::new(), sidebar_density: String::new(), emoji_style: String::new(), hide_outline: false, outline_right: false, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), line_height: String::new(), para_gap: String::new(), title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), local_backup_dir: String::new(), local_backup_interval_hours: 0, local_backup_max_count: 0, local_backup_last_at: 0, typewriter: false, paragraph_focus: false, insert_menu: String::new(), link_schemes: vec![], vim: false, vim_ime: true, spell_check: false, grammar_check: false, spell_lang: String::new(), doc_info: false, doc_props: false, smooth_caret: false, page_numbers: false, image_width: String::new(), image_align: String::new(), code_wrap: false, last_code_lang: String::new(), last_code_wrap: None, code_indent: String::new(), md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, paste_plain: false, custom_colors: vec![], last_colors: None, color_presets: vec![], board_top_picks: Default::default(), board: Default::default() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), update_offered: String::new(), close_to_tray: true, tray_hinted: false, motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, folder_name_unfolds: true, browser: String::new(), opaque_window: false, glass_opacity: None, glass_whole_app: false, paper_preset: String::new(), workbench_atmosphere: String::new(), sidebar_density: String::new(), emoji_style: String::new(), hide_outline: false, outline_right: false, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), line_height: String::new(), para_gap: String::new(), title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), local_backup_dir: String::new(), local_backup_interval_hours: 0, local_backup_max_count: 0, local_backup_last_at: 0, typewriter: false, paragraph_focus: false, insert_menu: String::new(), link_schemes: vec![], vim: false, vim_ime: true, spell_check: false, grammar_check: false, spell_lang: String::new(), doc_info: false, doc_props: false, smooth_caret: false, page_numbers: false, image_width: String::new(), image_align: String::new(), code_wrap: false, last_code_lang: String::new(), last_code_wrap: None, code_indent: String::new(), md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, paste_plain: false, custom_colors: vec![], last_colors: None, color_presets: vec![], board_top_picks: Default::default(), board: Default::default() }
     }
 }
 
@@ -422,6 +424,7 @@ fn apply(p: Preferences) {
     *SPELL_LANG.write().unwrap_or_else(|e| e.into_inner()) = p.spell_lang.clone();
     themes::select(&p.theme_id());
     themes::set_paper_preset(&p.paper_preset);
+    themes::set_workbench_atmosphere(&p.workbench_atmosphere);
     themes::set_doc_font(&p.doc_family);
     themes::set_doc_size(&p.doc_size);
     themes::set_spacing(&p.line_height, &p.para_gap);
@@ -564,7 +567,7 @@ fn for_each_editor(this: &mut Workspace, cx: &mut Context<Workspace>, f: impl Fn
 pub(crate) fn apply_reloaded(this: &mut Workspace, old: &Preferences, cx: &mut Context<Workspace>) {
     let p = prefs();
     if p.appearance != old.appearance { apply_appearance(&p.appearance); sync_dark(cx); }
-    if (p.effective_glass_opacity() - old.effective_glass_opacity()).abs() > 1e-4 || p.glass_whole_app != old.glass_whole_app {
+    if (p.effective_glass_opacity() - old.effective_glass_opacity()).abs() > 1e-4 || p.glass_whole_app != old.glass_whole_app || p.workbench_atmosphere != old.workbench_atmosphere {
         cx.defer(|cx| {
             for w in cx.windows() {
                 if let Some(h) = w.downcast::<Workspace>() {
@@ -1112,6 +1115,13 @@ fn paper_preset_label(preset: themes::PaperPreset) -> &'static str {
     }
 }
 
+fn workbench_atmosphere_label(atmo: themes::WorkbenchAtmosphere) -> &'static str {
+    match lang() {
+        Lang::Zh | Lang::En => atmo.label(english()),
+        l => crate::l10n::get(l, atmo.label(false)).unwrap_or_else(|| atmo.label(true)),
+    }
+}
+
 pub(crate) fn sync_drive_label(path: &std::path::Path) -> Option<&'static str> {
     match fdl_core::store::sync_drive(path)?.as_str() {
         "icloud" => Some("iCloud"),
@@ -1445,6 +1455,91 @@ impl Workspace {
             tr("将窗口磨砂通透效果从侧栏扩展到文档画布和设置窗口。", "Extend window translucency beyond the sidebar to the note canvas and settings window.")
         };
         row(tr("应用到整个应用", "Apply to entire app"), desc(detail), control)
+    }
+
+    fn workbench_atmosphere_row(&self, cx: &mut Context<Self>) -> Div {
+        let g = crate::design::geo();
+        let active = themes::WorkbenchAtmosphere::parse(&prefs().workbench_atmosphere);
+        let dark = theme::dark();
+        let mut cards = div().w_full().flex().flex_wrap().items_center().gap(px(10.));
+        for atmo in themes::WorkbenchAtmosphere::ALL {
+            let picked = atmo == active;
+            let card_dark = match atmo.preferred_appearance() {
+                Some("dark") => true,
+                Some("light") => false,
+                _ => dark,
+            };
+            let id = SharedString::from(format!("workbench-atmosphere-{}", if atmo.id().is_empty() { "default" } else { atmo.id() }));
+            let sheet_c: Hsla = rgb(atmo.preview_sheet_hex(card_dark)).into();
+            let preview = div()
+                .relative()
+                .w(px(124.))
+                .h(px(64.))
+                .rounded(px(g.button_r))
+                .overflow_hidden()
+                .bg(rgb(atmo.backdrop_hex(card_dark)))
+                .border_1()
+                .border_color(if picked { color::primary() } else { color::border() })
+                .when_some(atmo.image_path(), |d, path| {
+                    d.child(img(path).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(6.))
+                        .left(px(8.))
+                        .right(px(8.))
+                        .h(px(18.))
+                        .rounded(px(4.))
+                        .bg(Hsla { a: if atmo.image_path().is_some() { 0.88 } else { 0.96 }, ..sheet_c })
+                        .border_1()
+                        .border_color(color::border()),
+                );
+            cards = cards.child(
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.))
+                    .p(px(4.))
+                    .rounded(px(g.button_r + 3.))
+                    .border_1()
+                    .border_color(if picked { color::primary() } else { gpui::transparent_black() })
+                    .bg(if picked { color::accent() } else { gpui::transparent_black() })
+                    .cursor_control()
+                    .hover(|s| s.border_color(if picked { color::primary() } else { color::ring() }))
+                    .child(preview)
+                    .child(
+                        div()
+                            .text_size(px(settings_secondary_px()))
+                            .text_color(color::foreground())
+                            .when(picked, |d| d.font_weight(FontWeight::MEDIUM))
+                            .child(workbench_atmosphere_label(atmo)),
+                    )
+                    .on_click(cx.listener(move |w, _, window, cx| {
+                        let next_id = atmo.id().to_string();
+                        let next_app = atmo.preferred_appearance().map(str::to_string);
+                        w.set_pref(move |p| {
+                            p.workbench_atmosphere = next_id;
+                            if let Some(app) = next_app {
+                                p.appearance = app;
+                            }
+                        }, cx);
+                        window.set_background_appearance(theme::window_background_for_fs(window.is_fullscreen()));
+                        let cur_win = window.window_handle().window_id();
+                        for win in cx.windows() {
+                            if win.window_id() != cur_win && let Some(h) = win.downcast::<Workspace>() {
+                                let _ = h.update(cx, |_, win, _| win.set_background_appearance(theme::window_background_for_fs(win.is_fullscreen())));
+                            }
+                        }
+                        cx.refresh_windows();
+                    })),
+            );
+        }
+        div().w_full().px(px(g.item_px)).py(px(g.item_py)).flex().flex_col().gap(px(10.))
+            .child(div().text_size(px(settings_primary_px())).line_height(px(settings_primary_lh())).font_weight(FontWeight::MEDIUM).text_color(color::foreground()).child(tr("工作台氛围", "Workbench atmosphere")))
+            .child(cards)
     }
 
     fn paper_preset_row(&self, cx: &mut Context<Self>) -> Div {
@@ -1861,7 +1956,7 @@ impl Workspace {
         if p.emoji_style != old.emoji_style { themes::touch(); }
         let spelling_changed = (p.spell_check, p.grammar_check, &p.spell_lang) != (old.spell_check, old.grammar_check, &old.spell_lang);
         if spelling_changed { crate::spelling::bump(); }
-        if p.theme_id() != old.theme_id() || p.paper_preset != old.paper_preset || p.sidebar_density != old.sidebar_density || (p.effective_glass_opacity() - old.effective_glass_opacity()).abs() > 1e-4 || p.glass_whole_app != old.glass_whole_app || p.lang() != old.lang() || p.ui_font != old.ui_font || p.doc_family != old.doc_family || p.doc_size != old.doc_size || p.line_height != old.line_height || p.para_gap != old.para_gap || p.title_size != old.title_size || p.page_width != old.page_width || p.code_family != old.code_family || p.ui_family != old.ui_family || p.doc_info != old.doc_info || p.doc_props != old.doc_props || p.hide_outline != old.hide_outline || p.outline_right != old.outline_right || p.remote_images != old.remote_images || p.comment_pane != old.comment_pane || p.emoji_style != old.emoji_style || p.smooth_caret != old.smooth_caret || spelling_changed || sync_dark(cx) {
+        if p.theme_id() != old.theme_id() || p.paper_preset != old.paper_preset || p.workbench_atmosphere != old.workbench_atmosphere || p.sidebar_density != old.sidebar_density || (p.effective_glass_opacity() - old.effective_glass_opacity()).abs() > 1e-4 || p.glass_whole_app != old.glass_whole_app || p.lang() != old.lang() || p.ui_font != old.ui_font || p.doc_family != old.doc_family || p.doc_size != old.doc_size || p.line_height != old.line_height || p.para_gap != old.para_gap || p.title_size != old.title_size || p.page_width != old.page_width || p.code_family != old.code_family || p.ui_family != old.ui_family || p.doc_info != old.doc_info || p.doc_props != old.doc_props || p.hide_outline != old.hide_outline || p.outline_right != old.outline_right || p.remote_images != old.remote_images || p.comment_pane != old.comment_pane || p.emoji_style != old.emoji_style || p.smooth_caret != old.smooth_caret || spelling_changed || sync_dark(cx) {
             refresh_all(self, cx);
         }
         cx.notify();
@@ -2185,6 +2280,7 @@ impl Workspace {
                         segmented("appearance", &[tr("跟随系统", "System"), tr("浅色", "Light"), tr("深色", "Dark")], at,
                             |w, i, cx| w.set_pref(|p| p.appearance = ["", "light", "dark"][i].into(), cx), cx)
                     }).into_any_element()),
+                    Some(self.workbench_atmosphere_row(cx).into_any_element()),
                     Some(row(tr("动画", "Animation"), Some(tr("克制：切换即时，只有拖拽带动画。丰富：侧栏开合、展开收起、选中和悬停也带动画。", "Low: switching is instant, only dragging animates. High: showing the sidebar, folding, selection and hover animate too.").into()),
                         segmented("motion", &[tr("克制", "Low"), tr("丰富", "High")], usize::from(prefs().motion == "high"),
                             |w, i, cx| w.set_pref(|p| p.motion = ["", "high"][i].into(), cx), cx)).into_any_element()),
@@ -3478,9 +3574,9 @@ mod tests {
         assert_eq!(serde_json::from_str::<Meta>(&meta_json.replacen('{', "{\"width\":\"wide\",", 1)).unwrap().width, Some(PageWidth::Wide));
         assert!(serde_json::to_string(&Meta { width: Some(PageWidth::Standard), ..none }).unwrap().contains("\"width\":\"standard\""));
 
-        let mut cp = Preferences { last_code_lang: "Bash".into(), last_code_wrap: Some(true), sidebar_closed: true, glass_whole_app: true, ..Preferences::default() };
+        let mut cp = Preferences { last_code_lang: "Bash".into(), last_code_wrap: Some(true), sidebar_closed: true, glass_whole_app: true, workbench_atmosphere: "meadow".into(), ..Preferences::default() };
         let back: Preferences = serde_json::from_str(&serde_json::to_string(&cp).unwrap()).unwrap();
-        assert!(back.last_code_lang == "Bash" && back.last_code_wrap == Some(true) && back.effective_code_wrap() && back.sidebar_closed && back.glass_whole_app);
+        assert!(back.last_code_lang == "Bash" && back.last_code_wrap == Some(true) && back.effective_code_wrap() && back.sidebar_closed && back.glass_whole_app && back.workbench_atmosphere == "meadow");
         cp.code_wrap = true;
         cp.last_code_wrap = Some(false);
         assert!(!cp.effective_code_wrap());

@@ -1,0 +1,16 @@
+<!-- Oh-My-Notes project artwork (MIT) -->
+<svg xmlns="http://www.w3.org/2000/svg" width="268" height="64" viewBox="0 0 268 64" role="img" aria-label="Download for Android — arm64-v8a and Universal">
+  <defs>
+    <linearGradient id="bg-android" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f9d55"/>
+      <stop offset="1" stop-color="#13733c"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="267" height="63" rx="14" fill="url(#bg-android)" stroke="#0f5c30"/>
+  <rect x="1.5" y="1.5" width="265" height="30" rx="13" fill="#ffffff" opacity="0.06"/>
+  <g transform="translate(18 17) scale(1.22)" fill="#ffffff">
+    <path d="M17.523 15.341a.85.85 0 1 1-.85-.85.85.85 0 0 1 .85.85zm-11.046 0a.85.85 0 1 1-.85-.85.85.85 0 0 1 .85.85zm11.35-5.676 1.54-2.668a.32.32 0 0 0-.117-.437.32.32 0 0 0-.437.117l-1.56 2.702A9.85 9.85 0 0 0 12 8.44c-1.92 0-3.71.49-5.253 1.339L5.187 7.077a.32.32 0 0 0-.437-.117.32.32 0 0 0-.117.437l1.54 2.668C3.61 11.46 1.9 14.07 1.65 17.2h20.7c-.25-3.13-1.96-5.74-4.523-7.535z"/>
+  </g>
+  <text x="62" y="25" fill="#ffffff" fill-opacity="0.82" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500">Download · arm64-v8a &amp; Universal</text>
+  <text x="62" y="47" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="20" font-weight="600" letter-spacing="0.2">Android</text>
+</svg>

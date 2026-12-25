@@ -5,8 +5,8 @@
 <h1 align="center">Oh-My-Notes</h1>
 
 <p align="center">
-  <b>내 컴퓨터의 실제 파일로 저장되는 빠르고 로컬 우선인 노트 워크스페이스.</b><br>
-  macOS와 Windows용 네이티브 Rust + GPUI 워크스페이스 — 리치 Markdown, 손그림 주석, Excalidraw 화이트보드, 다중 보기 SQLite 데이터베이스, 웹 클리퍼, AI 에이전트 도구를 하나로. 무료·오픈 소스·텔레메트리 제로.
+  <b>내 기기의 실제 파일로 저장되는 빠르고 로컬 우선인 크로스 플랫폼 노트 워크스페이스.</b><br>
+  macOS와 Windows용 네이티브 Rust + GPUI 워크스페이스와 동일한 Rust 코어 기반의 경량 Android 스마트폰·태블릿 스튜디오를 제공합니다 — 리치 Markdown, 손그림 주석, Excalidraw 화이트보드, 다중 보기 SQLite 데이터베이스, 웹 클리퍼, AI 에이전트 도구를 하나로. 무료·오픈 소스·텔레메트리 제로.
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 <p align="center">
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="https://img.shields.io/github/v/release/retvyn/oh-my-notes?label=release&color=2f6feb" alt="최신 릴리스"></a>
   <a href="https://github.com/retvyn/oh-my-notes/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/retvyn/oh-my-notes/ci.yml?branch=main&label=CI" alt="CI 상태"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20arm64%20%26%20Intel%20%7C%20Windows%20x64%20%26%20ARM64-lightgrey" alt="macOS arm64 및 Intel, Windows x64 및 ARM64">
+  <img src="https://img.shields.io/badge/platform-macOS%20arm64%20%26%20Intel%20%7C%20Windows%20x64%20%26%20ARM64%20%7C%20Android%20arm64--v8a%20%26%20Universal-lightgrey" alt="macOS arm64 및 Intel, Windows x64 및 ARM64, Android arm64-v8a 및 Universal">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="Rust와 GPUI로 제작">
   <a href="../../LICENSE"><img src="https://img.shields.io/github/license/retvyn/oh-my-notes?color=green" alt="MIT 라이선스"></a>
 </p>
@@ -25,6 +25,8 @@
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="../../docs/images/download-macos.svg" height="54" alt="macOS용 다운로드 (Apple Silicon 및 Intel)"></a>
   &nbsp;
   <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="../../docs/images/download-windows.svg" height="54" alt="Windows용 다운로드 (x64 및 ARM64)"></a>
+  &nbsp;
+  <a href="https://github.com/retvyn/oh-my-notes/releases/latest"><img src="../../docs/images/download-android.svg" height="54" alt="Android용 다운로드 (arm64-v8a 및 Universal)"></a>
 </p>
 
 <p align="center">
@@ -86,7 +88,7 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 
 - **Space, 탭, 분할 창:** 색상으로 구분되는 **Space**(`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`)와 **전역 즐겨찾기**, 고정 탭(`⌘T` / `⌘⇧T`), 드래그로 조절하는 가로/세로 분할, 다중 창, 항상 위 고정, macOS 빠른 노트(`⌥ Space`).
 - **실제 폴더, 검색 및 보호:** 카드 묶음 보기 또는 정렬 가능한 목록 보기, 실행 취소 가능한 중첩 폴더 드래그 이동, 단독 `.md`/`.mdz` 제자리 편집, 현재 Space 범위 전체 검색(`⌘J`) 및 사이드바 자동 이동, 정규식 찾기/바꾸기, **문서·폴더 잠금**(OS 읽기 전용 보호 포함), **XChaCha20-Poly1305 문서·폴더 비밀번호 암호화**(잠금 시 검색·미리보기에서 제외, 유휴 자동 잠금 지원), 보관 기간 설정 가능한 휴지통.
-- **네이티브 글래스, 테마, 10개 언어:** macOS Liquid Glass / Vibrancy 및 Windows DWM 반투명, 4개 테마(**Feishu**, **Craft**, **Notion**, **Obsidian**), 5가지 **용지 색조**, 적응형 다크 모드(`⌃⌘D`), 실시간 리로드 커스텀 CSS([docs/THEMES.md](../../docs/THEMES.md)), 10개 UI 언어(RTL 아랍어 포함), 재지정 가능한 단축키(`⌘ /`).
+- **네이티브 글래스, 워크스페이스 분위기, 테마, 10개 언어:** macOS Liquid Glass / Vibrancy 및 Windows DWM 반투명, 데스크톱과 Android 공통 6가지 **워크스페이스 분위기**(**햇살 초원**, **청람 아침 안개**, **따뜻한 한지**, **클린 스튜디오**, **옵시디언 나이트**, **별밤 산등성이**, 실사 풍경 배경 포함), 4개 문서 테마(**Feishu**, **Craft**, **Notion**, **Obsidian**), 5가지 **용지 색조**, 적응형 다크 모드(`⌃⌘D`), 실시간 리로드 커스텀 CSS([docs/THEMES.md](../../docs/THEMES.md)), 10개 UI 언어(RTL 아랍어 포함), 재지정 가능한 단축키(`⌘ /`).
 - **가져오기, 내보내기, 버전 기록:** **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** 및 일반 Markdown 폴더 비파괴 가져오기; **Word(`.docx`)**, **EPUB(`.epub`)**, 독립형 **`.mdz`** 아카이브, Markdown, HTML, SVG, PDF 내보내기 및 인쇄; 인라인 비교/복원을 지원하는 자동 로컬 스냅샷(최대 30개)과 `omn assets clean`.
 
 ## 다운로드
@@ -97,10 +99,13 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 | **macOS** | Intel (`x86_64`) | `macos-x86_64.dmg` · `macos-x86_64.zip` | macOS 13+ |
 | **Windows** | `x64` | `windows-x64-setup.exe` · `windows-x64-portable.zip` | Windows 10 (1809)+ |
 | **Windows** | `ARM64` | `windows-arm64-setup.exe` · `windows-arm64-portable.zip` | Windows 10/11 ARM64 |
+| **Android** | `arm64-v8a` *(권장)* | `android-arm64-v8a.apk` | Android 8.0+ (API 26+) |
+| **Android** | Universal (`arm64-v8a`, `armeabi-v7a`, `x86_64`) | `android-universal.apk` | Android 8.0+ (API 26+) |
 
 - **macOS:** 해당하는 `.dmg`를 열어 **Oh My Notes**를 응용 프로그램 폴더로 끌어다 놓으세요(`.zip`에도 같은 `.app`이 들어 있습니다).
 - **Windows 설치 프로그램(`-setup.exe`):** 사용자 단위로 설치되고 `omn.exe`를 `PATH`에 추가하며, 제거해도 노트는 삭제되지 않습니다(SmartScreen이 뜨면 **추가 정보 → 실행** 클릭).
 - **Windows 포터블(`-portable.zip`):** 압축을 풀어 `oh_my_notes.exe`를 실행하면 설정과 캐시가 실행 파일 옆 `data/`에 저장됩니다.
+- **Android(`.apk`):** 최신 64비트 ARM 스마트폰·태블릿에는 경량 `android-arm64-v8a.apk`(약 8.6 MB)를, 32비트 ARM이나 `x86_64` 기기·에뮬레이터에는 `android-universal.apk`(약 21 MB)를 설치하세요. 동일한 `fdl_core` Rust 엔진으로 동작하며 자동 가로/세로 반응형 레이아웃, 리치 문서, 화이트보드, SQLite 데이터베이스, WebDAV/S3/Cloudflare 동기화 및 로컬 Zip64 백업을 지원합니다.
 
 바이너리와 `SHA256SUMS.txt`는 [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases)에 공개되며, 소스 빌드는 [docs/BUILD_PLATFORMS.md](../../docs/BUILD_PLATFORMS.md)에서 다룹니다. 첫 실행 시 문서 폴더의 **Oh My Notes** 폴더에 대화형 **Getting started** 가이드가 열리며 기존 파일은 건드리지 않습니다.
 
@@ -152,7 +157,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | 백스페이스 | **4.99 ms** | 5.55 ms |
 | 스크롤 | **2.08 ms** | 4.14 ms |
 
-**규모:** macOS 패키지 약 18 MB · Windows 설치 프로그램 약 14 MB · 백그라운드 데몬 없음.
+**규모:** macOS 패키지 약 18 MB · Windows 설치 프로그램 약 14 MB · Android `arm64-v8a` APK 약 8.6 MB · 백그라운드 데몬 없음.
 
 **코어 엔진 및 검증:** 제로 할당 SIMD 검색(1.35 MB 문서 약 0.09–0.11 ms, CJK 26× / ASCII 5× 가속), Myers diff(최대 35× 가속), 단일 블록 서식 토글(1,000× 이상 가속), 약 1.3 GB/s 로컬 Zip64 백업과 함께 **69개 Z3 형식 불변식 증명**(`formal/z3/verify.sh`) 및 버그 이력 기반 속성 테스트를 갖추었습니다.
 
@@ -166,6 +171,7 @@ claude plugin install oh-my-notes@oh-my-notes
 | `fdl_core` | `crates/core` | GPUI 비의존 문서, Markdown/DocxXML, SQLite 데이터베이스, 보드, Mermaid, 웹 클리퍼, 동기화/백업 코어 |
 | `oh_my_notes_cli` | `crates/cli` | 독립 `omn` CLI, JS 스크립트 런타임, MCP 서버 |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | Windows 콘솔 심(`omn.exe`로 패키징) |
+| `oh_my_notes_android` | `crates/android` | Android 스마트폰·태블릿 앱(`android/` + `android-web/`)을 구동하는 JNI 네이티브 코어(`cdylib`) |
 
 ## 기여하기
 

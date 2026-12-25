@@ -1,13 +1,15 @@
-# Building & Packaging Oh-My-Notes (4 Target Platforms)
+# Building & Packaging Oh-My-Notes (Desktop & Android Platforms)
 
-Oh-My-Notes (`https://github.com/retvyn/oh-my-notes`) builds and ships simultaneously for **4 first-class desktop targets**:
+Oh-My-Notes (`https://github.com/retvyn/oh-my-notes`) builds and ships simultaneously for **4 desktop targets and 2 Android APK distributions**:
 
-| Platform | Target Triple | Shipped Artifacts |
+| Platform | Target / ABI | Shipped Artifacts |
 |---|---|---|
 | **macOS Apple Silicon** | `aarch64-apple-darwin` | `oh-my-notes-<version>-macos-arm64.dmg`, `oh-my-notes-<version>-macos-arm64.zip` |
 | **macOS Intel** | `x86_64-apple-darwin` | `oh-my-notes-<version>-macos-x86_64.dmg`, `oh-my-notes-<version>-macos-x86_64.zip` |
 | **Windows x64** | `x86_64-pc-windows-msvc` | `oh-my-notes-<version>-windows-x64-setup.exe`, `oh-my-notes-<version>-windows-x64-portable.zip` |
 | **Windows ARM64** | `aarch64-pc-windows-msvc` | `oh-my-notes-<version>-windows-arm64-setup.exe`, `oh-my-notes-<version>-windows-arm64-portable.zip` |
+| **Android `arm64-v8a`** | `aarch64-linux-android` | `oh-my-notes-<version>-android-arm64-v8a.apk` |
+| **Android Universal** | `arm64-v8a` + `armeabi-v7a` + `x86_64` | `oh-my-notes-<version>-android-universal.apk` |
 
 ## Workspace Binaries & Crates
 
@@ -17,6 +19,7 @@ Oh-My-Notes (`https://github.com/retvyn/oh-my-notes`) builds and ships simultane
 | `fdl_core` | `crates/core` | *(lib)* | GPUI-free document engine, DocxXML/Markdown/SQLite/board/sync core |
 | `oh_my_notes_cli` | `crates/cli` | `omn` | Standalone CLI (`omn ls`, `omn read`, `omn run`, `omn mcp`, etc.) |
 | `oh_my_notes_cli_shim` | `crates/cli-shim` | `oh_my_notes_shim` (packaged as `omn.exe`) | Windows console shim forwarding to sibling `oh_my_notes.exe --cli` |
+| `oh_my_notes_android` | `crates/android` | `liboh_my_notes_android.so` | Android JNI native core powering the Kotlin + WebView Studio app (`android/` + `android-web/`) |
 
 ---
 
@@ -147,8 +150,9 @@ cargo test --profile quick --test windows_installer
 ### Continuous Integration (`.github/workflows/ci.yml`)
 - **`lint`** (`ubuntu-latest`, on `push` to `main`, `pull_request`, and `workflow_dispatch`): runs all 14 static hygiene, version-lockstep, doc-link, and boundary gates via `python3 scripts/lint.py` (~15s). Full unit tests, clippy, fuzzing, and perf budgets run locally via `scripts/check.sh` / `python3 scripts/check.py --full`.
 
-### Automated 4-Platform Releases (`.github/workflows/release.yml`)
+### Automated Multi-Platform Releases (`.github/workflows/release.yml`)
 - Triggers on version tags (`v*`) or manual `workflow_dispatch` (with `draft`, `prerelease`, optional `tag`, and `publish_release` inputs).
 - **`preflight`**: runs `python3 scripts/lint.py` and enforces exact version lockstep between the release tag and `Cargo.toml` / workspace manifests.
 - **`build-macos`** (`arm64` & `x86_64` on `macos-15-intel`) and **`build-windows`** (`x64` on `windows-latest` & `arm64` on `windows-11-arm`): build with `[profile.dist]` (parallel ThinLTO, `debug = false`, symbols stripped), verify binary architectures (`lipo` / PE COFF machine header), run `--self-test`, and optionally sign & notarize when repository secrets are configured (with clean unsigned fallback).
-- **`publish`**: verifies all 8 platform assets exist, generates `SHA256SUMS.txt`, and publishes the GitHub Release via `softprops/action-gh-release`.
+- **`build-android`** (`ubuntu-latest`): builds `liboh_my_notes_android.so` for `arm64-v8a`, `armeabi-v7a`, and `x86_64` with `[profile.android-dist]` (fat LTO, `opt-level = "z"`, 16 KB page alignment, `llvm-strip`), packages R8-minified & resource-shrunk `oh-my-notes-<version>-android-arm64-v8a.apk` and `oh-my-notes-<version>-android-universal.apk` via `scripts/build-android.sh --release-apks`, verifies ABI layouts and signatures via `apksigner`, and optionally signs with `ANDROID_KEYSTORE_*` repository secrets.
+- **`publish`**: verifies all 10 platform assets exist, generates `SHA256SUMS.txt`, and publishes the GitHub Release via `softprops/action-gh-release`.

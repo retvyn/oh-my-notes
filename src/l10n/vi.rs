@@ -3194,4 +3194,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("非常强", "Rất mạnh"),
     ("验证当前密码后，为「{}」重新加密并更新密码。", "Xác minh mật khẩu hiện tại để mã hóa lại “{}” bằng mật khẩu mới."),
     ("默认关闭且严格按需触发。除非你在选区上主动调用 AI 改写，否则任何笔记内容都不会发出网络请求。", "Mặc định tắt và chỉ chạy theo yêu cầu. Không có nội dung ghi chú nào rời khỏi thiết bị trừ khi bạn chủ động kích hoạt viết lại AI."),
+    ("工作台氛围", "Không gian nền"),
+    ("日光草甸", "Đồng cỏ nắng mai"),
+    ("青岚晨雾", "Sương sớm thanh lam"),
+    ("暖白宣纸", "Giấy ấm"),
+    ("纯净画室", "Studio tinh gọn"),
+    ("黑曜夜读", "Đêm hắc diện thạch"),
+    ("星夜林岚", "Đỉnh rừng đêm sao"),
 ];

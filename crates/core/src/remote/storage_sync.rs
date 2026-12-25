@@ -19,7 +19,9 @@ use std::time::Duration;
 const MAX_HTTP_BODY: u64 = 110 * 1024 * 1024;
 const CONFIG_FILE: &str = "storage-sync.json";
 const STATE_FILE: &str = "storage-sync-state.json";
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
 const STORAGE_KEYCHAIN_SERVICE: &str = "app.ohmynotes.storage-sync";
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
 const LEGACY_STORAGE_KEYCHAIN_SERVICE: &str = "app.ohmynote.storage-sync";
 
 pub const GLOBAL_SECRET_ID: &str = "__global__";
