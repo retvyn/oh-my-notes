@@ -28,11 +28,19 @@ export async function sha256hex(s: string): Promise<string> {
   return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function newId(prefix: string): string {
-  const b = crypto.getRandomValues(new Uint8Array(16));
+function base32(b: Uint8Array): string {
   const a = "abcdefghijklmnopqrstuvwxyz234567";
   let bits = 0, v = 0, out = "";
   for (const x of b) { v = (v << 8) | x; bits += 8; while (bits >= 5) { out += a[(v >>> (bits - 5)) & 31]; bits -= 5; } }
   if (bits) out += a[(v << (5 - bits)) & 31];
-  return prefix + out;
+  return out;
+}
+
+export function newId(prefix: string): string {
+  return prefix + base32(crypto.getRandomValues(new Uint8Array(16)));
+}
+
+export async function deterministicId(prefix: string, seed: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(seed)));
+  return prefix + base32(d.subarray(0, 16));
 }

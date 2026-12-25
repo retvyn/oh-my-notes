@@ -278,8 +278,10 @@ impl Session {
                 let dir = self.top_dir(&it.top);
                 let assets = fdl_core::store::Store::assets_in(&dir);
                 let path = std::path::absolute(p).map_err(|e| fail("bad_args", format!("{p}: {e}")))?;
-                let (from, to) = crate::library::picture_copy(&dir, &assets, &path.to_string_lossy(), self.assets.len()).ok_or_else(|| fail("bad_args", format!("{p} is no picture (jpeg, png, gif, webp or bmp) outside the library")))?;
-                self.assets.push((from, to.clone()));
+                let (from, to) = crate::library::picture_copy(&dir, &assets, &path.to_string_lossy()).ok_or_else(|| fail("bad_args", format!("{p} is no picture (jpeg, png, gif, webp or bmp) outside the library")))?;
+                if !crate::library::picture_matches(&from, &to) && !self.assets.iter().any(|(_, existing)| existing == &to) {
+                    self.assets.push((from, to.clone()));
+                }
                 Some(Some(fdl_core::model::Cover { src: to.to_string_lossy().into_owned(), x: 0., y: 0. }))
             }
         };

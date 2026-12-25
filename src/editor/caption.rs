@@ -303,7 +303,7 @@ impl Editor {
                 window.focus(&self.focus, cx);
                 self.core.clear_block_sel();
                 self.core.cell_sel = None;
-                self.core.sel = core::Selection::caret(Pos::new(id, 0));
+                self.core.set_single_sel(core::Selection::caret(Pos::new(id, 0)));
                 self.changed(window, cx);
             }
             TextFieldEvent::BackspaceEmpty if kind == Some(CaptionKind::Code) => {}
@@ -324,7 +324,7 @@ impl Editor {
                 let nid = self.core.insert_paragraph_after(id);
                 self.core.clear_block_sel();
                 self.core.cell_sel = None;
-                self.core.sel = core::Selection::caret(Pos::new(nid, 0));
+                self.core.set_single_sel(core::Selection::caret(Pos::new(nid, 0)));
                 self.changed(window, cx);
             }
             TextFieldEvent::Cancel | TextFieldEvent::Up | TextFieldEvent::BackspaceEmpty => {

@@ -26,15 +26,6 @@ fn filter_gitignore_and_titles_rules() {
     assert!(skipped_dir(".ohmynote/meta/device-1.tmp") && !skipped_dir(".ohmynote/meta/device-1"));
     assert!(!skipped_dir("Vault/.obsidian") && skipped_dir("Vault/.obsidian/plugins") && skipped_dir("a/node_modules") && skipped_dir(".git") && !skipped_dir("Vault/attachments"));
 
-    let block = gitignore("");
-    assert!(block.starts_with("# >>> Oh My Notes") && block.ends_with("# <<< Oh My Notes\n") && block.contains("\n.ohmynote/history/\n"), "{block}");
-    assert_eq!(gitignore("node_modules/"), format!("node_modules/\n\n{block}"));
-    assert_eq!(gitignore("a\n"), format!("a\n\n{block}"));
-    let old = "a\n# >>> Oh My Note（旧）\nold-rule\n# <<< Oh My Note\nb\n";
-    assert_eq!(gitignore(old), format!("a\n{block}b\n"));
-    assert_eq!(gitignore(&gitignore(old)), gitignore(old));
-    assert_eq!(gitignore("a\n# >>> Oh My Note\nold\n"), format!("a\n{block}"));
-
     let g = omn_gitignore();
     for r in ["history/", "index.json", "settings.json", ".lock", "trash/index.json", "moving/", "migration.json", "*.tmp", ".DS_Store"] { assert!(g.lines().any(|l| l == r), "{r}: {g}") }
     assert!(!g.contains(".ohmynote/") && !g.contains(".assets") && !g.lines().any(|l| l == "trash/") && g.ends_with('\n'), "{g}");
@@ -134,7 +125,11 @@ fn sync_converges_edits_conflicts_deletions_and_renames() {
     assert!(b.state().held.contains(&copy));
     b.sync(&r);
     assert!(!remote_text(&r).contains_key(&copy));
-    release(&b.state, &copy).unwrap();
+    {
+        let mut st = b.state();
+        st.held.remove(&copy);
+        st.save(&b.state).unwrap();
+    }
     assert_eq!(b.sync(&r).uploaded, vec![copy.clone()]);
     a.sync(&r);
     assert_eq!(a.files(), b.files());
@@ -815,4 +810,50 @@ fn vault_manifest_is_synced_and_locked_files_resist_overwrite() {
     assert!(err.is_err());
     assert_eq!(std::fs::read(&p).unwrap(), b"original");
     crate::lock::set_lock_flag(&p, false).unwrap();
+}
+
+#[test]
+fn held_conflict_path_is_persisted_before_writing_conflict_file() {
+    struct CheckHeldBeforeWrite {
+        inner: Dir,
+        state_dir: PathBuf,
+        saw_held_on_disk: std::cell::Cell<bool>,
+    }
+    impl Folder for CheckHeldBeforeWrite {
+        fn list(&self) -> Result<Vec<Local>> { self.inner.list() }
+        fn read(&self, path: &str) -> Result<Vec<u8>> { self.inner.read(path) }
+        fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
+            if path.contains("冲突") {
+                let st = State::load(&self.state_dir)?;
+                assert!(st.held.contains(path), "state.held must be persisted before writing {path}");
+                self.saw_held_on_disk.set(true);
+            }
+            self.inner.write(path, bytes)
+        }
+        fn remove(&self, path: &str) -> Result<()> { self.inner.remove(path) }
+        fn exists(&self, path: &str) -> bool { self.inner.exists(path) }
+        fn root(&self) -> Option<&Path> { self.inner.root() }
+    }
+
+    let (r, a, b) = (FakeRemote::new(), Device::new("MacBook"), Device::new("iPad"));
+    a.write("note.md", "base");
+    a.sync(&r);
+    b.sync(&r);
+    a.write("note.md", "mac edit");
+    b.write("note.md", "ipad edit");
+    a.sync(&r);
+
+    let wrapped = CheckHeldBeforeWrite {
+        inner: b.folder(),
+        state_dir: b.state.to_path_buf(),
+        saw_held_on_disk: std::cell::Cell::new(false),
+    };
+    let copy = |p: &str| copy_name(b.name, p);
+    let message = |paths: &[String]| titles(paths).join("、");
+    let mut o = Options::new(&copy, &message);
+    o.merger = &KeepBoth;
+    o.first = First::Merge;
+    let out = sync(&wrapped, &r, &b.state, &o).unwrap();
+    assert_eq!(out.conflicts.len(), 1);
+    assert!(wrapped.saw_held_on_disk.get());
 }

@@ -13,7 +13,7 @@ val resolvedVersionName: String = run {
         val match = Regex("""(?m)^version\s*=\s*"([^"]+)"""").find(cargoTomlFile.readText())
         if (match != null) return@run match.groupValues[1]
     }
-    "0.0.8"
+    "0.0.9"
 }
 
 val resolvedVersionCode: Int = run {

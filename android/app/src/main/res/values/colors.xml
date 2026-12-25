@@ -1,28 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="omn_background">#FFFFFF</color>
-    <color name="omn_surface">#FAFAFA</color>
-    <color name="omn_surface_variant">#F5F5F5</color>
-    <color name="omn_surface_elevated">#FFFFFF</color>
     <color name="omn_primary">#171717</color>
-    <color name="omn_on_primary">#FAFAFA</color>
-    <color name="omn_primary_container">#E5E5E5</color>
-    <color name="omn_on_primary_container">#0A0A0A</color>
     <color name="omn_secondary">#2563EB</color>
-    <color name="omn_on_secondary">#FFFFFF</color>
-    <color name="omn_secondary_container">#DBEAFE</color>
-    <color name="omn_on_secondary_container">#1E3A8A</color>
-    <color name="omn_on_surface">#0A0A0A</color>
-    <color name="omn_on_surface_muted">#737373</color>
-    <color name="omn_outline">#D4D4D4</color>
-    <color name="omn_outline_variant">#E5E5E5</color>
-    <color name="omn_divider">#170A0A0A</color>
-    <color name="omn_error">#E7000B</color>
-    <color name="omn_on_error">#FFFFFF</color>
-    <color name="omn_success">#00A63E</color>
-    <color name="omn_warning">#FE9A00</color>
-    <color name="omn_code_bg">#F5F5F5</color>
-    <color name="omn_quote_bar">#D4D4D4</color>
-    <color name="omn_selection_bg">#EFEFEF</color>
     <color name="omn_launcher_bg">#F7F3EA</color>
 </resources>

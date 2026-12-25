@@ -432,13 +432,13 @@ impl PlainMatcher {
     #[inline(always)]
     fn verify_and_push(
         &mut self,
-        text: &RichText,
+        rich: Option<&RichText>,
         bytes: &[u8],
         start: usize,
         exact: bool,
         raw_checked: &mut bool,
         taken: &mut usize,
-        out: &mut Vec<Range<usize>>,
+        out: Option<&mut Vec<Range<usize>>>,
     ) -> Option<usize> {
         let needle = self.needle.as_slice();
         let nlen = needle.len();
@@ -451,27 +451,36 @@ impl PlainMatcher {
             bytes[start..end].eq_ignore_ascii_case(needle)
         };
         if !matched { return None; }
-        if !*raw_checked {
-            *raw_checked = true;
-            self.raw_scratch.clear();
-            if has_inline_objects(text) {
-                self.raw_scratch.extend(text.spans().filter(|(_, m)| m.inline.is_some()).map(|(r, _)| r));
+        if let Some(text) = rich {
+            if !*raw_checked {
+                *raw_checked = true;
+                self.raw_scratch.clear();
+                if has_inline_objects(text) {
+                    self.raw_scratch.extend(text.spans().filter(|(_, m)| m.inline.is_some()).map(|(r, _)| r));
+                }
+            }
+            if !self.raw_scratch.is_empty() && self.raw_scratch.iter().any(|r| r.start < end && start < r.end) {
+                return None;
             }
         }
-        if !self.raw_scratch.is_empty() && self.raw_scratch.iter().any(|r| r.start < end && start < r.end) {
-            return None;
+        if let Some(dst) = out {
+            dst.push(start..end);
         }
-        out.push(start..end);
         *taken += 1;
         Some(end)
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn find_bytes_neon<const EXACT: bool, const FOLD0: bool, const FOLD1: bool>(&mut self, text: &RichText, limit: usize, out: &mut Vec<Range<usize>>) {
+    fn find_bytes_neon<const EXACT: bool, const FOLD0: bool, const FOLD1: bool>(
+        &mut self,
+        bytes: &[u8],
+        rich: Option<&RichText>,
+        limit: usize,
+        mut out: Option<&mut Vec<Range<usize>>>,
+    ) -> bool {
         use std::arch::aarch64::*;
-        let bytes = text.text.as_bytes();
         let nlen = self.needle.as_slice().len();
-        if bytes.len() < nlen { return; }
+        if bytes.len() < nlen { return false; }
         let last_start = bytes.len() - nlen + 1;
         let p0 = self.p0;
         let p1 = self.p1;
@@ -514,8 +523,8 @@ impl PlainMatcher {
                         m &= !(0xFu64 << (lane << 2));
                         let start = $base + lane;
                         if start < next_min { continue; }
-                        if let Some(end) = self.verify_and_push(text, bytes, start, EXACT, &mut raw_checked, &mut taken, out) {
-                            if taken >= limit { return; }
+                        if let Some(end) = self.verify_and_push(rich, bytes, start, EXACT, &mut raw_checked, &mut taken, out.as_deref_mut()) {
+                            if taken >= limit { return true; }
                             next_min = end;
                             if next_min >= $base + 16 { break; }
                         }
@@ -565,29 +574,35 @@ impl PlainMatcher {
                 if m0 != 0 {
                     drain_mask!(tail_base, m0);
                 }
-                return;
+                return taken > 0;
             }
         }
         if pos < next_min { pos = next_min; }
         while pos < last_start {
             if (bytes[pos + p0] | m0) == b0
                 && (nlen == 1 || (bytes[pos + p1] | m1) == b1)
-                && let Some(end) = self.verify_and_push(text, bytes, pos, EXACT, &mut raw_checked, &mut taken, out)
+                && let Some(end) = self.verify_and_push(rich, bytes, pos, EXACT, &mut raw_checked, &mut taken, out.as_deref_mut())
             {
-                if taken >= limit { return; }
+                if taken >= limit { return true; }
                 pos = end;
                 continue;
             }
             pos += 1;
         }
+        taken > 0
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn find_bytes_sse2<const EXACT: bool, const FOLD0: bool, const FOLD1: bool>(&mut self, text: &RichText, limit: usize, out: &mut Vec<Range<usize>>) {
+    fn find_bytes_sse2<const EXACT: bool, const FOLD0: bool, const FOLD1: bool>(
+        &mut self,
+        bytes: &[u8],
+        rich: Option<&RichText>,
+        limit: usize,
+        mut out: Option<&mut Vec<Range<usize>>>,
+    ) -> bool {
         use std::arch::x86_64::*;
-        let bytes = text.text.as_bytes();
         let nlen = self.needle.as_slice().len();
-        if bytes.len() < nlen { return; }
+        if bytes.len() < nlen { return false; }
         let last_start = bytes.len() - nlen + 1;
         let p0 = self.p0;
         let p1 = self.p1;
@@ -622,8 +637,8 @@ impl PlainMatcher {
                         mask &= mask - 1;
                         let start = pos + lane;
                         if start < next_min { continue; }
-                        if let Some(end) = self.verify_and_push(text, bytes, start, EXACT, &mut raw_checked, &mut taken, out) {
-                            if taken >= limit { return; }
+                        if let Some(end) = self.verify_and_push(rich, bytes, start, EXACT, &mut raw_checked, &mut taken, out.as_deref_mut()) {
+                            if taken >= limit { return true; }
                             next_min = end;
                             if next_min >= pos + 16 { break; }
                         }
@@ -640,21 +655,28 @@ impl PlainMatcher {
         while pos < last_start {
             if (bytes[pos + p0] | m0) == b0
                 && (nlen == 1 || (bytes[pos + p1] | m1) == b1)
-                && let Some(end) = self.verify_and_push(text, bytes, pos, EXACT, &mut raw_checked, &mut taken, out)
+                && let Some(end) = self.verify_and_push(rich, bytes, pos, EXACT, &mut raw_checked, &mut taken, out.as_deref_mut())
             {
-                if taken >= limit { return; }
+                if taken >= limit { return true; }
                 pos = end;
                 continue;
             }
             pos += 1;
         }
+        taken > 0
     }
 
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    fn find_bytes_swar(&mut self, text: &RichText, limit: usize, exact: bool, out: &mut Vec<Range<usize>>) {
-        let bytes = text.text.as_bytes();
+    fn find_bytes_swar(
+        &mut self,
+        bytes: &[u8],
+        rich: Option<&RichText>,
+        limit: usize,
+        exact: bool,
+        mut out: Option<&mut Vec<Range<usize>>>,
+    ) -> bool {
         let nlen = self.needle.as_slice().len();
-        if bytes.len() < nlen { return; }
+        if bytes.len() < nlen { return false; }
         let last_start = bytes.len() - nlen + 1;
         let p0 = self.p0;
         let p1 = self.p1;
@@ -684,8 +706,8 @@ impl PlainMatcher {
                     hit &= hit - 1;
                     let start = pos + lane;
                     if start < next_min { continue; }
-                    if let Some(end) = self.verify_and_push(text, bytes, start, exact, &mut raw_checked, &mut taken, out) {
-                        if taken >= limit { return; }
+                    if let Some(end) = self.verify_and_push(rich, bytes, start, exact, &mut raw_checked, &mut taken, out.as_deref_mut()) {
+                        if taken >= limit { return true; }
                         next_min = end;
                         if next_min >= pos + 8 { break; }
                     }
@@ -701,58 +723,74 @@ impl PlainMatcher {
         while pos < last_start {
             if (bytes[pos + p0] | m0) == b0
                 && (nlen == 1 || (bytes[pos + p1] | m1) == b1)
-                && let Some(end) = self.verify_and_push(text, bytes, pos, exact, &mut raw_checked, &mut taken, out)
+                && let Some(end) = self.verify_and_push(rich, bytes, pos, exact, &mut raw_checked, &mut taken, out.as_deref_mut())
             {
-                if taken >= limit { return; }
+                if taken >= limit { return true; }
                 pos = end;
                 continue;
             }
             pos += 1;
         }
+        taken > 0
     }
 
-    fn find_bytes_fast(&mut self, text: &RichText, limit: usize, exact: bool, out: &mut Vec<Range<usize>>) {
+    fn find_bytes_fast(
+        &mut self,
+        bytes: &[u8],
+        rich: Option<&RichText>,
+        limit: usize,
+        exact: bool,
+        out: Option<&mut Vec<Range<usize>>>,
+    ) -> bool {
         #[cfg(target_arch = "aarch64")]
-        match (exact, self.mask0 != 0, self.mask1 != 0) {
-            (true, _, _) => self.find_bytes_neon::<true, false, false>(text, limit, out),
-            (false, true, true) => self.find_bytes_neon::<false, true, true>(text, limit, out),
-            (false, true, false) => self.find_bytes_neon::<false, true, false>(text, limit, out),
-            (false, false, true) => self.find_bytes_neon::<false, false, true>(text, limit, out),
-            (false, false, false) => self.find_bytes_neon::<false, false, false>(text, limit, out),
+        {
+            match (exact, self.mask0 != 0, self.mask1 != 0) {
+                (true, _, _) => self.find_bytes_neon::<true, false, false>(bytes, rich, limit, out),
+                (false, true, true) => self.find_bytes_neon::<false, true, true>(bytes, rich, limit, out),
+                (false, true, false) => self.find_bytes_neon::<false, true, false>(bytes, rich, limit, out),
+                (false, false, true) => self.find_bytes_neon::<false, false, true>(bytes, rich, limit, out),
+                (false, false, false) => self.find_bytes_neon::<false, false, false>(bytes, rich, limit, out),
+            }
         }
         #[cfg(target_arch = "x86_64")]
-        match (exact, self.mask0 != 0, self.mask1 != 0) {
-            (true, _, _) => self.find_bytes_sse2::<true, false, false>(text, limit, out),
-            (false, true, true) => self.find_bytes_sse2::<false, true, true>(text, limit, out),
-            (false, true, false) => self.find_bytes_sse2::<false, true, false>(text, limit, out),
-            (false, false, true) => self.find_bytes_sse2::<false, false, true>(text, limit, out),
-            (false, false, false) => self.find_bytes_sse2::<false, false, false>(text, limit, out),
+        {
+            match (exact, self.mask0 != 0, self.mask1 != 0) {
+                (true, _, _) => self.find_bytes_sse2::<true, false, false>(bytes, rich, limit, out),
+                (false, true, true) => self.find_bytes_sse2::<false, true, true>(bytes, rich, limit, out),
+                (false, true, false) => self.find_bytes_sse2::<false, true, false>(bytes, rich, limit, out),
+                (false, false, true) => self.find_bytes_sse2::<false, false, true>(bytes, rich, limit, out),
+                (false, false, false) => self.find_bytes_sse2::<false, false, false>(bytes, rich, limit, out),
+            }
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        self.find_bytes_swar(text, limit, exact, out);
+        {
+            self.find_bytes_swar(bytes, rich, limit, exact, out)
+        }
     }
 
-    pub fn find_into(&mut self, text: &RichText, limit: usize, out: &mut Vec<Range<usize>>) {
-        if self.is_empty() || limit == 0 || text.text.is_empty() { return; }
-        let bytes = text.text.as_bytes();
+    fn find_core(&mut self, text: &str, rich: Option<&RichText>, limit: usize, mut out: Option<&mut Vec<Range<usize>>>) -> bool {
+        if self.is_empty() || limit == 0 || text.is_empty() { return false; }
+        let bytes = text.as_bytes();
         match self.mode {
             ByteMode::Exact => {
-                self.find_bytes_fast(text, limit, true, out);
-                return;
+                if bytes.len() < self.needle.as_slice().len() { return false; }
+                return self.find_bytes_fast(bytes, rich, limit, true, out);
             }
             ByteMode::AsciiFold => {
-                let ik_conflict = (self.has_i && contains_byte_pair(bytes, 0xC4, 0xB0))
-                    || (self.has_k && contains_byte_triple(bytes, 0xE2, 0x84, 0xAA));
+                if bytes.len() < self.needle.as_slice().len() { return false; }
+                let ik_conflict = (self.has_i || self.has_k)
+                    && !bytes.is_ascii()
+                    && ((self.has_i && contains_byte_pair(bytes, 0xC4, 0xB0))
+                        || (self.has_k && contains_byte_triple(bytes, 0xE2, 0x84, 0xAA)));
                 if !ik_conflict {
-                    self.find_bytes_fast(text, limit, false, out);
-                    return;
+                    return self.find_bytes_fast(bytes, rich, limit, false, out);
                 }
             }
             ByteMode::None => {}
         }
         self.raw_scratch.clear();
-        if has_inline_objects(text) {
-            self.raw_scratch.extend(text.spans().filter(|(_, m)| m.inline.is_some()).map(|(r, _)| r));
+        if let Some(rt) = rich && has_inline_objects(rt) {
+            self.raw_scratch.extend(rt.spans().filter(|(_, m)| m.inline.is_some()).map(|(r, _)| r));
         }
         if self.pat.is_empty() {
             let s = std::str::from_utf8(self.needle.as_slice()).unwrap_or("");
@@ -764,7 +802,7 @@ impl PlainMatcher {
         let mut matched = 0usize;
         let mut taken = 0usize;
         let mut ring = 0usize;
-        for (byte_pos, c) in text.text.char_indices() {
+        for (byte_pos, c) in text.char_indices() {
             self.starts[ring] = byte_pos;
             let fc = fold_char(c);
             while matched > 0 && fc != self.pat[matched] { matched = self.fail[matched - 1]; }
@@ -775,9 +813,11 @@ impl PlainMatcher {
                     let start = self.starts[start_slot];
                     let end = byte_pos + c.len_utf8();
                     if self.raw_scratch.is_empty() || !self.raw_scratch.iter().any(|r| r.start < end && start < r.end) {
-                        out.push(start..end);
+                        if let Some(dst) = out.as_mut() {
+                            dst.push(start..end);
+                        }
                         taken += 1;
-                        if taken >= limit { return; }
+                        if taken >= limit { return true; }
                         matched = 0;
                     } else {
                         matched = self.fail[matched - 1];
@@ -787,6 +827,19 @@ impl PlainMatcher {
             ring += 1;
             if ring == plen { ring = 0; }
         }
+        taken > 0
+    }
+
+    pub fn find_into(&mut self, text: &RichText, limit: usize, out: &mut Vec<Range<usize>>) {
+        self.find_core(&text.text, Some(text), limit, Some(out));
+    }
+
+    pub fn find_str_into(&mut self, text: &str, limit: usize, out: &mut Vec<Range<usize>>) {
+        self.find_core(text, None, limit, Some(out));
+    }
+
+    pub fn contains_str(&mut self, text: &str) -> bool {
+        self.find_core(text, None, 1, None)
     }
 }
 
@@ -1024,6 +1077,34 @@ mod tests {
                     let want = naive_find(&rt, q, lim);
                     assert_eq!(got, want, "case={case} q={q:?} lim={lim} text={:?}", rt.text);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_matcher_str_api_matches_rich_text_and_contains() {
+        let samples = [
+            "Hello Wiki Knowledge Base",
+            "pure ascii knowledge and interface testing",
+            "Über Ωmega über 中文TEXT段落 İstanbul Kelvin",
+            "产品知识库 产品知识",
+            "aaaa",
+            "",
+        ];
+        let queries = ["", "wiki", "knowledge", "interface", "text", "über", "istanbul", "kelvin", "产品知识", "aa", "zzz"];
+        for hay in samples {
+            let rt = RichText::plain(hay);
+            for q in queries {
+                let mut m = PlainMatcher::new(q);
+                let mut rich_hits = vec![];
+                let mut str_hits = vec![];
+                m.find_into(&rt, 100, &mut rich_hits);
+                m.find_str_into(hay, 100, &mut str_hits);
+                assert_eq!(str_hits, rich_hits, "hay={hay:?} q={q:?}");
+                assert_eq!(m.contains_str(hay), !rich_hits.is_empty(), "contains hay={hay:?} q={q:?}");
+                let mut lim1 = vec![];
+                m.find_str_into(hay, 1, &mut lim1);
+                assert_eq!(lim1.len(), usize::from(!rich_hits.is_empty()));
             }
         }
     }

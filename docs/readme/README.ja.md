@@ -35,8 +35,7 @@
   <a href="#同期とバックアップ">同期</a> ·
   <a href="#ai-エージェントとの連携">AI エージェント</a> ·
   <a href="#パフォーマンスとアーキテクチャ">パフォーマンス</a> ·
-  <a href="../../docs/BUILD_PLATFORMS.md">ビルドとパッケージング</a> ·
-  <a href="../../CONTRIBUTING.md">コントリビュート</a>
+  <a href="#コントリビュート">コントリビュート</a>
 </p>
 
 <p align="center">
@@ -89,7 +88,7 @@ Excalidraw 互換ホワイトボードをノート内に埋め込むことも、
 - **空間、タブ、分割ペイン：** 色分けできる**空間**（`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`）と**グローバルお気に入り**、ピン留めタブ（`⌘T` / `⌘⇧T`）、ドラッグ調整可能な左右・上下分割、複数ウィンドウ、最前面固定、macOS クイックノート（`⌥ Space`）。
 - **実フォルダ・検索・保護機能：** 紙束風のノートカード表示またはソート可能なリスト表示、取り消し可能なドラッグ移動、単独 `.md`／`.mdz` のその場編集、現在の空間に絞った全文検索（`⌘J`）とサイドバー連動表示、正規表現の検索・置換、**ドキュメント／フォルダのロック**（OS 読み取り専用保護付き）、**XChaCha20-Poly1305 ドキュメント／フォルダ暗号化**（ロック中は検索・プレビューから除外、アイドル自動ロック対応）、保持期間を指定できるゴミ箱。
 - **ネイティブグラス、雰囲気テーマ、10 言語 UI：** macOS Liquid Glass / Vibrancy と Windows DWM 透過、デスクトップと Android 共通の 6 種の**ワークスペース雰囲気**（**陽だまりの草原**、**青嵐の朝霧**、**温かみのある紙**、**クリアスタジオ**、**オブシディアンナイト**、**星夜の稜線**、実写風景背景対応）、4 種のドキュメントテーマ（**Feishu**、**Craft**、**Notion**、**Obsidian**）、5 種の**紙の色調**、自動ダークモード（`⌃⌘D`）、ホットリロード対応カスタム CSS（[docs/THEMES.md](../../docs/THEMES.md)）、10 言語 UI（RTL アラビア語含む）、変更可能なショートカット（`⌘ /`）。
-- **読み込み、書き出し、履歴：** **Obsidian**、**Logseq**、**iA Writer**、**Typora**、**SiYuan** および任意の Markdown フォルダからの非破壊インポート；**Word（`.docx`）**、**EPUB（`.epub`）**、自己完結型 **`.mdz`** アーカイブ、Markdown、HTML、SVG、PDF、印刷への書き出し；自動ローカルスナップショット（最大 30 件）の差分比較・復元と `omn assets clean`。
+- **読み込み、書き出し、履歴：** **Obsidian**、**Logseq**、**iA Writer**、**Typora**、**SiYuan** および任意の Markdown フォルダからの非破壊インポート；**Word（`.docx`）**、**EPUB（`.epub`）**、自己完結型 **`.mdz`** アーカイブ、Markdown、HTML、SVG、PDF、印刷への書き出し；保持期間を設定できる自動ローカルスナップショット（既定は無期限保存）の差分比較・復元と `omn assets clean`。
 
 ## ダウンロード
 
@@ -105,9 +104,9 @@ Excalidraw 互換ホワイトボードをノート内に埋め込むことも、
 - **macOS：** 対応する `.dmg` を開き、**Oh My Notes** を「アプリケーション」へドラッグします（`.zip` にも同じ `.app` を同梱）。
 - **Windows インストーラー（`-setup.exe`）：** ユーザー単位で導入され、`omn.exe` を自動で `PATH` に追加し、アンインストールしてもノートは消しません（SmartScreen が表示された場合は **詳細情報 → 実行**）。
 - **Windows ポータブル版（`-portable.zip`）：** 展開して `oh_my_notes.exe` を実行すると、設定とキャッシュが同じ階層の `data/` に保存されます。
-- **Android（`.apk`）：** 最新の 64 ビット ARM スマートフォン／タブレットには軽量な `android-arm64-v8a.apk`（約 8.6 MB）、32 ビット ARM や `x86_64` 端末・エミュレータには `android-universal.apk`（約 21 MB）をご利用ください。同じ `fdl_core` Rust コアで動作し、縦横自動レイアウト、リッチノート、ホワイトボード、SQLite データベース、WebDAV/S3/Cloudflare 同期、ローカル Zip64 バックアップを備えます。
+- **Android（`.apk`）：** 最新の 64 ビット ARM スマートフォン／タブレットには軽量な `android-arm64-v8a.apk`（約 8.7 MB）、32 ビット ARM や `x86_64` 端末・エミュレータには `android-universal.apk`（約 21 MB）をご利用ください。同じ `fdl_core` Rust コアで動作し、縦横自動レイアウト、リッチノート、ホワイトボード、SQLite データベース、WebDAV/S3/Cloudflare 同期、ローカル Zip64 バックアップを備えます。
 
-バイナリと `SHA256SUMS.txt` は [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases) で公開し、ソースビルドは [docs/BUILD_PLATFORMS.md](../../docs/BUILD_PLATFORMS.md) にまとめています。初回起動時は書類フォルダ内に **Oh My Notes** フォルダとインタラクティブな **Getting started** ガイドを開き、既存ファイルには一切触れません。
+バイナリと `SHA256SUMS.txt` は [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases) で公開しています。初回起動時は書類フォルダ内に **Oh My Notes** フォルダとインタラクティブな **Getting started** ガイドを開き、既存ファイルには一切触れません。
 
 ## 同期とバックアップ
 
@@ -120,7 +119,7 @@ Excalidraw 互換ホワイトボードをノート内に埋め込むことも、
 
 ## AI エージェントとの連携
 
-同梱の `omn` CLI はデスクトップアプリと同じ `fdl_core` を共有し、アウトラインやブロックの読み書き（`--expect-rev`、`--dry-run`）、Web クリップ、データベースビュー、ボード／コメント編集、アトミックな JS トランザクション（`omn run`）、stdio 経由の MCP サーバー（`omn mcp` / `omn mcp --app`）を提供。変更は自動スナップショット付きで開いているウィンドウへ即座に反映されます。
+同梱の `omn` CLI はデスクトップアプリと同じ `fdl_core` を共有し、アウトラインやブロックの読み書き（`--expect-rev`、`--dry-run`）、Web クリップ、データベースビュー、ボード／コメント編集、アトミックな JS トランザクション（`omn run`）、stdio 経由の MCP サーバー（`omn mcp`）を提供。変更は自動スナップショット付きで開いているウィンドウへ即座に反映されます。
 
 1. **エージェントスキルを導入**（[skills/oh-my-notes/SKILL.md](../../skills/oh-my-notes/SKILL.md)、Node.js が必要）：
 
@@ -133,7 +132,7 @@ Excalidraw 互換ホワイトボードをノート内に埋め込むことも、
 
 ### Codex・Claude MCP プラグイン
 
-`omn` および `omn_run` ツール（対応ホストではサイドパネルの MCP Apps も）を公開します：
+`omn` および `omn_run` の stdio MCP ツールを Codex と Claude に直接公開します：
 
 ```sh
 # Codex
@@ -157,11 +156,11 @@ claude plugin install oh-my-notes@oh-my-notes
 | Backspace | **4.99 ms** | 5.55 ms |
 | スクロール | **2.08 ms** | 4.14 ms |
 
-**フットプリント：** macOS パッケージ約 18 MB · Windows インストーラー約 14 MB · Android `arm64-v8a` APK 約 8.6 MB · 常駐デーモンなし。
+**フットプリント：** macOS `arm64` DMG 約 26 MB · Windows `x64` インストーラー約 27 MB · Android `arm64-v8a` APK 約 8.7 MB · 常駐デーモンなし。
 
-**コアエンジンと検証：** ゼロアロケーション SIMD 検索（1.35 MB 文書で約 0.09–0.11 ms、CJK 26× / ASCII 5× 高速化）、Myers 差分（最大 35× 高速化）、単一ブロックのマーク切替（1,000× 超高速化）、約 1.3 GB/s のローカル Zip64 バックアップに加え、**69 件の Z3 形式的不変条件証明**（`formal/z3/verify.sh`）と不具合履歴ベースのプロパティテストを備えます。
+**コアエンジンと検証：** ゼロアロケーション SIMD 検索（1.35 MB 文書で約 0.09–0.11 ms、CJK 26× / ASCII 5× 高速化）、Myers 差分（最大 35× 高速化）、単一ブロックのマーク切替（1,000× 超高速化）、約 1.3 GB/s のローカル Zip64 バックアップ、許可リスト方式の Android WebView XSS/SVG サニタイズとオリジン隔離ライブラリ配信・競合安全な保存／バージョン復元、固定ライブラリ指定時の MCP サンドボックス隔離に加え、**115 件の Z3 形式的不変条件証明**（`formal/z3/verify.sh`）、べき等性＆不具合履歴プロパティテスト、15 の静的衛生ゲート（`python3 scripts/lint.py`）を備えます。
 
-<sub>測定環境：Apple M5 Pro / 48 GiB、macOS 26.5、リリースビルド。再現スクリプト、メモリ割り当て予算ゲート（`tools/perf/check_core_budget.py`）、5 シナリオ GUI ベンチマーク（`tools/perf/oh_my_notes_bench.py`）：[docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)。</sub>
+<sub>測定環境：Apple M5 Pro / 48 GiB、macOS 26.5、リリースビルド。決定論的コア割り当て・レイテンシ予算ゲート：`python3 tools/perf/check_core_budget.py`；完全検証スイート：`python3 scripts/check.py --full`。</sub>
 
 ### ワークスペースの Crate 構成
 
@@ -175,7 +174,7 @@ claude plugin install oh-my-notes@oh-my-notes
 
 ## コントリビュート
 
-不具合報告や機能要望は [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues) へお寄せください。ビルド手順、テスト階層、静的チェックゲート（`python3 scripts/lint.py`）、開発規約は [CONTRIBUTING.md](../../CONTRIBUTING.md) と [docs/BUILD_PLATFORMS.md](../../docs/BUILD_PLATFORMS.md) にまとめています。すべてのコントリビューター：[Contributors](https://github.com/retvyn/oh-my-notes/graphs/contributors)。
+不具合報告や機能要望は [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues) へお寄せください。ローカル検証は `python3 scripts/lint.py`、`bash formal/z3/verify.sh`、`python3 scripts/check.py --full` で実行できます。すべてのコントリビューター：[Contributors](https://github.com/retvyn/oh-my-notes/graphs/contributors)。
 
 ## ライセンス
 

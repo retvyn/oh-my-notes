@@ -36,7 +36,7 @@ impl Editor {
 
     pub(super) fn vim_accepts_text(&self) -> bool { !self.vim_enabled() || (self.vim.mode == VimMode::Insert && !self.vim.flash.active) }
 
-    pub(super) fn vim_wants_ime_off(&self) -> bool { self.vim_enabled() && crate::settings::vim_ime() && !self.vim_accepts_text() && !self.vim_overlay_busy() }
+    pub(super) fn vim_wants_ime_off(&self, cx: &App) -> bool { self.vim_enabled() && crate::settings::vim_ime() && !self.vim_accepts_text() && !self.vim_overlay_busy(cx) }
 
     pub(super) fn vim_block_caret(&self) -> bool { self.vim_enabled() && (self.vim.mode != VimMode::Insert || self.vim.flash.active) }
 
@@ -71,12 +71,24 @@ impl Editor {
         }
     }
 
-    pub(super) fn vim_overlay_busy(&self) -> bool {
-        self.cd.dialog.is_some() || self.cropping() || self.slash.is_some() || self.mention.is_some() || self.menu.is_some() || self.find.is_some()
+    pub(super) fn vim_overlay_busy(&self, cx: &App) -> bool {
+        self.ai_rewrite.read(cx).is_open()
+            || self.img.lightbox.is_some()
+            || self.cd.dialog.is_some()
+            || self.rm.panel.is_some()
+            || self.btn.panel.is_some()
+            || self.board_open()
+            || self.table_block_open()
+            || self.table_file
+            || self.cropping()
+            || self.slash.is_some()
+            || self.mention.is_some()
+            || self.menu.is_some()
+            || self.find.is_some()
     }
 
     pub(super) fn handle_vim_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.vim_enabled() || !self.focus.is_focused(window) || self.vim_overlay_busy() || self.core.in_block_mode() || self.core.cell_sel.is_some() { return }
+        if !self.vim_enabled() || !self.focus.is_focused(window) || self.vim_overlay_busy(cx) || self.core.in_block_mode() || self.core.cell_sel.is_some() { return }
         let ks = &ev.keystroke;
         let esc = ks.key == "escape" || (ks.modifiers.control && ks.key == "[");
         if let Some(id) = self.md_preview_held_id() {
@@ -149,7 +161,7 @@ impl Editor {
     pub(super) fn vim_ctrl(&mut self, c: char, window: &mut Window, cx: &mut Context<Self>) {
         match decide_vim_ctrl(
             self.vim_enabled(),
-            self.vim_overlay_busy(),
+            self.vim_overlay_busy(cx),
             self.md_preview_held(),
             self.vim.mode,
             self.vim.flash.active,
@@ -216,7 +228,7 @@ impl Editor {
                 if self.find.is_some() {
                     self.step_find(forward, window, cx);
                 } else if let Some((id, r)) = self.find_last_query(forward, cx) {
-                    self.core.sel = Selection::caret(Pos::new(id, r.start));
+                    self.core.set_single_sel(Selection::caret(Pos::new(id, r.start)));
                     self.vim.clamp_normal_caret(&mut self.core);
                     self.changed(window, cx);
                 }

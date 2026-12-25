@@ -1,5 +1,6 @@
 use crate::docx_export::{
-    MathNode, iso_utc, parse_latex_math, resolve_image, sanitize_xml, strip_math_delimiters, xml_esc_into,
+    MathNode, countdown_label, extract_footnote_body, iso_utc, lone_equation, parse_latex_math,
+    resolve_image, sanitize_xml, strip_math_delimiters, xml_esc_into,
 };
 use crate::model::*;
 use crate::palette::Rgba;
@@ -423,17 +424,10 @@ fn collect_footnote_defs(doc: &Document) -> (HashMap<String, (BlockId, RichText)
     let mut defs = HashMap::new();
     let mut consumed = HashSet::new();
     doc.for_each_block(|b| {
-        if matches!(b.kind, BlockKind::Text)
-            && let Some(id) = crate::paste::footnote_def(&b.text.text)
+        if let Some((id, body)) = extract_footnote_body(b)
             && referenced.contains(id)
             && !defs.contains_key(id)
         {
-            let prefix_len = id.len() + 4;
-            let mut body_start = prefix_len.min(b.text.len());
-            while body_start < b.text.len() && b.text.text.as_bytes()[body_start] == b' ' {
-                body_start += 1;
-            }
-            let body = b.text.slice(body_start..b.text.len());
             defs.insert(id.to_string(), (b.id, body));
             consumed.insert(b.id);
         }
@@ -661,7 +655,7 @@ impl EpubBuilder<'_> {
                 if let Some(src) = lone_equation(&b.text) {
                     self.chapter_has_math = true;
                     out.push_str("<div class=\"math-block\">");
-                    latex_to_mathml(&src, true, out);
+                    latex_to_mathml(src, true, out);
                     out.push_str("</div>");
                 } else if b.is_toc() && !self.toc.is_empty() {
                     out.push_str("<div class=\"inline-toc\">");
@@ -810,11 +804,7 @@ impl EpubBuilder<'_> {
                 }
             }
             BlockKind::Countdown(c) => {
-                let label = if c.by_date && !c.date.is_empty() {
-                    if c.time.is_empty() { format!("⏱ {}", c.date) } else { format!("⏱ {} {}", c.date, c.time) }
-                } else {
-                    format!("⏱ {}d {}h {}m {}s", c.dhms[0], c.dhms[1], c.dhms[2], c.dhms[3])
-                };
+                let label = countdown_label(c);
                 let _ = write!(out, "<div class=\"note-box\">{}</div>", esc(&label));
             }
             BlockKind::SubPageList => {
@@ -1264,13 +1254,6 @@ fn build_ncx_xml(identifier: &str, title: &str, toc: &[TocItem]) -> String {
         id = esc(identifier),
         title = esc(title),
     )
-}
-
-fn lone_equation(t: &RichText) -> Option<String> {
-    match t.runs.as_slice() {
-        [run] if t.text == "\u{fffc}" => run.marks.inline.as_ref().and_then(Inline::equation).map(str::to_string),
-        _ => None,
-    }
 }
 
 fn align_style(align: Align) -> &'static str {

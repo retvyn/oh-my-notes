@@ -143,8 +143,7 @@ pub fn export_mdz(doc: &Document, out: &Path, opts: &MdzExportOptions) -> Result
     let now = crate::time::now();
     let entry_name = normalize_entry_name(opts.entry_name)?;
     let built = prepare_export(doc, &entry_name, opts.library_dir, opts.base_dir, opts.sub_pages, now)?;
-    let expected_count = 2 + built.assets.len();
-    let total_bytes = write_verified_mdz(out, &entry_name, &built.manifest_bytes, &built.markdown_bytes, expected_count, |z| {
+    let total_bytes = crate::zip_io::write_atomic(out, ".omn-mdz-", ".tmp", |z| {
         z.add_stored_bytes(MANIFEST_ENTRY, &built.manifest_bytes, now)?;
         z.add_bytes(&entry_name, &built.markdown_bytes, now)?;
         for (rel, data) in &built.assets {
@@ -510,28 +509,20 @@ pub fn save_mdz_atomic(session: &mut MdzSession, doc: &Document, opts: &MdzSaveO
     manifest.assets = asset_list;
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
 
-    let expected_count = 2 + extra_files.len();
-    let written_bytes = write_verified_mdz(
-        &session.archive_path,
-        &session.entry_name,
-        &manifest_bytes,
-        &md_bytes,
-        expected_count,
-        |z| {
-            z.add_stored_bytes(MANIFEST_ENTRY, &manifest_bytes, now)?;
-            z.add_bytes(&session.entry_name, &md_bytes, now)?;
-            for (rel, abs) in &extra_files {
-                let meta = std::fs::metadata(abs).with_context(|| format!("读取暂存文件失败：{}", abs.display()))?;
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(now, |d| d.as_secs());
-                z.add_file(rel, abs, meta.len(), modified)?;
-            }
-            Ok(())
-        },
-    )?;
+    let written_bytes = crate::zip_io::write_atomic(&session.archive_path, ".omn-mdz-", ".tmp", |z| {
+        z.add_stored_bytes(MANIFEST_ENTRY, &manifest_bytes, now)?;
+        z.add_bytes(&session.entry_name, &md_bytes, now)?;
+        for (rel, abs) in &extra_files {
+            let meta = std::fs::metadata(abs).with_context(|| format!("读取暂存文件失败：{}", abs.display()))?;
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(now, |d| d.as_secs());
+            z.add_file(rel, abs, meta.len(), modified)?;
+        }
+        Ok(())
+    })?;
 
     let new_fp = ArchiveFingerprint::of(&session.archive_path)?;
     session.fingerprint = new_fp;
@@ -552,82 +543,6 @@ pub fn save_mdz_atomic(session: &mut MdzSession, doc: &Document, opts: &MdzSaveO
         preserved_entries,
         missing_assets: collector.missing.into_iter().collect(),
     })
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn write_verified_mdz(
-    dest: &Path,
-    entry_name: &str,
-    expected_manifest: &[u8],
-    expected_md: &[u8],
-    expected_entries: usize,
-    build: impl FnOnce(&mut crate::zip_io::ZipWriter<std::fs::File>) -> Result<()>,
-) -> Result<u64> {
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).with_context(|| format!("创建目录失败：{}", parent.display()))?;
-    }
-    let tmp = dest.with_file_name(format!(".omn-mdz-{}-{}.tmp", std::process::id(), uuid::Uuid::new_v4()));
-    let written = (|| -> Result<u64> {
-        let file = std::fs::File::create(&tmp).with_context(|| format!("创建临时归档失败：{}", tmp.display()))?;
-        let mut z = crate::zip_io::ZipWriter::new(file);
-        build(&mut z)?;
-        let (file, total) = z.finish()?;
-        file.sync_all()?;
-        drop(file);
-        verify_mdz_archive(&tmp, entry_name, expected_manifest, expected_md, expected_entries)?;
-        Ok(total)
-    })();
-    let total = match written {
-        Ok(n) => n,
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-    };
-    if let Err(err) = crate::zip_io::replace_file(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("原子替换 .mdz 文件失败：{}", dest.display()));
-    }
-    Ok(total)
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn verify_mdz_archive(
-    path: &Path,
-    entry_name: &str,
-    expected_manifest: &[u8],
-    expected_md: &[u8],
-    expected_entries: usize,
-) -> Result<()> {
-    let mut arc = crate::zip_io::ZipArchive::open_file(path).context("校验临时 .mdz 归档结构失败")?;
-    anyhow::ensure!(
-        arc.entries.len() == expected_entries,
-        "校验临时 .mdz 失败：条目数量不匹配 ({} != {expected_entries})",
-        arc.entries.len()
-    );
-    let mut saw_manifest = false;
-    let mut saw_entry = false;
-    for entry in arc.entries.clone() {
-        let safe = crate::zip_io::validate_safe_rel_path(&entry.name)?;
-        anyhow::ensure!(!entry.is_symlink, "校验临时 .mdz 失败：包含非法符号链接");
-        if safe == MANIFEST_ENTRY {
-            let bytes = arc.read_entry_bytes(&entry, MAX_MDZ_ENTRY_BYTES)?;
-            anyhow::ensure!(bytes == expected_manifest, "校验临时 .mdz 失败：manifest.json 内容不一致");
-            let _: MdzManifest = serde_json::from_slice(&bytes).context("校验临时 .mdz 失败：manifest.json 格式无效")?;
-            saw_manifest = true;
-        } else if safe == entry_name {
-            let bytes = arc.read_entry_bytes(&entry, MAX_MDZ_ENTRY_BYTES)?;
-            anyhow::ensure!(bytes == expected_md, "校验临时 .mdz 失败：主文档内容不一致");
-            saw_entry = true;
-        } else if !entry.is_dir {
-            let mut sink = std::io::sink();
-            arc.stream_entry(&entry, &mut sink, MAX_MDZ_ENTRY_BYTES)?;
-        }
-    }
-    anyhow::ensure!(saw_manifest && saw_entry, "校验临时 .mdz 失败：缺少核心文档或清单");
-    Ok(())
 }
 
 fn join_rel(base: &Path, rel: &str) -> PathBuf {

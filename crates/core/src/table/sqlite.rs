@@ -5,7 +5,9 @@ use super::ops::Dirty;
 use anyhow::{Context, Result, bail};
 use rusqlite::types::{ToSqlOutput, Value as Sql, ValueRef};
 use rusqlite::{Connection, OpenFlags, Statement, TransactionBehavior, params, params_from_iter};
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -62,16 +64,47 @@ pub fn checkpoint_wal_dir(root: &Path) {
     }
 }
 
+fn remove_sidecars(path: &Path) {
+    let base = path.as_os_str();
+    for ext in ["-journal", "-wal", "-shm"] {
+        let mut side = base.to_os_string();
+        side.push(ext);
+        let _ = std::fs::remove_file(side);
+    }
+}
+
+fn cleanup_sqlite_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    remove_sidecars(path);
+}
+
 pub fn create(path: &Path, base: &Base) -> Result<()> {
     if path.exists() { bail!("{} already exists", path.display()); }
-    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?; }
-    let done = (|| {
-        let mut conn = open(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
-        let tx = conn.transaction()?;
-        write(&tx, base, None)?;
-        Ok(tx.commit()?)
+    if let Some(dir) = path.parent() && !dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut rnd = [0u8; 8];
+    let _ = getrandom::fill(&mut rnd);
+    let suffix = u64::from_le_bytes(rnd);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("table.sqlite");
+    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{suffix:016x}", std::process::id()));
+    let done = (|| -> Result<()> {
+        {
+            let mut conn = open(&tmp, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
+            let tx = conn.transaction()?;
+            write(&tx, base, None)?;
+            tx.commit()?;
+        }
+        if path.exists() { bail!("{} already exists", path.display()); }
+        remove_sidecars(path);
+        std::fs::rename(&tmp, path).with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
+        Ok(())
     })();
-    if done.is_err() { let _ = std::fs::remove_file(path); } else { wrote(path) }
+    if done.is_err() {
+        cleanup_sqlite_file(&tmp);
+    } else {
+        wrote(path);
+    }
     done
 }
 
@@ -96,6 +129,15 @@ pub fn stamp(path: &Path) -> Option<u64> {
     meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).hash(&mut h);
     let mut head = [0u8; 100];
     if let Ok(mut f) = std::fs::File::open(path) { let n = f.read(&mut head).unwrap_or(0); head[..n].hash(&mut h); }
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    if let Ok(wm) = std::fs::metadata(Path::new(&wal)) {
+        true.hash(&mut h);
+        wm.len().hash(&mut h);
+        wm.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
     Some(h.finish())
 }
 
@@ -132,6 +174,15 @@ fn grid(conn: &Connection, sql: &str) -> Vec<Vec<Sql>> {
 
 fn int(v: &Sql) -> Option<i64> {
     match v { Sql::Integer(i) => Some(*i), Sql::Real(x) => Some(*x as i64), Sql::Text(s) => s.trim().parse().ok(), _ => None }
+}
+
+fn int_ref(v: ValueRef<'_>) -> Option<i64> {
+    match v {
+        ValueRef::Integer(i) => Some(i),
+        ValueRef::Real(x) => Some(x as i64),
+        ValueRef::Text(b) => std::str::from_utf8(b).ok()?.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 fn text(v: &Sql) -> String {
@@ -246,32 +297,74 @@ fn write_table(conn: &Connection, t: &Table, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn patch(conn: &Connection, t: &Table, name: &str, dirty: &Dirty) -> Result<bool> {
+fn table_schema_matches(conn: &Connection, t: &Table, name: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({})", q(name))) else { return false };
+    let Ok(mut rows) = stmt.query([]) else { return false };
+    let expected_cols = column_names(t);
+    let mut idx = 0usize;
+    let total = SYSTEM.len() + expected_cols.len();
+    while let Ok(Some(row)) = rows.next() {
+        if idx >= total { return false; }
+        let Ok(ValueRef::Text(col_b)) = row.get_ref(1) else { return false };
+        let Ok(col_name) = std::str::from_utf8(col_b) else { return false };
+        if idx < SYSTEM.len() {
+            if col_name != SYSTEM[idx].0 { return false; }
+            if idx >= 1 {
+                let Ok(ValueRef::Text(ty_b)) = row.get_ref(2) else { return false };
+                let Ok(ty_name) = std::str::from_utf8(ty_b) else { return false };
+                if !ty_name.eq_ignore_ascii_case(SYSTEM[idx].1) { return false; }
+            }
+        } else if col_name != expected_cols[idx - SYSTEM.len()] {
+            return false;
+        }
+        idx += 1;
+    }
+    idx == total
+}
+
+fn patch(conn: &Connection, t: &Table, name: &str, dirty: &Dirty) -> Result<u64> {
+    let gone = dirty.removed.get(&t.id).filter(|g| !g.is_empty());
+    let rows = dirty.rows.get(&t.id).filter(|r| !r.is_empty());
+    if gone.is_none() && rows.is_none() {
+        return Ok(t.next_auto);
+    }
     let n = q(name);
-    if let Some(gone) = dirty.removed.get(&t.id).filter(|g| !g.is_empty()) {
+    if let Some(gone) = gone {
         let mut stmt = conn.prepare(&format!("DELETE FROM {n} WHERE \"id\" = ?"))?;
         for id in gone { stmt.execute([*id as i64])?; }
     }
-    if let Some(rows) = dirty.rows.get(&t.id).filter(|r| !r.is_empty()) {
-        let index: HashMap<RecId, usize> = t.records.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+    if let Some(rows) = rows {
         let mut stmt = conn.prepare(&insert_sql(name, t.fields.len()))?;
         let zone = zone();
-        for id in rows { if let Some(&i) = index.get(id) { put(&mut stmt, t, &t.records[i], zone)?; } }
+        if rows.len() <= 8 {
+            for id in rows {
+                if let Some(rec) = t.records.iter().find(|r| r.id == *id) {
+                    put(&mut stmt, t, rec, zone)?;
+                }
+            }
+        } else {
+            let mut index = FxHashMap::with_capacity_and_hasher(t.records.len(), Default::default());
+            for (i, r) in t.records.iter().enumerate() { index.insert(r.id, i); }
+            for id in rows {
+                if let Some(&i) = index.get(id) {
+                    put(&mut stmt, t, &t.records[i], zone)?;
+                }
+            }
+        }
     }
     let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {n}"), [], |r| r.get(0))?;
-    Ok(count as usize == t.records.len())
+    if count as usize != t.records.len() {
+        let max_auto: i64 = conn.query_row(&format!("SELECT COALESCE(MAX(\"_auto\"), 0) FROM {n}"), [], |r| r.get(0))?;
+        return Ok(t.next_auto.max(max_auto.max(0) as u64 + 1));
+    }
+    Ok(t.next_auto)
 }
 
 fn view_config(o: &ViewOpts) -> String {
-    use serde_json::Value as J;
-    let mut v: J = serde_json::to_string(o).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(J::Null);
-    if let Some(J::Array(a)) = v.get_mut("hidden") { a.sort_by_key(|x| x.as_u64()); }
-    if let Some(J::Array(a)) = v.get_mut("required") { a.sort_by_key(|x| x.as_u64()); }
-    if let Some(J::Array(a)) = v.get_mut("folded") { a.sort_by(|x, y| x.as_str().cmp(&y.as_str())); }
-    v.to_string()
+    serde_json::to_string(o).unwrap_or_default()
 }
 
-fn write_meta(conn: &Connection, base: &Base, names: &[String]) -> Result<()> {
+fn write_meta(conn: &Connection, base: &Base, names: &[String], next_autos: &[u64]) -> Result<()> {
     conn.execute_batch("
         DROP TABLE IF EXISTS _tables; DROP TABLE IF EXISTS _fields; DROP TABLE IF EXISTS _views; DROP TABLE IF EXISTS _meta;
         CREATE TABLE _tables (id INTEGER PRIMARY KEY, name TEXT, position INTEGER, next_auto INTEGER);
@@ -282,7 +375,8 @@ fn write_meta(conn: &Connection, base: &Base, names: &[String]) -> Result<()> {
     let mut field = conn.prepare("INSERT OR REPLACE INTO _fields VALUES (?, ?, ?, ?, ?, ?, ?, ?)")?;
     let mut view = conn.prepare("INSERT OR REPLACE INTO _views VALUES (?, ?, ?, ?, ?, ?, ?)")?;
     for (pos, (t, name)) in base.tables.iter().zip(names).enumerate() {
-        table.execute(params![t.id as i64, name, pos as i64, t.next_auto as i64])?;
+        let na = next_autos.get(pos).copied().unwrap_or(t.next_auto);
+        table.execute(params![t.id as i64, name, pos as i64, na as i64])?;
         for (i, (f, col)) in t.fields.iter().zip(column_names(t)).enumerate() {
             field.execute(params![f.id as i64, t.id as i64, name, col, i as i64, f.ty.key(), serde_json::to_string(&f.opts)?, f.desc])?;
         }
@@ -317,8 +411,17 @@ fn write_bodies_whole(conn: &Connection, base: &Base) -> Result<()> {
 }
 
 fn write_bodies(conn: &Connection, base: &Base, file: &[String], dirty: Option<&Dirty>) -> Result<()> {
-    let any_bodies = base.tables.iter().any(|t| t.records.iter().any(Record::has_body));
     let has_table = file.iter().any(|n| n == "_record_bodies");
+    if let Some(d) = dirty
+        && has_table
+        && !d.meta
+        && d.dropped.is_empty()
+        && d.removed.values().all(HashSet::is_empty)
+        && d.bodies.values().all(HashSet::is_empty)
+    {
+        return Ok(());
+    }
+    let any_bodies = base.tables.iter().any(|t| t.records.iter().any(Record::has_body));
     if !any_bodies {
         if has_table { conn.execute_batch("DROP TABLE IF EXISTS _record_bodies;")?; }
         return Ok(());
@@ -344,11 +447,23 @@ fn write_bodies(conn: &Connection, base: &Base, file: &[String], dirty: Option<&
     }
     let mut put_body = conn.prepare("INSERT OR REPLACE INTO _record_bodies (table_id, rec_id, body_xml, updated_at) VALUES (?, ?, ?, ?)")?;
     for (&tid, changed) in &d.bodies {
+        if changed.is_empty() { continue; }
         let Some(t) = base.table(tid) else { continue };
-        for &rid in changed {
-            match t.record(rid).and_then(|r| r.body_text().map(|b| (b, r.body_updated.unwrap_or(r.modified)))) {
-                Some((body, updated)) => { put_body.execute(params![tid as i64, rid as i64, body, updated])?; }
-                None => { del.execute(params![tid as i64, rid as i64])?; }
+        if changed.len() <= 8 {
+            for &rid in changed {
+                match t.record(rid).and_then(|r| r.body_text().map(|b| (b, r.body_updated.unwrap_or(r.modified)))) {
+                    Some((body, updated)) => { put_body.execute(params![tid as i64, rid as i64, body, updated])?; }
+                    None => { del.execute(params![tid as i64, rid as i64])?; }
+                }
+            }
+        } else {
+            let mut index = FxHashMap::with_capacity_and_hasher(t.records.len(), Default::default());
+            for (i, r) in t.records.iter().enumerate() { index.insert(r.id, i); }
+            for &rid in changed {
+                match index.get(&rid).and_then(|&i| { let r = &t.records[i]; r.body_text().map(|b| (b, r.body_updated.unwrap_or(r.modified))) }) {
+                    Some((body, updated)) => { put_body.execute(params![tid as i64, rid as i64, body, updated])?; }
+                    None => { del.execute(params![tid as i64, rid as i64])?; }
+                }
             }
         }
     }
@@ -368,14 +483,34 @@ fn read_bodies(conn: &Connection, base: &mut Base, moved: &HashMap<u64, u64>, re
         } else {
             "SELECT table_id, rec_id, body_xml, 0 FROM _record_bodies"
         };
-        for row in grid(conn, sql) {
-            let Some(raw_tid) = int(&row[0]).and_then(|i| u64::try_from(i).ok()) else { continue };
+        let Ok(mut stmt) = conn.prepare(sql) else { return };
+        let Ok(mut rows) = stmt.query([]) else { return };
+        let mut table_idx: FxHashMap<TableId, usize> = FxHashMap::with_capacity_and_hasher(base.tables.len(), Default::default());
+        for (i, t) in base.tables.iter().enumerate() { table_idx.insert(t.id, i); }
+        let mut rec_indices: FxHashMap<usize, FxHashMap<RecId, usize>> = FxHashMap::default();
+        while let Ok(Some(row)) = rows.next() {
+            let Some(raw_tid) = row.get_ref(0).ok().and_then(int_ref).and_then(|i| u64::try_from(i).ok()) else { continue };
             let tid = moved.get(&raw_tid).copied().unwrap_or(raw_tid);
-            let Some(raw_rid) = int(&row[1]).and_then(|i| u64::try_from(i).ok()) else { continue };
+            let Some(&ti) = table_idx.get(&tid) else { continue };
+            let Some(raw_rid) = row.get_ref(1).ok().and_then(int_ref).and_then(|i| u64::try_from(i).ok()) else { continue };
             let rid = renamed.get(&tid).and_then(|m| m.get(&raw_rid)).copied().unwrap_or(raw_rid);
-            let Some(body) = normalize_body(&text(&row[2])) else { continue };
-            let updated = int(&row[3]).filter(|&u| u > 0);
-            if let Some(r) = base.table_mut(tid).and_then(|t| t.record_mut(rid)) {
+            let body_cow: Cow<'_, str> = match row.get_ref(2) {
+                Ok(ValueRef::Text(b)) => String::from_utf8_lossy(b),
+                Ok(ValueRef::Blob(b)) => String::from_utf8_lossy(b),
+                Ok(ValueRef::Integer(i)) => Cow::Owned(i.to_string()),
+                Ok(ValueRef::Real(x)) => Cow::Owned(field::plain_number(x)),
+                _ => continue,
+            };
+            let Some(body) = normalize_body(&body_cow) else { continue };
+            let updated = row.get_ref(3).ok().and_then(int_ref).filter(|&u| u > 0);
+            let t = &mut base.tables[ti];
+            let ridx = rec_indices.entry(ti).or_insert_with(|| {
+                let mut m = FxHashMap::with_capacity_and_hasher(t.records.len(), Default::default());
+                for (i, r) in t.records.iter().enumerate() { m.insert(r.id, i); }
+                m
+            });
+            if let Some(&ri) = ridx.get(&rid) {
+                let r = &mut t.records[ri];
                 r.body = Some(body);
                 r.body_updated = updated.or(Some(r.modified));
             }
@@ -387,12 +522,24 @@ fn read_bodies(conn: &Connection, base: &mut Base, moved: &HashMap<u64, u64>, re
         } else {
             "SELECT rec_id, body_xml, 0 FROM _record_bodies"
         };
-        for row in grid(conn, sql) {
-            let Some(raw_rid) = int(&row[0]).and_then(|i| u64::try_from(i).ok()) else { continue };
+        let Ok(mut stmt) = conn.prepare(sql) else { return };
+        let Ok(mut rows) = stmt.query([]) else { return };
+        let mut ridx = FxHashMap::with_capacity_and_hasher(t.records.len(), Default::default());
+        for (i, r) in t.records.iter().enumerate() { ridx.insert(r.id, i); }
+        while let Ok(Some(row)) = rows.next() {
+            let Some(raw_rid) = row.get_ref(0).ok().and_then(int_ref).and_then(|i| u64::try_from(i).ok()) else { continue };
             let rid = renamed.get(&tid).and_then(|m| m.get(&raw_rid)).copied().unwrap_or(raw_rid);
-            let Some(body) = normalize_body(&text(&row[1])) else { continue };
-            let updated = int(&row[2]).filter(|&u| u > 0);
-            if let Some(r) = t.record_mut(rid) {
+            let body_cow: Cow<'_, str> = match row.get_ref(1) {
+                Ok(ValueRef::Text(b)) => String::from_utf8_lossy(b),
+                Ok(ValueRef::Blob(b)) => String::from_utf8_lossy(b),
+                Ok(ValueRef::Integer(i)) => Cow::Owned(i.to_string()),
+                Ok(ValueRef::Real(x)) => Cow::Owned(field::plain_number(x)),
+                _ => continue,
+            };
+            let Some(body) = normalize_body(&body_cow) else { continue };
+            let updated = row.get_ref(2).ok().and_then(int_ref).filter(|&u| u > 0);
+            if let Some(&ri) = ridx.get(&rid) {
+                let r = &mut t.records[ri];
                 r.body = Some(body);
                 r.body_updated = updated.or(Some(r.modified));
             }
@@ -403,6 +550,7 @@ fn read_bodies(conn: &Connection, base: &mut Base, moved: &HashMap<u64, u64>, re
 fn write(conn: &Connection, base: &Base, dirty: Option<&Dirty>) -> Result<()> {
     let names = table_names(base);
     let file = tables(conn)?;
+    let meta_ok = ["_tables", "_fields", "_views", "_meta"].iter().all(|m| file.iter().any(|n| n == m));
     if let Some(d) = dirty {
         for n in d.dropped.iter().filter(|n| user_table(n)) {
             let kept = base.tables.iter().zip(&names).any(|(t, name)| name.eq_ignore_ascii_case(n) && !d.schema.contains(&t.id));
@@ -410,20 +558,50 @@ fn write(conn: &Connection, base: &Base, dirty: Option<&Dirty>) -> Result<()> {
         }
     }
     for n in file.iter().filter(|n| user_table(n) && !super::sqlite_name_ok(n)) { conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", q(n)))?; }
+    let mut rewrote = false;
+    let mut next_autos = Vec::with_capacity(base.tables.len());
+    let mut patched_flags = Vec::with_capacity(base.tables.len());
     for (t, name) in base.tables.iter().zip(&names) {
-        let patched = match dirty {
+        let can_patch = match dirty {
             Some(d) if !d.schema.contains(&t.id) && file.iter().any(|n| n.eq_ignore_ascii_case(name)) => {
-                let info = grid(conn, &format!("PRAGMA table_info({})", q(name)));
-                let cols: Vec<String> = info.iter().map(|r| text(&r[1])).collect();
-                cols.iter().map(String::as_str).eq(SYSTEM.iter().map(|c| c.0).chain(column_names(t).iter().map(String::as_str)))
-                    && SYSTEM.iter().zip(&info).skip(1).all(|(c, r)| text(&r[2]).eq_ignore_ascii_case(c.1)) && patch(conn, t, name, d)?
+                table_schema_matches(conn, t, name)
             }
             _ => false,
         };
-        if !patched { write_table(conn, t, name)?; }
+        if can_patch {
+            next_autos.push(patch(conn, t, name, dirty.unwrap())?);
+            patched_flags.push(true);
+        } else {
+            write_table(conn, t, name)?;
+            rewrote = true;
+            next_autos.push(t.next_auto);
+            patched_flags.push(false);
+        }
     }
     write_bodies(conn, base, &file, dirty)?;
-    write_meta(conn, base, &names)
+    let need_meta = match dirty {
+        None => true,
+        Some(d) => !meta_ok || rewrote || d.meta || !d.schema.is_empty() || !d.dropped.is_empty(),
+    };
+    if need_meta {
+        if meta_ok
+            && dirty.is_some()
+            && let Ok(mut stmt) = conn.prepare("SELECT next_auto FROM _tables WHERE id = ?")
+        {
+            for ((t, na), &was_patched) in base.tables.iter().zip(&mut next_autos).zip(&patched_flags) {
+                if was_patched && let Ok(existing) = stmt.query_row([t.id as i64], |r| r.get::<_, i64>(0)) {
+                    *na = (*na).max(existing.max(0) as u64);
+                }
+            }
+        }
+        write_meta(conn, base, &names, &next_autos)?;
+    } else if dirty.is_some() {
+        let mut upd = conn.prepare("UPDATE _tables SET next_auto = MAX(next_auto, ?1) WHERE id = ?2 AND next_auto < ?1")?;
+        for (t, &na) in base.tables.iter().zip(&next_autos) {
+            upd.execute(params![na as i64, t.id as i64])?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default, Deserialize)]
@@ -513,12 +691,34 @@ pub fn load_marked(path: &Path) -> Result<(Base, Dirty)> {
         let opts = serde_json::from_str(&text(&r[4])).unwrap_or_default();
         t.views.push(View { id: id(&r[1]), name: text(&r[2]), kind, opts });
     }
-    let (mut kept, moved, replaced) = stable_ids(&mut known);
-    if !moved.is_empty() {
-        let to = |x: &mut Option<u64>| if let Some(n) = x.and_then(|x| moved.get(&x)) { *x = Some(*n); };
+    let mut sid = stable_ids(&mut known);
+    if !sid.table_moved.is_empty() || !sid.field_moved.is_empty() || !sid.global_field_moved.is_empty() {
         for (_, t) in &mut known {
-            for f in &mut t.fields { to(&mut f.opts.link_table); to(&mut f.opts.back); to(&mut f.opts.via); to(&mut f.opts.target); }
-            for v in &mut t.views { super::ops::rename_fields(&mut v.opts, &moved); }
+            for f in &mut t.fields {
+                if let Some(lt) = f.opts.link_table && let Some(&n) = sid.table_moved.get(&lt) {
+                    f.opts.link_table = Some(n);
+                }
+            }
+        }
+        for (_, t) in &mut known {
+            let tid = t.id;
+            let via_tables: HashMap<FieldId, TableId> = t.fields.iter().filter_map(|f| Some((f.id, f.opts.link_table?))).collect();
+            let own_map = sid.field_moved.get(&tid);
+            let map_in = |table_id: Option<TableId>, old: FieldId| -> Option<FieldId> {
+                table_id.and_then(|ot| sid.field_moved.get(&ot).and_then(|m| m.get(&old).copied()))
+                    .or_else(|| sid.global_field_moved.get(&old).copied())
+            };
+            for f in &mut t.fields {
+                if let Some(v) = f.opts.via && let Some(n) = map_in(Some(tid), v) { f.opts.via = Some(n); }
+                if let Some(b) = f.opts.back && let Some(n) = map_in(f.opts.link_table, b) { f.opts.back = Some(n); }
+                if let Some(tg) = f.opts.target {
+                    let target_table = f.opts.via.and_then(|v| via_tables.get(&v).copied());
+                    if let Some(n) = map_in(target_table, tg) { f.opts.target = Some(n); }
+                }
+            }
+            if let Some(m) = own_map {
+                for v in &mut t.views { super::ops::rename_fields(&mut v.opts, m); }
+            }
         }
     }
     let mut rest: Vec<&String> = file.iter().filter(|n| user_table(n)).collect();
@@ -528,14 +728,14 @@ pub fn load_marked(path: &Path) -> Result<(Base, Dirty)> {
         found.push((rest.remove(k), t, true));
     }
     for (k, n) in rest.into_iter().enumerate() {
-        let id = stable_id(IdKind::Table, 0, 0, (found.len() + k) as u64, |x| kept.contains(&x));
-        kept.insert(id);
+        let id = stable_id(IdKind::Table, 0, 0, (found.len() + k) as u64, |x| sid.kept.contains(&x));
+        sid.kept.insert(id);
         found.push((n, Table { id, next_auto: 1, ..Default::default() }, false));
     }
     let mut ids = IdGen::default();
-    ids.take(kept);
+    ids.take(sid.kept);
     let mut base = Base::default();
-    let mut dirty = Dirty { meta: replaced, ..Default::default() };
+    let mut dirty = Dirty { meta: sid.replaced, ..Default::default() };
     let mut renamed: HashMap<TableId, HashMap<RecId, RecId>> = HashMap::new();
     let mut ours = HashSet::new();
     for i in 0..found.len() {
@@ -556,34 +756,81 @@ pub fn load_marked(path: &Path) -> Result<(Base, Dirty)> {
             }
         }
     }
-    if has("_record_bodies") { read_bodies(&conn, &mut base, &moved, &renamed); }
+    if has("_record_bodies") { read_bodies(&conn, &mut base, &sid.table_moved, &renamed); }
     base.ids = ids;
     Ok((base, dirty))
 }
 
-fn stable_ids(known: &mut [(Option<i64>, Table)]) -> (HashSet<u64>, HashMap<u64, u64>, bool) {
+struct StableIds {
+    kept: HashSet<u64>,
+    table_moved: HashMap<u64, u64>,
+    field_moved: HashMap<TableId, HashMap<FieldId, FieldId>>,
+    global_field_moved: HashMap<FieldId, FieldId>,
+    replaced: bool,
+}
+
+fn keep_or_alloc(slot: &mut u64, kind: IdKind, table: u64, seq: u64, good: &mut HashSet<u64>, kept: &mut HashSet<u64>, replaced: &mut bool) -> Option<u64> {
+    let old = *slot;
+    if (1..ID_LIMIT).contains(&old) && kept.insert(old) {
+        return None;
+    }
+    let new = stable_id(kind, old, table, seq, |x| good.contains(&x) || kept.contains(&x));
+    kept.insert(new);
+    good.insert(new);
+    *slot = new;
+    *replaced = true;
+    Some(old)
+}
+
+fn stable_ids(known: &mut [(Option<i64>, Table)]) -> StableIds {
     let mut good: HashSet<u64> = known.iter().flat_map(|(_, t)| t.all_ids()).filter(|i| (1..ID_LIMIT).contains(i)).collect();
     let mut kept = HashSet::new();
-    let mut moved = HashMap::new();
+    let mut kept_tables = HashSet::new();
+    let mut kept_fields = HashSet::new();
+    let mut table_moved = HashMap::new();
+    let mut field_moved: HashMap<TableId, HashMap<FieldId, FieldId>> = HashMap::new();
+    let mut global_field_moved = HashMap::new();
     let mut replaced = false;
-    let mut fix = |slot: &mut u64, kind: IdKind, table: u64, seq: u64| {
-        if (1..ID_LIMIT).contains(slot) && kept.insert(*slot) { return; }
-        let new = stable_id(kind, *slot, table, seq, |x| good.contains(&x) || kept.contains(&x));
-        kept.insert(new);
-        good.insert(new);
-        if *slot >= ID_LIMIT { moved.entry(*slot).or_insert(new); }
-        *slot = new;
-        replaced = true;
-    };
-    for (i, (_, t)) in known.iter_mut().enumerate() { fix(&mut t.id, IdKind::Table, 0, i as u64); }
-    for (_, t) in known.iter_mut() {
-        for (j, f) in t.fields.iter_mut().enumerate() {
-            fix(&mut f.id, IdKind::Field, t.id, j as u64);
-            for (k, o) in f.opts.options.iter_mut().enumerate() { fix(&mut o.id, IdKind::Option, t.id, (j as u64) << 20 | k as u64); }
+    for (i, (_, t)) in known.iter_mut().enumerate() {
+        match keep_or_alloc(&mut t.id, IdKind::Table, 0, i as u64, &mut good, &mut kept, &mut replaced) {
+            None => { kept_tables.insert(t.id); }
+            Some(old) => {
+                if !kept_tables.contains(&old) {
+                    table_moved.entry(old).or_insert(t.id);
+                }
+            }
         }
     }
-    for (_, t) in known.iter_mut() { for (j, v) in t.views.iter_mut().enumerate() { fix(&mut v.id, IdKind::View, t.id, j as u64); } }
-    (kept, moved, replaced)
+    for (_, t) in known.iter_mut() {
+        let tid = t.id;
+        let mut table_kept_fields = HashSet::new();
+        for (j, f) in t.fields.iter_mut().enumerate() {
+            match keep_or_alloc(&mut f.id, IdKind::Field, tid, j as u64, &mut good, &mut kept, &mut replaced) {
+                None => {
+                    kept_fields.insert(f.id);
+                    table_kept_fields.insert(f.id);
+                }
+                Some(old) => {
+                    if !table_kept_fields.contains(&old) {
+                        field_moved.entry(tid).or_default().entry(old).or_insert(f.id);
+                    }
+                    if !kept_fields.contains(&old) {
+                        global_field_moved.entry(old).or_insert(f.id);
+                    }
+                }
+            }
+            for (k, o) in f.opts.options.iter_mut().enumerate() {
+                keep_or_alloc(&mut o.id, IdKind::Option, tid, (j as u64) << 20 | k as u64, &mut good, &mut kept, &mut replaced);
+            }
+        }
+    }
+    for (_, t) in known.iter_mut() {
+        let tid = t.id;
+        for (j, v) in t.views.iter_mut().enumerate() {
+            keep_or_alloc(&mut v.id, IdKind::View, tid, j as u64, &mut good, &mut kept, &mut replaced);
+        }
+    }
+    StableIds { kept, table_moved, field_moved, global_field_moved, replaced }
 }
 
 enum Place { Key(String), Row(f64) }
@@ -628,6 +875,7 @@ fn read_table(conn: &Connection, sql: &str, mut t: Table, described: bool, ids: 
         at.push(None);
     }
 
+    let opts_before: Vec<usize> = t.fields.iter().map(|f| f.opts.options.len()).collect();
     let mut recs: Vec<(Option<Place>, bool, Record, RowMeta)> = vec![];
     let zone = zone();
     let mut rows = stmt.query([]).ok()?;
@@ -642,7 +890,10 @@ fn read_table(conn: &Connection, sql: &str, mut t: Table, described: bool, ids: 
         let mut meta: RowMeta = meta_at.and_then(|c| match row.get_ref(c + 1) { Ok(ValueRef::Text(b)) => serde_json::from_slice(b).ok(), _ => None }).unwrap_or_default();
         let get = |at: Option<usize>| at.and_then(|c| row.get_ref(c + 1).ok());
         let words = |at| match get(at) { Some(ValueRef::Text(b)) => Some(String::from_utf8_lossy(b).trim().to_string()).filter(|s| !s.is_empty()), _ => None };
-        let time = |at| words(at).and_then(|s| field::parse_iso(&s)).map(|ms| ms + zone);
+        let time = |at| match get(at) {
+            Some(ValueRef::Text(b)) => std::str::from_utf8(b).ok().map(str::trim).filter(|s| !s.is_empty()).and_then(field::parse_iso).map(|ms| ms + zone),
+            _ => None,
+        };
         if let Some(c) = time(made_at) { meta.c = Some(c); }
         if let Some(m) = time(changed_at) { meta.m = Some(m); }
         meta.by = (words(made_by), words(changed_by));
@@ -668,6 +919,9 @@ fn read_table(conn: &Connection, sql: &str, mut t: Table, described: bool, ids: 
         recs.push((order, id.is_some(), r, meta));
     }
     drop(rows);
+    if described && t.fields.iter().zip(&opts_before).any(|(f, &n)| f.opts.options.len() > n) {
+        dirty.meta = true;
+    }
     let id = |r: &(Option<Place>, bool, Record, RowMeta)| if r.1 { r.2.id } else { RecId::MAX };
     if recs.iter().any(|r| matches!(r.0, Some(Place::Row(_)))) {
         let row = |p: &Option<Place>| match p { Some(Place::Row(x)) => *x, _ => f64::INFINITY };
@@ -682,7 +936,12 @@ fn read_table(conn: &Connection, sql: &str, mut t: Table, described: bool, ids: 
         r.2.id = stable_id(IdKind::Record, r.3.was, t.id, r.3.at, |id| have.contains(&id));
         have.insert(r.2.id);
         marked.push(r.2.id);
-        if r.3.was != 0 { renamed.entry(t.id).or_default().insert(r.3.was, r.2.id); }
+        if r.3.was != 0 {
+            renamed.entry(t.id).or_default().insert(r.3.was, r.2.id);
+            if described { dirty.removed.entry(t.id).or_default().insert(r.3.was); }
+        } else if described {
+            dirty.schema.insert(t.id);
+        }
     }
     t.next_auto = t.next_auto.max(recs.iter().filter_map(|r| r.3.auto).max().map_or(0, |a| a + 1)).max(if described { 0 } else { 1 });
     let now = field::now();
@@ -704,6 +963,17 @@ fn read_table(conn: &Connection, sql: &str, mut t: Table, described: bool, ids: 
     Some(t)
 }
 
+fn opt_id(f: &mut Field, name: &str, ids: &mut IdGen) -> OptId {
+    match f.option_named(name) {
+        Some(o) => o.id,
+        None => {
+            let (id, color) = (ids.stable(IdKind::Option, 0, f.id, f.opts.options.len() as u64), (f.opts.options.len() % 10) as u8);
+            f.opts.options.push(SelectOption { id, name: name.to_string(), color });
+            id
+        }
+    }
+}
+
 fn read(f: &mut Field, v: ValueRef, ids: &mut IdGen) -> Value {
     use FieldType::*;
     let string = |v: ValueRef| match v {
@@ -714,33 +984,53 @@ fn read(f: &mut Field, v: ValueRef, ids: &mut IdGen) -> Value {
     };
     match (f.ty, v) {
         (_, ValueRef::Null) | (Formula | Lookup, _) => Value::Empty,
+        (t, ValueRef::Text(b)) if t.textual() => if b.is_empty() { Value::Empty } else { Value::Text(String::from_utf8_lossy(b).into_owned()) },
         (t, v) if t.textual() => Value::Text(string(v)).normal(),
         (_, ValueRef::Blob(_)) => Value::Empty,
+        (Note, ValueRef::Text(b)) => {
+            let s = String::from_utf8_lossy(b);
+            let trimmed = s.trim();
+            if trimmed.is_empty() { Value::Empty } else { Value::Text(trimmed.to_string()) }
+        }
         (Note, v) => Value::Text(string(v).trim().to_string()).normal(),
         (Checkbox, ValueRef::Integer(i)) => Value::Bool(i != 0).normal(),
         (Checkbox, ValueRef::Real(x)) => Value::Bool(x != 0.).normal(),
-        (Checkbox, v) => field::parse(f, &string(v)),
+        (Checkbox, ValueRef::Text(b)) => match std::str::from_utf8(b) { Ok(s) => field::parse(f, s), Err(_) => field::parse(f, &String::from_utf8_lossy(b)) },
         (t, ValueRef::Integer(i)) if t.numeric() => Value::Number(i as f64),
         (t, ValueRef::Real(x)) if t.numeric() => Value::Number(x),
-        (t, v) if t.numeric() => field::parse_number(&string(v)).map(Value::Number).unwrap_or(Value::Empty),
+        (t, ValueRef::Text(b)) if t.numeric() => match std::str::from_utf8(b) { Ok(s) => field::parse_number(s), Err(_) => field::parse_number(&String::from_utf8_lossy(b)) }.map(Value::Number).unwrap_or(Value::Empty),
         (t, ValueRef::Integer(i)) if t.is_date() => Value::Date(i),
         (t, ValueRef::Real(x)) if t.is_date() => Value::Date(x as i64),
-        (t, v) if t.is_date() => text_date(&string(v)).map(Value::Date).unwrap_or(Value::Empty),
+        (t, ValueRef::Text(b)) if t.is_date() => match std::str::from_utf8(b) { Ok(s) => text_date(s), Err(_) => text_date(&String::from_utf8_lossy(b)) }.map(Value::Date).unwrap_or(Value::Empty),
+        (SingleSelect | MultiSelect | Person, ValueRef::Text(b)) => {
+            if b.is_empty() { return Value::Empty; }
+            if f.ty == SingleSelect && b[0] != b'[' {
+                let s = String::from_utf8_lossy(b);
+                return Value::Select(vec![opt_id(f, &s, ids)]).normal();
+            }
+            if b[0] == b'[' && let Ok(names) = serde_json::from_slice::<Vec<Cow<'_, str>>>(b) {
+                let out = names.iter().filter(|n| !n.is_empty()).map(|n| opt_id(f, n, ids)).collect();
+                return Value::Select(out).normal();
+            }
+            let s = String::from_utf8_lossy(b);
+            let names = if f.ty == SingleSelect && !(b[0] == b'[' && serde_json::from_slice::<Vec<serde_json::Value>>(b).is_ok()) {
+                vec![s.into_owned()]
+            } else {
+                field::split_list(&s)
+            };
+            let out = names.iter().filter(|n| !n.is_empty()).map(|n| opt_id(f, n, ids)).collect();
+            Value::Select(out).normal()
+        }
         (SingleSelect | MultiSelect | Person, v) => {
             let s = string(v);
             let names = if f.ty == SingleSelect && !(s.starts_with('[') && serde_json::from_str::<Vec<serde_json::Value>>(&s).is_ok()) { vec![s] } else { field::split_list(&s) };
-            let ids = names.iter().filter(|n| !n.is_empty()).map(|n| match f.option_named(n) {
-                Some(o) => o.id,
-                None => {
-                    let (id, color) = (ids.stable(IdKind::Option, 0, f.id, f.opts.options.len() as u64), (f.opts.options.len() % 10) as u8);
-                    f.opts.options.push(SelectOption { id, name: n.clone(), color });
-                    id
-                }
-            }).collect();
-            Value::Select(ids).normal()
+            let out = names.iter().filter(|n| !n.is_empty()).map(|n| opt_id(f, n, ids)).collect();
+            Value::Select(out).normal()
         }
         (Link, ValueRef::Integer(i)) => u64::try_from(i).map(|i| Value::Links(vec![i])).unwrap_or(Value::Empty),
+        (Link, ValueRef::Text(b)) => serde_json::from_slice::<Vec<RecId>>(b).map(|ids| Value::Links(ids).normal()).unwrap_or_else(|_| field::parse(f, &String::from_utf8_lossy(b))),
         (Link, v) => { let s = string(v); serde_json::from_str::<Vec<RecId>>(&s).map(|ids| Value::Links(ids).normal()).unwrap_or_else(|_| field::parse(f, &s)) }
+        (Attachment, ValueRef::Text(b)) => serde_json::from_slice::<Vec<super::model::Attachment>>(b).map(|fs| Value::Files(fs).normal()).unwrap_or_else(|_| field::parse(f, &String::from_utf8_lossy(b))),
         (Attachment, v) => { let s = string(v); serde_json::from_str::<Vec<super::model::Attachment>>(&s).map(|fs| Value::Files(fs).normal()).unwrap_or_else(|_| field::parse(f, &s)) }
         _ => Value::Empty,
     }
@@ -1865,5 +2155,114 @@ mod tests {
         assert!(conflicts.is_empty());
         let merged_txt = body_plain_text(ours.table(mt).unwrap().record(mr).unwrap().body_text().unwrap());
         assert!(merged_txt.contains("Line A ours") && merged_txt.contains("Line B theirs"), "{merged_txt}");
+    }
+
+    #[test]
+    fn z8_deleted_body_remove_undo_save_does_not_resurrect_on_disk() {
+        let dir = Tmp::new("z8-body");
+        let path = dir.file("z8.sqlite");
+        let mut doc = Doc::new(Base::blank_seeded(T0, 41));
+        let tid = doc.base.tables[0].id;
+        let r1 = doc.base.tables[0].records[0].id;
+        let r2 = doc.base.tables[0].records[1].id;
+        assert!(doc.set_record_body(tid, r1, Some("<title></title><p>Body 1</p>")));
+        assert!(doc.set_record_body(tid, r2, Some("<title></title><p>Body 2</p>")));
+        create(&path, &doc.base).unwrap();
+        doc.dirty = Dirty::default();
+
+        assert!(doc.set_record_body(tid, r1, None));
+        assert!(doc.remove_records(tid, &[r1]));
+        assert!(doc.undo());
+        assert_eq!(doc.get_record_body(tid, r1), None);
+        assert_eq!(doc.get_record_body(tid, r2), Some("<title></title><p>Body 2</p>"));
+
+        save(&path, &doc.base, &doc.dirty).unwrap();
+        doc.dirty = Dirty::default();
+        let reloaded = load(&path).unwrap();
+        assert_eq!(reloaded.table(tid).unwrap().record(r1).unwrap().body_text(), None);
+        assert_eq!(reloaded.table(tid).unwrap().record(r2).unwrap().body_text(), Some("<title></title><p>Body 2</p>"));
+    }
+
+    #[test]
+    fn c2_18_patch_preserves_concurrent_rows_and_advances_next_auto() {
+        let dir = Tmp::new("c2-18");
+        let path = dir.file("concurrent.sqlite");
+        let mut doc = Doc::new(library());
+        create(&path, &doc.base).unwrap();
+        doc.dirty = Dirty::default();
+        let books = doc.base.tables[0].id;
+        let title = doc.base.tables[0].fields[0].id;
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            r#"INSERT INTO "读书清单" (id, _order, _created_at, _updated_at, _auto, "书名") VALUES (999, 'z9', '2027-01-15T00:02:03Z', '2027-01-15T00:02:03Z', 500, '并发新书')"#,
+            [],
+        ).unwrap();
+        drop(conn);
+
+        whole();
+        assert!(doc.set_cells(books, vec![(1, title, Value::Text("三体·改".into()))]));
+        save(&path, &doc.base, &doc.dirty).unwrap();
+        assert_eq!(whole(), 0);
+
+        let reloaded = load(&path).unwrap();
+        let t = reloaded.table(books).unwrap();
+        assert_eq!(t.record(1).unwrap().get(title), &Value::Text("三体·改".into()));
+        assert_eq!(t.record(999).unwrap().get(title), &Value::Text("并发新书".into()));
+        assert!(t.next_auto >= 501);
+        let conn = Connection::open(&path).unwrap();
+        assert!(int(&grid(&conn, &format!("SELECT next_auto FROM _tables WHERE id = {books}"))[0][0]).unwrap() >= 501);
+    }
+
+    #[test]
+    fn c2_17_atomic_create_and_wal_aware_stamp() {
+        let dir = Tmp::new("c2-17-wal");
+        let path = dir.file("wal.sqlite");
+        let base = library();
+        create(&path, &base).unwrap();
+        let entries: Vec<String> = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(entries, vec!["wal.sqlite"]);
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
+        let before = stamp(&path).unwrap();
+        conn.execute(r#"UPDATE "读书清单" SET "书名" = 'WAL 更新' WHERE id = 1"#, []).unwrap();
+        let mut wal_path = path.as_os_str().to_os_string();
+        wal_path.push("-wal");
+        assert!(Path::new(&wal_path).exists());
+        let after = stamp(&path).unwrap();
+        assert_ne!(before, after);
+        drop(conn);
+    }
+
+    #[test]
+    fn stable_ids_remaps_zero_and_sub_limit_duplicate_ids() {
+        let dir = Tmp::new("stable-zero-dup");
+        let path = dir.file("ids.sqlite");
+        let base = library();
+        let books_id = base.tables[0].id;
+        create(&path, &base).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(r#"
+            UPDATE _fields SET id = 0 WHERE table_name = '读书清单' AND name = '状态';
+            UPDATE _views SET config = json_set(config, '$.stack', 0) WHERE table_name = '读书清单' AND name = '看板';
+            UPDATE _fields SET id = {books_id} WHERE table_name = '作者' AND name = '作品';
+            UPDATE _fields SET options = json_set(options, '$.back', {books_id}) WHERE table_name = '读书清单' AND name = '作者';
+        "#)).unwrap();
+        drop(conn);
+
+        let (loaded, dirty) = load_marked(&path).unwrap();
+        assert!(dirty.meta);
+        let books = &loaded.tables[0];
+        let authors = &loaded.tables[1];
+        let state = books.field_named("状态").unwrap();
+        assert!((1..ID_LIMIT).contains(&state.id));
+        let kanban = books.views.iter().find(|v| v.name == "看板").unwrap();
+        assert_eq!(kanban.opts.stack, Some(state.id));
+        let works = authors.field_named("作品").unwrap();
+        assert_ne!(works.id, books.id);
+        let author_link = books.field_named("作者").unwrap();
+        assert_eq!(author_link.opts.back, Some(works.id));
+        assert_eq!(author_link.opts.link_table, Some(authors.id));
     }
 }

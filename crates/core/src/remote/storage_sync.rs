@@ -4,19 +4,18 @@ use super::gdrive::GoogleDriveClient;
 use super::onedrive::OneDriveClient;
 use super::s3::{S3Client, S3Config};
 use super::webdav::{WebDavClient, WebDavConfig};
-use super::{proxy, safe_path};
+use super::safe_path;
+use super::ureq_http::extract_host_from_authority;
+pub(crate) use super::ureq_http::{HttpPool, HttpResp};
 use crate::merge_file::{FileMerge, Kind, merge_file};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
-const MAX_HTTP_BODY: u64 = 110 * 1024 * 1024;
 const CONFIG_FILE: &str = "storage-sync.json";
 const STATE_FILE: &str = "storage-sync-state.json";
 #[cfg(not(any(target_family = "wasm", target_os = "android")))]
@@ -749,14 +748,6 @@ pub fn state_path(library_dir: &Path) -> PathBuf {
     library_dir.join(crate::store::INTERNAL).join(STATE_FILE)
 }
 
-pub fn test_s3(cfg: &S3Config) -> Result<(), String> {
-    S3Client::new(cfg.clone())?.test_connection()
-}
-
-pub fn test_webdav(cfg: &WebDavConfig) -> Result<(), String> {
-    WebDavClient::new(cfg.clone())?.test_connection()
-}
-
 const SYNC_IMPORT_URI_PREFIX: &str = "ohmynotes://sync-import?";
 const EXPORT_BUNDLE_FORMAT: &str = "ohmynote-sync-config";
 const EXPORT_BUNDLE_VERSION: u32 = 2;
@@ -1370,7 +1361,79 @@ fn scan_local_files_fast(
     Ok(out)
 }
 
+static IN_PROC_SYNC_LOCKS: LazyLock<(Mutex<BTreeSet<PathBuf>>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(BTreeSet::new()), Condvar::new()));
+
+struct SyncLockGuard {
+    key: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl SyncLockGuard {
+    fn acquire(state_root: &Path) -> Result<Self, SyncError> {
+        std::fs::create_dir_all(state_root)
+            .map_err(|e| SyncError::Local(format!("create sync state dir {}: {e}", state_root.display())))?;
+        let key = crate::vault::canonical(state_root);
+        {
+            let (lock, cvar) = &*IN_PROC_SYNC_LOCKS;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !held.insert(key.clone()) {
+                held = cvar.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let lock_path = state_root.join("storage-sync.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .and_then(|f| {
+                f.lock()?;
+                Ok(f)
+            });
+        match file {
+            Ok(f) => Ok(Self { key, file: Some(f) }),
+            Err(e) => {
+                let (lock, cvar) = &*IN_PROC_SYNC_LOCKS;
+                lock.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                cvar.notify_all();
+                Err(SyncError::Local(format!("acquire sync lock {}: {e}", lock_path.display())))
+            }
+        }
+    }
+}
+
+impl Drop for SyncLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.take();
+        let (lock, cvar) = &*IN_PROC_SYNC_LOCKS;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        cvar.notify_all();
+    }
+}
+
+fn outcome_had_changes(o: &SyncOutcome) -> bool {
+    o.summary.uploaded > 0
+        || o.summary.downloaded > 0
+        || o.summary.deleted_local > 0
+        || o.summary.deleted_remote > 0
+        || o.summary.conflicts > 0
+        || o.merged > 0
+}
+
 pub fn sync_profile_with_backend(
+    library_dir: &Path,
+    state_root: &Path,
+    profile: &SyncProfile,
+    settings: &GlobalSyncSettings,
+    backend: &dyn RemoteBackend,
+    override_protect: bool,
+) -> Result<SyncOutcome, SyncError> {
+    let _lock = SyncLockGuard::acquire(state_root)?;
+    sync_profile_with_backend_unlocked(library_dir, state_root, profile, settings, backend, override_protect)
+}
+
+fn sync_profile_with_backend_unlocked(
     library_dir: &Path,
     state_root: &Path,
     profile: &SyncProfile,
@@ -1426,7 +1489,6 @@ pub fn sync_profile_with_backend(
         .collect();
     let mut state_dirty = next_files.len() != prev_state.len();
     let mut missing_etag_uploads: Vec<(String, String, u64, u64, Option<u64>)> = Vec::new();
-    let conflict_ts = format_conflict_ts(crate::time::now());
 
     let record_upload = |rel: String,
                          sha: String,
@@ -1475,7 +1537,7 @@ pub fn sync_profile_with_backend(
             }
             _ => (local_bytes.to_vec(), local.sha256.clone(), local.mtime_ms),
         };
-        let crel = write_conflict_copy(library_dir, rel, &conflict_ts, remote_bytes).map_err(SyncError::Local)?;
+        let crel = write_conflict_copy(library_dir, rel, remote_bytes).map_err(SyncError::Local)?;
         let cmtime = rel_to_path(library_dir, &crel)
             .ok()
             .and_then(|p| crate::vfs::modified_ms(&p))
@@ -1501,6 +1563,12 @@ pub fn sync_profile_with_backend(
             }
             Err(_) => false,
         };
+        let restore_prev = |next_files: &mut BTreeMap<String, SyncedFile>| {
+            match prev_state.get(rel) {
+                Some(p) => { next_files.insert(rel.to_string(), p.clone()); }
+                None => { next_files.remove(rel); }
+            }
+        };
         if conflict_uploaded {
             match upload_bytes_timed(backend, rel, &primary_bytes, primary_mtime, settings.accurate_mtime) {
                 Ok(etag) => {
@@ -1518,24 +1586,10 @@ pub fn sync_profile_with_backend(
                         missing,
                     );
                 }
-                Err(_) => {
-                    next_files.insert(rel.to_string(), SyncedFile {
-                        local_sha256: remote_sha.to_string(),
-                        remote_etag: r.etag.clone(),
-                        local_size: remote_bytes.len() as u64,
-                        local_mtime_ms: local.mtime_ms,
-                        remote_mtime_ms: r.mtime_ms,
-                    });
-                }
+                Err(_) => restore_prev(next_files),
             }
         } else {
-            next_files.insert(rel.to_string(), SyncedFile {
-                local_sha256: remote_sha.to_string(),
-                remote_etag: r.etag.clone(),
-                local_size: remote_bytes.len() as u64,
-                local_mtime_ms: local.mtime_ms,
-                remote_mtime_ms: r.mtime_ms,
-            });
+            restore_prev(next_files);
         }
         Ok(())
     };
@@ -1561,7 +1615,7 @@ pub fn sync_profile_with_backend(
                             remote_etag: r.etag.clone(),
                             local_size: l.size,
                             local_mtime_ms: l.mtime_ms,
-                            remote_mtime_ms: r.mtime_ms,
+                            remote_mtime_ms: r.mtime_ms.or_else(|| prev.and_then(|p| p.remote_mtime_ms)),
                         });
                     }
                 }
@@ -1579,7 +1633,7 @@ pub fn sync_profile_with_backend(
                         l.sha256.clone(),
                         l.size,
                         l.mtime_ms,
-                        Some(l.mtime_ms),
+                        settings.accurate_mtime.then_some(l.mtime_ms),
                         etag,
                         &mut next_files,
                         &mut missing_etag_uploads,
@@ -1799,12 +1853,19 @@ pub fn sync_profile_with_backend(
                 }
                 return Err(record_err(&mut bstate, err));
             }
-            bstate.files = next_files;
-            bstate.last_success_at = Some(now_secs);
-            bstate.last_error = None;
-            bstate.last_error_at = None;
-            bstate.last_summary = Some(outcome.summary.clone());
-            save_backend_state(state_root, &profile.id, &bstate).map_err(SyncError::Local)?;
+            let needs_save = outcome_had_changes(&outcome)
+                || state_dirty
+                || bstate.files != next_files
+                || bstate.last_error.is_some()
+                || bstate.last_success_at.is_none();
+            if needs_save {
+                bstate.files = next_files;
+                bstate.last_success_at = Some(now_secs);
+                bstate.last_error = None;
+                bstate.last_error_at = None;
+                bstate.last_summary = Some(outcome.summary.clone());
+                save_backend_state(state_root, &profile.id, &bstate).map_err(SyncError::Local)?;
+            }
             Ok(outcome)
         }
         Err(e) => {
@@ -1914,8 +1975,11 @@ pub fn sync_profile(
     override_protect: bool,
 ) -> Result<SyncOutcome, SyncError> {
     let backend = build_concrete_backend(profile, settings, secrets)?;
-    let res = sync_profile_with_backend(library_dir, state_root, profile, settings, &*backend, override_protect);
-    gc_bases(state_root);
+    let _lock = SyncLockGuard::acquire(state_root)?;
+    let res = sync_profile_with_backend_unlocked(library_dir, state_root, profile, settings, &*backend, override_protect);
+    if res.as_ref().is_ok_and(outcome_had_changes) {
+        gc_bases(state_root);
+    }
     res
 }
 
@@ -1994,12 +2058,29 @@ where
         return MultiSyncReport::default();
     }
 
+    let _lock = match SyncLockGuard::acquire(state_root) {
+        Ok(g) => g,
+        Err(e) => {
+            return MultiSyncReport {
+                results: targets
+                    .into_iter()
+                    .map(|p| BackendSyncResult {
+                        backend_id: p.id.clone(),
+                        backend_name: p.name.clone(),
+                        outcome: Err(e.clone()),
+                    })
+                    .collect(),
+                passes: 0,
+            };
+        }
+    };
+
     let mut report = MultiSyncReport { results: Vec::with_capacity(targets.len()), passes: 1 };
     let mut last_mutator: Option<usize> = None;
 
     for (idx, profile) in targets.iter().enumerate() {
         let res = match factory(profile) {
-            Ok(backend) => sync_profile_with_backend(
+            Ok(backend) => sync_profile_with_backend_unlocked(
                 library_dir,
                 state_root,
                 profile,
@@ -2037,7 +2118,7 @@ where
             let profile = targets[idx];
             ran_second = true;
             let res2 = match factory(profile) {
-                Ok(backend) => sync_profile_with_backend(
+                Ok(backend) => sync_profile_with_backend_unlocked(
                     library_dir,
                     state_root,
                     profile,
@@ -2058,7 +2139,9 @@ where
         }
     }
 
-    gc_bases(state_root);
+    if report.results.iter().any(|r| r.outcome.as_ref().is_ok_and(outcome_had_changes)) {
+        gc_bases(state_root);
+    }
     report
 }
 
@@ -2633,249 +2716,12 @@ pub fn apply_import(
     Ok(report)
 }
 
-pub fn sync_with_config(library_dir: &Path, cfg: &StorageSyncConfig) -> Result<SyncSummary, String> {
-    match cfg.provider {
-        StorageProvider::S3 => {
-            let client = S3Client::new(cfg.s3.clone())?;
-            sync_library(library_dir, &client)
-        }
-        StorageProvider::WebDav => {
-            let client = WebDavClient::new(cfg.webdav.clone())?;
-            sync_library(library_dir, &client)
-        }
-        StorageProvider::Cloudflare => Err("Cloudflare sync uses the built-in cloud sync engine".to_string()),
-    }
-}
-
-pub fn sync_library(library_dir: &Path, backend: &dyn RemoteBackend) -> Result<SyncSummary, String> {
-    if !library_dir.is_dir() {
-        return Err(format!("library directory does not exist: {}", library_dir.display()));
-    }
-    crate::writers::flush(library_dir);
-    crate::table::sqlite::checkpoint_wal_dir(library_dir);
-    let prev_state = load_state(library_dir);
-    let local_files = scan_local_files(library_dir)?;
-    let remote_list = backend.list_objects()?;
-    let mut remote_files: BTreeMap<String, RemoteObject> = BTreeMap::new();
-    for obj in remote_list {
-        let key = obj.key.trim_start_matches('/').to_string();
-        if !is_syncable_rel(&key) { continue; }
-        let mut etag = normalize_etag(&obj.etag);
-        if etag.is_empty() {
-            etag = format!("sz:{}", obj.size);
-        }
-        remote_files.insert(key.clone(), RemoteObject { key, etag, size: obj.size, mtime_ms: obj.mtime_ms });
-    }
-
-    let mut all_keys: BTreeSet<String> = BTreeSet::new();
-    all_keys.extend(local_files.keys().cloned());
-    all_keys.extend(remote_files.keys().cloned());
-    all_keys.extend(prev_state.keys().cloned());
-
-    let mut summary = SyncSummary::default();
-    let mut next_state: BTreeMap<String, SyncedFile> = prev_state
-        .iter()
-        .filter(|(k, _)| is_syncable_rel(k))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let mut state_dirty = next_state.len() != prev_state.len();
-    let mut missing_etag_uploads: Vec<(String, String, u64)> = Vec::new();
-    let conflict_ts = format_conflict_ts(crate::time::now());
-
-    let record_upload = |rel: String,
-                         sha: String,
-                         size: u64,
-                         etag_opt: Option<String>,
-                         next_state: &mut BTreeMap<String, SyncedFile>,
-                         missing: &mut Vec<(String, String, u64)>| {
-        if let Some(e) = etag_opt.map(|v| normalize_etag(&v)).filter(|v| !v.is_empty()) {
-            next_state.insert(rel, SyncedFile { local_sha256: sha, remote_etag: e, local_size: size, ..Default::default() });
-        } else {
-            next_state.insert(rel.clone(), SyncedFile { local_sha256: sha.clone(), remote_etag: format!("sz:{size}"), local_size: size, ..Default::default() });
-            missing.push((rel, sha, size));
-        }
-    };
-
-    let loop_res: Result<(), String> = (|| {
-        for rel in all_keys {
-            if !is_syncable_rel(&rel) {
-                if next_state.remove(&rel).is_some() {
-                    state_dirty = true;
-                }
-                continue;
-            }
-            let local = local_files.get(&rel);
-            let remote = remote_files.get(&rel);
-            let prev = prev_state.get(&rel);
-
-            match (local, remote, prev) {
-                (Some((local_sha, local_size)), None, None) => {
-                    let etag = upload_file(library_dir, backend, &rel)?;
-                    summary.uploaded += 1;
-                    record_upload(rel, local_sha.clone(), *local_size, etag, &mut next_state, &mut missing_etag_uploads);
-                    state_dirty = true;
-                }
-                (None, Some(r), None) => {
-                    let bytes = backend.get_object(&rel)?;
-                    write_local_file(library_dir, &rel, &bytes)?;
-                    summary.downloaded += 1;
-                    next_state.insert(rel, SyncedFile { local_sha256: sha256_hex(&bytes), remote_etag: r.etag.clone(), local_size: bytes.len() as u64, ..Default::default() });
-                    state_dirty = true;
-                }
-                (None, None, Some(_)) => {
-                    if next_state.remove(&rel).is_some() {
-                        state_dirty = true;
-                    }
-                }
-                (None, None, None) => {}
-                (Some((local_sha, local_size)), None, Some(p)) => {
-                    if local_sha == &p.local_sha256 {
-                        delete_local_file(library_dir, &rel)?;
-                        summary.deleted_local += 1;
-                        next_state.remove(&rel);
-                        state_dirty = true;
-                    } else {
-                        let etag = upload_file(library_dir, backend, &rel)?;
-                        summary.uploaded += 1;
-                        record_upload(rel, local_sha.clone(), *local_size, etag, &mut next_state, &mut missing_etag_uploads);
-                        state_dirty = true;
-                    }
-                }
-                (None, Some(r), Some(p)) => {
-                    if etag_matches(&r.etag, &p.remote_etag) {
-                        backend.delete_object(&rel)?;
-                        summary.deleted_remote += 1;
-                        next_state.remove(&rel);
-                        state_dirty = true;
-                    } else {
-                        let bytes = backend.get_object(&rel)?;
-                        write_local_file(library_dir, &rel, &bytes)?;
-                        summary.downloaded += 1;
-                        next_state.insert(rel, SyncedFile { local_sha256: sha256_hex(&bytes), remote_etag: r.etag.clone(), local_size: bytes.len() as u64, ..Default::default() });
-                        state_dirty = true;
-                    }
-                }
-                (Some((local_sha, local_size)), Some(r), prev_opt) => {
-                    let (local_changed, remote_changed) = match prev_opt {
-                        Some(p) => (local_sha != &p.local_sha256, !etag_matches(&r.etag, &p.remote_etag)),
-                        None => (true, true),
-                    };
-                    match (local_changed, remote_changed) {
-                        (false, false) => {
-                            summary.unchanged += 1;
-                            next_state.insert(rel, SyncedFile { local_sha256: local_sha.clone(), remote_etag: r.etag.clone(), local_size: *local_size, ..Default::default() });
-                        }
-                        (true, false) => {
-                            let etag = upload_file(library_dir, backend, &rel)?;
-                            summary.uploaded += 1;
-                            record_upload(rel, local_sha.clone(), *local_size, etag, &mut next_state, &mut missing_etag_uploads);
-                            state_dirty = true;
-                        }
-                        (false, true) => {
-                            let bytes = backend.get_object(&rel)?;
-                            let remote_sha = sha256_hex(&bytes);
-                            if remote_sha == *local_sha {
-                                summary.unchanged += 1;
-                            } else {
-                                write_local_file(library_dir, &rel, &bytes)?;
-                                summary.downloaded += 1;
-                            }
-                            next_state.insert(rel, SyncedFile { local_sha256: remote_sha, remote_etag: r.etag.clone(), local_size: bytes.len() as u64, ..Default::default() });
-                            state_dirty = true;
-                        }
-                        (true, true) => {
-                            let bytes = backend.get_object(&rel)?;
-                            let remote_sha = sha256_hex(&bytes);
-                            if remote_sha == *local_sha {
-                                summary.unchanged += 1;
-                                next_state.insert(rel, SyncedFile { local_sha256: local_sha.clone(), remote_etag: r.etag.clone(), local_size: *local_size, ..Default::default() });
-                            } else {
-                                let crel = write_conflict_copy(library_dir, &rel, &conflict_ts, &bytes)?;
-                                summary.conflicts += 1;
-                                let conflict_uploaded = match backend.put_object(&crel, &bytes) {
-                                    Ok(etag) => {
-                                        summary.uploaded += 1;
-                                        record_upload(crel, remote_sha.clone(), bytes.len() as u64, etag, &mut next_state, &mut missing_etag_uploads);
-                                        true
-                                    }
-                                    Err(_) => false,
-                                };
-                                let fallback_entry = SyncedFile { local_sha256: remote_sha, remote_etag: r.etag.clone(), local_size: bytes.len() as u64, ..Default::default() };
-                                if conflict_uploaded && let Ok(etag) = upload_file(library_dir, backend, &rel) {
-                                    summary.uploaded += 1;
-                                    record_upload(rel, local_sha.clone(), *local_size, etag, &mut next_state, &mut missing_etag_uploads);
-                                } else {
-                                    next_state.insert(rel, fallback_entry);
-                                }
-                            }
-                            state_dirty = true;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    })();
-
-    let refresh_missing = |missing: &[(String, String, u64)], state: &mut BTreeMap<String, SyncedFile>| -> Result<(), String> {
-        if missing.is_empty() { return Ok(()); }
-        let mut refreshed: HashMap<String, String> = backend
-            .list_objects()?
-            .into_iter()
-            .map(|o| {
-                let k = o.key.trim_start_matches('/').to_string();
-                let mut e = normalize_etag(&o.etag);
-                if e.is_empty() {
-                    e = format!("sz:{}", o.size);
-                }
-                (k, e)
-            })
-            .collect();
-        for (rel, local_sha, size) in missing {
-            let remote_etag = refreshed
-                .remove(rel)
-                .filter(|e| !e.is_empty())
-                .unwrap_or_else(|| format!("sz:{size}"));
-            state.insert(rel.clone(), SyncedFile { local_sha256: local_sha.clone(), remote_etag, local_size: *size, ..Default::default() });
-        }
-        Ok(())
-    };
-
-    match loop_res {
-        Ok(()) => {
-            if let Err(e) = refresh_missing(&missing_etag_uploads, &mut next_state) {
-                if state_dirty {
-                    let _ = save_state(library_dir, &next_state);
-                }
-                return Err(e);
-            }
-            save_state(library_dir, &next_state)?;
-            Ok(summary)
-        }
-        Err(e) => {
-            if !missing_etag_uploads.is_empty() {
-                let _ = refresh_missing(&missing_etag_uploads, &mut next_state);
-            }
-            if state_dirty {
-                let _ = save_state(library_dir, &next_state);
-            }
-            Err(e)
-        }
-    }
-}
-
 fn load_state(library_dir: &Path) -> HashMap<String, SyncedFile> {
     std::fs::read(state_path(library_dir))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
-
-fn save_state(library_dir: &Path, state: &BTreeMap<String, SyncedFile>) -> Result<(), String> {
-    write_json_file(&state_path(library_dir), state, "sync state", false)
-}
-
-fn is_syncable_rel(rel: &str) -> bool { is_syncable_rel_with(rel, true) }
 
 pub fn is_syncable_rel_with(rel: &str, sync_underscore: bool) -> bool {
     if !safe_path(rel) || rel == CRYPT_HEADER_KEY { return false; }
@@ -2921,13 +2767,6 @@ pub fn should_skip_dir_with(rel_dir: &str, sync_underscore: bool) -> bool {
     rel_dir.split('/').any(|seg| crate::shown::skips_name(seg) || (!sync_underscore && seg.starts_with('_')))
 }
 
-fn scan_local_files(root: &Path) -> Result<BTreeMap<String, (String, u64)>, String> {
-    Ok(scan_local_files_fast(root, &BTreeMap::new(), true)?
-        .into_iter()
-        .map(|(k, e)| (k, (e.sha256, e.size)))
-        .collect())
-}
-
 fn rel_to_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     if !safe_path(rel) {
         return Err(format!("unsafe relative path: {rel}"));
@@ -2937,12 +2776,6 @@ fn rel_to_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
         p.push(seg);
     }
     Ok(p)
-}
-
-fn upload_file(root: &Path, backend: &dyn RemoteBackend, rel: &str) -> Result<Option<String>, String> {
-    let path = rel_to_path(root, rel)?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("read {rel}: {e}"))?;
-    backend.put_object(rel, &bytes)
 }
 
 fn write_local_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
@@ -2976,7 +2809,7 @@ fn delete_local_file(root: &Path, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_conflict_copy(root: &Path, rel: &str, ts: &str, remote_bytes: &[u8]) -> Result<String, String> {
+fn write_conflict_copy(root: &Path, rel: &str, remote_bytes: &[u8]) -> Result<String, String> {
     let (dir, name) = match rel.rsplit_once('/') {
         Some((d, n)) => (Some(d), n),
         None => (None, rel),
@@ -2985,16 +2818,47 @@ fn write_conflict_copy(root: &Path, rel: &str, ts: &str, remote_bytes: &[u8]) ->
         Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
         _ => (name, None),
     };
+    let target_sha = sha256_hex(remote_bytes);
+    let parent_dir = match dir {
+        Some(d) => rel_to_path(root, d)?,
+        None => root.to_path_buf(),
+    };
+    let prefix = format!("{stem}.conflict-");
+    let suffix = ext.map(|e| format!(".{e}"));
+    if let Ok(entries) = std::fs::read_dir(&parent_dir) {
+        let mut siblings: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|fname| {
+                let Some(rest) = fname.strip_prefix(&prefix) else { return false };
+                match &suffix {
+                    Some(suf) => rest.strip_suffix(suf.as_str()).is_some_and(|mid| !mid.is_empty()),
+                    None => !rest.is_empty(),
+                }
+            })
+            .collect();
+        siblings.sort();
+        for fname in siblings {
+            if let Ok(existing) = std::fs::read(parent_dir.join(&fname)) && sha256_hex(&existing) == target_sha {
+                let crel = match dir {
+                    Some(d) => format!("{d}/{fname}"),
+                    None => fname,
+                };
+                return Ok(crel);
+            }
+        }
+    }
+    let hash8 = &target_sha[..8];
     let mut attempt = 0usize;
     loop {
-        let suffix = if attempt == 0 {
-            format!(".conflict-{ts}")
+        let tag = if attempt == 0 {
+            format!(".conflict-{hash8}")
         } else {
-            format!(".conflict-{ts}-{}", attempt + 1)
+            format!(".conflict-{hash8}-{}", attempt + 1)
         };
         let cname = match ext {
-            Some(e) => format!("{stem}{suffix}.{e}"),
-            None => format!("{stem}{suffix}"),
+            Some(e) => format!("{stem}{tag}.{e}"),
+            None => format!("{stem}{tag}"),
         };
         let crel = match dir {
             Some(d) => format!("{d}/{cname}"),
@@ -3010,11 +2874,6 @@ fn write_conflict_copy(root: &Path, rel: &str, ts: &str, remote_bytes: &[u8]) ->
         }
         attempt += 1;
     }
-}
-
-fn format_conflict_ts(secs: u64) -> String {
-    let (y, m, d, h, mi, s) = utc_parts(secs);
-    format!("{y:04}{m:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
 
 fn etag_matches(a: &str, b: &str) -> bool {
@@ -3043,20 +2902,10 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let t = secs as i64;
-    let days = t.div_euclid(86_400);
-    let rem = t.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+    let clamped = secs.min((i64::MAX - 86_400) as u64);
+    let shifted = (clamped as i64).wrapping_sub(crate::time::local_offset()) as u64;
+    let (y, m, d, h, mi) = crate::time::civil(shifted);
+    (y, m, d, h, mi, (clamped % 60) as u32)
 }
 
 pub(crate) fn encode_uri_segment(s: &str) -> String {
@@ -3127,30 +2976,6 @@ pub(crate) fn parse_url_origin(raw: &str) -> Result<(String, String, String), St
         return Err("URL host must not be empty".to_string());
     }
     Ok((scheme, authority.to_string(), path.trim_end_matches('/').to_string()))
-}
-
-fn extract_host_from_authority(authority: &str) -> &str {
-    let no_user = authority.rsplit('@').next().unwrap_or(authority);
-    if let Some(rest) = no_user.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        no_user.split(':').next().unwrap_or("")
-    }
-}
-
-fn should_bypass_proxy(host: &str, bypass_list: &str) -> bool {
-    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
-    if h == "localhost" || h == "127.0.0.1" || h == "::1" || h.starts_with("127.") {
-        return true;
-    }
-    for entry in bypass_list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        let e = entry.trim_start_matches(['*', '.']).to_ascii_lowercase();
-        if e.is_empty() { continue; }
-        if e == "*" || h == e || h.ends_with(&format!(".{e}")) {
-            return true;
-        }
-    }
-    false
 }
 
 pub(crate) fn format_rfc3339_ms(ms: u64) -> String {
@@ -3279,182 +3104,6 @@ pub(crate) fn form_encode(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct HttpResp {
-    pub status: u16,
-    pub etag: Option<String>,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
-
-impl HttpResp {
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct HttpPool {
-    agents: Arc<Mutex<HashMap<(Option<String>, bool), ureq::Agent>>>,
-}
-
-impl HttpPool {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    fn agent(&self, way: &Option<String>, follow_redirects: bool) -> Result<ureq::Agent, String> {
-        let key = (way.clone(), follow_redirects);
-        let mut guard = self.agents.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(a) = guard.get(&key) {
-            return Ok(a.clone());
-        }
-        let p = match way {
-            Some(url) => Some(ureq::Proxy::new(url).map_err(|e| format!("invalid proxy {url}: {e}"))?),
-            None => None,
-        };
-        let mut builder = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .allow_non_standard_methods(true)
-            .proxy(p)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_per_read(Some(Duration::from_secs(60)))
-            .timeout_per_write(Some(Duration::from_secs(60)))
-            .timeout_global(Some(Duration::from_secs(300)))
-            .max_idle_age(Duration::from_secs(55))
-            .user_agent(concat!("Oh My Notes/", env!("CARGO_PKG_VERSION")));
-        if !follow_redirects {
-            builder = builder.max_redirects(0).max_redirects_will_error(false);
-        }
-        let agent: ureq::Agent = builder.build().into();
-        guard.insert(key, agent.clone());
-        Ok(agent)
-    }
-
-    pub(crate) fn send(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<HttpResp, String> {
-        self.send_inner(method, url, headers, body, true)
-    }
-
-    pub(crate) fn send_no_redirect(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<HttpResp, String> {
-        self.send_inner(method, url, headers, body, false)
-    }
-
-    fn send_inner(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, follow_redirects: bool) -> Result<HttpResp, String> {
-        let host = url
-            .split_once("://")
-            .map_or("", |(_, rest)| rest.split(['/', '?']).next().unwrap_or(rest));
-        let host_only = extract_host_from_authority(host);
-        let ways = if should_bypass_proxy(host_only, "") {
-            vec![None]
-        } else {
-            let route = proxy::route();
-            if should_bypass_proxy(host_only, &route.bypass) {
-                vec![None]
-            } else {
-                route.ways()
-            }
-        };
-
-        let mut errs: Vec<String> = Vec::new();
-        for way in ways {
-            let agent = match self.agent(&way, follow_redirects) {
-                Ok(a) => a,
-                Err(e) => {
-                    errs.push(e);
-                    continue;
-                }
-            };
-            let mut res = send_once(&agent, method, url, headers, body);
-            for _ in 0..2 {
-                if !is_stale_conn(&res) { break; }
-                res = send_once(&agent, method, url, headers, body);
-            }
-            match res {
-                Ok(resp) => return Ok(resp),
-                Err((msg, true)) => {
-                    errs.push(match &way {
-                        Some(p) => format!("{p}: {msg}"),
-                        None => msg,
-                    });
-                }
-                Err((msg, false)) => return Err(format!("{host}: {msg}")),
-            }
-        }
-        Err(format!("{host}: {}", errs.join("; ")))
-    }
-}
-
-fn send_once(agent: &ureq::Agent, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<HttpResp, (String, bool)> {
-    let m = ureq::http::Method::from_bytes(method.as_bytes()).map_err(|e| (format!("invalid method {method}: {e}"), false))?;
-    let mut b = ureq::http::Request::builder().method(m).uri(url);
-    let mut has_len = false;
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("content-length") { has_len = true; }
-        b = b.header(*k, *v);
-    }
-    let call_res = match body {
-        Some(bytes) => {
-            if !has_len {
-                b = b.header("Content-Length", bytes.len().to_string());
-            }
-            let mut cursor = std::io::Cursor::new(bytes);
-            let req = b.body(ureq::SendBody::from_reader(&mut cursor)).map_err(|e| (e.to_string(), false))?;
-            agent.run(req)
-        }
-        None => {
-            let req = b.body(()).map_err(|e| (e.to_string(), false))?;
-            agent.run(req)
-        }
-    };
-    let mut resp = call_res.map_err(|e| {
-        let retry_next_way = is_connect_error(&e);
-        (e.to_string(), retry_next_way)
-    })?;
-    let status = resp.status().as_u16();
-    let resp_headers: Vec<(String, String)> = resp
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
-    let etag = resp_headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
-        .map(|(_, v)| normalize_etag(v))
-        .filter(|s| !s.is_empty());
-    let mut out = Vec::new();
-    let mut reader = resp.body_mut().with_config().limit(MAX_HTTP_BODY).reader();
-    let mut buf = [0u8; 32 * 1024];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err((e.to_string(), false)),
-        }
-    }
-    Ok(HttpResp { status, etag, headers: resp_headers, body: out })
-}
-
-fn is_connect_error(e: &ureq::Error) -> bool {
-    use std::io::ErrorKind::*;
-    match e {
-        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound | ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => true,
-        ureq::Error::Timeout(t) => matches!(t, ureq::Timeout::Connect | ureq::Timeout::Resolve),
-        ureq::Error::Io(io) => matches!(
-            io.kind(),
-            ConnectionRefused | ConnectionReset | ConnectionAborted | TimedOut | AddrNotAvailable | NotConnected | HostUnreachable | NetworkUnreachable | PermissionDenied
-        ),
-        _ => false,
-    }
-}
-
-fn is_stale_conn(res: &Result<HttpResp, (String, bool)>) -> bool {
-    matches!(res, Err((m, _)) if m.contains("end of file") || m.contains("reset") || m.contains("broken pipe"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3539,7 +3188,7 @@ mod tests {
         assert_eq!(form_encode(&[("grant_type", "refresh_token"), ("scope", "a b")]), "grant_type=refresh_token&scope=a%20b");
 
         for ok in ["notes/hello.md", "中文/笔记.xml", ".ohmynote/meta/doc.json"] {
-            assert!(is_syncable_rel(ok), "should sync {ok}");
+            assert!(is_syncable_rel_with(ok, true), "should sync {ok}");
         }
         for skip in [
             ".ohmynote/local/state.json", ".ohmynote/cache/index.bin", ".ohmynote/storage-sync-state.json",
@@ -3547,7 +3196,7 @@ mod tests {
             "notes/a.lock", ".ohmynote/meta/doc.json.bak", "tables/db.sqlite-wal", "tables/db.sqlite-shm",
             "../escape.md", CRYPT_HEADER_KEY,
         ] {
-            assert!(!is_syncable_rel(skip), "must skip {skip}");
+            assert!(!is_syncable_rel_with(skip, true), "must skip {skip}");
         }
         assert!(should_skip_dir_with("_drafts", false) && !should_skip_dir_with("_drafts", true));
         assert!(should_skip_dir_with(".assets/thumbs", true) && should_skip_dir_with(".git/objects", true));
@@ -3608,12 +3257,108 @@ mod tests {
             fn put_object(&self, rel: &str, _: &[u8]) -> Result<Option<String>, String> { self.uploaded.lock().unwrap().push(rel.into()); Ok(None) }
             fn delete_object(&self, _: &str) -> Result<(), String> { Ok(()) }
         }
-        let tmp = TmpDir::new("partial");
+        let (tmp, st) = (TmpDir::new("partial"), TmpDir::new("partial-st"));
         tmp.write("note.md", b"hello partial state");
         let backend = FailSecondList { lists: AtomicUsize::new(0), uploaded: Mutex::new(Vec::new()) };
-        assert!(sync_library(tmp.path(), &backend).unwrap_err().contains("transient refresh error"));
-        let entry = load_state(tmp.path()).remove("note.md").expect("partial state must persist");
+        let profile = SyncProfile::new("p", BackendConfig::default());
+        let settings = GlobalSyncSettings { protect_modify_percentage: 100, ..Default::default() };
+        let err = sync_profile_with_backend(tmp.path(), st.path(), &profile, &settings, &backend, false).unwrap_err();
+        assert!(err.to_string().contains("transient refresh error"), "{err}");
+        let entry = load_backend_state(st.path(), tmp.path(), &profile.id).files.remove("note.md").expect("partial state must persist");
         assert_eq!(entry.local_sha256, sha256_hex(b"hello partial state"));
+    }
+
+    #[test]
+    fn conflict_retry_is_idempotent_preserves_prev_state_and_noop_skips_state_write() {
+        #[derive(Clone, Default)]
+        struct FaultPutRemote {
+            inner: TestRemote,
+            fail_key: Arc<Mutex<Option<String>>>,
+        }
+        impl RemoteBackend for FaultPutRemote {
+            fn test_connection(&self) -> Result<(), String> { self.inner.test_connection() }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel) }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                self.put_object_with_mtime(rel, bytes, None)
+            }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                if self.fail_key.lock().unwrap().as_deref() == Some(rel) {
+                    return Err(format!("injected fail on {rel}"));
+                }
+                self.inner.put_object_with_mtime(rel, bytes, mtime_ms)
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
+            fn head_mtime(&self, rel: &str) -> Result<Option<u64>, String> { self.inner.head_mtime(rel) }
+        }
+
+        let (va, sa) = (TmpDir::new("c208-v"), TmpDir::new("c208-s"));
+        let remote = FaultPutRemote::default();
+        let profile = SyncProfile { id: "p-idemp".into(), name: "P".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { conflict: ConflictStrategy::KeepBoth, protect_modify_percentage: 100, accurate_mtime: false, ..Default::default() };
+
+        va.write("doc.md", b"base");
+        sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        let state_file = backend_state_path(sa.path(), &profile.id);
+        let old_ms = 1_700_000_000_000u64;
+        crate::vfs::set_modified_ms(&state_file, old_ms).unwrap();
+        let noop = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(noop.summary.unchanged, 1);
+        assert_eq!(crate::vfs::modified_ms(&state_file).unwrap() / 1000, old_ms / 1000);
+
+        let base_entry = load_backend_state(sa.path(), va.path(), &profile.id).files.get("doc.md").cloned().unwrap();
+        va.write("doc.md", b"local edit");
+        remote.inner.insert("doc.md", b"remote edit", None);
+        *remote.fail_key.lock().unwrap() = Some("doc.md".into());
+
+        let r1 = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(r1.summary.conflicts, 1);
+        assert_eq!(load_backend_state(sa.path(), va.path(), &profile.id).files.get("doc.md"), Some(&base_entry));
+
+        let r2 = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(r2.summary.conflicts, 1);
+        let conflicts: Vec<String> = std::fs::read_dir(va.path())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.starts_with("doc.conflict-") && n.ends_with(".md"))
+            .collect();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0], format!("doc.conflict-{}.md", &sha256_hex(b"remote edit")[..8]));
+
+        *remote.fail_key.lock().unwrap() = None;
+        let r3 = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(r3.summary.conflicts, 1);
+        assert_eq!(remote.inner.read("doc.md").as_deref(), Some(b"local edit".as_slice()));
+        let conflicts_after: Vec<String> = std::fs::read_dir(va.path())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.starts_with("doc.conflict-") && n.ends_with(".md"))
+            .collect();
+        assert_eq!(conflicts_after.len(), 1);
+    }
+
+    #[test]
+    fn sync_lock_serializes_concurrent_runs_on_same_state_root() {
+        let state = TmpDir::new("lock-st");
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let st = state.path();
+                let (a, m) = (active.clone(), max_active.clone());
+                s.spawn(move || {
+                    let _g = SyncLockGuard::acquire(st).unwrap();
+                    let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    m.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    a.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert!(state.path().join("storage-sync.lock").is_file());
     }
 
     #[test]

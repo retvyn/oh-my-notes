@@ -1,5 +1,20 @@
 use super::*;
 
+struct SaveGuard {
+    id: String,
+    saving: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for SaveGuard {
+    fn drop(&mut self) {
+        let mut s = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = s.get_mut(&self.id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 { s.remove(&self.id); }
+        }
+    }
+}
+
 pub struct SaveJob {
     id: String,
     file: PathBuf,
@@ -16,6 +31,13 @@ pub struct SaveJob {
     noting: Option<PathBuf>,
     history: Option<Keep>,
     md: Option<MdJob>,
+    guard: Option<SaveGuard>,
+}
+
+impl Drop for SaveJob {
+    fn drop(&mut self) {
+        self.guard.take();
+    }
 }
 
 struct MdJob {
@@ -42,6 +64,7 @@ pub struct Written {
     row: Option<SavedRow>,
     doc: Option<Document>,
     md: Option<MarkdownMeta>,
+    guard: Option<SaveGuard>,
 }
 
 #[derive(Default)]
@@ -111,7 +134,15 @@ impl SaveJob {
         let md = (self.md.is_some() && matches!(outcome, Outcome::Wrote { .. } | Outcome::Same))
             .then(|| self.doc.as_ref().map(|d| MarkdownMeta::of(&d.blocks)))
             .flatten();
-        Written { id: self.id, title, outcome, row: self.row, doc: self.doc, md }
+        Written {
+            id: std::mem::take(&mut self.id),
+            title,
+            outcome,
+            row: self.row.take(),
+            doc: self.doc.take(),
+            md,
+            guard: self.guard.take(),
+        }
     }
 
     fn write(&self, doc: &Document) -> Outcome {
@@ -192,7 +223,10 @@ impl Store {
         });
         let mut locks = vec![self.lock_path()];
         if !self.v5 { locks.push(self.internal().join(".lock")); }
-        *self.saving.borrow_mut().entry(id.to_string()).or_default() += 1;
+        {
+            let mut s = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+            *s.entry(id.to_string()).or_default() += 1;
+        }
         Some(SaveJob {
             id: id.to_string(),
             file,
@@ -215,6 +249,7 @@ impl Store {
                 mentions: HashMap::new(),
                 reads_as,
             }),
+            guard: Some(SaveGuard { id: id.to_string(), saving: std::sync::Arc::clone(&self.saving) }),
         })
     }
 
@@ -227,22 +262,23 @@ impl Store {
         } else if ready {
             job.links = job.found.links.iter().filter_map(|l| Some((l.clone(), self.link_path(l)?))).collect();
         } else {
-            self.job_gone(&job.id);
+            job.guard.take();
         }
         ready
     }
 
+    #[cfg(test)]
     fn job_gone(&self, id: &str) {
-        let mut s = self.saving.borrow_mut();
+        let mut s = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = s.get_mut(id) {
-            *n -= 1;
+            *n = n.saturating_sub(1);
             if *n == 0 { s.remove(id); }
         }
     }
 
-    pub fn save_done(&mut self, w: Written) -> Result<Option<(Meta, bool)>> {
+    pub fn save_done(&mut self, mut w: Written) -> Result<Option<(Meta, bool)>> {
+        w.guard.take();
         let id = w.id.as_str();
-        self.job_gone(id);
         let (xml, warnings) = match w.outcome {
             Outcome::Again => return Ok(None),
             Outcome::Failed(e) => return Err(e),
@@ -275,7 +311,7 @@ impl Store {
         Ok(Some((m, due)))
     }
 
-    pub fn saving(&self, id: &str) -> bool { self.saving.borrow().contains_key(id) }
+    pub fn saving(&self, id: &str) -> bool { self.saving.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) }
 }
 
 #[cfg(test)]
@@ -481,5 +517,28 @@ mod tests {
         assert_eq!(a.versions(&na).len(), b.versions(&nb).len());
         assert!(!b.versions(&nb).is_empty());
         assert!(b.reads_as.lock().unwrap().is_empty() && b.save_job(&nb, || None).is_some());
+    }
+
+    #[test]
+    fn dropping_save_job_or_written_releases_saving_counter() {
+        let (_d, mut s) = lib("drop-guard");
+        let id = s.create_from(&page("Drop", "one")).unwrap();
+        s.load_for_edit(&id, false).unwrap();
+
+        let job1 = s.save_job(&id, || Some(page("Drop", "two"))).unwrap();
+        let job2 = s.save_job(&id, || Some(page("Drop", "three"))).unwrap();
+        assert!(s.saving(&id));
+        drop(job1);
+        assert!(s.saving(&id));
+        drop(job2);
+        assert!(!s.saving(&id));
+        s.job_gone(&id);
+        assert!(!s.saving(&id));
+
+        let job3 = s.save_job(&id, || Some(page("Drop", "four"))).unwrap();
+        let written = job3.run();
+        assert!(s.saving(&id));
+        drop(written);
+        assert!(!s.saving(&id));
     }
 }

@@ -181,7 +181,6 @@ impl Editor {
 
     fn open_cover_menu(&mut self, menu: Option<Menu>, cx: &mut Context<Self>) {
         self.menu = menu;
-        self.menu_hovered = false;
         cx.notify();
     }
 

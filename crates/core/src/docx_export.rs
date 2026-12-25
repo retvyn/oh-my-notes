@@ -443,7 +443,7 @@ impl<'a> DocxBuilder<'a> {
                     out.push_str("<w:p><w:pPr>");
                     write_p_props(None, None, quote_depth, depth, block_fill.as_deref(), Align::Center, false, out);
                     out.push_str("</w:pPr><m:oMathPara><m:oMath>");
-                    latex_to_omml(&src, out);
+                    latex_to_omml(src, out);
                     out.push_str("</m:oMath></m:oMathPara></w:p>");
                 } else if b.is_toc() && !self.toc_entries.is_empty() {
                     let entries = self.toc_entries.clone();
@@ -721,11 +721,7 @@ impl<'a> DocxBuilder<'a> {
                 }
             }
             BlockKind::Countdown(c) => {
-                let label = if c.by_date && !c.date.is_empty() {
-                    if c.time.is_empty() { format!("⏱ {}", c.date) } else { format!("⏱ {} {}", c.date, c.time) }
-                } else {
-                    format!("⏱ {}d {}h {}m {}s", c.dhms[0], c.dhms[1], c.dhms[2], c.dhms[3])
-                };
+                let label = countdown_label(c);
                 out.push_str("<w:p><w:pPr>");
                 write_p_props(None, None, quote_depth, depth, None, Align::Center, false, out);
                 out.push_str("</w:pPr>");
@@ -1261,11 +1257,31 @@ fn ensure_cell_has_paragraph(out: &mut String) {
     }
 }
 
-fn lone_equation(t: &RichText) -> Option<String> {
+pub(crate) fn lone_equation(t: &RichText) -> Option<&str> {
     match t.runs.as_slice() {
-        [run] if t.text == "\u{fffc}" => run.marks.inline.as_ref().and_then(Inline::equation).map(str::to_string),
+        [run] if t.text == "\u{fffc}" => run.marks.inline.as_ref().and_then(Inline::equation),
         _ => None,
     }
+}
+
+pub(crate) fn countdown_label(c: &Countdown) -> String {
+    if c.by_date && !c.date.is_empty() {
+        if c.time.is_empty() { format!("⏱ {}", c.date) } else { format!("⏱ {} {}", c.date, c.time) }
+    } else {
+        format!("⏱ {}d {}h {}m {}s", c.dhms[0], c.dhms[1], c.dhms[2], c.dhms[3])
+    }
+}
+
+pub(crate) fn extract_footnote_body(b: &Block) -> Option<(&str, RichText)> {
+    if !matches!(b.kind, BlockKind::Text) {
+        return None;
+    }
+    let id = crate::paste::footnote_def(&b.text.text)?;
+    let mut body_start = (id.len() + 4).min(b.text.len());
+    while body_start < b.text.len() && b.text.text.as_bytes()[body_start] == b' ' {
+        body_start += 1;
+    }
+    Some((id, b.text.slice(body_start..b.text.len())))
 }
 
 fn collect_toc(blocks: &[Block], out: &mut Vec<(u8, String)>) {
@@ -1297,16 +1313,9 @@ fn collect_footnotes(doc: &Document) -> (Vec<FootnoteDef>, HashMap<String, u32>,
     }
     let mut def_blocks: HashMap<String, (BlockId, RichText)> = HashMap::new();
     doc.for_each_block(|b| {
-        if matches!(b.kind, BlockKind::Text)
-            && let Some(id) = crate::paste::footnote_def(&b.text.text)
+        if let Some((id, body)) = extract_footnote_body(b)
             && !def_blocks.contains_key(id)
         {
-            let prefix_len = id.len() + 4;
-            let mut body_start = prefix_len.min(b.text.len());
-            while body_start < b.text.len() && b.text.text.as_bytes()[body_start] == b' ' {
-                body_start += 1;
-            }
-            let body = b.text.slice(body_start..b.text.len());
             def_blocks.insert(id.to_string(), (b.id, body));
         }
     });
@@ -1554,22 +1563,8 @@ fn build_app_props_xml() -> String {
 }
 
 pub(crate) fn iso_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    let h = rem / 3600;
-    let mi = (rem % 3600) / 60;
-    let s = rem % 60;
-    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+    let (y, m, d, h, mi) = crate::table::field::date_parts((secs as i64).saturating_mul(1000));
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{:02}Z", secs % 60)
 }
 
 pub(crate) fn sanitize_xml(s: &str) -> String {

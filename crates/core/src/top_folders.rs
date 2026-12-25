@@ -1272,11 +1272,19 @@ mod tests {
 
         let png = o.join("p.png");
         crate::vfs::write(&png, b"png").unwrap();
-        let at = crate::paths::resolve(&tops.store(&ki).unwrap().import_attachment(&png).unwrap(), &o.join("inner"));
+        let copy_asset = |root: &std::path::Path| {
+            let dir = Store::assets_in(root);
+            crate::vfs::create_dir_all(&dir).unwrap();
+            let name = format!("{}.png", uuid::Uuid::new_v4());
+            crate::vfs::copy(&png, dir.join(&name)).unwrap();
+            let rel = format!("{}/{name}", dir.file_name().unwrap_or_default().to_string_lossy());
+            crate::paths::resolve(&rel, root)
+        };
+        let at = copy_asset(&o.join("inner"));
         let by_i = tops.store(&ki).unwrap().create_from(&with_picture("by i", &at)).unwrap();
         let via_o = id_at(&mut tops, &ko, "inner/by i.xml").unwrap();
         assert_eq!((pictures(&mut tops, &ko, &via_o), pictures(&mut tops, &ki, &by_i)), (vec![at.to_string_lossy().into_owned()], vec![at.to_string_lossy().into_owned()]));
-        let at_o = crate::paths::resolve(&tops.store(&ko).unwrap().import_attachment(&png).unwrap(), &o);
+        let at_o = copy_asset(&o);
         let by_o = tops.store(&ko).unwrap().create_from_in(&with_picture("by o", &at_o), Some(&folder)).unwrap();
         let via_i = id_at(&mut tops, &ki, "by o.xml").unwrap();
         assert_eq!((pictures(&mut tops, &ki, &via_i), pictures(&mut tops, &ko, &by_o)), (vec![at_o.to_string_lossy().into_owned()], vec![at_o.to_string_lossy().into_owned()]));

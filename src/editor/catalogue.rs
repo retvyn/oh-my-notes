@@ -504,6 +504,7 @@ impl Editor {
 
     pub(super) fn go_to_heading(&mut self, id: BlockId, cx: &mut Context<Self>) {
         self.jump_to_heading(id, cx);
+        self.core.clear_extra_cursors();
         self.core.sel = super::core::Selection::caret(super::core::Pos::new(id, 0));
     }
 

@@ -23,3 +23,60 @@ jobs:
 
       - name: Static hygiene & boundary lint
         run: python3 scripts/lint.py
+
+  formal-z3:
+    name: Formal verification (Z3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Z3
+        run: sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Verify Z3 invariants
+        run: bash formal/z3/verify.sh
+
+  rust-core-cli-android:
+    name: Rust core, CLI & Android bridge
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-linux-core-cli-android
+          cache-on-failure: true
+
+      - name: Clippy (fdl_core, oh_my_notes_cli, oh_my_notes_android)
+        run: cargo clippy --locked -p fdl_core -p oh_my_notes_cli -p oh_my_notes_android --all-targets -- -D warnings
+
+      - name: Tests (fdl_core, oh_my_notes_cli, oh_my_notes_android)
+        run: cargo test --profile quick --locked -p fdl_core -p oh_my_notes_cli -p oh_my_notes_android --no-fail-fast
+
+  cloud:
+    name: Cloud sync worker tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies & run cloud tests
+        run: npm ci && npm test
+
+  android-web:
+    name: Android web bundle build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: android-web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies & build android-web
+        run: npm ci && npm run build

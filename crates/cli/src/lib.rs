@@ -11,7 +11,6 @@ mod js;
 mod library;
 mod mcp;
 mod output;
-mod panel;
 mod session;
 mod sync;
 mod table_schema;
@@ -35,7 +34,7 @@ pub struct Args {
     flags: Vec<String>,
 }
 
-const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "seq-auto", "no-seq-auto", "relative", "all", "regex", "device", "merge", "everywhere", "token-stdin", "wrangler", "page", "solved", "history", "duplicates", "deleted", "internal", "off", "now", "exact", "qr", "chinese", "override-protect", "uri", "include-secrets", "no-options", "no-encryption", "no-status-bar", "no-images"];
+const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "seq-auto", "no-seq-auto", "relative", "all", "regex", "device", "merge", "everywhere", "token-stdin", "wrangler", "page", "solved", "history", "duplicates", "deleted", "internal", "off", "now", "exact", "qr", "chinese", "override-protect", "uri", "include-secrets", "no-options", "no-encryption", "no-status-bar", "no-images", "app"];
 
 pub fn parse(raw: Vec<String>) -> R<Args> {
     let a = parse_as(raw.clone(), false)?;
@@ -499,7 +498,12 @@ pub fn main(mut raw: Vec<String>) -> ! {
     if raw.first().map(String::as_str) == Some("--cli") { raw.remove(0); }
     fdl_core::natural::set_language(&library::app_language());
     let json_out = wants_json(&raw);
-    if raw.first().map(String::as_str) == Some("mcp") { std::process::exit(mcp::serve(raw[1..].to_vec())); }
+    if let Ok(a) = parse(raw.clone())
+        && a.pos.first().map(String::as_str) == Some("mcp")
+        && !a.has("help")
+    {
+        std::process::exit(mcp::serve(a.get("library").map(str::to_string)));
+    }
     let kind = if raw.first().map(String::as_str) == Some("run") { fdl_core::provenance::ActorKind::Script } else { fdl_core::provenance::ActorKind::Cli };
     fdl_core::provenance::set_actor(fdl_core::provenance::Actor::cli(kind));
     let mut out = String::new();

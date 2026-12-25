@@ -352,7 +352,7 @@ pub struct LayoutState {
     text: Option<RichText>,
 }
 
-const PREPARED_MAX: usize = 256;
+const PREPARED_MAX: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PreparedKey {
@@ -361,16 +361,19 @@ struct PreparedKey {
     wrap_bits: u32,
     row_w_bits: u32,
     text_len: usize,
+    reminder_min: u64,
 }
 
 struct PreparedCache {
     env_sig: u64,
-    entries: FxHashMap<PreparedKey, Rc<Prepared>>,
+    tick: u64,
+    entries: FxHashMap<PreparedKey, (u64, Rc<Prepared>)>,
 }
 
 thread_local! {
     static PREPARED_CACHE: RefCell<PreparedCache> = RefCell::new(PreparedCache {
         env_sig: 0,
+        tick: 0,
         entries: FxHashMap::default(),
     });
 }
@@ -543,8 +546,13 @@ fn hash_prepared_inputs<H: Hasher>(
                 } else if let Some(id) = obj.footnote() {
                     5u8.hash(h);
                     id.hash(h);
-                } else {
+                } else if let Some(rm) = obj.reminder() {
                     6u8.hash(h);
+                    rm.expire.hash(h);
+                    rm.whole_day.hash(h);
+                    rm.should_notify.hash(h);
+                } else {
+                    7u8.hash(h);
                 }
             } else {
                 false.hash(h);
@@ -561,7 +569,7 @@ fn hash_prepared_inputs<H: Hasher>(
 #[cfg(any(test, debug_assertions))]
 fn check_prepared_cache_invariants(c: &PreparedCache) {
     assert!(c.entries.len() <= PREPARED_MAX);
-    for p in c.entries.values() {
+    for (_, p) in c.entries.values() {
         assert_eq!(p.lines.len(), p.row_starts.len());
     }
 }
@@ -571,12 +579,18 @@ fn prepared_get(sig: u64, key: PreparedKey) -> Option<Rc<Prepared>> {
         let mut c = c.borrow_mut();
         if c.env_sig != sig {
             c.entries.clear();
+            c.tick = 0;
             c.env_sig = sig;
             return None;
         }
         #[cfg(debug_assertions)]
         check_prepared_cache_invariants(&c);
-        c.entries.get(&key).cloned()
+        c.tick = c.tick.wrapping_add(1);
+        let tick = c.tick;
+        c.entries.get_mut(&key).map(|(used, p)| {
+            *used = tick;
+            Rc::clone(p)
+        })
     })
 }
 
@@ -585,12 +599,21 @@ fn prepared_insert(sig: u64, key: PreparedKey, prepared: Rc<Prepared>) {
         let mut c = c.borrow_mut();
         if c.env_sig != sig {
             c.entries.clear();
+            c.tick = 0;
             c.env_sig = sig;
         }
         if c.entries.len() >= PREPARED_MAX && !c.entries.contains_key(&key) {
-            c.entries.clear();
+            let mut ticks: Vec<u64> = c.entries.values().map(|(t, _)| *t).collect();
+            let half = ticks.len() / 2;
+            let (_, &mut cutoff, _) = ticks.select_nth_unstable(half);
+            c.entries.retain(|_, (t, _)| *t >= cutoff);
+            if c.entries.len() >= PREPARED_MAX {
+                c.entries.clear();
+            }
         }
-        c.entries.insert(key, prepared);
+        c.tick = c.tick.wrapping_add(1);
+        let tick = c.tick;
+        c.entries.insert(key, (tick, prepared));
         #[cfg(debug_assertions)]
         check_prepared_cache_invariants(&c);
     });
@@ -1110,11 +1133,11 @@ impl Element for RichTextElement {
                 }
             }
         }
-        let can_cache = !has_reminder
-            && !has_unknown_inline
+        let can_cache = !has_unknown_inline
             && self.button_edit.is_none()
             && self.spec.font_runs.is_none()
             && self.spec.breaks.is_none();
+        let reminder_min = if has_reminder { crate::time::now() / 60 } else { 0 };
         let (sig, base_fx, base_sip, text_len) = if can_cache {
             let sig = env_sig();
             let mut dual = DualHasher::new();
@@ -1173,6 +1196,7 @@ impl Element for RichTextElement {
                 wrap_bits: wrap_width.map_or(u32::MAX, |w| f32_bits(f32::from(w))),
                 row_w_bits: if has_inline { f32_bits(row_w) } else { 0 },
                 text_len,
+                reminder_min,
             });
             if let Some(key) = cache_key
                 && let Some(hit) = prepared_get(sig, key)
@@ -2443,14 +2467,14 @@ mod tests {
         assert_ne!(dual.finish_pair(), dual_py.finish_pair());
 
         let dummy = || Rc::new(Prepared { lines: Rc::new(vec![]), row_starts: vec![], wrap_width: None, line_height: px(22.), rows: vec![], height: px(22.), width: px(0.), eqs: vec![], code_spans: Rc::new(vec![]), has_rtl: false });
-        let key = |i: u64| PreparedKey { fx: i, sip: i.wrapping_mul(31), wrap_bits: 0, row_w_bits: 0, text_len: i as usize };
+        let key = |i: u64| PreparedKey { fx: i, sip: i.wrapping_mul(31), wrap_bits: 0, row_w_bits: 0, text_len: i as usize, reminder_min: 0 };
         for i in 0..PREPARED_MAX as u64 { prepared_insert(101, key(i), dummy()); }
         assert!(prepared_get(101, key(0)).is_some());
         prepared_insert(101, key(0), dummy());
         PREPARED_CACHE.with(|c| { let c = c.borrow(); assert_eq!(c.entries.len(), PREPARED_MAX); check_prepared_cache_invariants(&c); });
         prepared_insert(101, key(PREPARED_MAX as u64), dummy());
-        PREPARED_CACHE.with(|c| { let c = c.borrow(); assert_eq!(c.entries.len(), 1); check_prepared_cache_invariants(&c); });
-        assert!(prepared_get(101, key(0)).is_none() && prepared_get(101, key(PREPARED_MAX as u64)).is_some() && prepared_get(202, key(PREPARED_MAX as u64)).is_none());
+        PREPARED_CACHE.with(|c| { let c = c.borrow(); assert_eq!(c.entries.len(), PREPARED_MAX / 2 + 1); check_prepared_cache_invariants(&c); });
+        assert!(prepared_get(101, key(1)).is_none() && prepared_get(101, key(0)).is_some() && prepared_get(101, key(PREPARED_MAX as u64)).is_some() && prepared_get(202, key(PREPARED_MAX as u64)).is_none());
         PREPARED_CACHE.with(|c| { let c = c.borrow(); assert!(c.entries.is_empty()); check_prepared_cache_invariants(&c); });
     }
 

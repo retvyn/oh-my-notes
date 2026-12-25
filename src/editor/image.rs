@@ -605,8 +605,7 @@ pub(crate) fn is_svg(bytes: &[u8]) -> bool {
 
 pub(crate) fn svg_pixels(bytes: &[u8], cap: u32) -> Option<(image::DynamicImage, u32, u32)> {
     use resvg::{tiny_skia, usvg};
-    static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    let mut o = usvg::Options { fontdb: FONTS.get_or_init(|| { let mut db = usvg::fontdb::Database::new(); db.load_system_fonts(); Arc::new(db) }).clone(), ..Default::default() };
+    let mut o = usvg::Options { fontdb: svg_fonts(), ..Default::default() };
     o.resources_dir = None;
     let tree = usvg::Tree::from_data(bytes, &o).ok()?;
     let size = tree.size();
@@ -3479,15 +3478,9 @@ fn remote_srcs(blocks: &[Block], out: &mut Vec<String>) {
     }
 }
 
-fn looks_svg(bytes: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
-    let head = head.trim_start_matches('\u{feff}').trim_start();
-    head.starts_with("<svg") || (head.starts_with('<') && head.contains("<svg"))
-}
-
 fn adopt_file(cached: &Path) -> Option<PathBuf> {
     let bytes = fdl_core::vfs::read(cached).ok()?;
-    if looks_svg(&bytes) { return store_image(&bytes, "svg").ok() }
+    if is_svg(&bytes) { return store_image(&bytes, "svg").ok() }
     let ext = match image::guess_format(&bytes).ok()? {
         image::ImageFormat::Png => "png",
         image::ImageFormat::Jpeg => "jpg",
@@ -3529,7 +3522,7 @@ fn download_in_process(url: &str, dest: &Path, referer: Option<&str>) -> bool {
 
 fn downloaded_picture(b: &[u8]) -> bool {
     image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).is_some()
-        || looks_svg(b) && svg_size(b).is_some()
+        || is_svg(b) && svg_size(b).is_some()
 }
 
 fn finished(mut child: std::process::Child, until: Instant) -> bool {
@@ -3564,7 +3557,7 @@ fn download(url: &str, dest: &Path, referer: Option<&str>, until: Instant) -> bo
     drop(curl);
     let ok = fetched
         && (image::ImageReader::open(&tmp).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok()).is_some()
-            || fdl_core::vfs::read(&tmp).is_ok_and(|b| looks_svg(&b) && svg_size(&b).is_some()))
+            || fdl_core::vfs::read(&tmp).is_ok_and(|b| is_svg(&b) && svg_size(&b).is_some()))
         && fdl_core::vfs::rename(&tmp, dest).is_ok();
     if !ok {
         let _ = fdl_core::vfs::remove_file(&tmp);
@@ -3750,7 +3743,7 @@ pub(crate) fn localize_images_in(assets: &Path, blocks: &mut Vec<Block>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{cap, clipboard_image_data, decode_kept, decode_png, image_block_from_file_in, image_block_named, is_image_name, is_local_image_file, is_svg_text, local_file, local_image_path, localize_images_in, looks_svg, pasted_remote, BAD_DIMS};
+    use super::{cap, clipboard_image_data, decode_kept, decode_png, image_block_from_file_in, image_block_named, is_image_name, is_local_image_file, is_svg, is_svg_text, local_file, local_image_path, localize_images_in, pasted_remote, BAD_DIMS};
     use crate::model::{Block, BlockKind, RichText};
     use gpui::ImageFormat;
 
@@ -3941,7 +3934,7 @@ mod tests {
         }
         assert!(is_svg_text(&format!("<?xml version=\"1.0\"?>\n{svg}\n")) && !is_svg_text("<svg> is how a picture starts"));
         check(&image_block_named(&assets, svg.as_bytes(), "svg", None).unwrap());
-        assert!(looks_svg(format!("<?xml version=\"1.0\"?><!-- x -->{svg}").as_bytes()) && !looks_svg(b"\x89PNG"));
+        assert!(is_svg(format!("<?xml version=\"1.0\"?><!-- x -->{svg}").as_bytes()) && !is_svg(b"\x89PNG"));
         assert!(image_block_named(&assets, br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#, "svg", None).is_err());
     }
 

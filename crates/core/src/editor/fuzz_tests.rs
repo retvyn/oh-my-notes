@@ -95,10 +95,9 @@ fn random_selection(c: &mut Core, rng: &mut Rng) {
     let b = if rng.chance(60) { a } else { *rng.pick(&same) };
     c.block_sel = None;
     c.cell_sel = None;
-    c.extra_sels.clear();
     let anchor = Pos::new(a.id, offset_in(c, a.id, rng));
     let head = Pos::new(b.id, offset_in(c, b.id, rng));
-    c.sel = Selection { anchor, head };
+    c.set_single_sel(Selection { anchor, head });
     c.fix_selection();
 }
 
@@ -299,9 +298,10 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
         }
         23 => {
             let s = *rng.pick(MARKERS);
-            if rng.chance(50) && let Some(t) = c.text_of(c.sel.head.block) {
+            if rng.chance(50) && let Some(len) = c.text_of(c.sel.head.block).map(RichText::len) {
                 let b = c.sel.head.block;
-                c.sel = if s == "$$" { Selection { anchor: Pos::new(b, 0), head: Pos::new(b, t.len()) } } else { Selection::caret(Pos::new(b, 0)) };
+                c.extra_sels.clear();
+                c.sel = if s == "$$" { Selection { anchor: Pos::new(b, 0), head: Pos::new(b, len) } } else { Selection::caret(Pos::new(b, 0)) };
             }
             c.insert_text(s);
             if s.ends_with(' ') {
@@ -323,6 +323,7 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
             c.insert_text(d);
             let h = c.sel.head;
             if c.sel.is_collapsed() && h.offset >= d.len() / 2 && c.text_of(h.block).is_some_and(|t| t.text[..h.offset].ends_with(d)) {
+                c.extra_sels.clear();
                 c.sel = Selection::caret(Pos::new(h.block, h.offset - d.len() / 2));
             }
             for ch in ["x", "^", "2"] {
@@ -344,6 +345,7 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
             let headings: Vec<_> = us.iter().filter(|u| matches!(c.kind_of(u.id), Some(BlockKind::Heading { .. }))).map(|u| u.id).collect();
             if !headings.is_empty() {
                 let id = *rng.pick(&headings);
+                c.extra_sels.clear();
                 c.sel = Selection::caret(Pos::new(id, 0));
                 c.insert_text(rng.pick(&["1.1. ", "1.1.1. "]));
                 c.markdown_block_shortcut();
@@ -370,6 +372,7 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
                 let start = Pos::new(pair[0].id, 0);
                 let end = Pos::new(pair[1].id, pair[1].text.len());
                 c.cell_sel = None;
+                c.extra_sels.clear();
                 c.sel = Selection { anchor: end, head: start };
             }
             let format = *rng.pick(&[JsonFormat::Pretty, JsonFormat::Compact]);
@@ -527,6 +530,7 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
             let b = Block::text(rng.pick(TEXTS));
             let nid = b.id;
             c.insert_after(id, b);
+            c.extra_sels.clear();
             c.sel = Selection::caret(Pos::new(nid, 0));
             format!("insert_after({id:?})")
         }
@@ -556,6 +560,7 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
             let Some(&p) = eqs.get(rng.below(eqs.len().max(1))) else { return "eq_backspace(none)".into() };
             c.block_sel = None;
             c.cell_sel = None;
+            c.extra_sels.clear();
             c.typing.md_shortcuts = rng.chance(70);
             c.sel = Selection::caret(Pos::new(p.block, p.offset + EQUATION.len()));
             c.backspace();
@@ -1347,6 +1352,7 @@ fn table_step(c: &mut Core, rng: &mut Rng) -> String {
                     let n = c.text_of(h.block).map_or(0, |t| t.text.len());
                     if n == 0 { c.insert_text("a+b"); }
                     let n = c.text_of(h.block).map_or(0, |t| t.text.len());
+                    c.extra_sels.clear();
                     c.sel = Selection { anchor: Pos::new(h.block, 0), head: Pos::new(h.block, n) };
                     c.selection_to_equation();
                     "cell_equation_turned"

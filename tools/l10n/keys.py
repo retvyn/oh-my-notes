@@ -3,7 +3,7 @@
 per Chinese key with its English text and where it is used.
 
     python3 tools/l10n/keys.py            # every key
-    python3 tools/l10n/keys.py --missing ko   # keys src/l10n/ko.rs lacks
+    python3 tools/l10n/keys.py --missing ko   # keys src/l10n/strings.tsv lacks for ko
 
 Sources: the zh -> en `localize` table and diagnostic templates in
 src/settings.rs, `tr("…", "…")`, `localized_format!("…", "…")`, and
@@ -69,9 +69,36 @@ def collect():
     return keys
 
 
+def unescape_tsv(s):
+    if '\\' not in s:
+        return s
+    out, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c != '\\':
+            out.append(c)
+            i += 1
+            continue
+        i += 1
+        out.append({'\\': '\\', 'n': '\n', 't': '\t', 'r': '\r'}[s[i]])
+        i += 1
+    return ''.join(out)
+
+
 def translated(lang):
-    text = (ROOT / 'src/l10n' / f'{lang}.rs').read_text(encoding='utf-8')
-    return {unescape(m[1]) for m in re.finditer(r'\(\s*' + LIT + r'\s*,\s*' + LIT + r'\s*\)', text)}
+    lines = (ROOT / 'src/l10n/strings.tsv').read_text(encoding='utf-8').splitlines()
+    header = lines[0].split('\t')
+    if lang not in header[1:]:
+        raise ValueError(f'unknown locale: {lang}')
+    col = header.index(lang)
+    out = set()
+    for line in lines[1:]:
+        if not line:
+            continue
+        fields = line.split('\t')
+        if col < len(fields) and fields[col]:
+            out.add(unescape_tsv(fields[0]))
+    return out
 
 
 if __name__ == '__main__':

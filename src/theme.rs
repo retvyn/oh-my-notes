@@ -531,7 +531,6 @@ pub mod craft {
     pub const N900: u32 = 0x1f2225;
     pub const N950: u32 = 0x141517;
     pub const N1000: u32 = 0x000000;
-    pub const B50: u32 = 0xf0f5fe;
     pub const B100: u32 = 0xe3edfd;
     pub const B200: u32 = 0xc6dafc;
     pub const B300: u32 = 0x9cc0fa;
@@ -608,7 +607,6 @@ impl Theme {
     pub fn link_hover() -> Hsla { active_space_surface().map_or_else(|| lift(mix(0x0087ff, craft::N900, 0.65), 4.5), |s| rgb(s.accent_hover).into()) }
     pub fn primary() -> Hsla { active_space_surface().map_or_else(|| c(craft::B500), |s| rgb(s.accent).into()) }
     pub fn primary_500() -> Hsla { active_space_surface().map_or_else(|| c(craft::B500), |s| rgb(s.accent).into()) }
-    pub fn primary_fill_1() -> Hsla { c(craft::B50) }
     pub fn bg_body() -> Hsla { active_space_surface().map_or_else(|| c(craft::N00), |s| rgb(s.paper).into()) }
     pub fn note_surface_with(base: Hsla) -> Hsla {
         note_surface_for(base, glass_opacity(), glass_whole_app(), dark(), glass(), crate::native_header::has_liquid_glass(), fullscreen())
@@ -658,7 +656,6 @@ impl Theme {
     pub fn sidebar_text() -> Hsla { if dark() { crate::design::color::foreground() } else { ca(craft::N900, 0.85) } }
     pub fn sidebar_text_on() -> Hsla { if dark() { crate::design::color::foreground() } else { Theme::text() } }
     pub fn sidebar_hover() -> Hsla { ca(craft::N1000, 0.045) }
-    pub fn sidebar_selected() -> Hsla { ca(craft::N1000, 0.072) }
     pub fn sidebar_glass_text() -> Hsla { sidebar_glass_text_for(glass_clarity(), dark()) }
     pub fn sidebar_glass_hover() -> Hsla { sidebar_glass_hover_for(glass_clarity(), dark()) }
     pub fn sidebar_glass_selected() -> Hsla { sidebar_glass_selected_for(glass_clarity(), dark()) }
@@ -706,8 +703,6 @@ impl Theme {
         }
         base
     }
-    pub fn menu_highlight() -> Hsla { active_space_surface().map_or_else(|| c(craft::B500), |s| rgb(s.accent).into()) }
-    pub fn popover_bg() -> Hsla { c(0xfafafa) }
     pub fn separator_dots() -> Hsla { ca(craft::N900, 0.5 + 0.22 * note_glass_clarity()) }
     pub fn todo_box() -> Hsla { ca(craft::N1000, 0.22) }
     pub fn code_text() -> Hsla {

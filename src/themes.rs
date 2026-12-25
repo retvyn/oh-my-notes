@@ -78,137 +78,27 @@ impl PaperPreset {
     }
 
     pub fn palette(self, dark: bool) -> Option<PaperPalette> {
-        match (self, dark) {
-            (Self::Default, _) => None,
-            (Self::Warm, false) => Some(PaperPalette {
-                paper: 0xFAF8F3,
-                text: 0x26231E,
-                muted: 0x6E675E,
-                heading_text: 0x1D1A15,
-                accent: 0xC2592B,
-                table_header: 0xF2EEE5,
-                table_line: 0xE3DDD1,
-                highlight: 0xFDE68ACC,
-                code_fill: 0xF3EFE7,
-                code_border: 0xE3DDD1,
-                code_text: 0x2E2A24,
-                inline_code_fill: 0xEFEBE1,
-                inline_code_text: 0x2E2A24,
-                quote_bar: 0xC8BFB0,
-            }),
-            (Self::Warm, true) => Some(PaperPalette {
-                paper: 0x23201C,
-                text: 0xEAE4DA,
-                muted: 0xA69E93,
-                heading_text: 0xF3EEE6,
-                accent: 0xE58A5E,
-                table_header: 0x2C2823,
-                table_line: 0x3D3831,
-                highlight: 0xF59E0B59,
-                code_fill: 0x2A2621,
-                code_border: 0x3B352E,
-                code_text: 0xDFD8CD,
-                inline_code_fill: 0x332E28,
-                inline_code_text: 0xDFD8CD,
-                quote_bar: 0xA8A095,
-            }),
-            (Self::Sepia, false) => Some(PaperPalette {
-                paper: 0xF4ECD8,
-                text: 0x2F261D,
-                muted: 0x756757,
-                heading_text: 0x231B13,
-                accent: 0x9E472A,
-                table_header: 0xEAE0C8,
-                table_line: 0xD9CCB0,
-                highlight: 0xF8D878BF,
-                code_fill: 0xECE2CA,
-                code_border: 0xD9CCB0,
-                code_text: 0x362C22,
-                inline_code_fill: 0xE7DCC2,
-                inline_code_text: 0x362C22,
-                quote_bar: 0xBFB093,
-            }),
-            (Self::Sepia, true) => Some(PaperPalette {
-                paper: 0x262019,
-                text: 0xE6DAC6,
-                muted: 0xA69780,
-                heading_text: 0xEFE5D4,
-                accent: 0xDE8763,
-                table_header: 0x30281F,
-                table_line: 0x42382C,
-                highlight: 0xEAB30854,
-                code_fill: 0x2E261E,
-                code_border: 0x40362A,
-                code_text: 0xDDD0BA,
-                inline_code_fill: 0x382F25,
-                inline_code_text: 0xDDD0BA,
-                quote_bar: 0xACA08E,
-            }),
-            (Self::Sage, false) => Some(PaperPalette {
-                paper: 0xF2F6F2,
-                text: 0x1E2822,
-                muted: 0x5D6E63,
-                heading_text: 0x16201A,
-                accent: 0x2D7A56,
-                table_header: 0xE6EEE7,
-                table_line: 0xD3DFD5,
-                highlight: 0xEBF599CC,
-                code_fill: 0xE8F0E9,
-                code_border: 0xD3DFD5,
-                code_text: 0x243029,
-                inline_code_fill: 0xE3ECE4,
-                inline_code_text: 0x243029,
-                quote_bar: 0xB0C2B4,
-            }),
-            (Self::Sage, true) => Some(PaperPalette {
-                paper: 0x1B221E,
-                text: 0xDFE8E2,
-                muted: 0x96A69B,
-                heading_text: 0xEAF2ED,
-                accent: 0x5BB98B,
-                table_header: 0x232C27,
-                table_line: 0x334039,
-                highlight: 0x4ADE8047,
-                code_fill: 0x212A25,
-                code_border: 0x313E37,
-                code_text: 0xD4DFD8,
-                inline_code_fill: 0x29342E,
-                inline_code_text: 0xD4DFD8,
-                quote_bar: 0x98AC9F,
-            }),
-            (Self::Slate, false) => Some(PaperPalette {
-                paper: 0xF4F6F9,
-                text: 0x1E2430,
-                muted: 0x5E6778,
-                heading_text: 0x151A24,
-                accent: 0x3B66D6,
-                table_header: 0xEAEFF5,
-                table_line: 0xD7DFEA,
-                highlight: 0xFDE68ACC,
-                code_fill: 0xEBF0F6,
-                code_border: 0xD7DFEA,
-                code_text: 0x252C3A,
-                inline_code_fill: 0xE6ECF3,
-                inline_code_text: 0x252C3A,
-                quote_bar: 0xB4C0D0,
-            }),
-            (Self::Slate, true) => Some(PaperPalette {
-                paper: 0x1B1F27,
-                text: 0xE1E6F0,
-                muted: 0x98A2B3,
-                heading_text: 0xECF0F8,
-                accent: 0x6894FF,
-                table_header: 0x232833,
-                table_line: 0x333A48,
-                highlight: 0x60A5FA4D,
-                code_fill: 0x212630,
-                code_border: 0x313846,
-                code_text: 0xD5DCE8,
-                inline_code_fill: 0x29303D,
-                inline_code_text: 0xD5DCE8,
-                quote_bar: 0x9AA4B8,
-            }),
-        }
+        const TABLE: [[[u32; 14]; 2]; 4] = [
+            [
+                [0xFAF8F3, 0x26231E, 0x6E675E, 0x1D1A15, 0xC2592B, 0xF2EEE5, 0xE3DDD1, 0xFDE68ACC, 0xF3EFE7, 0xE3DDD1, 0x2E2A24, 0xEFEBE1, 0x2E2A24, 0xC8BFB0],
+                [0x23201C, 0xEAE4DA, 0xA69E93, 0xF3EEE6, 0xE58A5E, 0x2C2823, 0x3D3831, 0xF59E0B59, 0x2A2621, 0x3B352E, 0xDFD8CD, 0x332E28, 0xDFD8CD, 0xA8A095],
+            ],
+            [
+                [0xF4ECD8, 0x2F261D, 0x756757, 0x231B13, 0x9E472A, 0xEAE0C8, 0xD9CCB0, 0xF8D878BF, 0xECE2CA, 0xD9CCB0, 0x362C22, 0xE7DCC2, 0x362C22, 0xBFB093],
+                [0x262019, 0xE6DAC6, 0xA69780, 0xEFE5D4, 0xDE8763, 0x30281F, 0x42382C, 0xEAB30854, 0x2E261E, 0x40362A, 0xDDD0BA, 0x382F25, 0xDDD0BA, 0xACA08E],
+            ],
+            [
+                [0xF2F6F2, 0x1E2822, 0x5D6E63, 0x16201A, 0x2D7A56, 0xE6EEE7, 0xD3DFD5, 0xEBF599CC, 0xE8F0E9, 0xD3DFD5, 0x243029, 0xE3ECE4, 0x243029, 0xB0C2B4],
+                [0x1B221E, 0xDFE8E2, 0x96A69B, 0xEAF2ED, 0x5BB98B, 0x232C27, 0x334039, 0x4ADE8047, 0x212A25, 0x313E37, 0xD4DFD8, 0x29342E, 0xD4DFD8, 0x98AC9F],
+            ],
+            [
+                [0xF4F6F9, 0x1E2430, 0x5E6778, 0x151A24, 0x3B66D6, 0xEAEFF5, 0xD7DFEA, 0xFDE68ACC, 0xEBF0F6, 0xD7DFEA, 0x252C3A, 0xE6ECF3, 0x252C3A, 0xB4C0D0],
+                [0x1B1F27, 0xE1E6F0, 0x98A2B3, 0xECF0F8, 0x6894FF, 0x232833, 0x333A48, 0x60A5FA4D, 0x212630, 0x313846, 0xD5DCE8, 0x29303D, 0xD5DCE8, 0x9AA4B8],
+            ],
+        ];
+        let idx = (self.code() as usize).checked_sub(1)?;
+        let [paper, text, muted, heading_text, accent, table_header, table_line, highlight, code_fill, code_border, code_text, inline_code_fill, inline_code_text, quote_bar] = TABLE[idx][usize::from(dark)];
+        Some(PaperPalette { paper, text, muted, heading_text, accent, table_header, table_line, highlight, code_fill, code_border, code_text, inline_code_fill, inline_code_text, quote_bar })
     }
 
     fn code(self) -> u32 {
@@ -520,7 +410,7 @@ fn paper_color_for_token(name: &str, p: PaperPalette) -> Option<Hsla> {
         "bg_body" => Some(paper_rgb(p.paper)),
         "text" => Some(paper_rgb(p.text)),
         "text_caption" | "caption" => Some(paper_rgb(p.muted)),
-        "primary" | "primary_500" | "link" | "link_hover" | "caret" | "pinned" => Some(paper_rgb(p.accent)),
+        "primary" | "primary_500" | "link" | "link_hover" | "caret" => Some(paper_rgb(p.accent)),
         "quote_bar" => Some(paper_rgb(p.quote_bar)),
         "table_header" => Some(crate::theme::glass_surface_fill(paper_rgb(p.table_header))),
         "table_line" | "line_divider" | "line_border" => Some(paper_rgb(p.table_line)),
@@ -552,7 +442,7 @@ fn space_color_for_key(key: &str, feishu: bool, s: space_theme::SpaceSurface) ->
 fn space_color_for_token(name: &str, s: space_theme::SpaceSurface) -> Option<Hsla> {
     match name {
         "bg_body" => Some(paper_rgb(s.paper)),
-        "primary" | "primary_500" | "link" | "caret" | "pinned" | "menu_highlight" => Some(paper_rgb(s.accent)),
+        "primary" | "primary_500" | "link" | "caret" => Some(paper_rgb(s.accent)),
         "link_hover" => Some(paper_rgb(s.accent_hover)),
         "table_header" | "code_bg" | "bg_overlay" | "code_gutter" | "code_chip" => Some(crate::theme::glass_surface_fill(paper_rgb(s.overlay))),
         "table_line" | "code_gutter_line" | "code_border" | "code_chip_border" => Some(paper_rgb(s.divider)),
@@ -710,12 +600,18 @@ const FEISHU_UNDRAWN: &[(&str, &str)] = &[
     ("task.border", "#00000038"), ("hr.color", "#1f222580"),
 ];
 
-const RETIRED: &[&str] = &["scrollbar_thumb"];
-
-#[cfg(test)]
-static RULE_TOKENS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    PROPS.iter().flat_map(|p| [p.craft, p.feishu]).filter_map(|d| if let Def::Tok(t) = d { Some(t) } else { None }).collect()
-});
+const RETIRED: &[&str] = &[
+    "scrollbar_thumb",
+    "primary_fill_1",
+    "pinned",
+    "window",
+    "sidebar_text",
+    "sidebar_hover",
+    "sidebar_selected",
+    "sidebar_section",
+    "menu_highlight",
+    "popover_bg",
+];
 
 fn canon_sel(s: &str) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
@@ -845,9 +741,12 @@ impl Theme {
     pub fn customized(&self) -> bool { self.edited }
 }
 
-pub const BUNDLED: [(&str, &str); 4] = [
-    ("craft", include_str!("../assets/themes/craft.css")),
-    ("feishu", include_str!("../assets/themes/feishu.css")),
+const BUILTINS: [(&str, &str, &str, bool); 2] = [
+    ("feishu", "飞书", "Feishu", true),
+    ("craft", "Craft", "Craft", false),
+];
+
+pub const BUNDLED: [(&str, &str); 2] = [
     ("notion", include_str!("../assets/themes/notion.css")),
     ("obsidian", include_str!("../assets/themes/obsidian.css")),
 ];
@@ -856,13 +755,14 @@ static THEMES: RwLock<Vec<Theme>> = RwLock::new(Vec::new());
 static ERRORS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static ACTIVE: AtomicPtr<Style> = AtomicPtr::new(std::ptr::null_mut());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static PLAIN: LazyLock<Style> = LazyLock::new(|| Style::plain(false));
+static PLAIN_CRAFT: LazyLock<Style> = LazyLock::new(|| Style::plain(false));
+static PLAIN_FEISHU: LazyLock<Style> = LazyLock::new(|| Style::plain(true));
 
 pub fn active() -> &'static Style {
     #[cfg(test)]
     if let Some(st) = TEST_STYLE.with(|t| t.get()) { return st }
     let p = ACTIVE.load(Ordering::Relaxed);
-    if p.is_null() { &PLAIN } else { unsafe { &*p } }
+    if p.is_null() { &PLAIN_CRAFT } else { unsafe { &*p } }
 }
 #[cfg(test)]
 thread_local! { static TEST_STYLE: std::cell::Cell<Option<&'static Style>> = const { std::cell::Cell::new(None) }; }
@@ -1316,12 +1216,21 @@ fn parse_with_fonts<'a>(css: &str, fonts: &mut dyn FnMut() -> &'a [String]) -> R
     Ok((st, meta, warn))
 }
 
-fn theme_of(id: String, css: &str, bundled: Option<&'static str>, parsed: (Style, Meta, Vec<String>)) -> Theme {
-    let (mut st, m, w) = parsed;
-    let edited = bundled.is_some_and(|b| b != css);
-    if !edited && matches!(id.as_str(), "craft" | "feishu") {
-        st = Style::plain(st.feishu);
+fn builtin_theme(id: &'static str, name: &'static str, name_en: &'static str, feishu: bool) -> Theme {
+    Theme {
+        id: id.into(),
+        name: name.into(),
+        name_en: Some(name_en.into()),
+        bundled: Some(""),
+        style: if feishu { &PLAIN_FEISHU } else { &PLAIN_CRAFT },
+        warnings: vec![],
+        edited: false,
     }
+}
+
+fn theme_of(id: String, css: &str, bundled: Option<&'static str>, parsed: (Style, Meta, Vec<String>)) -> Theme {
+    let (st, m, w) = parsed;
+    let edited = bundled.is_some_and(|b| b.is_empty() || b != css);
     Theme { name: m.name.unwrap_or_else(|| id.clone()), id, name_en: m.name_en, bundled, style: Box::leak(Box::new(st)), warnings: w, edited }
 }
 
@@ -1333,6 +1242,9 @@ pub fn load(selected: &str, all: bool, font_source: impl FnOnce() -> Vec<String>
     let mut source = Some(font_source);
     let mut resolve_fonts = || fonts.get_or_init(|| source.take().unwrap()()).as_slice();
     let mut list: Vec<Theme> = vec![];
+    for (id, name, name_en, feishu) in BUILTINS.iter().copied().filter(|(id, ..)| all || *id == selected) {
+        list.push(builtin_theme(id, name, name_en, feishu));
+    }
     for (id, css) in BUNDLED.iter().copied().filter(|(id, _)| all || *id == selected) {
         match parse(css, &[]) {
             Ok(p) => list.push(theme_of(id.into(), css, Some(css), p)),
@@ -1359,7 +1271,8 @@ pub fn load(selected: &str, all: bool, font_source: impl FnOnce() -> Vec<String>
         let file = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         match fdl_core::vfs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| parse_with_fonts(&t, &mut resolve_fonts).map(|parsed| (t, parsed))) {
             Ok((text, parsed)) => {
-                let bundled = BUNDLED.iter().find(|(b, _)| *b == id).map(|(_, css)| *css);
+                let bundled = BUNDLED.iter().find(|(b, _)| *b == id).map(|(_, css)| *css)
+                    .or_else(|| BUILTINS.iter().any(|(b, ..)| *b == id).then_some(""));
                 let t = theme_of(id.clone(), &text, bundled, parsed);
                 match list.iter().position(|x| x.id == id) { Some(i) => list[i] = t, None => list.push(t) }
             }
@@ -1368,13 +1281,13 @@ pub fn load(selected: &str, all: bool, font_source: impl FnOnce() -> Vec<String>
     }
     list.sort_by_key(|t| t.id != "feishu");
     if list.is_empty() {
-        let (id, css) = BUNDLED[0];
-        if let Ok(p) = parse(css, &[]) { list.push(theme_of(id.into(), css, Some(css), p)); }
+        let (id, name, name_en, feishu) = BUILTINS[1];
+        list.push(builtin_theme(id, name, name_en, feishu));
         let p = dir().join("craft.css");
         let p = if p.fs_exists() { Some(p) } else { legacy_dir().map(|d| d.join("craft.css")).filter(|p| p.fs_exists()) };
         if selected != "craft" && let Some(p) = p {
             match fdl_core::vfs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| parse_with_fonts(&t, &mut resolve_fonts).map(|parsed| (t, parsed))) {
-                Ok((text, parsed)) => list[0] = theme_of(id.into(), &text, Some(css), parsed),
+                Ok((text, parsed)) => list[0] = theme_of(id.into(), &text, Some(""), parsed),
                 Err(e) => errors.push(format!("craft.css: {e}")),
             }
         }
@@ -1408,21 +1321,6 @@ pub fn stamp() -> Vec<(PathBuf, web_time::SystemTime, u64)> {
     v
 }
 
-#[cfg(test)]
-fn css_color(c: Hsla) -> String {
-    let c = gpui::Rgba::from(c);
-    let b = |v: f32| (v * 255.).round() as u8;
-    if b(c.a) == 255 { format!("#{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b)) } else { format!("#{:02x}{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b), b(c.a)) }
-}
-
-#[cfg(test)]
-fn css_font(f: &str) -> String {
-    match f { SYSTEM => "system-ui".into(), SYSTEM_MONO => "ui-monospace".into(), f if f.contains(' ') => format!("\"{f}\""), f => f.into() }
-}
-
-#[cfg(test)]
-fn css_num(n: f32) -> String { if n.fract() == 0. { format!("{n:.0}") } else { format!("{}", (n * 100.).round() / 100.) } }
-
 fn base_named(kind: &str, name: &str, feishu: bool) -> Option<Hsla> {
     match (kind, feishu) {
         ("color", false) => crate::theme::text_color(name),
@@ -1438,54 +1336,6 @@ fn base_named(kind: &str, name: &str, feishu: bool) -> Option<Hsla> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-fn base_css(feishu: bool, name: &str, name_en: &str, description: &str) -> String {
-    let st = Style::plain(feishu);
-    let mut out = format!("/*\n * Oh My Notes document theme: {name_en}\n *\n * Each property shows its current value. Save edits to see them immediately.\n * See docs/THEMES.md for selectors and properties.\n */\n\n:root {{\n");
-    out += &format!("  --theme-name: \"{name}\";\n  --theme-name-en: \"{name_en}\";\n  --theme-author: \"oh-my-notes\";\n  --theme-description: \"{description}\";\n  /* Block rendering style: craft or feishu */\n  --theme-base: {};\n", if feishu { "feishu" } else { "craft" });
-    for (kind, title) in [("color", "Text colors"), ("highlight", "Text highlights"), ("background", "Block backgrounds"), ("callout", "Callout fills"), ("border", "Callout borders")] {
-        out += &format!("\n  /* {title} */\n");
-        for n in palette_names(kind) {
-            if let Some(c) = base_named(kind, n, feishu) { out += &format!("  --{kind}-{n}: {};\n", css_color(c)); }
-        }
-    }
-    out += "\n  /* Other document UI details (selection, hover, table tools, etc.) */\n";
-    for (i, t) in TOKENS.iter().enumerate() {
-        if *t != "window" && !RULE_TOKENS.contains(t) { out += &format!("  --token-{}: {};\n", t.replace('_', "-"), css_color(crate::editor_theme::base_color(i, feishu))); }
-    }
-    out += "}\n";
-    let mut sel = "";
-    for p in PROPS.iter() {
-        let def = if feishu { p.feishu } else { p.craft };
-        if matches!(def, Def::Unused) { continue }
-        if p.sel != sel {
-            if !sel.is_empty() { out += "}\n" }
-            out += &format!("\n{} {{\n", p.sel);
-            sel = p.sel;
-        }
-        let v = match p.kind {
-            Kind::Len => format!("{}px", css_num(st.num(&p.key))),
-            Kind::Weight => css_num(st.num(&p.key)),
-            Kind::Color => st.color(&p.key).map_or_else(|| "inherit".into(), css_color),
-            Kind::Font if feishu && p.key == "pre.font" => "Menlo".into(),
-            Kind::Font => css_font(st.font(&p.key)),
-            Kind::Underline => if st.flag(&p.key) { "underline" } else { "none" }.into(),
-            Kind::Strike => if st.flag(&p.key) { "line-through" } else { "none" }.into(),
-            Kind::Display => if st.flag(&p.key) { "block" } else { "none" }.into(),
-            Kind::Italic => if st.flag(&p.key) { "italic" } else { "normal" }.into(),
-            Kind::LineStyle => match st.line(&p.key) { LineStyle::Dotted => "dotted", LineStyle::Solid => "solid", LineStyle::Dashed => "dashed" }.into(),
-        };
-        out += &format!("  {}: {v};\n", p.prop);
-    }
-    out += "}\n";
-    out
-}
-
-#[cfg(test)]
-const CRAFT_DESCRIPTION: &str = "Craft for macOS 的文档样式：SF Pro 15 / 22，虚点分隔线，蓝色强调。";
-#[cfg(test)]
-const FEISHU_DESCRIPTION: &str = "飞书文档的正文样式：16 / 26，标题 Medium，蓝色链接。";
 
 #[cfg(test)]
 mod tests {
@@ -1517,35 +1367,88 @@ mod tests {
     }
 
     #[test]
-    fn bundled_themes_complete_and_match_generated_base_css() {
+    fn bundled_themes_parse_cleanly_and_builtins_load_directly() {
+        assert_eq!(BUNDLED.map(|(id, _)| id), ["notion", "obsidian"]);
         for (id, css) in BUNDLED {
             let (_, m, warn) = parse(css, &[]).unwrap_or_else(|e| panic!("{id}: {e}"));
             assert!(m.name.is_some() && warn.is_empty(), "{id}: {warn:?}");
-            let feishu = id == "feishu";
-            let rules = rules(css);
-            for p in PROPS.iter().filter(|p| !matches!(if feishu { p.feishu } else { p.craft }, Def::Unused)) {
-                assert!(rules.iter().any(|r| r.sels.iter().any(|s| s == p.sel) && r.decls.iter().any(|(n, _)| n == p.prop)), "{id} lacks {} {{ {} }}", p.sel, p.prop);
-            }
         }
-        for (i, feishu, name, name_en, description) in [(0, false, "Craft", "Craft", CRAFT_DESCRIPTION), (1, true, "飞书", "Feishu", FEISHU_DESCRIPTION)] {
-            let expected = base_css(feishu, name, name_en, description);
-            let actual: Vec<_> = BUNDLED[i].1.lines().collect();
-            let generated: Vec<_> = expected.lines().collect();
-            for line in 0..actual.len().max(generated.len()) {
-                assert_eq!(actual.get(line), generated.get(line), "{} line {}", BUNDLED[i].0, line + 1);
-            }
-        }
-        let (a, ..) = parse(BUNDLED[2].1, &[]).unwrap();
-        let (b, m, _) = parse(&BUNDLED[2].1.replacen("--theme-name: \"Notion\"", "--theme-name: \"X\"", 1), &[]).unwrap();
+        let (a, ..) = parse(BUNDLED[0].1, &[]).unwrap();
+        let (b, m, _) = parse(&BUNDLED[0].1.replacen("--theme-name: \"Notion\"", "--theme-name: \"X\"", 1), &[]).unwrap();
         assert_eq!((m.name.as_deref(), a.num("h1.size")), (Some("X"), b.num("h1.size")));
+        let builtins: Vec<Theme> = BUILTINS.iter().copied().map(|(id, name, name_en, feishu)| builtin_theme(id, name, name_en, feishu)).collect();
+        assert_eq!(builtins.len(), 2);
+        assert_eq!((builtins[0].id.as_str(), builtins[0].name.as_str(), builtins[0].name_en.as_deref(), builtins[0].style.feishu), ("feishu", "飞书", Some("Feishu"), true));
+        assert_eq!((builtins[1].id.as_str(), builtins[1].name.as_str(), builtins[1].name_en.as_deref(), builtins[1].style.feishu), ("craft", "Craft", Some("Craft"), false));
+        assert!(std::ptr::eq(builtins[0].style, &*PLAIN_FEISHU) && std::ptr::eq(builtins[1].style, &*PLAIN_CRAFT));
+        assert!(builtins.iter().all(|t| t.bundled.is_some() && !t.customized() && t.warnings.is_empty()));
+        assert!(RETIRED.iter().all(|r| !TOKENS.contains(r)));
+        let retired_css = format!(":root {{ {} }}", RETIRED.iter().map(|t| format!("--token-{}: #112233;", t.replace('_', "-"))).collect::<Vec<_>>().join(" "));
+        assert!(parse(&retired_css, &[]).unwrap().2.is_empty());
     }
 
     #[test]
-    #[ignore]
-    fn write_base_css() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/themes");
-        fdl_core::vfs::write(format!("{dir}/craft.css"), base_css(false, "Craft", "Craft", CRAFT_DESCRIPTION)).unwrap();
-        fdl_core::vfs::write(format!("{dir}/feishu.css"), base_css(true, "飞书", "Feishu", FEISHU_DESCRIPTION)).unwrap();
+    fn docs_themes_table_matches_props() {
+        let md = include_str!("../docs/THEMES.md");
+        let section = md.split("## Selectors and properties").nth(1).unwrap().split("\n### ").next().unwrap();
+        let backticks = |s: &str| -> Vec<String> {
+            let mut out = vec![];
+            let mut rest = s;
+            while let Some(i) = rest.find('`') {
+                let after = &rest[i + 1..];
+                let Some(j) = after.find('`') else { break };
+                out.push(after[..j].to_string());
+                rest = &after[j + 1..];
+            }
+            out
+        };
+        let strip_parens = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            let mut depth = 0usize;
+            for ch in s.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ if depth == 0 => out.push(ch),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let mut documented: HashSet<(String, String)> = HashSet::new();
+        for line in section.lines().filter(|l| l.starts_with('|')) {
+            let cols: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+            if cols.len() < 2 || cols[0] == "Selector" || cols[0].starts_with("---") { continue }
+            let sels: Vec<String> = if cols[0].contains("`h1`\u{2013}`h9`") || cols[0].contains("`h1`-`h9`") {
+                (1..=9).map(|n| format!("h{n}")).collect()
+            } else {
+                let mut v = vec![];
+                for raw in backticks(cols[0]) {
+                    let c = canon_sel(&raw);
+                    if c == "li::marker" { v.extend(["ul li::marker".into(), "ol li::marker".into()]); } else { v.push(c); }
+                }
+                v
+            };
+            for prop in backticks(&strip_parens(cols[1])) {
+                let single = [prop.as_str()];
+                let expanded: &[&str] = match prop.as_str() {
+                    "border-left" => &["border-left-width", "border-left-color"],
+                    "border-top" => &["border-top-style", "border-top-width", "border-top-color"],
+                    "padding" => &["padding-top", "padding-left"],
+                    _ => &single,
+                };
+                for sel in &sels {
+                    for &p in expanded {
+                        assert!(PROPS.iter().any(|x| x.sel == sel.as_str() && x.prop == p), "docs/THEMES.md documents unknown {sel} {{ {p} }}");
+                        documented.insert((sel.clone(), p.to_string()));
+                    }
+                }
+            }
+        }
+        assert!(!documented.is_empty());
+        for p in PROPS.iter() {
+            assert!(documented.contains(&(p.sel.to_string(), p.prop.to_string())), "PROPS entry {} {{ {} }} missing from docs/THEMES.md", p.sel, p.prop);
+        }
     }
 
     #[test]
@@ -1632,7 +1535,7 @@ mod tests {
             }
         }
         let (prev_dark, prev_tint, prev_int) = (crate::theme::space_dark_override(), crate::theme::active_space_tint(), crate::theme::active_space_intensity());
-        let (craft, _, _) = parse(BUNDLED[0].1, &[]).unwrap();
+        let craft = Style::plain(false);
         with_paper_preset(PaperPreset::Default, || {
             for dark in [false, true] {
                 crate::theme::set_space_dark_override(Some(dark));

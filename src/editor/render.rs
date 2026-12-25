@@ -363,7 +363,7 @@ impl R<'_> {
         let core = &self.ed.core;
         let bm = core.in_block_mode() || self.ghost;
         let sel = core.sel;
-        spec.link_underline = !bm && self.focused && sel.head.block == id;
+        spec.link_underline = !bm && self.focused && sel.head.block == id && text.runs.iter().any(|r| r.marks.link.is_some());
         let visual = !bm && self.ed.vim_in_visual();
         let selection = if bm { None } else if visual { self.ed.vim_visual_range_in(id, &self.units) } else if sel.is_collapsed() { None } else { core.range_in(id, &self.units) };
         let caret_here = !bm && core.cell_sel.is_none() && sel.head.block == id && (sel.is_collapsed() || visual);
@@ -972,7 +972,6 @@ impl R<'_> {
             }
             v
         };
-        let text = b.text.text.clone();
         let mut el = self.text_el(id, &b.text, spec, Align::Left, None);
         if !lang.trim().is_empty() && !lang.eq_ignore_ascii_case(fdl_core::lang::PLAIN) {
             el.highlight = Some(SharedString::from(lang.to_string()));
@@ -1311,9 +1310,11 @@ impl R<'_> {
                                     .child(crate::settings::tr("复制", "Copy"))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |_, _, _, cx| {
+                                        cx.listener(move |e, _, _, cx| {
                                             cx.stop_propagation();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                            if let Some(t) = e.core.text_of(id) {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(t.text.clone()));
+                                            }
                                         }),
                                     ),
                             ),
@@ -1626,7 +1627,6 @@ impl Editor {
         let dismiss_menu = self.menu.is_some();
         if dismiss_menu {
             self.menu = None;
-            self.menu_hovered = false;
             window.focus(&self.focus, cx);
         }
         self.md_preview_hold = plan.hold_preview.then_some(id);
@@ -2696,7 +2696,7 @@ impl Editor {
         let pointer_hidden = self.pointer_hidden;
         let read_only = self.read_only;
         let takes_text = !read_only && self.vim_accepts_text();
-        let ime_off = focused && self.vim_wants_ime_off();
+        let ime_off = focused && self.vim_wants_ime_off(cx);
         let vim_keys = !read_only && !takes_text;
         let vim_corner = (focused && !self.history_drawer && self.vim_enabled()).then(|| {
             div().absolute().bottom(px(12.)).right(px(34.)).flex().flex_col().items_end().gap(px(6.))

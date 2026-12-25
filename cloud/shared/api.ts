@@ -54,7 +54,7 @@ export interface Library {
 }
 export interface DeletedLibrary extends Library { deleted: number; purge_at: number }
 export interface DeletedLibraries { libraries: DeletedLibrary[] }
-export interface NewLibrary { name: string; format: number; enc?: string; meta?: string; keys?: LibraryKey[] }
+export interface NewLibrary { id?: string; name: string; format: number; enc?: string; meta?: string; keys?: LibraryKey[] }
 
 export interface KeyRecord { seq: number; body: string }
 export interface KeyLog { records: KeyRecord[] }

@@ -71,24 +71,45 @@ export class Blobs extends DurableObject<Env> {
     const up = this.sql.exec("SELECT key FROM uploads WHERE id = ?", id).toArray()[0];
     if (!up) throw new Error("no such upload");
     const key = up.key as string;
+    const ascending = parts.every((p, i) => i === 0 || p > parts[i - 1]);
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM pieces WHERE key = ?", key);
-      let pos = 0, carry = new Uint8Array(0);
-      const flush = (last: boolean) => {
-        while (carry.length >= PIECE || (last && carry.length)) {
-          const take = carry.subarray(0, PIECE);
-          this.sql.exec("INSERT INTO pieces (key, n, bytes) VALUES (?, ?, ?)", key, pos / PIECE, take);
-          pos += take.length; carry = carry.slice(take.length);
-        }
-      };
-      for (const p of parts) {
-        for (const r of this.sql.exec("SELECT bytes FROM parts WHERE id = ? AND part = ? ORDER BY n", id, p).toArray()) {
-          const b = new Uint8Array(r.bytes as ArrayBuffer), c = new Uint8Array(carry.length + b.length);
-          c.set(carry); c.set(b, carry.length); carry = c;
-          flush(false);
+      let pos = 0;
+      let aligned = false;
+      if (ascending) {
+        if (parts.length) this.sql.exec("DELETE FROM parts WHERE id = ? AND part NOT IN (SELECT value FROM json_each(?))", id, JSON.stringify(parts));
+        else this.sql.exec("DELETE FROM parts WHERE id = ?", id);
+        const stat = this.sql.exec(
+          `SELECT COUNT(*) AS cnt, COALESCE(SUM(length(bytes)), 0) AS total,
+            COALESCE(SUM(CASE WHEN length(bytes) != ? THEN 1 ELSE 0 END), 0) AS unaligned,
+            (SELECT length(bytes) FROM parts WHERE id = ? ORDER BY part DESC, n DESC LIMIT 1) AS last_len
+          FROM parts WHERE id = ?`,
+          PIECE, id, id,
+        ).one() as { cnt: number; total: number; unaligned: number; last_len: number | null };
+        aligned = stat.cnt === 0 || stat.unaligned === 0 || (stat.unaligned === 1 && stat.last_len !== null && stat.last_len > 0 && stat.last_len < PIECE);
+        if (aligned) {
+          if (stat.cnt > 0) this.sql.exec("INSERT INTO pieces (key, n, bytes) SELECT ?, ROW_NUMBER() OVER (ORDER BY part, n) - 1, bytes FROM parts WHERE id = ?", key, id);
+          pos = stat.total;
         }
       }
-      flush(true);
+      if (!aligned) {
+        let carry = new Uint8Array(0);
+        const flush = (last: boolean) => {
+          while (carry.length >= PIECE || (last && carry.length)) {
+            const take = carry.subarray(0, PIECE);
+            this.sql.exec("INSERT INTO pieces (key, n, bytes) VALUES (?, ?, ?)", key, pos / PIECE, take);
+            pos += take.length; carry = carry.slice(take.length);
+          }
+        };
+        for (const p of parts) {
+          for (const r of this.sql.exec("SELECT bytes FROM parts WHERE id = ? AND part = ? ORDER BY n", id, p).toArray()) {
+            const b = new Uint8Array(r.bytes as ArrayBuffer), c = new Uint8Array(carry.length + b.length);
+            c.set(carry); c.set(b, carry.length); carry = c;
+            flush(false);
+          }
+        }
+        flush(true);
+      }
       this.sql.exec("INSERT OR REPLACE INTO blobs (key, size, uploaded) VALUES (?, ?, ?)", key, pos, Date.now());
       this.sql.exec("DELETE FROM parts WHERE id = ?", id);
       this.sql.exec("DELETE FROM uploads WHERE id = ?", id);
@@ -169,7 +190,16 @@ export function doBucket(ns: DurableObjectNamespace<Blobs>, hint?: string): R2Bu
       const s = at();
       const b = await bytesOf(value);
       if (b.length <= CALL) await s.write(key, 0, b.slice().buffer, true);
-      else for (let at = 0; at < b.length; at += CALL) await s.write(key, at, b.slice(at, at + CALL).buffer, at + CALL >= b.length);
+      else {
+        const uploadId = await s.startUpload(key);
+        try {
+          await sendPart(s, uploadId, 1, b);
+          await s.complete(uploadId, [1]);
+        } catch (e) {
+          await s.abort(uploadId).catch(() => {});
+          throw e;
+        }
+      }
       return { key, size: b.length } as any;
     },
     async get(key: string, opts?: { range?: { offset?: number; length?: number } }) {

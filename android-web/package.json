@@ -1,13 +1,13 @@
 {
   "name": "oh-my-notes-android-studio",
   "private": true,
-  "version": "0.0.8",
+  "version": "0.0.9",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "sync-assets": "node scripts/sync-assets.mjs",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/sync-assets.mjs && vite build"
+    "build": "npm run typecheck && node scripts/sync-assets.mjs && vite build"
   },
   "dependencies": {
     "react": "^18.3.1",

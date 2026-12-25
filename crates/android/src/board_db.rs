@@ -1,19 +1,22 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::Path;
 use std::rc::Rc;
 
 use base64::Engine;
 use fdl_core::diagram;
 use fdl_core::diff;
-use fdl_core::store::{DocKind, Entry, Store};
+use fdl_core::store::{self, DocKind, Entry, Store};
 use fdl_core::table::field;
-use fdl_core::table::model::{Base, FieldOpts, FieldType, SelectOption, Value, ViewKind};
+use fdl_core::table::model::{Base, FieldType, SelectOption, Value, ViewKind};
 use fdl_core::table::ops::Doc;
 use fdl_core::table::sample;
 use fdl_core::table::sqlite;
 use fdl_core::whiteboard::{self, Board};
+use sha2::{Digest, Sha256};
 use unicode_width::UnicodeWidthChar;
 
-use crate::bridge::{BridgeError, BridgeResult};
+use crate::bridge::{BridgeError, BridgeResult, is_crypto_locked};
 use crate::rich::encode_url_path;
 use crate::schema::{
     BoardDto, DatabaseDto, DbCellDto, DbFieldDto, DbMutationInput, DbRecordDto, DbSelectOptionDto,
@@ -136,77 +139,44 @@ fn json_to_cell_value(f: &fdl_core::table::model::Field, raw: &serde_json::Value
     if raw.is_null() {
         return Value::Empty;
     }
-    match f.ty {
-        FieldType::Checkbox => Value::Bool(match raw {
-            serde_json::Value::Bool(b) => *b,
-            serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.) != 0.,
-            serde_json::Value::String(s) => matches!(s.trim(), "true" | "1" | "yes"),
-            _ => false,
-        }),
-        FieldType::Number | FieldType::Currency | FieldType::Progress | FieldType::Rating => {
-            match raw {
-                serde_json::Value::Number(n) => {
-                    n.as_f64().map_or(Value::Empty, Value::Number)
-                }
-                serde_json::Value::String(s) => {
-                    if f.ty == FieldType::Progress
-                        && !s.contains('%')
-                        && let Ok(v) = s.trim().parse::<f64>()
-                    {
-                        return Value::Number(if v > 1. { v / 100. } else { v });
-                    }
-                    field::parse_number(s).map_or(Value::Empty, Value::Number)
-                }
-                _ => Value::Empty,
-            }
-        }
-        FieldType::Date => match raw {
-            serde_json::Value::Number(n) => n.as_i64().map_or(Value::Empty, Value::Date),
-            serde_json::Value::String(s) => {
-                if s.trim().is_empty() {
-                    Value::Empty
-                } else {
-                    field::parse_date(s).map_or(Value::Empty, Value::Date)
-                }
-            }
-            _ => Value::Empty,
+    match raw {
+        serde_json::Value::Bool(b) => match f.ty {
+            FieldType::Checkbox => Value::Bool(*b),
+            _ => field::parse(f, if *b { "true" } else { "false" }),
         },
-        FieldType::SingleSelect | FieldType::MultiSelect | FieldType::Person => match raw {
-            serde_json::Value::Array(arr) => {
-                let mut ids = Vec::new();
-                for item in arr {
-                    if let Some(id_str) = item.as_str() {
-                        if let Ok(id) = id_str.parse::<u64>() {
-                            ids.push(id);
-                        } else if let Some(opt) = f.option_named(id_str) {
-                            ids.push(opt.id);
-                        }
-                    } else if let Some(id) = item.as_u64() {
+        serde_json::Value::Number(n) => match f.ty {
+            FieldType::Checkbox => Value::Bool(n.as_f64().unwrap_or(0.) != 0.),
+            FieldType::Date => n.as_i64().map_or(Value::Empty, Value::Date),
+            FieldType::Number | FieldType::Currency | FieldType::Progress | FieldType::Rating => {
+                n.as_f64().map_or(Value::Empty, Value::Number)
+            }
+            _ => field::parse(f, &n.to_string()),
+        },
+        serde_json::Value::Array(arr) if f.ty.select() => {
+            let mut ids = Vec::new();
+            for item in arr {
+                if let Some(id_str) = item.as_str() {
+                    if let Ok(id) = id_str.parse::<u64>() {
                         ids.push(id);
+                    } else if let Some(opt) = f.option_named(id_str) {
+                        ids.push(opt.id);
                     }
-                }
-                Value::Select(ids)
-            }
-            serde_json::Value::String(s) => {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    Value::Empty
-                } else if let Ok(id) = trimmed.parse::<u64>() {
-                    Value::Select(vec![id])
-                } else if let Some(opt) = f.option_named(trimmed) {
-                    Value::Select(vec![opt.id])
-                } else {
-                    Value::Empty
+                } else if let Some(id) = item.as_u64() {
+                    ids.push(id);
                 }
             }
-            _ => Value::Empty,
-        },
-        _ => match raw {
-            serde_json::Value::String(s) => Value::Text(s.clone()),
-            serde_json::Value::Number(n) => Value::Text(n.to_string()),
-            serde_json::Value::Bool(b) => Value::Text(b.to_string()),
-            _ => Value::Empty,
-        },
+            Value::Select(ids)
+        }
+        serde_json::Value::String(s) => {
+            if f.ty.select()
+                && let Ok(id) = s.trim().parse::<u64>()
+                && f.option(id).is_some()
+            {
+                return Value::Select(vec![id]);
+            }
+            field::parse(f, s)
+        }
+        _ => Value::Empty,
     }
 }
 
@@ -303,11 +273,13 @@ pub fn load_board(store: &Store, entry: &Entry) -> BridgeResult<BoardDto> {
             format!("Entry {} is not a whiteboard", entry.id),
         ));
     }
+    if is_crypto_locked(store, &entry.id) {
+        return Err(BridgeError::new("locked", "Encrypted board is locked"));
+    }
     let doc = store
         .load(&entry.id)
         .map_err(BridgeError::from_anyhow)?;
     let board = whiteboard::board_of(&doc).cloned().unwrap_or_default();
-    let svg = board.svg_in(store.top_dir());
     let scene_json = board.scene_json();
     Ok(BoardDto {
         id: entry.id.clone(),
@@ -319,7 +291,7 @@ pub fn load_board(store: &Store, entry: &Entry) -> BridgeResult<BoardDto> {
         rel: entry.meta.rel.clone(),
         modified: entry.meta.modified,
         scene_json,
-        svg,
+        svg: String::new(),
     })
 }
 
@@ -335,6 +307,9 @@ pub fn save_board(
     if store.is_locked(id) {
         return Err(BridgeError::new("locked", "Board is locked"));
     }
+    if is_crypto_locked(store, id) {
+        return Err(BridgeError::new("locked", "Encrypted board is locked"));
+    }
     let board = Board::from_scene(scene_json, whiteboard::DEFAULT_HEIGHT)
         .or_else(|| Board::from_file(scene_json).ok())
         .ok_or_else(|| BridgeError::new("parse_error", "Invalid board scene JSON"))?;
@@ -343,6 +318,7 @@ pub fn save_board(
     } else {
         title.trim()
     };
+    let normalized_scene = board.scene_json();
     let doc = whiteboard::file_doc(board, clean_title);
     store
         .save_editor(id, &doc)
@@ -352,7 +328,18 @@ pub fn save_board(
         .iter()
         .find(|e| e.id == id)
         .ok_or_else(|| BridgeError::new("not_found", format!("Board {id} not found")))?;
-    load_board(store, entry)
+    Ok(BoardDto {
+        id: entry.id.clone(),
+        title: entry.title.clone(),
+        icon: entry.icon.clone(),
+        pinned: entry.meta.pinned,
+        locked: store.is_locked(&entry.id),
+        parent_id: entry.meta.parent.clone(),
+        rel: entry.meta.rel.clone(),
+        modified: entry.meta.modified,
+        scene_json: normalized_scene,
+        svg: String::new(),
+    })
 }
 
 pub fn create_board(
@@ -409,6 +396,9 @@ pub fn load_database(store: &mut Store, id: &str) -> BridgeResult<DatabaseDto> {
             format!("Database {id} not found"),
         ));
     }
+    if is_crypto_locked(store, id) {
+        return Err(BridgeError::new("locked", "Encrypted database is locked"));
+    }
     let all = store.list();
     let entry = all
         .iter()
@@ -441,6 +431,15 @@ pub fn mutate_database(
     }
     if store.is_locked(id) {
         return Err(BridgeError::new("locked", "Database is locked"));
+    }
+    if is_crypto_locked(store, id) {
+        return Err(BridgeError::new("locked", "Encrypted database is locked"));
+    }
+    if store.kind(id) != DocKind::Table {
+        return Err(BridgeError::new(
+            "invalid_arg",
+            format!("Entry {id} is not a database"),
+        ));
     }
     let path = store
         .file_path(id)
@@ -510,7 +509,7 @@ pub fn mutate_database(
         } => {
             let tid = parse_u64_id(&table_id, "tableId")?;
             let ty = FieldType::from_key(&field_type).unwrap_or(FieldType::Text);
-            let mut opts = FieldOpts::default();
+            let mut opts = field::default_opts(ty);
             if ty.select() {
                 for (idx, opt_name) in options.into_iter().enumerate() {
                     let clean = opt_name.trim().to_string();
@@ -565,7 +564,12 @@ pub fn mutate_database(
     if !doc.dirty.is_clean() {
         sqlite::save(&path, &doc.base, &doc.dirty).map_err(BridgeError::from_anyhow)?;
     }
-    load_database(store, id)
+    let all = store.list();
+    let entry = all
+        .iter()
+        .find(|e| e.id == id)
+        .ok_or_else(|| BridgeError::new("not_found", format!("Database {id} not found")))?;
+    Ok(build_database_dto(store, entry, &doc.base))
 }
 
 pub fn list_versions(store: &Store, id: &str) -> BridgeResult<Vec<VersionDto>> {
@@ -574,6 +578,9 @@ pub fn list_versions(store: &Store, id: &str) -> BridgeResult<Vec<VersionDto>> {
             "not_found",
             format!("Document {id} not found"),
         ));
+    }
+    if is_crypto_locked(store, id) {
+        return Err(BridgeError::new("locked", "Encrypted document is locked"));
     }
     Ok(store
         .versions(id)
@@ -593,6 +600,9 @@ pub fn get_version_diff(store: &Store, id: &str, name: &str) -> BridgeResult<Vec
             "not_found",
             format!("Document {id} not found"),
         ));
+    }
+    if is_crypto_locked(store, id) {
+        return Err(BridgeError::new("locked", "Encrypted document is locked"));
     }
     let lines = store
         .version_diff(id, name, None)
@@ -719,28 +729,30 @@ pub fn save_asset(store: &Store, file_name: &str, base64_data: &str) -> BridgeRe
     if bytes.len() > 20 * 1024 * 1024 {
         return Err(BridgeError::new("invalid_arg", "Asset exceeds 20MB limit"));
     }
-    let clean_name: String = file_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
+    let digest = Sha256::digest(&bytes);
+    let mut hash16 = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(&mut hash16, "{b:02x}");
+    }
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(12)
+                .collect::<String>()
+                .to_ascii_lowercase()
         })
-        .collect();
-    let clean_name = clean_name.trim_matches('.');
-    let final_name = if clean_name.is_empty() {
-        format!("asset-{}.bin", &uuid::Uuid::new_v4().to_string()[..8])
-    } else {
-        clean_name.to_string()
-    };
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "bin".to_string());
+    let final_name = format!("{hash16}.{ext}");
     let assets_dir = store.top_dir().join(".assets");
     std::fs::create_dir_all(&assets_dir)
         .map_err(|e| BridgeError::new("io_error", format!("Creating .assets failed: {e}")))?;
     let dest = assets_dir.join(&final_name);
     if !dest.exists() {
-        std::fs::write(&dest, &bytes)
+        store::write_atomic(&dest, &bytes)
             .map_err(|e| BridgeError::new("io_error", format!("Writing asset failed: {e}")))?;
     }
     let rel_path = format!(".assets/{final_name}");

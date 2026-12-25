@@ -12,7 +12,6 @@ use crate::fail::{R, fail};
 pub struct Session {
     pub tops: TopFolders,
     pub(crate) entries: Vec<Entry>,
-    pub(crate) all: Vec<Entry>,
     pub(crate) docs: Vec<Open>,
     pub(crate) tables: Vec<crate::tables::OpenTable>,
     pub(crate) pending: Vec<Pending>,
@@ -132,7 +131,7 @@ impl Session {
         if tops.folders.is_empty() {
             return Err(fail("no_library", "Oh My Notes has no folders open on this computer")).map_err(|f| f.hint("`omn folders add PATH` adds the folder your notes are in (as 添加文件夹 in Oh My Notes does), or pass --library DIR"));
         }
-        let mut s = Session { tops, entries: vec![], all: vec![], docs: vec![], tables: vec![], pending: vec![], assets: vec![], sandbox: false, alone: library.is_some() };
+        let mut s = Session { tops, entries: vec![], docs: vec![], tables: vec![], pending: vec![], assets: vec![], sandbox: false, alone: library.is_some() };
         s.refresh();
         Ok(s)
     }
@@ -196,8 +195,7 @@ impl Session {
     }
 
     pub(crate) fn refresh(&mut self) {
-        self.all = self.tops.list();
-        self.entries = self.all.clone();
+        self.entries = self.tops.list();
     }
 
     pub(crate) fn top_name(&self, key: &str) -> String { self.tops.folder(key).map(|r| r.name()).unwrap_or_default() }
@@ -254,7 +252,7 @@ impl Session {
 
     pub(crate) fn find_linked(&self, spec: &str, top: &str) -> R<String> {
         let s = spec.trim().trim_start_matches("./").trim_start_matches('/');
-        let docs = || self.all.iter().filter(|e| e.meta.folder.is_none() && !e.meta.local());
+        let docs = || self.entries.iter().filter(|e| e.meta.folder.is_none() && !e.meta.local());
         if let Some(e) = docs().find(|e| e.id == s) { return Ok(e.id.clone()); }
         if let Ok(Some((k, rest))) = self.split_top(s) && !rest.is_empty() && let Ok(Some(e)) = match_docs(docs().filter(|e| e.top == k), &rest) { return Ok(e.id.clone()); }
         match match_docs(docs().filter(|e| e.top == top), s) {
@@ -278,7 +276,7 @@ impl Session {
     }
 
     fn wiki_name(&self, id: &str, top: &str) -> Option<String> {
-        let e = self.all.iter().find(|e| e.id == id)?;
+        let e = self.entry_by_id(id)?;
         let rel = e.meta.rel.trim_end_matches('/');
         let stem = rel.rsplit_once('.').map_or(rel, |(a, _)| a);
         [stem, rel].into_iter().find(|c| self.find_linked(c, top).is_ok_and(|x| x == id)).map(str::to_string).or_else(|| Some(id.to_string()))
@@ -335,7 +333,7 @@ impl Session {
     pub(crate) fn doc_arg(&mut self, a: &Value) -> R<usize> {
         let i = self.doc(need(a, "doc")?)?;
         if let Some(want) = arg(a, "rev") && want != self.docs[i].rev {
-            return Err(fail("stale_rev", format!("{} is at rev {}, not {want}", self.docs[i].path, self.docs[i].rev)).hint("it changed since you read it: read it again, then redo the edit"));
+            return Err(fail("stale_rev", format!("{} is at rev {}, not {want}", self.docs[i].path, self.docs[i].rev)).hint("it changed since you read it: re-read the document for the latest rev and refs, then re-apply the edit"));
         }
         Ok(i)
     }
@@ -530,9 +528,9 @@ impl Session {
         let mut tops: Vec<Value> = vec![];
         if at.is_none() && !self.alone && kind.is_none_or(|k| k == "folder") {
             let first = self.tops.first().map(|r| r.key.clone());
-            for r in self.tops.folders.iter_mut() {
+            for r in &self.tops.folders {
                 let locked = r.store.as_ref().is_some_and(|s| s.top_locked());
-                let docs = r.store.as_mut().map(|s| s.list().iter().filter(|e| e.meta.folder.is_none() && !e.meta.local()).count());
+                let docs = r.store.is_some().then(|| self.entries.iter().filter(|e| e.top == r.key && e.meta.folder.is_none() && !e.meta.local()).count());
                 let mut v = json!({ "path": r.name(), "kind": "folder", "top": true, "dir": r.path.display().to_string(), "key": r.key, "available": r.store.is_some() });
                 match (docs, &r.error) {
                     (Some(n), _) => v["documents"] = json!(n),
@@ -725,15 +723,17 @@ impl Session {
         let mut err = None;
         blocks::each_block(list, &mut |b| {
             let BlockKind::Image { src, .. } = &mut b.kind else { return };
-            let Some((from, to)) = crate::library::picture_copy(&dir, &assets, src, self.assets.len()) else { return };
+            let Some((from, to)) = crate::library::picture_copy(&dir, &assets, src) else { return };
             if self.sandbox { err.get_or_insert_with(|| fail("sandbox", format!("a script cannot bring in {}", from.display())).hint("insert the picture with `omn insert` from the shell")); return; }
             *src = to.to_string_lossy().into_owned();
-            self.assets.push((from, to));
+            if !crate::library::picture_matches(&from, &to) && !self.assets.iter().any(|(_, existing)| existing == &to) {
+                self.assets.push((from, to));
+            }
         });
         if let Some(e) = err { return Err(e); }
         let ambiguous = std::cell::RefCell::new(None);
         let missing = blocks::link_mentions(list, !markdown, &|t| match self.find_linked(t, top) {
-            Ok(id) => self.all.iter().find(|e| e.id == id).map(|e| (id, e.title.clone())),
+            Ok(id) => self.entry_by_id(&id).map(|e| (id, e.title.clone())),
             Err(f) => { if f.code == "ambiguous" { ambiguous.borrow_mut().get_or_insert(f); } None }
         });
         if let Some(f) = ambiguous.into_inner() { return Err(f); }
@@ -942,12 +942,12 @@ impl Session {
         let id = self.docs[i].id.clone();
         let doc = &self.docs[i].doc;
         let mut out: Vec<Value> = doc.doc_links().iter().map(|l| {
-            let to = self.all.iter().find(|e| e.id == l.target).map(|e| self.label(e));
+            let to = self.entry_by_id(&l.target).map(|e| self.label(e));
             json!({ "to": to, "broken": to.is_none(), "text": line_text(&l.line) })
         }).collect();
         let top = self.docs[i].top.clone();
         for (target, text) in blocks::wiki_links(doc) {
-            let to = self.find_linked(&target, &top).ok().and_then(|id| self.all.iter().find(|e| e.id == id)).map(|e| self.label(e));
+            let to = self.find_linked(&target, &top).ok().and_then(|id| self.entry_by_id(&id)).map(|e| self.label(e));
             out.push(json!({ "to": to, "broken": to.is_none(), "text": text }));
         }
         let back: Vec<Value> = match &id {
@@ -1000,7 +1000,7 @@ impl Session {
                     live.extend(doc.asset_sources());
                     doc.for_each_block(|b| if let BlockKind::DataTable(t) = &b.kind { live.push(t.src.clone()) });
                     if kind == "board" || kind == "table" { continue; }
-                    for l in doc.doc_links() { if !self.all.iter().any(|e| e.id == l.target) { issues.push(json!({ "path": rel, "code": "broken_link", "message": format!("mentions a document that is not in the library: {}", line_text(&l.line)) })); } }
+                    for l in doc.doc_links() { if self.entry_by_id(&l.target).is_none() { issues.push(json!({ "path": rel, "code": "broken_link", "message": format!("mentions a document that is not in the library: {}", line_text(&l.line)) })); } }
                     if doc.is_blank() { issues.push(json!({ "path": rel, "code": "empty", "message": "the document is empty" })); }
                 }
             }
@@ -1022,12 +1022,30 @@ impl Session {
 
     pub fn changed(&self) -> bool { !self.assets.is_empty() || !self.pending.is_empty() || self.docs.iter().any(|d| d.dirty) || self.tables.iter().any(|t| t.dirty()) }
 
+    fn path_in_top(&self, top: &str, path: &Path) -> Option<String> {
+        let rel = path.strip_prefix(self.top_dir(top)).ok()?.to_string_lossy().replace('\\', "/");
+        Some(self.full_path(top, &rel))
+    }
+
+    fn store_rel(&mut self, top: &str, id: &str) -> Option<String> {
+        let base = self.top_dir(top);
+        let disk = self.lib(top).ok().and_then(|s| s.file_path(id).or_else(|| s.folder_dir(Some(id))))?;
+        let rel = disk.strip_prefix(&base).ok()?.to_string_lossy().replace('\\', "/");
+        Some(rel.trim_matches('/').to_string())
+    }
+
+    fn store_label(&mut self, top: &str, id: &str) -> Option<String> {
+        let rel = self.store_rel(top, id)?;
+        Some(self.full_path(top, &rel))
+    }
+
     pub fn commit(&mut self, dry: bool) -> R<Value> {
         let mut report = vec![];
         for d in self.docs.iter().filter(|d| d.dirty && d.id.is_some()) {
-            let file = lib_in(&mut self.tops, &d.top)?.file_path(d.id.as_deref().unwrap()).ok_or_else(|| fail("conflict", format!("{} is gone", d.path)))?;
+            let file = lib_in(&mut self.tops, &d.top)?.file_path(d.id.as_deref().unwrap())
+                .ok_or_else(|| fail("conflict", format!("{} is gone", d.path)).hint("the document was removed or moved while this ran: re-read the library and re-apply if still needed"))?;
             if std::fs::read(&file).ok().as_deref() != Some(&d.disk[..]) {
-                return Err(fail("conflict", format!("{} changed on disk while this ran; nothing was written", d.path)).hint("read it again and redo the edit"));
+                return Err(fail("conflict", format!("{} changed on disk while this ran; nothing was written", d.path)).hint("re-read the document for the latest content and rev, then re-apply the edit"));
             }
         }
         self.check_tables()?;
@@ -1041,9 +1059,9 @@ impl Session {
             return Ok(json!(report));
         }
         for (from, to) in std::mem::take(&mut self.assets) {
-            if let Some(dir) = to.parent() { std::fs::create_dir_all(dir)?; }
-            std::fs::copy(&from, &to).map_err(|e| fail("io", format!("{}: {e}", from.display())))?;
-            report.push(json!({ "path": self.in_top(&to), "action": "copied picture", "source": from.display().to_string() }));
+            if crate::library::copy_picture_if_needed(&from, &to).map_err(|e| fail("io", format!("{}: {e}", from.display())))? {
+                report.push(json!({ "path": self.in_top(&to), "action": "copied picture", "source": from.display().to_string() }));
+            }
         }
         for i in 0..self.docs.len() {
             if !(self.docs[i].dirty && self.docs[i].id.is_some()) { continue; }
@@ -1058,9 +1076,26 @@ impl Session {
             report.push(json!({ "path": d.path, "action": "saved", "rev_before": before, "rev": d.rev }));
         }
         report.extend(self.save_tables()?);
+        #[derive(Default)]
+        struct SyncFlags {
+            dirty: bool,
+            folder_dirty: bool,
+            pins_dirty: bool,
+            cross_moved: bool,
+        }
+        impl SyncFlags {
+            fn clear(&mut self) {
+                *self = Self::default();
+            }
+        }
+        let mut flags = SyncFlags::default();
         for p in std::mem::take(&mut self.pending) {
             match p {
                 Pending::Create { key, folder, child_of } => {
+                    if child_of.is_none() && folder.as_deref().is_some_and(|f| !f.is_empty()) && flags.folder_dirty {
+                        self.refresh();
+                        flags.clear();
+                    }
                     let i = self.docs.iter().position(|d| d.key == key).unwrap();
                     let top = self.docs[i].top.clone();
                     let parent = if child_of.is_some() { None } else { self.folder_in(&top, folder.as_deref().unwrap_or(""))? };
@@ -1072,67 +1107,102 @@ impl Session {
                         ("board", _) => store.create_board_in(&d.title, fdl_core::whiteboard::board_of(&d.doc).unwrap_or(&Default::default()), parent.as_deref()),
                         _ => store.create_from_in(&d.doc, parent.as_deref()),
                     }.map_err(|e| crate::fail::from_store(e, None))?;
-                    let disk = store.file_path(&id).and_then(|f| std::fs::read(f).ok()).unwrap_or_default();
-                    self.refresh();
-                    let e = self.entry_by_id(&id).cloned();
-                    let path = e.map(|e| self.label(&e));
+                    let file = store.file_path(&id);
+                    let disk = file.as_deref().and_then(|f| std::fs::read(f).ok()).unwrap_or_default();
+                    let path = file.as_deref().and_then(|f| self.path_in_top(&top, f));
                     let d = &mut self.docs[i];
                     if let Some(p) = path { d.path = p; }
                     (d.id, d.rev, d.disk, d.dirty, d.orig) = (Some(id), rev_of(&disk), disk, false, d.doc.clone());
+                    flags.dirty = true;
+                    if child_of.is_some() { flags.folder_dirty = true; }
                     report.push(json!({ "path": d.path, "action": "created", "rev": d.rev }));
                 }
                 Pending::CreateTable { top, title, folder, csv } => {
+                    if folder.as_deref().is_some_and(|f| !f.is_empty()) && flags.folder_dirty {
+                        self.refresh();
+                        flags.clear();
+                    }
                     let parent = self.folder_in(&top, folder.as_deref().unwrap_or(""))?;
                     let mut base = fdl_core::table::Base::default();
                     let t = fdl_core::table::csv::import(&mut base, &title, &csv);
                     base.tables.push(t);
                     let id = self.lib(&top)?.create_table_in(&title, &base, parent.as_deref()).map_err(|e| crate::fail::from_store(e, None))?;
-                    self.refresh();
-                    report.push(json!({ "path": self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default(), "action": "created" }));
+                    let path = self.store_label(&top, &id).unwrap_or_default();
+                    flags.dirty = true;
+                    report.push(json!({ "path": path, "action": "created" }));
                 }
                 Pending::Mkdir { top, name, folder } => {
                     let id = self.lib(&top)?.create_folder(&name, folder.as_deref())?;
-                    self.refresh();
-                    report.push(json!({ "path": self.full_path(&top, &self.folder_rel(Some(&id))), "action": "folder created" }));
+                    let path = self.store_label(&top, &id).unwrap_or_default();
+                    flags.dirty = true;
+                    flags.folder_dirty = true;
+                    report.push(json!({ "path": path, "action": "folder created" }));
                 }
                 Pending::Rename { id, title } => {
-                    let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
-                    self.lib_of(&id)?.rename(&id, &title)?;
-                    self.refresh();
-                    let path = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
+                    if flags.cross_moved {
+                        self.refresh();
+                        flags.clear();
+                    }
+                    let top = self.top_of(&id)?;
+                    let is_folder = self.entry_by_id(&id).is_some_and(|e| e.meta.folder.is_some());
+                    let from = self.store_label(&top, &id).or_else(|| self.entry_by_id(&id).map(|e| self.label(e))).unwrap_or_default();
+                    self.lib(&top)?.rename(&id, &title)?;
+                    let path = self.store_label(&top, &id).unwrap_or_default();
+                    flags.dirty = true;
+                    if is_folder { flags.folder_dirty = true; }
                     report.push(json!({ "path": path, "action": "renamed", "from": from }));
                 }
                 Pending::Move { id, top, folder, before, placed } => {
-                    let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
+                    if flags.cross_moved {
+                        self.refresh();
+                        flags.clear();
+                    }
                     let src = self.top_of(&id)?;
+                    let is_folder = self.entry_by_id(&id).is_some_and(|e| e.meta.folder.is_some());
+                    let from = self.store_label(&src, &id).or_else(|| self.entry_by_id(&id).map(|e| self.label(e))).unwrap_or_default();
                     if src == top { self.lib(&top)?.move_in_tree(&id, folder.as_deref(), before.as_deref())?; } else {
                         let (a, b) = self.tops.pair(&src, &top).ok_or_else(|| fail("unavailable", "one of the two top-level folders cannot be opened"))?;
                         a.move_across(b, &id, folder.as_deref(), fdl_core::store::Place::Before(before))?;
                         self.tops.forget_owners();
+                        flags.cross_moved = true;
                     }
-                    self.refresh();
-                    let path = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
+                    let path = self.store_label(&top, &id).unwrap_or_default();
+                    flags.dirty = true;
+                    if is_folder { flags.folder_dirty = true; }
                     let mut r = json!({ "path": path, "action": if src != top { "moved across" } else if placed && path == from { "placed" } else { "moved" } });
                     if path != from { r["from"] = json!(from); }
                     report.push(r);
                 }
                 Pending::Trash { id } => {
-                    let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
-                    self.lib_of(&id)?.delete(&id, None)?;
-                    self.refresh();
+                    if flags.cross_moved {
+                        self.refresh();
+                        flags.clear();
+                    }
+                    let top = self.top_of(&id)?;
+                    let is_folder = self.entry_by_id(&id).is_some_and(|e| e.meta.folder.is_some());
+                    let from = self.store_label(&top, &id).or_else(|| self.entry_by_id(&id).map(|e| self.label(e))).unwrap_or_default();
+                    self.lib(&top)?.delete(&id, None)?;
+                    flags.dirty = true;
+                    if is_folder { flags.folder_dirty = true; }
                     report.push(json!({ "path": from, "action": "moved to trash" }));
                 }
                 Pending::Pin { id, on } => {
-                    let path = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
+                    if flags.cross_moved || (on && flags.pins_dirty) {
+                        self.refresh();
+                        flags.clear();
+                    }
+                    let top = self.top_of(&id)?;
+                    let path = self.store_label(&top, &id).or_else(|| self.entry_by_id(&id).map(|e| self.label(e))).unwrap_or_default();
                     let pin = on.then(|| Some(fdl_core::pins::top_key(&fdl_core::pins::sorted(&self.entries))));
-                    self.lib_of(&id)?.set_pin(&id, pin).map_err(|e| crate::fail::from_store(e, None))?;
-                    self.refresh();
+                    self.lib(&top)?.set_pin(&id, pin).map_err(|e| crate::fail::from_store(e, None))?;
+                    flags.dirty = true;
+                    if on { flags.pins_dirty = true; }
                     report.push(json!({ "path": path, "action": if on { "pinned" } else { "unpinned" } }));
                 }
                 Pending::Lock { top, id, on } => {
                     let path = match &id {
                         Some(id) => {
-                            let path = self.entry_by_id(id).map(|e| self.label(e)).unwrap_or_default();
+                            let path = self.store_label(&top, id).or_else(|| self.entry_by_id(id).map(|e| self.label(e))).unwrap_or_default();
                             self.lib(&top)?.set_locked(id, on).map_err(|e| crate::fail::from_store(e, None))?;
                             path
                         }
@@ -1142,53 +1212,83 @@ impl Session {
                             path
                         }
                     };
-                    self.refresh();
+                    flags.dirty = true;
                     report.push(json!({ "path": path, "action": if on { "locked" } else { "unlocked" } }));
                 }
                 Pending::FromTemplate { id, top, folder, title } => {
-                    let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
+                    if folder.as_deref().is_some_and(|f| !f.is_empty()) && flags.folder_dirty {
+                        self.refresh();
+                        flags.clear();
+                    }
+                    let from = self.store_label(&top, &id).or_else(|| self.entry_by_id(&id).map(|e| self.label(e))).unwrap_or_default();
                     let parent = self.folder_in(&top, folder.as_deref().unwrap_or(""))?;
                     let zh = std::env::var("LANG").is_ok_and(|l| l.starts_with("zh"));
                     let lib = self.lib(&top)?;
                     let made = lib.from_template(&id, parent.as_deref(), fdl_core::time::now(), zh).map_err(|e| crate::fail::from_store(e, None))?;
                     if let Some(t) = &title { lib.rename(&made, t)?; }
-                    self.refresh();
-                    report.push(json!({ "path": self.entry_by_id(&made).map(|e| self.label(e)).unwrap_or_default(), "action": "made from template", "source": from }));
+                    let path = self.store_label(&top, &made).unwrap_or_default();
+                    flags.dirty = true;
+                    flags.folder_dirty = true;
+                    report.push(json!({ "path": path, "action": "made from template", "source": from }));
                 }
                 Pending::SaveTemplate { id } => {
-                    let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
+                    if flags.cross_moved {
+                        self.refresh();
+                        flags.clear();
+                    }
+                    let top = self.top_of(&id)?;
+                    let from = self.store_label(&top, &id).or_else(|| self.entry_by_id(&id).map(|e| self.label(e))).unwrap_or_default();
                     let name = if std::env::var("LANG").is_ok_and(|l| l.starts_with("zh")) { "模板" } else { "Templates" };
-                    let made = self.lib_of(&id)?.save_as_template(&id, name).map_err(|e| crate::fail::from_store(e, None))?;
-                    self.refresh();
-                    report.push(json!({ "path": self.entry_by_id(&made).map(|e| self.label(e)).unwrap_or_default(), "action": "saved as template", "source": from }));
+                    let made = self.lib(&top)?.save_as_template(&id, name).map_err(|e| crate::fail::from_store(e, None))?;
+                    let path = self.store_label(&top, &made).unwrap_or_default();
+                    flags.dirty = true;
+                    flags.folder_dirty = true;
+                    report.push(json!({ "path": path, "action": "saved as template", "source": from }));
                 }
                 Pending::Duplicate { id, title } => {
-                    let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
-                    let made = self.lib_of(&id)?.duplicate(&id, &title).map_err(|e| crate::fail::from_store(e, None))?;
-                    self.refresh();
-                    report.push(json!({ "path": self.entry_by_id(&made).map(|e| self.label(e)).unwrap_or(title), "action": "duplicated", "source": from }));
+                    if flags.cross_moved {
+                        self.refresh();
+                        flags.clear();
+                    }
+                    let top = self.top_of(&id)?;
+                    let is_folder = self.entry_by_id(&id).is_some_and(|e| e.meta.folder.is_some());
+                    let from = self.store_label(&top, &id).or_else(|| self.entry_by_id(&id).map(|e| self.label(e))).unwrap_or_default();
+                    let made = self.lib(&top)?.duplicate(&id, &title).map_err(|e| crate::fail::from_store(e, None))?;
+                    let path = self.store_label(&top, &made).unwrap_or(title);
+                    flags.dirty = true;
+                    if is_folder { flags.folder_dirty = true; }
+                    report.push(json!({ "path": path, "action": "duplicated", "source": from }));
                 }
                 Pending::Untrash { top, id, title } => {
                     self.lib(&top)?.restore(&id).map_err(|e| crate::fail::from_store(e, Some(&title)))?;
-                    self.refresh();
-                    let path = self.entry_by_id(&id).map(|e| e.meta.rel.clone()).unwrap_or(title);
+                    let path = self.store_rel(&top, &id).unwrap_or(title);
+                    flags.dirty = true;
+                    flags.folder_dirty = true;
                     report.push(json!({ "path": path, "action": "restored from trash" }));
                 }
                 Pending::Import { top, path, folder } => {
+                    if folder.as_deref().is_some_and(|f| !f.is_empty()) && flags.folder_dirty {
+                        self.refresh();
+                        flags.clear();
+                    }
                     let parent = self.folder_in(&top, folder.as_deref().unwrap_or(""))?;
                     let dir = self.top_dir(&top);
                     let p_str = path.display().to_string();
                     let (id, more) = self.lib(&top)?.batch(|s| crate::library::import_any(s, &dir, &path, parent.as_deref())).map_err(|e| crate::fail::from_store(e, Some(&p_str)))??;
-                    self.refresh();
-                    let mut r = json!({ "path": self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default(), "action": "imported", "source": path.display().to_string() });
+                    let imported = self.store_label(&top, &id).unwrap_or_default();
+                    flags.dirty = true;
+                    flags.folder_dirty = true;
+                    let mut r = json!({ "path": imported, "action": "imported", "source": p_str });
                     if let (Some(r), Some(m)) = (r.as_object_mut(), more.as_object()) { r.extend(m.clone()); }
                     report.push(r);
                 }
                 Pending::ImportGuides { top, chinese } => {
                     let files: Vec<_> = fdl_core::guides::files(chinese).into_iter().map(|(n, b)| (n, std::borrow::Cow::Borrowed(b))).collect();
                     let id = self.lib(&top)?.import_guides(&files, fdl_core::guides::folder_name(chinese)).map_err(|e| crate::fail::from_store(e, None))?;
-                    self.refresh();
-                    report.push(json!({ "path": self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default(), "action": "imported the guide" }));
+                    let path = self.store_label(&top, &id).unwrap_or_default();
+                    flags.dirty = true;
+                    flags.folder_dirty = true;
+                    report.push(json!({ "path": path, "action": "imported the guide" }));
                 }
                 Pending::Purge { top, id, title } => {
                     self.lib(&top)?.purge(&id).map_err(|e| fail("io", format!("{title}: {e:#}")))?;
@@ -1213,8 +1313,13 @@ impl Session {
                     report.push(json!({ "path": self.top_name(&top), "action": "settings saved", "changes": [format!("trash days {}, history kept {kept}", st.trash_days())] }));
                 }
                 Pending::Version { id, what } => {
-                    let path = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
-                    let store = self.lib_of(&id)?;
+                    if flags.cross_moved {
+                        self.refresh();
+                        flags.clear();
+                    }
+                    let top = self.top_of(&id)?;
+                    let path = self.store_label(&top, &id).or_else(|| self.entry_by_id(&id).map(|e| self.label(e))).unwrap_or_default();
+                    let store = self.lib(&top)?;
                     let io = |e: anyhow::Error| fail("io", format!("{e:#}"));
                     match what {
                         VersionOp::Save(label) => {
@@ -1230,12 +1335,17 @@ impl Session {
                                 doc.title = RichText::plain(&title);
                                 if store.is_markdown(&id) { store.create_markdown_in(&doc, "", None) } else { store.create_from_in(&doc, None) }.map_err(io)?
                             };
-                            self.refresh();
-                            report.push(json!({ "path": self.entry_by_id(&made).map(|e| self.label(e)).unwrap_or(title), "action": "created from version", "source": format!("{path} {name}") }));
+                            let copied = self.store_label(&top, &made).unwrap_or(title);
+                            flags.dirty = true;
+                            report.push(json!({ "path": copied, "action": "created from version", "source": format!("{path} {name}") }));
                         }
                     }
                 }
                 Pending::CleanAssets { top, names } => {
+                    if flags.dirty {
+                        self.refresh();
+                        flags.clear();
+                    }
                     let live = self.live_assets()?.into_iter().find(|(k, _)| *k == top).map(|(_, l)| l).unwrap_or_default();
                     let still = Store::unused_assets_at(self.top_dir(&top), live, vec![]).map_err(|e| fail("io", format!("{e:#}")))?;
                     let names: Vec<String> = names.into_iter().filter(|n| still.iter().any(|(s, _)| s == n)).collect();
@@ -1243,8 +1353,13 @@ impl Session {
                     report.push(json!({ "path": self.full_path(&top, fdl_core::store::ASSETS), "action": format!("moved {moved} unused file(s) out") }));
                 }
                 Pending::Props { id, width, reading, refs, outline, info } => {
-                    let path = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
-                    let store = self.lib_of(&id)?;
+                    if flags.cross_moved {
+                        self.refresh();
+                        flags.clear();
+                    }
+                    let top = self.top_of(&id)?;
+                    let path = self.store_label(&top, &id).or_else(|| self.entry_by_id(&id).map(|e| self.label(e))).unwrap_or_default();
+                    let store = self.lib(&top)?;
                     if let Some(w) = width { store.set_width(&id, w)?; }
                     if let Some(o) = outline { store.set_catalogue(&id, o)?; }
                     if reading.is_some() || refs.is_some() || info.is_some() {
@@ -1257,18 +1372,30 @@ impl Session {
                     report.push(json!({ "path": path, "action": "settings saved" }));
                 }
                 Pending::Convert { id, markdown } => {
-                    let from = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
-                    self.lib_of(&id)?.convert(&id, markdown).map_err(|e| crate::fail::from_store(e, Some(&from)))?;
-                    self.refresh();
-                    report.push(json!({ "path": self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default(), "action": if markdown { "converted to Markdown" } else { "converted to an Oh My Notes document" }, "from": from }));
+                    if flags.cross_moved {
+                        self.refresh();
+                        flags.clear();
+                    }
+                    let top = self.top_of(&id)?;
+                    let from = self.store_label(&top, &id).or_else(|| self.entry_by_id(&id).map(|e| self.label(e))).unwrap_or_default();
+                    self.lib(&top)?.convert(&id, markdown).map_err(|e| crate::fail::from_store(e, Some(&from)))?;
+                    let path = self.store_label(&top, &id).unwrap_or_default();
+                    flags.dirty = true;
+                    report.push(json!({ "path": path, "action": if markdown { "converted to Markdown" } else { "converted to an Oh My Notes document" }, "from": from }));
                 }
                 Pending::RestoreTable { id, version } => {
-                    self.lib_of(&id)?.restore_version(&id, &version).map_err(|e| crate::fail::from_store(e, None))?;
-                    let path = self.entry_by_id(&id).map(|e| e.meta.rel.clone()).unwrap_or_default();
+                    if flags.cross_moved {
+                        self.refresh();
+                        flags.clear();
+                    }
+                    let top = self.top_of(&id)?;
+                    self.lib(&top)?.restore_version(&id, &version).map_err(|e| crate::fail::from_store(e, None))?;
+                    let path = self.store_rel(&top, &id).or_else(|| self.entry_by_id(&id).map(|e| e.meta.rel.clone())).unwrap_or_default();
                     report.push(json!({ "path": path, "action": "restored version", "to": version }));
                 }
             }
         }
+        if flags.dirty { self.refresh(); }
         Ok(json!(report))
     }
 

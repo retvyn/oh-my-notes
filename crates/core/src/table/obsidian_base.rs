@@ -103,8 +103,10 @@ fn cond(s: &str) -> Option<Cond_> {
     let (neg, s) = match s.strip_prefix('!') { Some(r) => (true, r.trim()), None => (false, s) };
     let lit = |v: &str| -> Option<String> {
         let v = v.trim();
-        if let Some(q) = v.strip_prefix('"').and_then(|r| r.strip_suffix('"')).or_else(|| v.strip_prefix('\'').and_then(|r| r.strip_suffix('\''))) { return Some(q.replace("\\\"", "\"")) }
-        (v.parse::<f64>().is_ok() || v == "true" || v == "false").then(|| v.to_string())
+        if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) {
+            return Some(unquote(v));
+        }
+        (crate::props::is_number(v) || v == "true" || v == "false").then(|| v.to_string())
     };
     let ident = |p: &str| { let p = p.trim(); (!p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))).then(|| prop(p)) };
     if let Some(open) = s.find('(') && s.ends_with(')') {
@@ -180,9 +182,9 @@ pub fn views_for(path: &Path) -> std::io::Result<(PathBuf, String, Vec<String>)>
 }
 
 pub fn parse_yaml(src: &str) -> Yaml {
-    let lines: Vec<(usize, String)> = src.lines().filter_map(|l| {
+    let lines: Vec<(usize, &str)> = src.lines().filter_map(|l| {
         let body = strip_comment(l);
-        (!body.trim().is_empty()).then(|| (body.len() - body.trim_start().len(), body.trim_end().to_string()))
+        (!body.trim().is_empty()).then(|| (body.len() - body.trim_start().len(), body.trim_end()))
     }).collect();
     let mut i = 0;
     block(&lines, &mut i, 0)
@@ -202,38 +204,39 @@ fn strip_comment(l: &str) -> &str {
     l
 }
 
-fn block(lines: &[(usize, String)], i: &mut usize, min: usize) -> Yaml {
-    let Some((ind, first)) = lines.get(*i).cloned() else { return Yaml::Str(String::new()) };
+fn block(lines: &[(usize, &str)], i: &mut usize, min: usize) -> Yaml {
+    let Some(&(ind, first)) = lines.get(*i) else { return Yaml::Str(String::new()) };
     if ind < min { return Yaml::Str(String::new()) }
     let t = first.trim_start();
     if t == "-" || t.starts_with("- ") {
         let mut items = vec![];
-        while let Some((n, l)) = lines.get(*i) && *n == ind && (l.trim_start() == "-" || l.trim_start().starts_with("- ")) {
-            let rest = l.trim_start()[1..].trim_start().to_string();
+        while let Some(&(n, l)) = lines.get(*i) && n == ind && (l.trim_start() == "-" || l.trim_start().starts_with("- ")) {
+            let after = &l.trim_start()[1..];
+            let rest = after.trim_start();
             *i += 1;
             if rest.is_empty() { items.push(block(lines, i, ind + 1)); continue }
-            if key_value(&rest).is_some() {
-                let col = ind + (l.len() - l.trim_start().len() - ind) + 2 + (rest.len() - rest.trim_start().len());
+            if key_value(rest).is_some() {
+                let col = ind + 1 + (after.len() - rest.len());
                 let mut sub = vec![(col, rest)];
-                while let Some((n, l)) = lines.get(*i) && *n >= col { sub.push((*n, l.clone())); *i += 1 }
+                while let Some(&(n, l)) = lines.get(*i) && n >= col { sub.push((n, l)); *i += 1 }
                 let mut j = 0;
                 items.push(block(&sub, &mut j, col));
             } else {
-                items.push(scalar(&rest, lines, i, ind));
+                items.push(scalar(rest, lines, i, ind));
             }
         }
         return Yaml::List(items);
     }
     if key_value(t).is_some() {
         let mut map = vec![];
-        while let Some((n, l)) = lines.get(*i) && *n == ind && let Some((k, v)) = key_value(l.trim_start()) {
+        while let Some(&(n, l)) = lines.get(*i) && n == ind && let Some((k, v)) = key_value(l.trim_start()) {
             *i += 1;
             let value = if v.is_empty() {
                 match lines.get(*i) {
-                    Some((n, l)) if *n > ind || (*n == ind && l.trim_start().starts_with('-')) => block(lines, i, *n),
+                    Some(&(n, l)) if n > ind || (n == ind && l.trim_start().starts_with('-')) => block(lines, i, n),
                     _ => Yaml::Str(String::new()),
                 }
-            } else { scalar(&v, lines, i, ind) };
+            } else { scalar(v, lines, i, ind) };
             map.push((k, value));
         }
         return Yaml::Map(map);
@@ -242,7 +245,7 @@ fn block(lines: &[(usize, String)], i: &mut usize, min: usize) -> Yaml {
     scalar(t, lines, i, ind)
 }
 
-fn key_value(t: &str) -> Option<(String, String)> {
+fn key_value(t: &str) -> Option<(String, &str)> {
     let (k, rest) = if let Some(q @ ('"' | '\'')) = t.chars().next() {
         let end = t[1..].find(q)? + 1;
         (t[1..end].to_string(), t[end + 1..].strip_prefix(':')?)
@@ -252,18 +255,18 @@ fn key_value(t: &str) -> Option<(String, String)> {
         if k.is_empty() || k.contains(['{', '[', '"', '\'']) { return None }
         (k.trim().to_string(), &t[at + 1..])
     };
-    Some((k, rest.trim().to_string()))
+    Some((k, rest.trim()))
 }
 
-fn scalar(v: &str, lines: &[(usize, String)], i: &mut usize, ind: usize) -> Yaml {
+fn scalar(v: &str, lines: &[(usize, &str)], i: &mut usize, ind: usize) -> Yaml {
     let v = v.trim();
     if v.starts_with('|') || v.starts_with('>') {
         let mut text = vec![];
-        while let Some((n, l)) = lines.get(*i) && *n > ind { text.push(l.trim().to_string()); *i += 1 }
+        while let Some(&(n, l)) = lines.get(*i) && n > ind { text.push(l.trim()); *i += 1 }
         return Yaml::Str(text.join(if v.starts_with('|') { "\n" } else { " " }));
     }
     if let Some(inner) = v.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
-        return Yaml::List(split_flow(inner).into_iter().map(|s| Yaml::Str(unquote(&s))).collect());
+        return Yaml::List(split_flow(inner).into_iter().map(|s| Yaml::Str(unquote(s))).collect());
     }
     Yaml::Str(unquote(v))
 }
@@ -275,18 +278,19 @@ fn unquote(v: &str) -> String {
     v.to_string()
 }
 
-fn split_flow(s: &str) -> Vec<String> {
-    let (mut out, mut cur, mut q) = (vec![], String::new(), None);
-    for c in s.chars() {
+fn split_flow(s: &str) -> Vec<&str> {
+    let (mut out, mut start, mut q) = (vec![], 0usize, None);
+    for (i, c) in s.char_indices() {
         match (q, c) {
-            (None, '"' | '\'') => { q = Some(c); cur.push(c) }
-            (Some(o), c) if c == o => { q = None; cur.push(c) }
-            (None, ',') => out.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
+            (None, '"' | '\'') => q = Some(c),
+            (Some(o), c) if c == o => q = None,
+            (None, ',') => { out.push(s[start..i].trim()); start = i + 1; }
+            _ => {}
         }
     }
-    if !cur.trim().is_empty() { out.push(cur) }
-    out.into_iter().map(|s| s.trim().to_string()).collect()
+    let tail = s[start..].trim();
+    if !tail.is_empty() { out.push(tail) }
+    out
 }
 
 #[cfg(test)]

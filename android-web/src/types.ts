@@ -1,5 +1,5 @@
 export type DocTheme = 'craft' | 'feishu' | 'notion' | 'obsidian';
-export type CanvasTheme = 'meadow' | 'mist' | 'paper' | 'studio' | 'obsidian-dark' | 'nocturne' | 'midnight';
+export type CanvasTheme = 'meadow' | 'mist' | 'paper' | 'studio' | 'obsidian-dark' | 'nocturne';
 export type PaperTint = 'default' | 'warm' | 'sepia' | 'sage' | 'slate';
 export type FontPersonality = 'sans' | 'serif' | 'mono';
 export type PageWidthMode = 'narrow' | 'standard' | 'wide' | 'full';
@@ -287,6 +287,10 @@ export interface RichInlineDto {
   targetId?: string | null;
   href?: string | null;
   color?: string | null;
+  expire?: number | null;
+  notify?: number | null;
+  shouldNotify?: boolean | null;
+  wholeDay?: boolean | null;
   rawXml?: string | null;
 }
 
@@ -302,6 +306,7 @@ export interface RichMarksDto {
   annotationKind?: string | null;
   annotationColor?: string | null;
   inline?: RichInlineDto | null;
+  comments?: string[];
 }
 
 export interface RichRunDto {
@@ -335,6 +340,7 @@ export interface RichBlockDto {
   children: RichBlockDto[];
   level?: number | null;
   seq?: number | null;
+  seqAuto?: boolean | null;
   done?: boolean | null;
   lang?: string | null;
   caption?: string | null;
@@ -359,6 +365,7 @@ export interface RichBlockDto {
   countdownStart?: number | null;
   rawTag?: string | null;
   rawXml?: string | null;
+  comments?: string[];
 }
 
 export interface RichOutlineItemDto {

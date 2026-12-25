@@ -120,10 +120,38 @@ pub fn dir(app_data: &Path, root_key: &str) -> PathBuf { app_data.join("roots").
 
 fn path_id(path: &str) -> String { let mut h = sha1_smol::Sha1::new(); h.update(path.as_bytes()); h.digest().to_string()[..16].to_string() }
 
+fn record_id(c: &Conflict) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update((c.path.len() as u64).to_le_bytes());
+    h.update(c.path.as_bytes());
+    h.update((c.theirs_device_id.len() as u64).to_le_bytes());
+    h.update(c.theirs_device_id.as_bytes());
+    h.update([u8::from(c.reverse), u8::from(c.outside), u8::from(c.unkept)]);
+    h.update((c.regions.len() as u64).to_le_bytes());
+    for r in &c.regions {
+        h.update((r.parent.len() as u64).to_le_bytes());
+        for &idx in &r.parent { h.update((idx as u64).to_le_bytes()); }
+        h.update((r.start as u64).to_le_bytes());
+        h.update((r.len as u64).to_le_bytes());
+        h.update((r.ours.len() as u64).to_le_bytes());
+        h.update(r.ours.as_bytes());
+        h.update((r.theirs.len() as u64).to_le_bytes());
+        h.update(r.theirs.as_bytes());
+        h.update([u8::from(r.head)]);
+    }
+    h.update((c.theirs.len() as u64).to_le_bytes());
+    h.update(&c.theirs);
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] { use std::fmt::Write; let _ = write!(hex, "{b:02x}"); }
+    hex
+}
+
 pub fn save(app_data: &Path, root_key: &str, c: &Conflict) -> Result<PathBuf> {
     let d = dir(app_data, root_key).join(path_id(&c.path));
     crate::vfs::create_dir_all(&d).map_err(|e| Error::Local(format!("{}: {e}", d.display())))?;
-    let p = d.join(format!("{}.json", c.time));
+    let p = d.join(format!("{}.json", record_id(c)));
     let bytes = serde_json::to_vec_pretty(c).map_err(|e| Error::Local(e.to_string()))?;
     crate::store::write_atomic(&p, &bytes).map_err(|e| Error::Local(format!("{}: {e}", p.display())))?;
     Ok(p)
@@ -236,5 +264,35 @@ mod b64 {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let s = String::deserialize(d)?;
         base64::engine::general_purpose::STANDARD.decode(s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_is_idempotent_across_retry_timestamps() {
+        let dir = crate::vfs::TestDir::new("omn-conflict-idemp");
+        let mut c = Conflict {
+            path: "notes/a.md".into(),
+            theirs: b"remote version".to_vec(),
+            theirs_device: "iPad".into(),
+            theirs_device_id: "dev-2".into(),
+            regions: vec![],
+            time: 100,
+            reverse: false,
+            outside: false,
+            unkept: false,
+        };
+        let p1 = save(&dir, "rk", &c).unwrap();
+        c.time = 200;
+        let p2 = save(&dir, "rk", &c).unwrap();
+        assert_eq!(p1, p2);
+        assert_eq!(count(&dir, "rk"), 1);
+        let loaded = load(&dir, "rk", "notes/a.md");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].1.time, 200);
+        let _ = crate::vfs::remove_dir_all(&dir);
     }
 }

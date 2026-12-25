@@ -1,8 +1,10 @@
 package com.ohmynotes.android.bridge
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -50,5 +52,27 @@ class SafePathUtilsTest {
         assertEquals("image/svg+xml", SafePathUtils.inferMimeType("icon.svg"))
         assertEquals("image/jpeg", SafePathUtils.inferMimeType("aurora-1.jpg"))
         assertEquals("font/woff2", SafePathUtils.inferMimeType("KaTeX.woff2"))
+    }
+
+    @Test
+    fun libraryMimeTypesDowngradeActiveHtmlAndJs() {
+        assertEquals("application/octet-stream", SafePathUtils.inferLibraryMimeType("payload.html"))
+        assertEquals("application/octet-stream", SafePathUtils.inferLibraryMimeType("payload.htm"))
+        assertEquals("application/octet-stream", SafePathUtils.inferLibraryMimeType("script.js"))
+        assertEquals("application/octet-stream", SafePathUtils.inferLibraryMimeType("module.mjs"))
+        assertEquals("image/png", SafePathUtils.inferLibraryMimeType("photo.png"))
+        assertEquals("image/svg+xml", SafePathUtils.inferLibraryMimeType("diagram.svg"))
+    }
+
+    @Test
+    fun restrictsWebViewNavigationToBundledWebOriginOnly() {
+        assertTrue(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/web/index.html"))
+        assertTrue(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/web/"))
+        assertFalse(SafePathUtils.isAllowedWebViewNavigation("http", "appassets.androidplatform.net", "/web/index.html"))
+        assertFalse(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/library/.assets/payload.html"))
+        assertFalse(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/web/../library/payload.html"))
+        assertFalse(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/web/%2e%2e/library/payload.html"))
+        assertFalse(SafePathUtils.isAllowedWebViewNavigation("https", "example.com", "/web/index.html"))
+        assertFalse(SafePathUtils.isAllowedWebViewNavigation("javascript", null, "alert(1)"))
     }
 }

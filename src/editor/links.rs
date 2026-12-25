@@ -283,7 +283,7 @@ impl Editor {
         if m.embed {
             self.core.begin_group();
             if head.block == m.block && head.offset > m.trigger {
-                self.core.sel = Selection { anchor: Pos::new(m.block, m.trigger), head };
+                self.core.set_single_sel(Selection { anchor: Pos::new(m.block, m.trigger), head });
                 self.core.delete_selection();
             }
             if crate::editor::datatable::embeddable_table_ref(&d.id, cx).is_some() {
@@ -294,10 +294,10 @@ impl Editor {
             self.core.end_group();
             return;
         }
-        self.core.sel = Selection { anchor: Pos::new(m.block, m.trigger), head };
+        self.core.set_single_sel(Selection { anchor: Pos::new(m.block, m.trigger), head });
         let link = crate::model::InlineDocLink { id: d.id, title: display_title(&d.title).to_string() };
         if self.core.insert_doc_link(&link).is_none() {
-            self.core.sel = Selection::caret(head);
+            self.core.set_single_sel(Selection::caret(head));
         }
         self.changed(window, cx);
     }

@@ -43,7 +43,7 @@ const FED_FOR: u64 = 30_000;
 pub fn fed(base: &str, library: &str, body: &[u8]) -> Result<Head> {
     let (f, objs): (api::Fed, _) = api::decode_framed(body)?;
     let head = f.changes.head.clone();
-    let mut all = FED.lock().unwrap();
+    let mut all = FED.lock().unwrap_or_else(|e| e.into_inner());
     let t = now();
     all.retain(|e| t.saturating_sub(e.3) < FED_FOR && !(e.0 == base && e.1 == library && e.2 == f.from));
     if all.len() >= 8 { all.remove(0); }
@@ -52,7 +52,7 @@ pub fn fed(base: &str, library: &str, body: &[u8]) -> Result<Head> {
 }
 
 fn take_fed(base: &str, library: &str, from: Option<&str>) -> Option<(Changes, Vec<(Sha, Kind, Vec<u8>)>)> {
-    let mut all = FED.lock().unwrap();
+    let mut all = FED.lock().unwrap_or_else(|e| e.into_inner());
     let t = now();
     let i = all.iter().rposition(|e| e.0 == base && e.1 == library && e.2.as_deref() == from && t.saturating_sub(e.3) < FED_FOR)?;
     let e = all.remove(i);
@@ -78,13 +78,13 @@ pub const UPLOAD_PARALLEL: usize = 1;
 pub struct Ahead(Arc<Mutex<HashMap<Sha, Vec<u8>>>>);
 
 impl std::fmt::Debug for Ahead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Ahead({} blobs)", self.0.lock().unwrap().len()) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Ahead({} blobs)", self.0.lock().unwrap_or_else(|e| e.into_inner()).len()) }
 }
 
 impl Ahead {
     pub fn keep(&self, body: &[u8]) -> Result<usize> {
         let objs = api::decode_batch(body)?;
-        let mut map = self.0.lock().unwrap();
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
         for (sha, kind, bytes) in objs {
             if kind != Kind::Blob || blob_sha(&bytes) != sha { return Err(Error::Other(format!("object {sha} came back different"))) }
@@ -93,10 +93,10 @@ impl Ahead {
         }
         Ok(n)
     }
-    pub fn has(&self, sha: &str) -> bool { self.0.lock().unwrap().contains_key(sha) }
-    pub fn bytes(&self) -> u64 { self.0.lock().unwrap().values().map(|b| b.len() as u64).sum() }
-    pub fn clear(&self) { self.0.lock().unwrap().clear() }
-    fn take(&self, sha: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().remove(sha) }
+    pub fn has(&self, sha: &str) -> bool { self.0.lock().unwrap_or_else(|e| e.into_inner()).contains_key(sha) }
+    pub fn bytes(&self) -> u64 { self.0.lock().unwrap_or_else(|e| e.into_inner()).values().map(|b| b.len() as u64).sum() }
+    pub fn clear(&self) { self.0.lock().unwrap_or_else(|e| e.into_inner()).clear() }
+    fn take(&self, sha: &str) -> Option<Vec<u8>> { self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(sha) }
 }
 
 enum Pushed { Moved, Unsupported, Missing }
@@ -110,12 +110,12 @@ impl OhMyNotesCloud {
 
     pub fn with_vault(mut self, vault: Arc<super::e2ee::vault::Vault>) -> Self { self.codec = Codec::Sealed(vault); self }
     pub fn sealed(&self) -> bool { self.codec.sealed() }
-    pub fn with_floor(self, floor: Option<(u64, Sha)>) -> Self { *self.floor.lock().unwrap() = floor; self }
-    pub fn floor(&self) -> Option<(u64, Sha)> { self.floor.lock().unwrap().clone() }
+    pub fn with_floor(self, floor: Option<(u64, Sha)>) -> Self { *self.floor.lock().unwrap_or_else(|e| e.into_inner()) = floor; self }
+    pub fn floor(&self) -> Option<(u64, Sha)> { self.floor.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
     fn check_head(&self, head: Option<&str>) -> Result<Option<Sha>> {
         let Codec::Sealed(v) = &self.codec else { return Ok(head.map(Into::into)) };
-        let mut floor = self.floor.lock().unwrap();
+        let mut floor = self.floor.lock().unwrap_or_else(|e| e.into_inner());
         let Some(h) = head else {
             return if floor.is_some() { Err(Error::Other("the cloud says this folder is empty, though it wasn't: refused".into())) } else { Ok(None) }
         };
@@ -164,7 +164,7 @@ impl OhMyNotesCloud {
         };
         v.sign(&mut s);
         let (id, env) = self.codec.seal(Kind::Commit, serde_json::to_vec(&s).expect("a commit encodes").into(), std::slice::from_ref(&base.tree));
-        self.heights.lock().unwrap().insert(id.clone(), n);
+        self.heights.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), n);
         match self.push(Some(h), &id, &[(id.as_str(), Kind::Commit, &env)], None)? {
             Pushed::Moved => Ok(Some((n, id))),
             _ => Err(Error::Other("the newest version in the cloud is from a removed device: try again".into())),
@@ -194,10 +194,10 @@ impl OhMyNotesCloud {
         };
         v.sign(&mut c);
         let (id, env) = self.codec.seal(Kind::Commit, serde_json::to_vec(&c).expect("a commit encodes").into(), &[tree]);
-        self.heights.lock().unwrap().insert(id.clone(), n);
+        self.heights.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), n);
         objs.push((id.clone(), Kind::Commit, env.into_owned().into()));
         for (s, k, b) in objs {
-            if matches!(k, Kind::Tree | Kind::Commit) && !self.cache.lock().unwrap().contains_key(&s) && let Ok(p) = self.codec.open(&s, k, b.to_vec()) { self.cache.lock().unwrap().insert(s.clone(), Arc::new(p)); }
+            if matches!(k, Kind::Tree | Kind::Commit) && !self.cache.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&s) && let Ok(p) = self.codec.open(&s, k, b.to_vec()) { self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(s.clone(), Arc::new(p)); }
             out.push((s, k, b.into_owned()));
         }
         Ok(id)
@@ -218,19 +218,19 @@ impl OhMyNotesCloud {
         while !level.is_empty() {
             level.sort();
             level.dedup();
-            let new: Vec<Sha> = level.into_iter().filter(|t| !self.cache.lock().unwrap().contains_key(t)).collect();
+            let new: Vec<Sha> = level.into_iter().filter(|t| !self.cache.lock().unwrap_or_else(|e| e.into_inner()).contains_key(t)).collect();
             self.prefetch(&new, Kind::Tree);
             level = new.iter().filter_map(|t| self.tree_items(t).ok()).flatten().filter(|i| i.kind == object::ItemKind::Dir).map(|i| i.sha).collect();
         }
     }
 
     pub fn prefetch_blobs(&self, shas: &[Sha]) -> Result<()> {
-        let small: Vec<Sha> = { let ch = self.chunked.lock().unwrap(); shas.iter().filter(|s| !ch.contains_key(*s)).cloned().collect() };
+        let small: Vec<Sha> = { let ch = self.chunked.lock().unwrap_or_else(|e| e.into_inner()); shas.iter().filter(|s| !ch.contains_key(*s)).cloned().collect() };
         let got = self.small_blobs(&small)?;
-        self.inline.lock().unwrap().extend(got);
+        self.inline.lock().unwrap_or_else(|e| e.into_inner()).extend(got);
         Ok(())
     }
-    pub fn forget_blobs(&self) { self.inline.lock().unwrap().clear() }
+    pub fn forget_blobs(&self) { self.inline.lock().unwrap_or_else(|e| e.into_inner()).clear() }
 
     pub fn find_migrated(&self, head: &str, plain: &str) -> Result<Option<Sha>> {
         let mut at = Some(head.to_string());
@@ -246,14 +246,14 @@ impl OhMyNotesCloud {
 
     pub(crate) fn stored_id(&self, sha: &str) -> Sha {
         if !self.sealed() { return sha.into() }
-        self.located.lock().unwrap().get(sha).cloned().unwrap_or_else(|| sha.into())
+        self.located.lock().unwrap_or_else(|e| e.into_inner()).get(sha).cloned().unwrap_or_else(|| sha.into())
     }
 
     fn sealed_commit(&self, sha: &str) -> Result<super::e2ee::vault::SealedCommit> {
         let Codec::Sealed(v) = &self.codec else { return Err(Error::Other("not an encrypted library".into())) };
         let c: super::e2ee::vault::SealedCommit = serde_json::from_slice(&self.meta(sha, Kind::Commit)?).map_err(|e| Error::Other(format!("bad commit {sha}: {e}")))?;
         v.verify(&c, false).map_err(|e| Error::Other(format!("commit {sha}: {e}")))?;
-        self.heights.lock().unwrap().insert(sha.into(), c.n);
+        self.heights.lock().unwrap_or_else(|e| e.into_inner()).insert(sha.into(), c.n);
         Ok(c)
     }
 
@@ -278,11 +278,11 @@ impl OhMyNotesCloud {
 
     fn no_route(&self, r: &Response) -> bool {
         let gone = r.status == 404 && serde_json::from_slice::<ErrorBody>(&r.body).is_ok_and(|b| b.error.code == "not_found" && b.error.message.starts_with("no route"));
-        if gone { LEGACY.lock().unwrap().get_or_insert_default().insert(self.session.base.clone()); }
+        if gone { LEGACY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(self.session.base.clone()); }
         gone
     }
 
-    fn legacy(&self) -> bool { LEGACY.lock().unwrap().as_ref().is_some_and(|l| l.contains(&self.session.base)) }
+    fn legacy(&self) -> bool { LEGACY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|l| l.contains(&self.session.base)) }
 
     fn raw(&self, method: &str, path: &str, body: Option<Vec<u8>>, kind: Option<Kind>) -> Result<Response> { self.raw_counted(method, path, body, kind, None) }
 
@@ -314,7 +314,7 @@ impl OhMyNotesCloud {
 
     fn lib(&self, rest: &str) -> String { format!("/v1/libraries/{}{rest}", self.library) }
 
-    pub fn prime_head(&self, head: Option<Sha>) { *self.primed.lock().unwrap() = Some(head) }
+    pub fn prime_head(&self, head: Option<Sha>) { *self.primed.lock().unwrap_or_else(|e| e.into_inner()) = Some(head) }
     pub fn head_seq(&self) -> Result<Head> { self.json("GET", &self.lib("/head"), None::<&()>) }
 
     pub fn head_since(&self, from: Option<&str>) -> Result<Option<Sha>> {
@@ -339,14 +339,14 @@ impl OhMyNotesCloud {
         for (sha, kind, stored) in objs {
             let bytes = self.codec.open(&sha, kind, stored.clone())?;
             match kind {
-                Kind::Blob => { let id = if self.sealed() { blob_sha(&bytes) } else { sha }; self.inline.lock().unwrap().insert(id, bytes); }
-                _ => { self.keep_on_disk(&sha, &stored); self.cache.lock().unwrap().insert(sha, Arc::new(bytes)); }
+                Kind::Blob => { let id = if self.sealed() { blob_sha(&bytes) } else { sha }; self.inline.lock().unwrap_or_else(|e| e.into_inner()).insert(id, bytes); }
+                _ => { self.keep_on_disk(&sha, &stored); self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(sha, Arc::new(bytes)); }
             }
         }
         if let Some(list) = &c.changes {
-            let mut ch = self.chunked.lock().unwrap();
+            let mut ch = self.chunked.lock().unwrap_or_else(|e| e.into_inner());
             for f in list { if let (Some(s), Some(l)) = (&f.sha, &f.chunks) { ch.insert(s.clone(), l.clone()); } }
-            *self.pulled.lock().unwrap() = Some((from.map(Into::into), c.to.clone(), list.clone()));
+            *self.pulled.lock().unwrap_or_else(|e| e.into_inner()) = Some((from.map(Into::into), c.to.clone(), list.clone()));
         }
         Ok(Some(c))
     }
@@ -363,14 +363,14 @@ impl OhMyNotesCloud {
     }
 
     fn meta(&self, sha: &str, kind: Kind) -> Result<Arc<Vec<u8>>> {
-        if let Some(b) = self.cache.lock().unwrap().get(sha) { return Ok(b.clone()) }
+        if let Some(b) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(sha) { return Ok(b.clone()) }
         let file = self.disk.as_ref().map(|d| d.join(&sha[..2]).join(sha));
         let bytes = match file.as_ref().and_then(|f| crate::vfs::read(f).ok()).and_then(|b| self.codec.open(sha, kind, b).ok()) {
             Some(b) => b,
             None => { let (stored, b) = self.get_stored(sha, kind)?; self.keep_on_disk(sha, &stored); b }
         };
         let b = Arc::new(bytes);
-        self.cache.lock().unwrap().insert(sha.into(), b.clone());
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(sha.into(), b.clone());
         Ok(b)
     }
 
@@ -392,17 +392,17 @@ impl OhMyNotesCloud {
 
     pub fn tree_items(&self, sha: &str) -> Result<Vec<Item>> {
         let items = object::decode_tree(&self.meta(sha, Kind::Tree)?)?;
-        let mut ch = self.chunked.lock().unwrap();
+        let mut ch = self.chunked.lock().unwrap_or_else(|e| e.into_inner());
         for it in &items { if let Some(c) = &it.chunks { ch.insert(it.sha.clone(), c.clone()); } }
         if self.sealed() {
-            let mut at = self.located.lock().unwrap();
+            let mut at = self.located.lock().unwrap_or_else(|e| e.into_inner());
             for it in &items { if let Some(i) = &it.id { at.insert(it.sha.clone(), i.clone()); } }
         }
         Ok(items)
     }
 
     fn prefetch(&self, shas: &[Sha], kind: Kind) {
-        let want: Vec<Sha> = shas.iter().filter(|s| !self.cache.lock().unwrap().contains_key(*s)
+        let want: Vec<Sha> = shas.iter().filter(|s| !self.cache.lock().unwrap_or_else(|e| e.into_inner()).contains_key(*s)
             && !self.disk.as_ref().is_some_and(|d| d.join(&s[..2]).join(s).fs_is_file())).cloned().collect();
         for part in want.chunks(api::MAX_SHAS_PER_REQUEST) {
             if part.len() < 2 { continue }
@@ -412,7 +412,7 @@ impl OhMyNotesCloud {
                 if k != kind { continue }
                 let Ok(bytes) = self.codec.open(&sha, kind, stored.clone()) else { continue };
                 self.keep_on_disk(&sha, &stored);
-                self.cache.lock().unwrap().insert(sha, Arc::new(bytes));
+                self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(sha, Arc::new(bytes));
             }
         }
     }
@@ -528,7 +528,7 @@ impl OhMyNotesCloud {
     fn small_blobs(&self, shas: &[Sha]) -> Result<HashMap<Sha, Vec<u8>>> {
         let mut got = HashMap::new();
         {
-            let inline = self.inline.lock().unwrap();
+            let inline = self.inline.lock().unwrap_or_else(|e| e.into_inner());
             for s in shas { if let Some(b) = inline.get(s) { got.insert(s.clone(), b.clone()); } }
             if let Some(a) = &self.ahead {
                 for s in shas {
@@ -592,13 +592,13 @@ const ANCESTRY_WALK: u64 = 256;
 
 impl SyncRemote for OhMyNotesCloud {
     fn head(&self, _branch: &str) -> Result<Option<Sha>> {
-        if let Some(h) = self.primed.lock().unwrap().take() { return self.check_head(h.as_deref()) }
+        if let Some(h) = self.primed.lock().unwrap_or_else(|e| e.into_inner()).take() { return self.check_head(h.as_deref()) }
         let h = self.head_seq()?.commit;
         self.check_head(h.as_deref())
     }
 
     fn changed(&self, from: &str, to: &str) -> Result<Vec<Change>> {
-        let cached = self.pulled.lock().unwrap().take().filter(|(f, t, _)| f.as_deref() == Some(from) && t.as_deref() == Some(to)).map(|(_, _, l)| l);
+        let cached = self.pulled.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|(f, t, _)| f.as_deref() == Some(from) && t.as_deref() == Some(to)).map(|(_, _, l)| l);
         let list = if self.sealed() { None } else { match cached { Some(l) => Some(l), None => self.changes_from(Some(from), Some(to))?.and_then(|c| c.changes) } };
         if let Some(list) = list {
             return Ok(list.into_iter().map(|f| {
@@ -620,8 +620,8 @@ impl SyncRemote for OhMyNotesCloud {
     }
 
     fn blob(&self, sha: &str) -> Result<Vec<u8>> {
-        if let Some(b) = self.inline.lock().unwrap().get(sha) { return Ok(b.clone()) }
-        let list = self.chunked.lock().unwrap().get(sha).cloned();
+        if let Some(b) = self.inline.lock().unwrap_or_else(|e| e.into_inner()).get(sha) { return Ok(b.clone()) }
+        let list = self.chunked.lock().unwrap_or_else(|e| e.into_inner()).get(sha).cloned();
         let Some(list) = list else {
             let b = self.get(&self.stored_id(sha), Kind::Blob)?;
             if self.sealed() && blob_sha(&b) != sha { return Err(Error::Other(format!("file {sha} came back different"))) }
@@ -648,10 +648,10 @@ impl SyncRemote for OhMyNotesCloud {
 
     fn blobs(&self, shas: &[Sha]) -> Result<HashMap<Sha, Vec<u8>>> {
         let (chunked, small): (Vec<Sha>, Vec<Sha>) = {
-            let ch = self.chunked.lock().unwrap();
+            let ch = self.chunked.lock().unwrap_or_else(|e| e.into_inner());
             shas.iter().cloned().partition(|s| ch.contains_key(s))
         };
-        let next = self.next.lock().unwrap().take();
+        let next = self.next.lock().unwrap_or_else(|e| e.into_inner()).take();
         let early = next.filter(|(s, _)| *s == small).and_then(|(_, rx)| rx.recv().ok()).and_then(|r| r.ok());
         let mut got = early.unwrap_or_default();
         let rest: Vec<Sha> = small.iter().filter(|s| !got.contains_key(*s)).cloned().collect();
@@ -663,13 +663,13 @@ impl SyncRemote for OhMyNotesCloud {
     fn prefetch(&self, shas: &[Sha]) {
         #[cfg(not(target_family = "wasm"))]
         if self.ahead.is_none() {
-            let small: Vec<Sha> = { let ch = self.chunked.lock().unwrap(); shas.iter().filter(|s| !ch.contains_key(*s)).cloned().collect() };
+            let small: Vec<Sha> = { let ch = self.chunked.lock().unwrap_or_else(|e| e.into_inner()); shas.iter().filter(|s| !ch.contains_key(*s)).cloned().collect() };
             let mut c = OhMyNotesCloud::new(self.http.clone(), self.session.clone(), &self.library).with_stop(self.stop.clone());
             (c.codec, c.located) = (self.codec.clone(), self.located.clone());
             let (tx, rx) = std::sync::mpsc::channel();
-            let want: Vec<Sha> = { let inline = self.inline.lock().unwrap(); small.iter().filter(|s| !inline.contains_key(*s)).cloned().collect() };
+            let want: Vec<Sha> = { let inline = self.inline.lock().unwrap_or_else(|e| e.into_inner()); small.iter().filter(|s| !inline.contains_key(*s)).cloned().collect() };
             if std::thread::Builder::new().name("omn-prefetch".into()).spawn(move || { let _ = tx.send(c.small_blobs(&want)); }).is_ok() {
-                *self.next.lock().unwrap() = Some((small, rx));
+                *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some((small, rx));
             }
         }
         #[cfg(target_family = "wasm")]
@@ -677,7 +677,7 @@ impl SyncRemote for OhMyNotesCloud {
     }
 
     fn blob_parts(&self, sha: &str, part: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let list = self.chunked.lock().unwrap().get(sha).cloned();
+        let list = self.chunked.lock().unwrap_or_else(|e| e.into_inner()).get(sha).cloned();
         let Some(list) = list else { return part(&self.blob(sha)?) };
         let c = Chunks::decode(&self.meta(&list, Kind::Chunks)?)?;
         let mut h = sha1_smol::Sha1::new();
@@ -703,7 +703,7 @@ impl SyncRemote for OhMyNotesCloud {
         self.put(parent, changes, message, None)
     }
 
-    fn tried(&self) -> Option<Sha> { self.tried.lock().unwrap().clone() }
+    fn tried(&self) -> Option<Sha> { self.tried.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
     fn descends(&self, head: &str, commit: &str, since: Option<&str>) -> Result<bool> {
         let mut at = Some(head.to_string());
@@ -723,7 +723,7 @@ impl SyncRemote for OhMyNotesCloud {
 
 impl OhMyNotesCloud {
     fn put(&self, parent: Option<&str>, changes: &[(String, Option<Vec<u8>>)], message: &str, sent: Option<&dyn Fn(Sent)>) -> Result<Sha> {
-        *self.tried.lock().unwrap() = None;
+        *self.tried.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let base_tree = match parent { Some(p) => Some(self.commit_obj(p)?.tree), None => None };
         let fetch = |s: &str| self.tree_items(s);
         let mut root = Node::open(base_tree.as_deref(), &fetch)?;
@@ -765,11 +765,11 @@ impl OhMyNotesCloud {
                 };
                 v.sign(&mut c);
                 let (id, env) = self.codec.seal(Kind::Commit, serde_json::to_vec(&c).expect("a commit encodes").into(), &[tree]);
-                self.heights.lock().unwrap().insert(id.clone(), n);
+                self.heights.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), n);
                 (id, env.into_owned())
             }
         };
-        *self.tried.lock().unwrap() = Some(commit.clone());
+        *self.tried.lock().unwrap_or_else(|e| e.into_inner()) = Some(commit.clone());
         objs.push((commit.clone(), Kind::Commit, cb.into()));
 
         let mut seen = std::collections::HashSet::new();
@@ -833,9 +833,9 @@ impl OhMyNotesCloud {
         for (sha, kind, bytes) in objs {
             if kind == Kind::Blob { continue }
             self.keep_on_disk(&sha, &bytes);
-            if let Ok(plain) = self.codec.open(&sha, kind, bytes.into_owned()) { self.cache.lock().unwrap().insert(sha, Arc::new(plain)); }
+            if let Ok(plain) = self.codec.open(&sha, kind, bytes.into_owned()) { self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(sha, Arc::new(plain)); }
         }
-        if let Some(n) = self.heights.lock().unwrap().get(&commit).copied() { *self.floor.lock().unwrap() = Some((n, commit.clone())); }
+        if let Some(n) = self.heights.lock().unwrap_or_else(|e| e.into_inner()).get(&commit).copied() { *self.floor.lock().unwrap_or_else(|e| e.into_inner()) = Some((n, commit.clone())); }
         Ok(commit)
     }
 }

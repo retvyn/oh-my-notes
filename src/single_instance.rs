@@ -3,8 +3,47 @@ pub const SHOW: &str = "ohmynotes:show";
 #[cfg(windows)]
 pub const HERE: &str = "ohmynotes:here";
 
+#[cfg(any(windows, test))]
+const MAX_PAYLOAD_BYTES: usize = 1 << 20;
+#[cfg(any(windows, test))]
+const DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_millis(750);
 #[cfg(windows)]
-static RECEIVED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(any(windows, test))]
+struct ReceivedQueue {
+    items: Vec<String>,
+    last: Option<(Vec<String>, std::time::Instant)>,
+}
+
+#[cfg(any(windows, test))]
+impl ReceivedQueue {
+    const fn new() -> Self {
+        Self { items: Vec::new(), last: None }
+    }
+
+    fn push_at(&mut self, args: Vec<String>, now: std::time::Instant) -> bool {
+        if args.is_empty() {
+            return false;
+        }
+        if let Some((prev, at)) = &self.last
+            && *prev == args
+            && now.saturating_duration_since(*at) < DEDUP_WINDOW
+        {
+            return false;
+        }
+        self.last = Some((args.clone(), now));
+        self.items.extend(args);
+        true
+    }
+
+    fn take(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.items)
+    }
+}
+
+#[cfg(windows)]
+static RECEIVED: std::sync::Mutex<ReceivedQueue> = std::sync::Mutex::new(ReceivedQueue::new());
 
 fn encode(args: &[String]) -> Vec<u8> { args.iter().flat_map(|a| a.bytes().chain([0])).collect() }
 
@@ -34,15 +73,57 @@ pub fn hand_over(args: &[String]) -> bool {
 #[cfg(windows)]
 pub fn listen() { let _ = std::thread::Builder::new().name("single-instance".into()).spawn(serve); }
 
-#[cfg(windows)]
-pub fn take() -> Vec<String> { RECEIVED.lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default() }
+#[cfg(any(windows, test))]
+fn decode_bounded(bytes: &[u8]) -> Option<Vec<String>> {
+    (bytes.len() <= MAX_PAYLOAD_BYTES).then(|| decode(bytes))
+}
 
 #[cfg(windows)]
-fn receive(mut from: impl std::io::Read) {
+pub fn take() -> Vec<String> { RECEIVED.lock().map(|mut r| r.take()).unwrap_or_default() }
+
+#[cfg(windows)]
+fn read_pipe_bounded(handle: windows::Win32::Foundation::HANDLE) -> Option<Vec<u8>> {
     use std::io::Read;
+    use std::os::windows::io::FromRawHandle;
+    let mut file = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
+    let deadline = std::time::Instant::now() + READ_TIMEOUT;
     let mut bytes = Vec::new();
-    if from.by_ref().take(1 << 20).read_to_end(&mut bytes).is_ok() && let Ok(mut r) = RECEIVED.lock() { r.extend(decode(&bytes)); }
-    crate::local_files::arrived();
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut avail = 0u32;
+        match unsafe { windows::Win32::System::Pipes::PeekNamedPipe(handle, None, 0, None, Some(std::ptr::from_mut(&mut avail)), None) } {
+            Ok(()) if avail > 0 => {
+                let room = MAX_PAYLOAD_BYTES.saturating_sub(bytes.len());
+                if room == 0 {
+                    return None;
+                }
+                let want = (avail as usize).min(buf.len()).min(room);
+                match file.read(&mut buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+            Ok(()) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    }
+    Some(bytes)
+}
+
+#[cfg(windows)]
+fn receive_handle(handle: windows::Win32::Foundation::HANDLE) {
+    let Some(bytes) = read_pipe_bounded(handle) else { return };
+    let Some(args) = decode_bounded(&bytes) else { return };
+    let pushed = RECEIVED.lock().map(|mut r| r.push_at(args, std::time::Instant::now())).unwrap_or(false);
+    if pushed {
+        crate::local_files::arrived();
+    }
 }
 
 #[cfg(windows)]
@@ -71,7 +152,6 @@ fn send(bytes: &[u8]) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn serve() {
-    use std::os::windows::io::FromRawHandle;
     use windows::Win32::{Foundation::ERROR_PIPE_CONNECTED, Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND}, System::Pipes::*};
     let name: Vec<u16> = pipe().encode_utf16().chain([0]).collect();
     let create = |first: bool| unsafe {
@@ -87,9 +167,9 @@ fn serve() {
             match create(false) { Some(h) => { next = h; continue } None => return }
         }
         let current = next;
-        let Some(h) = create(false) else { receive(unsafe { std::fs::File::from_raw_handle(current.0 as _) }); return };
+        let Some(h) = create(false) else { receive_handle(current); return };
         next = h;
-        receive(unsafe { std::fs::File::from_raw_handle(current.0 as _) });
+        receive_handle(current);
     }
 }
 
@@ -111,5 +191,23 @@ mod tests {
         assert_ne!(k, super::key("v", "/opt/Oh My Notes.AppImage", ""));
         assert_ne!(k, super::key("u", "/opt/Other.AppImage", ""));
         assert_ne!(k, super::key("u", "/opt/Oh My Notes.AppImage", "/tmp/lib"));
+    }
+
+    #[test]
+    fn received_queue_deduplicates_within_750ms_and_enforces_size_cap() {
+        let mut q = super::ReceivedQueue::new();
+        let t0 = std::time::Instant::now();
+        let a = vec!["ohmynotes://open?doc=1".to_string()];
+        let b = vec!["ohmynotes://open?doc=2".to_string()];
+        assert!(q.push_at(a.clone(), t0));
+        assert!(!q.push_at(a.clone(), t0 + std::time::Duration::from_millis(749)));
+        assert!(q.push_at(b.clone(), t0 + std::time::Duration::from_millis(100)));
+        assert!(q.push_at(a.clone(), t0 + std::time::Duration::from_millis(200)));
+        assert_eq!(q.take(), vec![a[0].clone(), b[0].clone(), a[0].clone()]);
+        assert!(!q.push_at(a.clone(), t0 + std::time::Duration::from_millis(900)));
+        assert!(q.push_at(a.clone(), t0 + std::time::Duration::from_millis(950)));
+        assert_eq!(q.take(), a);
+        assert!(super::decode_bounded(&vec![b'a'; super::MAX_PAYLOAD_BYTES + 1]).is_none());
+        assert!(super::decode_bounded(b"/a.md\0").is_some());
     }
 }

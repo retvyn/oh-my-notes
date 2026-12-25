@@ -7,32 +7,65 @@ macro_rules! localized_count {
     };
 }
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
-mod fr;
-mod ar;
-mod es;
-mod ja;
-mod ko;
-mod tr;
-mod zh_tw;
-mod vi;
+include!(concat!(env!("OUT_DIR"), "/l10n_table.rs"));
 
-fn strings(lang: Lang) -> &'static [(&'static str, &'static str)] {
-    match lang { Lang::ZhTw => zh_tw::STRINGS, Lang::Ja => ja::STRINGS, Lang::Ko => ko::STRINGS, Lang::Fr => fr::STRINGS, Lang::Es => es::STRINGS, Lang::Ar => ar::STRINGS, Lang::Tr => tr::STRINGS, Lang::Vi => vi::STRINGS, Lang::Zh | Lang::En => &[] }
+fn lang_col(lang: Lang) -> Option<usize> {
+    match lang {
+        Lang::ZhTw => Some(0),
+        Lang::Ja => Some(1),
+        Lang::Ko => Some(2),
+        Lang::Fr => Some(3),
+        Lang::Es => Some(4),
+        Lang::Ar => Some(5),
+        Lang::Tr => Some(6),
+        Lang::Vi => Some(7),
+        Lang::Zh | Lang::En => None,
+    }
+}
+
+const fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+fn unpack_bytes(packed: u32) -> &'static [u8] {
+    let off = (packed >> 11) as usize;
+    let len = (packed & 0x7ff) as usize;
+    &POOL[off..off + len]
+}
+
+fn unpack(packed: u32) -> Option<&'static str> {
+    if packed == 0 { return None; }
+    std::str::from_utf8(unpack_bytes(packed)).ok()
+}
+
+#[cfg(test)]
+fn strings(lang: Lang) -> Vec<(&'static str, &'static str)> {
+    let Some(col) = lang_col(lang) else { return Vec::new(); };
+    KEYS.iter().zip(VALS.iter()).filter_map(|(&k, row)| Some((unpack(k)?, unpack(row[col])?))).collect()
 }
 
 pub fn get(lang: Lang, zh: &str) -> Option<&'static str> {
-    type Table = LazyLock<HashMap<&'static str, &'static str>>;
-    static ZH_TW: Table = LazyLock::new(|| zh_tw::STRINGS.iter().copied().collect());
-    static JA: Table = LazyLock::new(|| ja::STRINGS.iter().copied().collect());
-    static KO: Table = LazyLock::new(|| ko::STRINGS.iter().copied().collect());
-    static ES: Table = LazyLock::new(|| es::STRINGS.iter().copied().collect());
-    static AR: Table = LazyLock::new(|| ar::STRINGS.iter().copied().collect());
-    static FR: Table = LazyLock::new(|| fr::STRINGS.iter().copied().collect());
-    static TR: Table = LazyLock::new(|| tr::STRINGS.iter().copied().collect());
-    static VI: Table = LazyLock::new(|| vi::STRINGS.iter().copied().collect());
-    match lang { Lang::ZhTw => &ZH_TW, Lang::Ja => &JA, Lang::Ko => &KO, Lang::Fr => &FR, Lang::Es => &ES, Lang::Ar => &AR, Lang::Tr => &TR, Lang::Vi => &VI, Lang::Zh | Lang::En => return None }.get(zh).copied()
+    let col = lang_col(lang)?;
+    let key = zh.as_bytes();
+    let mask = BUCKETS.len() - 1;
+    let mut slot = (fnv1a(key) as usize) & mask;
+    loop {
+        let row = BUCKETS[slot];
+        if row == u16::MAX { return None; }
+        let idx = row as usize;
+        if unpack_bytes(KEYS[idx]) == key {
+            return unpack(VALS[idx][col]);
+        }
+        slot = (slot + 1) & mask;
+    }
 }
 
 pub fn refill(lang: Lang, template: &str, text: &str) -> Option<String> {
@@ -41,7 +74,17 @@ pub fn refill(lang: Lang, template: &str, text: &str) -> Option<String> {
 }
 
 pub fn refill_any(lang: Lang, text: &str) -> Option<String> {
-    strings(lang).iter().filter(|(zh, _)| zh.contains('{')).find_map(|(zh, _)| refill(lang, zh, text))
+    let col = lang_col(lang)?;
+    for &row in TEMPLATES {
+        let Some(target) = unpack(VALS[row as usize][col]) else { continue };
+        let Some(zh) = unpack(KEYS[row as usize]) else { continue };
+        let prefix = zh.split(['{', '}']).next().unwrap_or("");
+        if !text.starts_with(prefix) { continue; }
+        if let Some(values) = read_back(zh, text) && let Some(out) = fill(lang, target, &values) {
+            return Some(out);
+        }
+    }
+    None
 }
 
 #[derive(Debug, PartialEq)]

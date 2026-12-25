@@ -1,23 +1,10 @@
 use fdl_core::model::{Document, RichText};
-use fdl_core::store::{Device, DocKind, FolderLook, FolderSort, InfoRow, Meta, PageWidth, Settings, Store};
+use fdl_core::store::{
+    Device, DocKind, FolderLook, FolderSort, InfoRow, Meta, PageWidth, Settings, Store,
+};
 use fdl_core::vfs::TestDir;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
-
-fn meta_known_fields() -> Vec<String> {
-    let src = include_str!("../src/meta.rs");
-    let line = src.lines().find(|l| l.contains("const KNOWN:")).expect("const KNOWN in meta.rs");
-    let start = line.find("= &[").expect("KNOWN slice start") + 4;
-    let end = line.rfind("];").expect("KNOWN slice end");
-    let mut out = vec![];
-    for part in line[start..end].split(',') {
-        let s = part.trim().trim_matches('"');
-        if !s.is_empty() {
-            out.push(s.to_string());
-        }
-    }
-    out
-}
 
 fn populated_meta() -> Meta {
     Meta {
@@ -56,25 +43,87 @@ fn populated_meta() -> Meta {
     }
 }
 
+fn local_only_meta_fields() -> BTreeSet<&'static str> {
+    ["folder", "kind", "markdown", "name", "opened", "parent", "rel"]
+        .into_iter()
+        .collect()
+}
+
+fn shard_hex(id: &str) -> String {
+    let bucket = sha1_smol::Sha1::from(id.as_bytes()).digest().bytes()[0] & 63;
+    format!("{bucket:02x}.json")
+}
+
+fn stamped_meta_item(path: &str, sample: &Meta, ts: u64) -> Value {
+    let local = local_only_meta_fields();
+    let mut item = Map::new();
+    let serialized = serde_json::to_value(sample).unwrap();
+    for (k, v) in serialized.as_object().unwrap() {
+        if local.contains(k.as_str()) {
+            continue;
+        }
+        let val = if k == "path" { Value::String(path.to_owned()) } else { v.clone() };
+        item.insert(k.clone(), json!([val, ts]));
+    }
+    item.insert("path".into(), json!([path, ts]));
+    item.insert("future_client_field".into(), json!(["preserved", ts]));
+    Value::Object(item)
+}
+
+fn assert_persisted_meta_fields_match(actual: &Meta, expected: &Meta, label: &str) {
+    let local = local_only_meta_fields();
+    let exp_val = serde_json::to_value(expected).unwrap();
+    let act_val = serde_json::to_value(actual).unwrap();
+    let exp_obj = exp_val.as_object().unwrap();
+    let act_obj = act_val.as_object().unwrap();
+    let mut skipped: BTreeSet<&str> = local;
+    skipped.insert("path");
+
+    for (key, exp_field) in exp_obj {
+        if skipped.contains(key.as_str()) {
+            continue;
+        }
+        assert_eq!(
+            act_obj.get(key),
+            Some(exp_field),
+            "{label}: persisted Meta field {key:?} drifted across shard deserialization"
+        );
+    }
+}
+
 #[test]
 fn meta_minimal_and_empty_json_backwards_compatibility() {
     match serde_json::from_str::<Meta>("{}") {
         Ok(m) => assert_eq!(m, Meta::default()),
         Err(e) => {
             let msg = e.to_string();
-            assert!(msg.contains("missing field `created`") || msg.contains("missing field `modified`"), "unexpected error on empty Meta JSON: {msg}");
+            assert!(
+                msg.contains("missing field `created`") || msg.contains("missing field `modified`"),
+                "unexpected error on empty Meta JSON: {msg}"
+            );
         }
     }
 
-    let min: Meta = serde_json::from_str(r#"{"created": 0, "modified": 0}"#).expect("minimal Meta JSON must deserialize");
+    let min: Meta = serde_json::from_str(r#"{"created": 0, "modified": 0}"#)
+        .expect("minimal Meta JSON must deserialize");
     assert_eq!(min, Meta::default());
     assert!(min.catalogue_closed);
     assert_eq!(min.info, InfoRow { hidden: false, created: false, modified: true });
     assert_eq!(min.kind, DocKind::Doc);
-    assert!(!min.pinned && !min.folder_pinned && !min.reading && !min.refs_hidden && !min.kept && !min.markdown && !min.locked);
+    assert!(
+        !min.pinned
+            && !min.folder_pinned
+            && !min.reading
+            && !min.refs_hidden
+            && !min.kept
+            && !min.markdown
+            && !min.locked
+    );
 
-    let partial: Meta = serde_json::from_str(r#"{"created": 10, "modified": 20, "root_order": 5, "starred": 77, "width": "full", "unknown_future_field": [1, 2, 3]}"#)
-        .expect("partial Meta JSON with unknown fields must deserialize");
+    let partial: Meta = serde_json::from_str(
+        r#"{"created": 10, "modified": 20, "root_order": 5, "starred": 77, "width": "full", "unknown_future_field": [1, 2, 3]}"#,
+    )
+    .expect("partial Meta JSON with unknown fields must deserialize");
     assert_eq!((partial.created, partial.modified), (10, 20));
     assert_eq!(partial.top_order, Some(5));
     assert_eq!(partial.starred, 77);
@@ -84,12 +133,28 @@ fn meta_minimal_and_empty_json_backwards_compatibility() {
     assert!(re.get("starred").is_none(), "starred must be skip_serializing");
     assert_eq!(re.get("root_order"), Some(&json!(5)));
 
+    for (raw, expected) in [
+        (r#""standard""#, PageWidth::Standard),
+        (r#""wide""#, PageWidth::Wide),
+        (r#""full""#, PageWidth::Full),
+    ] {
+        assert_eq!(serde_json::from_str::<PageWidth>(raw).unwrap(), expected);
+    }
+    for (raw, expected) in [
+        (r#""doc""#, DocKind::Doc),
+        (r#""board""#, DocKind::Board),
+        (r#""table""#, DocKind::Table),
+    ] {
+        assert_eq!(serde_json::from_str::<DocKind>(raw).unwrap(), expected);
+    }
+
     assert_eq!(serde_json::from_str::<InfoRow>("{}").unwrap(), InfoRow::default());
     assert_eq!(serde_json::from_str::<FolderLook>("{}").unwrap(), FolderLook::default());
     assert_eq!(serde_json::from_str::<FolderSort>("{}").unwrap(), FolderSort::default());
     let s: Settings = serde_json::from_str("{}").expect("empty Settings JSON must deserialize");
     assert!(s.look.is_none() && s.sidebar_width.is_none() && s.folder_sorts.is_empty());
-    let d: Device = serde_json::from_str(r#"{"id":"dev-1"}"#).expect("minimal Device JSON must deserialize");
+    let d: Device = serde_json::from_str(r#"{"id":"dev-1"}"#)
+        .expect("minimal Device JSON must deserialize");
     assert_eq!((d.id.as_str(), d.name.as_str(), d.platform.as_str()), ("dev-1", "", ""));
 }
 
@@ -102,6 +167,13 @@ fn meta_round_trips_all_serialized_fields_and_omits_defaults() {
     assert!(!obj.contains_key("starred"));
     assert!(obj.contains_key("root_order") && !obj.contains_key("top_order"));
 
+    for field in local_only_meta_fields() {
+        assert!(
+            obj.contains_key(field),
+            "documented local-only field {field:?} no longer exists on Meta"
+        );
+    }
+
     let back: Meta = serde_json::from_value(v).unwrap();
     full.pinned_at = 0;
     full.starred = 0;
@@ -109,60 +181,145 @@ fn meta_round_trips_all_serialized_fields_and_omits_defaults() {
 
     let def = serde_json::to_value(Meta::default()).unwrap();
     let def_obj = def.as_object().unwrap();
-    let always_present: BTreeSet<&str> = ["created", "modified", "pinned", "opened", "catalogue_closed"].into();
-    let unexpected: Vec<&String> = def_obj.keys().filter(|k| !always_present.contains(k.as_str())).collect();
-    assert!(unexpected.is_empty(), "default Meta serialized new default fields (add skip_serializing_if): {unexpected:?}");
+    let always_present: BTreeSet<&str> =
+        ["created", "modified", "pinned", "opened", "catalogue_closed"].into();
+    let unexpected: Vec<&String> = def_obj
+        .keys()
+        .filter(|k| !always_present.contains(k.as_str()))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "default Meta serialized new default fields (add skip_serializing_if): {unexpected:?}"
+    );
 }
 
 #[test]
-fn meta_serialized_fields_match_known_contract() {
-    let known_vec = meta_known_fields();
-    let known: BTreeSet<String> = known_vec.iter().cloned().collect();
-    assert_eq!(known.len(), known_vec.len(), "duplicate entry in meta::KNOWN: {known_vec:?}");
-    assert!(!known.is_empty());
+fn meta_all_persisted_fields_deserialize_across_v5_whole_and_v6_sharded_schemas() {
+    let dir = TestDir::new("omn-meta-schema-behavior");
+    let mut store = Store::open_at(dir.to_path_buf()).unwrap();
+    let doc_v5 = store
+        .create_from(&Document {
+            title: RichText::plain("WholeV5"),
+            blocks: vec![],
+            ..Default::default()
+        })
+        .unwrap();
+    let doc_v6 = store
+        .create_from(&Document {
+            title: RichText::plain("ShardedV6"),
+            blocks: vec![],
+            ..Default::default()
+        })
+        .unwrap();
+    let doc_legacy_star = store
+        .create_from(&Document {
+            title: RichText::plain("LegacyStar"),
+            blocks: vec![],
+            ..Default::default()
+        })
+        .unwrap();
+    let paths = store.paths();
+    let rel_v5 = paths.get(&doc_v5).unwrap().clone();
+    let rel_v6 = paths.get(&doc_v6).unwrap().clone();
+    let rel_star = paths.get(&doc_legacy_star).unwrap().clone();
+    drop(store);
 
-    let serialized: BTreeSet<String> = serde_json::to_value(populated_meta())
-        .unwrap()
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
+    let sample = populated_meta();
+    let ts = fdl_core::time::now_ms() + 120_000;
+    let meta_dir = dir.join(".ohmynote").join("meta");
+    std::fs::create_dir_all(&meta_dir).unwrap();
 
-    let local_only: BTreeSet<String> = ["folder", "kind", "markdown", "name", "opened", "parent", "rel"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let legacy_skip_serializing: BTreeSet<String> = ["starred"].into_iter().map(str::to_string).collect();
+    let v5_whole = json!({
+        "v": 1,
+        "device": { "id": "dev-v5", "name": "Desktop V5", "platform": "macos" },
+        "items": {
+            doc_v5.as_str(): stamped_meta_item(&rel_v5, &sample, ts),
+            doc_legacy_star.as_str(): {
+                "path": [rel_star, ts],
+                "created": [1700000100, ts],
+                "modified": [1700000200, ts],
+                "starred": [1700000300, ts],
+                "future_client_field": ["keep-legacy", ts]
+            }
+        }
+    });
+    std::fs::write(
+        meta_dir.join("dev-v5.json"),
+        serde_json::to_vec(&v5_whole).unwrap(),
+    )
+    .unwrap();
 
-    for f in &local_only {
-        assert!(serialized.contains(f), "documented local-only field {f:?} no longer exists on Meta");
-        assert!(!known.contains(f), "field {f:?} is in both local_only and meta::KNOWN");
-    }
-    for f in &legacy_skip_serializing {
-        assert!(!serialized.contains(f), "legacy field {f:?} should still be skip_serializing");
-        assert!(known.contains(f), "legacy field {f:?} missing from meta::KNOWN");
-    }
+    let v6_dir = meta_dir.join("dev-v6");
+    std::fs::create_dir_all(&v6_dir).unwrap();
+    std::fs::write(
+        v6_dir.join("device.json"),
+        serde_json::to_vec(&json!({ "id": "dev-v6", "name": "Laptop V6", "platform": "windows" }))
+            .unwrap(),
+    )
+    .unwrap();
+    let v6_shard = json!({
+        "v": 1,
+        "items": {
+            doc_v6.as_str(): stamped_meta_item(&rel_v6, &sample, ts)
+        }
+    });
+    std::fs::write(
+        v6_dir.join(shard_hex(&doc_v6)),
+        serde_json::to_vec(&v6_shard).unwrap(),
+    )
+    .unwrap();
 
-    let expected_known: BTreeSet<String> = serialized
-        .difference(&local_only)
-        .cloned()
-        .chain(legacy_skip_serializing)
-        .collect();
+    let mut reopened = Store::open_at(dir.to_path_buf()).unwrap();
+    let entries = reopened.list();
+    let found_v5 = entries
+        .iter()
+        .find(|e| e.id == doc_v5)
+        .expect("v5 document listed");
+    let found_v6 = entries
+        .iter()
+        .find(|e| e.id == doc_v6)
+        .expect("v6 document listed");
+    let found_star = entries
+        .iter()
+        .find(|e| e.id == doc_legacy_star)
+        .expect("legacy starred document listed");
 
-    let missing_from_known: Vec<&String> = expected_known.difference(&known).collect();
-    let extra_in_known: Vec<&String> = known.difference(&expected_known).collect();
+    assert_persisted_meta_fields_match(&found_v5.meta, &sample, "v5 whole-device schema");
+    assert_persisted_meta_fields_match(&found_v6.meta, &sample, "v6 sharded schema");
     assert!(
-        missing_from_known.is_empty() && extra_in_known.is_empty(),
-        "Meta <-> meta::KNOWN drift! missing from KNOWN: {missing_from_known:?}, extra in KNOWN: {extra_in_known:?}"
+        found_star.meta.pinned && found_star.meta.pinned_at == 1_700_000_300,
+        "legacy starred timestamp must promote to pinned on read: {:?}",
+        found_star.meta
     );
+
+    let raw_v5: Value =
+        serde_json::from_slice(&std::fs::read(meta_dir.join("dev-v5.json")).unwrap()).unwrap();
+    assert_eq!(
+        raw_v5["items"][&doc_v5]["future_client_field"][0],
+        json!("preserved")
+    );
+    let raw_v6: Value =
+        serde_json::from_slice(&std::fs::read(v6_dir.join(shard_hex(&doc_v6))).unwrap()).unwrap();
+    assert_eq!(
+        raw_v6["items"][&doc_v6]["future_client_field"][0],
+        json!("preserved")
+    );
+
+    let _ = reopened.set_locked(&doc_v5, false);
+    let _ = reopened.set_locked(&doc_v6, false);
 }
 
 #[test]
 fn store_opens_library_with_minimal_and_forward_compatible_meta_shard() {
     let dir = TestDir::new("omn-meta-compat");
     let mut store = Store::open_at(dir.to_path_buf()).unwrap();
-    let id = store.create_from(&Document { title: RichText::plain("Compat"), blocks: vec![], ..Default::default() }).unwrap();
+    let id = store
+        .create_from(&Document {
+            title: RichText::plain("Compat"),
+            blocks: vec![],
+            ..Default::default()
+        })
+        .unwrap();
     drop(store);
 
     let meta_dir = dir.join(".ohmynote").join("meta");
@@ -181,14 +338,21 @@ fn store_opens_library_with_minimal_and_forward_compatible_meta_shard() {
             }
         }
     });
-    std::fs::write(meta_dir.join("dev-legacy.json"), serde_json::to_vec(&shard).unwrap()).unwrap();
+    std::fs::write(
+        meta_dir.join("dev-legacy.json"),
+        serde_json::to_vec(&shard).unwrap(),
+    )
+    .unwrap();
 
     let mut reopened = Store::open_at(dir.to_path_buf()).unwrap();
     let entries = reopened.list();
     let found = entries.iter().find(|e| e.id == id).expect("document still listed");
     assert_eq!(found.title, "Compat");
     assert!(found.meta.pinned);
-    let raw: Value = serde_json::from_slice(&std::fs::read(dir.join(".ohmynote").join("meta").join("dev-legacy.json")).unwrap()).unwrap();
+    let raw: Value = serde_json::from_slice(
+        &std::fs::read(dir.join(".ohmynote").join("meta").join("dev-legacy.json")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(raw["items"][&id]["future_client_field"][0], json!("preserved"));
 }
 
@@ -203,6 +367,10 @@ fn location_json_empty_and_future_fields_backwards_compatible() {
     let target = dir.join("vault");
     std::fs::create_dir_all(&target).unwrap();
     let future_file = dir.join("future.json");
-    std::fs::write(&future_file, serde_json::to_vec(&json!({"path": target, "future_field": 1})).unwrap()).unwrap();
+    std::fs::write(
+        &future_file,
+        serde_json::to_vec(&json!({"path": target, "future_field": 1})).unwrap(),
+    )
+    .unwrap();
     assert_eq!(Store::read_remembered_dir(&future_file), Some(target));
 }

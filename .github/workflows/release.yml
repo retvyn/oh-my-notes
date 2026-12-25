@@ -94,22 +94,10 @@ jobs:
           echo "Preflight passed: tag=$tag version=$version draft=$draft prerelease=$prerelease publish=$should_publish"
 
   build-macos:
-    name: Build macOS (${{ matrix.label }})
+    name: Build macOS (arm64 & x86_64)
     needs: preflight
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-26-intel
     timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Apple Silicon (arm64)
-            arch: arm64
-            target: aarch64-apple-darwin
-            os: macos-15-intel
-          - label: Intel (x86_64)
-            arch: x86_64
-            target: x86_64-apple-darwin
-            os: macos-15-intel
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       OH_MY_NOTES_COMMIT: ${{ github.sha }}
@@ -117,12 +105,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust target
-        run: rustup target add "${{ matrix.target }}"
+      - name: Install Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-thin-${{ matrix.target }}
+          key: release-thin-macos-both
           cache-on-failure: true
           env-vars: MACOSX_DEPLOYMENT_TARGET
 
@@ -169,51 +157,55 @@ jobs:
           fi
 
       - name: Ensure Rosetta 2 (for x86_64 self-test on arm64 hosts)
-        if: matrix.target == 'x86_64-apple-darwin'
         run: |
           if [ "$(uname -m)" = "arm64" ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
             sudo softwareupdate --install-rosetta --agree-to-license
           fi
 
-      - name: Build & package macOS ${{ matrix.arch }} (DMG + ZIP)
+      - name: Build & package macOS arm64 & x86_64 (DMG + ZIP)
         env:
           DMG_PLAIN: '1'
           UNSIGNED_SUFFIX: ''
-        run: scripts/release.sh --target "${{ matrix.target }}"
-
-      - name: Self-test packaged macOS ${{ matrix.arch }} app
         run: |
           set -euo pipefail
-          pkg_zip=$(ls dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"${{ matrix.arch }}".zip | head -1)
+          scripts/release.sh --target aarch64-apple-darwin
+          scripts/release.sh --target x86_64-apple-darwin
+
+      - name: Self-test packaged macOS arm64 & x86_64 apps
+        run: |
+          set -euo pipefail
           host_arch=$(uname -m)
-          can_exec=false
-          if [ "${{ matrix.arch }}" = "$host_arch" ]; then
-            can_exec=true
-          elif [ "${{ matrix.arch }}" = "x86_64" ] && [ "$host_arch" = "arm64" ] && arch -x86_64 /usr/bin/true 2>/dev/null; then
-            can_exec=true
-          fi
           has_metal=false
           if swift -e 'import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)' 2>/dev/null; then
             has_metal=true
           fi
-          if [ "$can_exec" = "true" ] && [ "$has_metal" = "true" ]; then
-            scripts/self-test-macos.sh "$pkg_zip" "self-test/macos-${{ matrix.arch }}"
-          else
-            echo "Running packaged bundle verification (host=$host_arch target=${{ matrix.arch }} metal=$has_metal)"
-            place=$(mktemp -d "${TMPDIR:-/tmp}/oh-my-notes-verify.XXXXXX")
-            trap 'rm -rf "$place"' EXIT
-            unzip -q "$pkg_zip" -d "$place"
-            app="$place/Oh My Notes.app"
-            codesign --verify --deep --strict "$app"
-            plutil -lint "$app/Contents/Info.plist"
-            lipo "$app/Contents/MacOS/oh_my_notes" -verify_arch "${{ matrix.arch }}"
-            [ -L "$app/Contents/MacOS/omn" ]
-            [ -f "$app/Contents/Resources/LICENSE" ]
-            [ -f "$app/Contents/Resources/AppIcon.icns" ]
-            if [ "$can_exec" = "true" ]; then
-              OH_MY_NOTES_NO_TELEMETRY=1 "$app/Contents/MacOS/omn" version | grep -q '^omn [0-9]'
+          for arch in arm64 x86_64; do
+            pkg_zip=$(ls dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"$arch".zip | head -1)
+            can_exec=false
+            if [ "$arch" = "$host_arch" ]; then
+              can_exec=true
+            elif [ "$arch" = "x86_64" ] && [ "$host_arch" = "arm64" ] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+              can_exec=true
             fi
-          fi
+            if [ "$can_exec" = "true" ] && [ "$has_metal" = "true" ]; then
+              scripts/self-test-macos.sh "$pkg_zip" "self-test/macos-$arch"
+            else
+              echo "Running packaged bundle verification (host=$host_arch target=$arch metal=$has_metal)"
+              place=$(mktemp -d "${TMPDIR:-/tmp}/oh-my-notes-verify.XXXXXX")
+              unzip -q "$pkg_zip" -d "$place"
+              app="$place/Oh My Notes.app"
+              codesign --verify --deep --strict "$app"
+              plutil -lint "$app/Contents/Info.plist"
+              lipo "$app/Contents/MacOS/oh_my_notes" -verify_arch "$arch"
+              [ -L "$app/Contents/MacOS/omn" ]
+              [ -f "$app/Contents/Resources/LICENSE" ]
+              [ -f "$app/Contents/Resources/AppIcon.icns" ]
+              if [ "$can_exec" = "true" ]; then
+                OH_MY_NOTES_NO_TELEMETRY=1 "$app/Contents/MacOS/omn" version | grep -q '^omn [0-9]'
+              fi
+              rm -rf "$place"
+            fi
+          done
 
       - name: Clean up signing keychain & notary key
         if: always()
@@ -225,28 +217,32 @@ jobs:
             rm -f "$NOTARY_KEY_PATH"
           fi
 
-      - name: Stage macOS ${{ matrix.arch }} release assets
+      - name: Stage macOS release assets
         run: |
           set -euo pipefail
           mkdir -p dist/macos
-          cp dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"${{ matrix.arch }}".dmg dist/macos/
-          cp dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"${{ matrix.arch }}".zip dist/macos/
+          for arch in arm64 x86_64; do
+            cp dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"$arch".dmg dist/macos/
+            cp dist-release.*/oh-my-notes-"$RELEASE_VERSION"-macos-"$arch".zip dist/macos/
+          done
 
-      - name: Upload macOS ${{ matrix.arch }} release assets
+      - name: Upload macOS release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-macos-${{ matrix.arch }}
+          name: release-macos
           path: |
-            dist/macos/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-${{ matrix.arch }}.dmg
-            dist/macos/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-${{ matrix.arch }}.zip
+            dist/macos/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-arm64.dmg
+            dist/macos/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-arm64.zip
+            dist/macos/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-x86_64.dmg
+            dist/macos/oh-my-notes-${{ needs.preflight.outputs.version }}-macos-x86_64.zip
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload macOS ${{ matrix.arch }} self-test report
+      - name: Upload macOS self-test report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: self-test-macos-${{ matrix.arch }}
+          name: self-test-macos
           path: |
             self-test/
             !self-test/**/文档库 Library/

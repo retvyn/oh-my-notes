@@ -1,13 +1,10 @@
 /*
  * Oh My Notes document theme: Notion
  *
- * Based on Notion’s default light page: warm gray body text (#37352F), 16/24 typography,
- * a 708-wide column, system fonts, red inline code on gray, beige code blocks without line
- * numbers, dark quote rules, solid dividers, blue checkboxes and a nine-color palette. Block
- * and heading spacing reflects Notion’s 3px padding and 1px margin.
- *
- * Each property shows its current value. Save edits to see them immediately.
- * See docs/THEMES.md for selectors and properties.
+ * Overrides on the Craft base: warm gray body text (#37352F), 16/24 typography,
+ * a 708-wide column, red inline code on gray, beige code blocks without line
+ * numbers, dark quote rules, solid dividers, blue checkboxes and Notion's palette.
+ * See docs/THEMES.md for all selectors and properties.
  */
 
 :root {
@@ -15,7 +12,6 @@
   --theme-name-en: "Notion";
   --theme-author: "oh-my-notes";
   --theme-description: "Notion 的默认浅色页面：暖灰正文、紧凑的块、灰底红字的行内代码、深色引用竖线。";
-  /* Block rendering style: craft or feishu */
   --theme-base: craft;
 
   /* Base Notion colors referenced below with var() */
@@ -95,53 +91,23 @@
   --border-blue: #e7f3f8;
   --border-purple: #f4f0f7;
 
-  /* Other document UI details (selection, hover, table tools, etc.) */
+  /* Document UI overrides */
   --token-text-caption: var(--notion-secondary);
   --token-text-placeholder: var(--notion-faint);
   --token-block-placeholder: var(--notion-faint);
-  --token-text-disabled: #1f22254d;
-  --token-text-code: #303335;
   --token-primary-500: var(--notion-blue);
-  --token-primary-fill-1: #e7f3f8;
-  --token-bg-overlay: #f7f7f7;
-  --token-line-divider: #0000000f;
-  --token-line-border: #00000014;
-  --token-fill-hover: #0000000b;
-  --token-fill-hover-strong: #0000000f;
-  --token-fill-pressed: #00000017;
   --token-fill-turninto-active: #e7f3f8;
   --token-block-hover: rgba(55, 53, 47, 0.04);
   --token-block-selected: rgba(35, 131, 226, 0.14);
-  --token-handle-active: #0000000f;
-  --token-size-cell: #f7f7f7;
-  --token-size-cell-border: #eaebeb;
   --token-size-cell-active: #a7cdf2;
-  --token-size-cell-disabled: #e3edfd;
-  --token-swatch-border: #00000014;
-  --token-block-bg-area: #00000008;
-  --token-shadow: #00000014;
   --token-code-hover-ring: rgba(35, 131, 226, 0.35);
-  --token-pinned: var(--notion-blue);
-  --token-table-bar-hover: #dedfe0;
   --token-table-bar-selected: #cfe4f8;
-  --token-danger-bar: #ff6467;
-  --token-danger-cell: #fef2f2;
-  --token-danger: #e7000b;
-  --token-sidebar-text: #1f2225d9;
-  --token-sidebar-hover: #0000000b;
-  --token-sidebar-selected: #00000012;
-  --token-sidebar-section: #333739;
-  --token-button-border: #00000013;
   --token-code-gutter-line: #ebeae6;
   --token-caption: var(--notion-secondary);
-  --token-menu-highlight: var(--notion-blue);
-  --token-popover-bg: #fafafa;
 }
 
 .page {
-  background-color: #ffffff;
   color: var(--notion-text);
-  font-family: system-ui;
   font-size: 16px;
   line-height: 24px;
   max-width: 708px;
@@ -157,116 +123,59 @@ p {
 }
 
 .title {
-  font-family: system-ui;
   font-size: 40px;
   line-height: 48px;
-  font-weight: 700;
   color: var(--notion-text);
 }
 
 h1 {
-  font-family: system-ui;
   font-size: 30px;
   line-height: 39px;
   font-weight: 600;
-  color: inherit;
   margin-top: 32px;
   margin-bottom: 4px;
 }
 
 h2 {
-  font-family: system-ui;
   font-size: 24px;
   line-height: 31px;
   font-weight: 600;
-  color: inherit;
   margin-top: 22px;
   margin-bottom: 4px;
 }
 
 h3 {
-  font-family: system-ui;
   font-size: 20px;
   line-height: 26px;
-  font-weight: 600;
-  color: inherit;
   margin-top: 16px;
   margin-bottom: 4px;
 }
 
 h4 {
-  font-family: system-ui;
   font-size: 18px;
   line-height: 27px;
-  font-weight: 600;
-  color: inherit;
   margin-top: 12px;
   margin-bottom: 4px;
 }
 
-h5 {
-  font-family: system-ui;
+h5, h6, h7, h8, h9 {
   font-size: 16px;
   line-height: 24px;
-  font-weight: 600;
-  color: inherit;
   margin-top: 8px;
   margin-bottom: 4px;
 }
 
 h6 {
-  font-family: system-ui;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 600;
   color: var(--notion-secondary);
-  margin-top: 8px;
-  margin-bottom: 4px;
-}
-
-h7 {
-  font-family: system-ui;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 600;
-  color: inherit;
-  margin-top: 8px;
-  margin-bottom: 4px;
-}
-
-h8 {
-  font-family: system-ui;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 600;
-  color: inherit;
-  margin-top: 8px;
-  margin-bottom: 4px;
-}
-
-h9 {
-  font-family: system-ui;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 600;
-  color: inherit;
-  margin-top: 8px;
-  margin-bottom: 4px;
 }
 
 strong {
   font-weight: 600;
-  color: inherit;
-}
-
-em {
-  color: inherit;
 }
 
 a {
   color: var(--notion-text);
-  text-decoration: underline;
-  text-decoration-color: rgba(55, 53, 47, 0.4);
+  text-decoration: underline rgba(55, 53, 47, 0.4);
 }
 
 a:hover {
@@ -282,7 +191,6 @@ code {
 }
 
 pre {
-  font-family: ui-monospace;
   font-size: 13.6px;
   line-height: 20.4px;
   color: var(--notion-text);
@@ -298,23 +206,12 @@ pre {
 }
 
 blockquote {
-  border-left-width: 3px;
-  border-left-color: var(--notion-text);
+  border-left: 3px solid var(--notion-text);
   padding-left: 17px;
-  color: inherit;
-  font-style: normal;
 }
 
 ul {
   padding-left: 24px;
-}
-
-ul li::marker {
-  color: inherit;
-}
-
-ol li::marker {
-  color: inherit;
 }
 
 .task {
@@ -325,25 +222,18 @@ ol li::marker {
 
 .task:checked {
   background-color: var(--notion-blue);
-  color: #ffffff;
 }
 
 .task-done {
   color: rgba(55, 53, 47, 0.38);
-  text-decoration: line-through;
 }
 
 hr {
-  border-top-style: solid;
-  border-top-width: 1px;
-  border-top-color: var(--notion-divider);
+  border-top: 1px solid var(--notion-divider);
 }
 
 table {
-  font-size: 14px;
-  line-height: 20px;
   border-color: #e9e9e7;
-  border-radius: 0px;
 }
 
 th {
@@ -351,13 +241,11 @@ th {
 }
 
 .callout {
-  border-radius: 4px;
   border-width: 0px;
-  padding-top: 16px;
-  padding-left: 12px;
+  padding: 16px 12px;
 }
 
-/* Syntax highlighting: Notion uses the default light Prism palette */
+/* Syntax highlighting: Notion default light Prism palette */
 .token.comment {
   color: #708090;
 }
@@ -366,30 +254,14 @@ th {
   color: #0077aa;
 }
 
-.token.tag {
+.token.tag, .token.number, .token.boolean {
   color: #990055;
 }
 
-.token.string {
+.token.string, .token.attr-name {
   color: #669900;
 }
 
-.token.number {
-  color: #990055;
-}
-
-.token.boolean {
-  color: #990055;
-}
-
-.token.class-name {
-  color: #dd4a68;
-}
-
-.token.attr-name {
-  color: #669900;
-}
-
-.token.function {
+.token.class-name, .token.function {
   color: #dd4a68;
 }

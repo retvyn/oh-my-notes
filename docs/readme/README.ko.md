@@ -35,8 +35,7 @@
   <a href="#동기화-및-백업">동기화</a> ·
   <a href="#ai-에이전트와-함께-쓰기">AI 에이전트</a> ·
   <a href="#성능-및-아키텍처">성능</a> ·
-  <a href="../../docs/BUILD_PLATFORMS.md">빌드 및 패키징</a> ·
-  <a href="../../CONTRIBUTING.md">기여하기</a>
+  <a href="#기여하기">기여하기</a>
 </p>
 
 <p align="center">
@@ -89,7 +88,7 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 - **Space, 탭, 분할 창:** 색상으로 구분되는 **Space**(`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`)와 **전역 즐겨찾기**, 고정 탭(`⌘T` / `⌘⇧T`), 드래그로 조절하는 가로/세로 분할, 다중 창, 항상 위 고정, macOS 빠른 노트(`⌥ Space`).
 - **실제 폴더, 검색 및 보호:** 카드 묶음 보기 또는 정렬 가능한 목록 보기, 실행 취소 가능한 중첩 폴더 드래그 이동, 단독 `.md`/`.mdz` 제자리 편집, 현재 Space 범위 전체 검색(`⌘J`) 및 사이드바 자동 이동, 정규식 찾기/바꾸기, **문서·폴더 잠금**(OS 읽기 전용 보호 포함), **XChaCha20-Poly1305 문서·폴더 비밀번호 암호화**(잠금 시 검색·미리보기에서 제외, 유휴 자동 잠금 지원), 보관 기간 설정 가능한 휴지통.
 - **네이티브 글래스, 워크스페이스 분위기, 테마, 10개 언어:** macOS Liquid Glass / Vibrancy 및 Windows DWM 반투명, 데스크톱과 Android 공통 6가지 **워크스페이스 분위기**(**햇살 초원**, **청람 아침 안개**, **따뜻한 한지**, **클린 스튜디오**, **옵시디언 나이트**, **별밤 산등성이**, 실사 풍경 배경 포함), 4개 문서 테마(**Feishu**, **Craft**, **Notion**, **Obsidian**), 5가지 **용지 색조**, 적응형 다크 모드(`⌃⌘D`), 실시간 리로드 커스텀 CSS([docs/THEMES.md](../../docs/THEMES.md)), 10개 UI 언어(RTL 아랍어 포함), 재지정 가능한 단축키(`⌘ /`).
-- **가져오기, 내보내기, 버전 기록:** **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** 및 일반 Markdown 폴더 비파괴 가져오기; **Word(`.docx`)**, **EPUB(`.epub`)**, 독립형 **`.mdz`** 아카이브, Markdown, HTML, SVG, PDF 내보내기 및 인쇄; 인라인 비교/복원을 지원하는 자동 로컬 스냅샷(최대 30개)과 `omn assets clean`.
+- **가져오기, 내보내기, 버전 기록:** **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** 및 일반 Markdown 폴더 비파괴 가져오기; **Word(`.docx`)**, **EPUB(`.epub`)**, 독립형 **`.mdz`** 아카이브, Markdown, HTML, SVG, PDF 내보내기 및 인쇄; 보관 기간을 설정할 수 있는 자동 로컬 스냅샷(기본값 무기한 보관)의 인라인 비교/복원과 `omn assets clean`.
 
 ## 다운로드
 
@@ -105,9 +104,9 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 - **macOS:** 해당하는 `.dmg`를 열어 **Oh My Notes**를 응용 프로그램 폴더로 끌어다 놓으세요(`.zip`에도 같은 `.app`이 들어 있습니다).
 - **Windows 설치 프로그램(`-setup.exe`):** 사용자 단위로 설치되고 `omn.exe`를 `PATH`에 추가하며, 제거해도 노트는 삭제되지 않습니다(SmartScreen이 뜨면 **추가 정보 → 실행** 클릭).
 - **Windows 포터블(`-portable.zip`):** 압축을 풀어 `oh_my_notes.exe`를 실행하면 설정과 캐시가 실행 파일 옆 `data/`에 저장됩니다.
-- **Android(`.apk`):** 최신 64비트 ARM 스마트폰·태블릿에는 경량 `android-arm64-v8a.apk`(약 8.6 MB)를, 32비트 ARM이나 `x86_64` 기기·에뮬레이터에는 `android-universal.apk`(약 21 MB)를 설치하세요. 동일한 `fdl_core` Rust 엔진으로 동작하며 자동 가로/세로 반응형 레이아웃, 리치 문서, 화이트보드, SQLite 데이터베이스, WebDAV/S3/Cloudflare 동기화 및 로컬 Zip64 백업을 지원합니다.
+- **Android(`.apk`):** 최신 64비트 ARM 스마트폰·태블릿에는 경량 `android-arm64-v8a.apk`(약 8.7 MB)를, 32비트 ARM이나 `x86_64` 기기·에뮬레이터에는 `android-universal.apk`(약 21 MB)를 설치하세요. 동일한 `fdl_core` Rust 엔진으로 동작하며 자동 가로/세로 반응형 레이아웃, 리치 문서, 화이트보드, SQLite 데이터베이스, WebDAV/S3/Cloudflare 동기화 및 로컬 Zip64 백업을 지원합니다.
 
-바이너리와 `SHA256SUMS.txt`는 [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases)에 공개되며, 소스 빌드는 [docs/BUILD_PLATFORMS.md](../../docs/BUILD_PLATFORMS.md)에서 다룹니다. 첫 실행 시 문서 폴더의 **Oh My Notes** 폴더에 대화형 **Getting started** 가이드가 열리며 기존 파일은 건드리지 않습니다.
+바이너리와 `SHA256SUMS.txt`는 [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases)에 공개됩니다. 첫 실행 시 문서 폴더의 **Oh My Notes** 폴더에 대화형 **Getting started** 가이드가 열리며 기존 파일은 건드리지 않습니다.
 
 ## 동기화 및 백업
 
@@ -120,7 +119,7 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 
 ## AI 에이전트와 함께 쓰기
 
-동봉된 `omn` CLI는 데스크톱 앱과 `fdl_core`를 공유해 개요와 블록 읽기/편집(`--expect-rev`, `--dry-run`), 웹 클립, 데이터베이스 보기, 보드 및 댓글 편집, 원자적 JS 트랜잭션(`omn run`), stdio 기반 MCP 서버(`omn mcp` / `omn mcp --app`)를 제공하며, 변경 사항은 자동 스냅샷과 함께 열려 있는 창에 실시간 반영됩니다.
+동봉된 `omn` CLI는 데스크톱 앱과 `fdl_core`를 공유해 개요와 블록 읽기/편집(`--expect-rev`, `--dry-run`), 웹 클립, 데이터베이스 보기, 보드 및 댓글 편집, 원자적 JS 트랜잭션(`omn run`), stdio 기반 MCP 서버(`omn mcp`)를 제공하며, 변경 사항은 자동 스냅샷과 함께 열려 있는 창에 실시간 반영됩니다.
 
 1. **에이전트 스킬 설치**([skills/oh-my-notes/SKILL.md](../../skills/oh-my-notes/SKILL.md), Node.js 필요):
 
@@ -133,7 +132,7 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 
 ### Codex 및 Claude MCP 플러그인
 
-`omn`과 `omn_run` 도구(지원되는 환경에서는 사이드 패널 MCP Apps 포함)를 제공합니다:
+Codex와 Claude에 `omn` 및 `omn_run` stdio MCP 도구를 직접 제공합니다:
 
 ```sh
 # Codex
@@ -157,11 +156,11 @@ claude plugin install oh-my-notes@oh-my-notes
 | 백스페이스 | **4.99 ms** | 5.55 ms |
 | 스크롤 | **2.08 ms** | 4.14 ms |
 
-**규모:** macOS 패키지 약 18 MB · Windows 설치 프로그램 약 14 MB · Android `arm64-v8a` APK 약 8.6 MB · 백그라운드 데몬 없음.
+**규모:** macOS `arm64` DMG 약 26 MB · Windows `x64` 설치 프로그램 약 27 MB · Android `arm64-v8a` APK 약 8.7 MB · 백그라운드 데몬 없음.
 
-**코어 엔진 및 검증:** 제로 할당 SIMD 검색(1.35 MB 문서 약 0.09–0.11 ms, CJK 26× / ASCII 5× 가속), Myers diff(최대 35× 가속), 단일 블록 서식 토글(1,000× 이상 가속), 약 1.3 GB/s 로컬 Zip64 백업과 함께 **69개 Z3 형식 불변식 증명**(`formal/z3/verify.sh`) 및 버그 이력 기반 속성 테스트를 갖추었습니다.
+**코어 엔진 및 검증:** 제로 할당 SIMD 검색(1.35 MB 문서 약 0.09–0.11 ms, CJK 26× / ASCII 5× 가속), Myers diff(최대 35× 가속), 단일 블록 서식 토글(1,000× 이상 가속), 약 1.3 GB/s 로컬 Zip64 백업, 허용 목록 기반 Android WebView XSS/SVG 정화·오리진 샌드박스 라이브러리 서빙·경합 안전 저장/버전 복원 경로, 고정 라이브러리 MCP 격리와 함께 **115개 Z3 형식 불변식 증명**(`formal/z3/verify.sh`), 멱등성·버그 이력 속성 테스트 및 15개 정적 위생 게이트(`python3 scripts/lint.py`)를 갖추었습니다.
 
-<sub>측정 환경: Apple M5 Pro / 48 GiB, macOS 26.5, 릴리스 빌드. 재현 스크립트, 메모리 할당 예산 게이트(`tools/perf/check_core_budget.py`), 5개 시나리오 GUI 벤치마크(`tools/perf/oh_my_notes_bench.py`): [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md).</sub>
+<sub>측정 환경: Apple M5 Pro / 48 GiB, macOS 26.5, 릴리스 빌드. 결정적 코어 할당·지연 예산 게이트: `python3 tools/perf/check_core_budget.py`; 전체 검증 스위트: `python3 scripts/check.py --full`.</sub>
 
 ### 워크스페이스 크레이트
 
@@ -175,7 +174,7 @@ claude plugin install oh-my-notes@oh-my-notes
 
 ## 기여하기
 
-버그 제보와 기능 요청은 [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues)에 남겨 주세요. 빌드 안내, 테스트 단계, 정적 린트 게이트(`python3 scripts/lint.py`), 규칙은 [CONTRIBUTING.md](../../CONTRIBUTING.md)와 [docs/BUILD_PLATFORMS.md](../../docs/BUILD_PLATFORMS.md)에 있습니다. 전체 기여자: [Contributors](https://github.com/retvyn/oh-my-notes/graphs/contributors).
+버그 제보와 기능 요청은 [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues)에 남겨 주세요. 로컬 검증은 `python3 scripts/lint.py`, `bash formal/z3/verify.sh`, `python3 scripts/check.py --full`로 실행합니다. 전체 기여자: [Contributors](https://github.com/retvyn/oh-my-notes/graphs/contributors).
 
 ## 라이선스
 

@@ -5,9 +5,8 @@ use crate::editor_ui::icon;
 use crate::input::{TextField, TextFieldEvent};
 use crate::model::BlockId;
 use fdl_core::image_annotate::{
-    AnnotateTool, AnnotationDoc, AnnotationItem, AnnotationSession, CropRect, NormPoint,
-    OverwriteAllError, ReferenceScan, RgbaBuffer, RgbaColor, Rotation, encode_image,
-    format_from_path, overwrite_all_references, overwrite_current_reference,
+    AnnotateTool, AnnotationDoc, AnnotationItem, AnnotationSession, CropRect, NormPoint, OutputFormat,
+    OverwriteAllError, ReferenceScan, RgbaBuffer, RgbaColor, Rotation, format_from_path, overwrite_all_references,
     render_annotated_image, save_annotated_copy, scan_image_references,
 };
 use gpui::{prelude::FluentBuilder, *};
@@ -31,12 +30,9 @@ fn hsla_of(c: RgbaColor) -> Hsla {
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum DraftShape {
-    Stroke(Vec<NormPoint>),
-    Arrow { start: NormPoint, end: NormPoint },
-    Rect { start: NormPoint, end: NormPoint },
-    Ellipse { start: NormPoint, end: NormPoint },
-    Crop { start: NormPoint, end: NormPoint },
+pub(super) enum Draft {
+    Item(AnnotationItem),
+    Crop(NormPoint, NormPoint),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +58,7 @@ pub(super) struct AnnotatorState {
     pub asset_rel: String,
     pub active_doc_path: Option<PathBuf>,
     pub block_id: BlockId,
-    pub draft: Option<DraftShape>,
+    pub draft: Option<Draft>,
     pub text_anchor: Option<NormPoint>,
     pub text_field: Option<(Entity<TextField>, Subscription)>,
     pub save_modal: Option<SaveModalState>,
@@ -80,12 +76,7 @@ impl AnnotatorState {
             .strip_prefix(&vault_root)
             .ok()
             .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| {
-                source_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
+            .unwrap_or_else(|| source_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         Self {
             session: AnnotationSession::new(),
             source_path,
@@ -105,12 +96,13 @@ impl AnnotatorState {
         if self.save_modal.is_some() {
             return;
         }
+        let (color, width) = (self.session.color, self.session.stroke_width);
         match self.session.tool {
-            AnnotateTool::Pen => self.draft = Some(DraftShape::Stroke(vec![pt])),
-            AnnotateTool::Arrow => self.draft = Some(DraftShape::Arrow { start: pt, end: pt }),
-            AnnotateTool::Rect => self.draft = Some(DraftShape::Rect { start: pt, end: pt }),
-            AnnotateTool::Ellipse => self.draft = Some(DraftShape::Ellipse { start: pt, end: pt }),
-            AnnotateTool::Crop => self.draft = Some(DraftShape::Crop { start: pt, end: pt }),
+            AnnotateTool::Pen => self.draft = Some(Draft::Item(AnnotationItem::Stroke { points: vec![pt], color, width })),
+            AnnotateTool::Arrow => self.draft = Some(Draft::Item(AnnotationItem::Arrow { start: pt, end: pt, color, width })),
+            AnnotateTool::Rect => self.draft = Some(Draft::Item(AnnotationItem::Rect { start: pt, end: pt, color, width, filled: false })),
+            AnnotateTool::Ellipse => self.draft = Some(Draft::Item(AnnotationItem::Ellipse { start: pt, end: pt, color, width, filled: false })),
+            AnnotateTool::Crop => self.draft = Some(Draft::Crop(pt, pt)),
             AnnotateTool::Text => {
                 self.text_anchor = Some(pt);
                 let field = cx.new(|cx| TextField::new(pick("Type label and press Enter", "输入文字后按回车"), cx));
@@ -127,61 +119,46 @@ impl AnnotatorState {
     }
 
     pub(super) fn pointer_move(&mut self, pt: NormPoint) -> bool {
-        let Some(draft) = self.draft.as_mut() else {
-            return false;
-        };
+        let Some(draft) = self.draft.as_mut() else { return false };
         match draft {
-            DraftShape::Stroke(pts) => {
-                let far = pts
-                    .last()
-                    .is_none_or(|last| (pt.x - last.x).hypot(pt.y - last.y) >= 0.002);
+            Draft::Item(AnnotationItem::Stroke { points, .. }) => {
+                let far = points.last().is_none_or(|last| (pt.x - last.x).hypot(pt.y - last.y) >= 0.002);
                 if far {
-                    pts.push(pt);
-                    return true;
+                    points.push(pt);
                 }
-                false
+                far
             }
-            DraftShape::Arrow { end, .. }
-            | DraftShape::Rect { end, .. }
-            | DraftShape::Ellipse { end, .. }
-            | DraftShape::Crop { end, .. } => {
+            Draft::Item(AnnotationItem::Arrow { end, .. } | AnnotationItem::Rect { end, .. } | AnnotationItem::Ellipse { end, .. })
+            | Draft::Crop(_, end) => {
                 *end = pt;
                 true
             }
+            Draft::Item(AnnotationItem::TextLabel { .. }) => false,
         }
     }
 
     pub(super) fn pointer_up(&mut self) -> bool {
-        let Some(draft) = self.draft.take() else {
-            return false;
-        };
-        let color = self.session.color;
-        let width = self.session.stroke_width;
+        let Some(draft) = self.draft.take() else { return false };
         match draft {
-            DraftShape::Stroke(points) if !points.is_empty() => {
-                self.session.push_item(AnnotationItem::Stroke { points, color, width });
+            Draft::Crop(a, b) => {
+                let Some(crop) = CropRect::from_points(a, b) else { return false };
+                self.session.set_crop(Some(crop));
                 true
             }
-            DraftShape::Arrow { start, end } if (end.x - start.x).hypot(end.y - start.y) >= 0.005 => {
-                self.session.push_item(AnnotationItem::Arrow { start, end, color, width });
-                true
-            }
-            DraftShape::Rect { start, end } if (end.x - start.x).abs() >= 0.005 || (end.y - start.y).abs() >= 0.005 => {
-                self.session.push_item(AnnotationItem::Rect { start, end, color, width, filled: false });
-                true
-            }
-            DraftShape::Ellipse { start, end } if (end.x - start.x).abs() >= 0.005 || (end.y - start.y).abs() >= 0.005 => {
-                self.session.push_item(AnnotationItem::Ellipse { start, end, color, width, filled: false });
-                true
-            }
-            DraftShape::Crop { start, end } => {
-                if let Some(crop) = CropRect::from_points(start, end) {
-                    self.session.set_crop(Some(crop));
-                    return true;
+            Draft::Item(item) => {
+                let valid = match &item {
+                    AnnotationItem::Stroke { points, .. } => !points.is_empty(),
+                    AnnotationItem::Arrow { start, end, .. } => (end.x - start.x).hypot(end.y - start.y) >= 0.005,
+                    AnnotationItem::Rect { start, end, .. } | AnnotationItem::Ellipse { start, end, .. } => {
+                        (end.x - start.x).abs() >= 0.005 || (end.y - start.y).abs() >= 0.005
+                    }
+                    AnnotationItem::TextLabel { .. } => false,
+                };
+                if valid {
+                    self.session.push_item(item);
                 }
-                false
+                valid
             }
-            _ => false,
         }
     }
 
@@ -189,24 +166,20 @@ impl AnnotatorState {
         let clean = text.trim();
         let anchor = self.text_anchor.take();
         self.text_field = None;
-        let (Some(pos), false) = (anchor, clean.is_empty()) else {
-            return false;
-        };
-        let bg = Some(RgbaColor::rgba(20, 22, 26, 200));
+        let (Some(pos), false) = (anchor, clean.is_empty()) else { return false };
         self.session.push_item(AnnotationItem::TextLabel {
             pos,
             text: clean.to_string(),
             color: self.session.color,
-            bg_color: bg,
+            bg_color: Some(RgbaColor::rgba(20, 22, 26, 200)),
             font_scale: 1.2,
         });
         true
     }
 
     pub(super) fn open_save_modal(&mut self) {
-        let scan = scan_image_references(&self.vault_root, &self.asset_rel);
         self.save_modal = Some(SaveModalState {
-            scan,
+            scan: scan_image_references(&self.vault_root, &self.asset_rel),
             saving: false,
             error: None,
             concurrent_warning: None,
@@ -232,13 +205,11 @@ pub(super) fn cw_to_lb_rot(rot: Rotation) -> u8 {
 }
 
 pub(super) fn can_overwrite_in_place(source: &Path, base_crop: Option<[f32; 4]>) -> bool {
-    if base_crop.is_some() {
-        return false;
-    }
-    matches!(
-        source.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
-        Some("png" | "jpg" | "jpeg")
-    )
+    base_crop.is_none()
+        && matches!(
+            source.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+            Some("png" | "jpg" | "jpeg")
+        )
 }
 
 fn xml_escape_text(s: &str) -> String {
@@ -285,10 +256,8 @@ fn render_text_labels_post_transform(buf: &mut RgbaBuffer, doc: &AnnotationDoc) 
     for (pos, text, color, bg_color, font_scale) in labels {
         let mapped = match crop {
             Some(c) => {
-                let cw = (c.right - c.left).max(1e-4);
-                let ch = (c.bottom - c.top).max(1e-4);
-                let nx = (pos.x - c.left) / cw;
-                let ny = (pos.y - c.top) / ch;
+                let nx = (pos.x - c.left) / (c.right - c.left).max(1e-4);
+                let ny = (pos.y - c.top) / (c.bottom - c.top).max(1e-4);
                 if !(-0.2..=1.2).contains(&nx) || !(-0.2..=1.2).contains(&ny) {
                     continue;
                 }
@@ -297,16 +266,11 @@ fn render_text_labels_post_transform(buf: &mut RgbaBuffer, doc: &AnnotationDoc) 
             None => pos,
         };
         let rot_pt = doc.rotation.rotate_norm(mapped);
-        let ox = rot_pt.x * buf.width as f32;
-        let oy = rot_pt.y * buf.height as f32;
+        let (ox, oy) = (rot_pt.x * buf.width as f32, rot_pt.y * buf.height as f32);
         let font_px = (14. * font_scale.clamp(0.5, 4.) * (long / 600.).clamp(0.85, 4.0)).round().max(12.);
-        let pad_x = (font_px * 0.42).round();
-        let pad_y = (font_px * 0.24).round();
+        let (pad_x, pad_y) = ((font_px * 0.42).round(), (font_px * 0.24).round());
         let box_h = (font_px * 1.35 + pad_y * 2.).round();
-        let est_units: f32 = text
-            .chars()
-            .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
-            .sum();
+        let est_units: f32 = text.chars().map(|c| if c.is_ascii() { 0.62 } else { 1.05 }).sum();
         let box_w = (est_units * font_px + pad_x * 2.).max(font_px + pad_x * 2.).round();
         let escaped = xml_escape_text(text);
         if let Some(bg) = bg_color {
@@ -316,8 +280,7 @@ fn render_text_labels_post_transform(buf: &mut RgbaBuffer, doc: &AnnotationDoc) 
             ));
         }
         let (fg_hex, fg_op) = svg_rgba(color);
-        let tx = ox + pad_x;
-        let ty = oy + pad_y + font_px * 0.96;
+        let (tx, ty) = (ox + pad_x, oy + pad_y + font_px * 0.96);
         svg.push_str(&format!(
             r#"<text x="{tx:.1}" y="{ty:.1}" font-family="{family}" font-size="{font_px:.1}" fill="{fg_hex}" fill-opacity="{fg_op:.3}" xml:space="preserve">{escaped}</text>"#
         ));
@@ -347,6 +310,33 @@ fn render_text_labels_post_transform(buf: &mut RgbaBuffer, doc: &AnnotationDoc) 
     }
 }
 
+fn encode_rgba_buffer(buf: RgbaBuffer, fmt: OutputFormat, jpeg_quality: u8) -> anyhow::Result<Vec<u8>> {
+    if buf.width == 0 || buf.height == 0 {
+        anyhow::bail!("Cannot encode empty image");
+    }
+    let mut out = Vec::new();
+    match fmt {
+        OutputFormat::Png => {
+            let img = image::RgbaImage::from_raw(buf.width, buf.height, buf.pixels)
+                .ok_or_else(|| anyhow::anyhow!("Invalid RGBA pixel buffer length"))?;
+            img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
+        }
+        OutputFormat::Jpeg => {
+            let mut rgb = Vec::with_capacity((buf.width as usize) * (buf.height as usize) * 3);
+            for px in buf.pixels.as_chunks::<4>().0 {
+                let a = u16::from(px[3]);
+                let inv = 255 - a;
+                rgb.push(((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8);
+                rgb.push(((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8);
+                rgb.push(((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8);
+            }
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, jpeg_quality);
+            enc.encode(&rgb, buf.width, buf.height, image::ExtendedColorType::Rgb8)?;
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn bake_annotated_image_file(
     source: &Path,
     base_crop: Option<[f32; 4]>,
@@ -359,39 +349,18 @@ pub(crate) fn bake_annotated_image_file(
     let mut base = RgbaBuffer::from_raw(w, h, rgba.into_raw())
         .ok_or_else(|| anyhow::anyhow!("Invalid decoded RGBA buffer"))?;
     if let Some(c) = base_crop {
-        let rect = CropRect { left: c[0], top: c[1], right: c[2], bottom: c[3] };
-        base = base.crop(rect);
+        base = base.crop(CropRect { left: c[0], top: c[1], right: c[2], bottom: c[3] });
     }
-    let shapes_only = AnnotationDoc {
-        items: doc
-            .items
-            .iter()
-            .filter(|it| !matches!(it, AnnotationItem::TextLabel { .. }))
-            .cloned()
-            .collect(),
-        crop: doc.crop,
-        rotation: doc.rotation,
-    };
-    let mut composited = render_annotated_image(&base, &shapes_only);
+    let mut composited = render_annotated_image(&base, doc);
     render_text_labels_post_transform(&mut composited, doc);
-    let fmt = format_from_path(source);
-    encode_image(&composited, fmt, 90)
+    encode_rgba_buffer(composited, format_from_path(source), 90)
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum SaveExecution {
-    SavedCopy {
-        new_path: PathBuf,
-        new_rel: String,
-    },
-    OverwroteCurrent {
-        new_path: PathBuf,
-        new_rel: String,
-    },
-    OverwroteAll {
-        path: PathBuf,
-        ref_count: usize,
-    },
+    SavedCopy { new_path: PathBuf, new_rel: String },
+    OverwroteCurrent { new_path: PathBuf, new_rel: String },
+    OverwroteAll { path: PathBuf, ref_count: usize },
     ConcurrentChange(ReferenceScan),
     Failed(String),
 }
@@ -401,7 +370,7 @@ pub(super) fn execute_save_mode(
     vault_root: &Path,
     source_path: &Path,
     base_crop: Option<[f32; 4]>,
-    active_doc_path: Option<&Path>,
+    _active_doc_path: Option<&Path>,
     expected_scan: &ReferenceScan,
     doc: &AnnotationDoc,
 ) -> SaveExecution {
@@ -411,31 +380,13 @@ pub(super) fn execute_save_mode(
     };
     match mode {
         SaveMode::Copy => match save_annotated_copy(vault_root, source_path, &encoded) {
-            Ok(res) => SaveExecution::SavedCopy {
-                new_path: res.new_abs_path,
-                new_rel: res.new_rel_path,
-            },
+            Ok(res) => SaveExecution::SavedCopy { new_path: res.new_abs_path, new_rel: res.new_rel_path },
             Err(e) => SaveExecution::Failed(e.to_string()),
         },
-        SaveMode::CurrentRef => {
-            if let Some(doc_path) = active_doc_path {
-                match overwrite_current_reference(vault_root, source_path, doc_path, &encoded) {
-                    Ok(res) => SaveExecution::OverwroteCurrent {
-                        new_path: res.new_abs_path,
-                        new_rel: res.new_rel_path,
-                    },
-                    Err(e) => SaveExecution::Failed(e.to_string()),
-                }
-            } else {
-                match save_annotated_copy(vault_root, source_path, &encoded) {
-                    Ok(res) => SaveExecution::OverwroteCurrent {
-                        new_path: res.new_abs_path,
-                        new_rel: res.new_rel_path,
-                    },
-                    Err(e) => SaveExecution::Failed(e.to_string()),
-                }
-            }
-        }
+        SaveMode::CurrentRef => match save_annotated_copy(vault_root, source_path, &encoded) {
+            Ok(res) => SaveExecution::OverwroteCurrent { new_path: res.new_abs_path, new_rel: res.new_rel_path },
+            Err(e) => SaveExecution::Failed(e.to_string()),
+        },
         SaveMode::AllRefs => {
             if !can_overwrite_in_place(source_path, base_crop) {
                 return SaveExecution::Failed(
@@ -447,10 +398,7 @@ pub(super) fn execute_save_mode(
                 );
             }
             match overwrite_all_references(vault_root, source_path, expected_scan, &encoded) {
-                Ok(res) => SaveExecution::OverwroteAll {
-                    path: res.overwritten_path,
-                    ref_count: res.affected_references.len(),
-                },
+                Ok(res) => SaveExecution::OverwroteAll { path: res.overwritten_path, ref_count: res.affected_references.len() },
                 Err(OverwriteAllError::ConcurrentChange { actual, .. }) => SaveExecution::ConcurrentChange(*actual),
                 Err(OverwriteAllError::Io(msg)) => SaveExecution::Failed(msg),
             }
@@ -474,8 +422,9 @@ fn paint_item(item: &AnnotationItem, rect: (f32, f32, f32, f32), rot: Rotation, 
                 }
                 return;
             }
-            let mut pb = PathBuilder::stroke(px(scale_w(*width))).with_style(PathStyle::Stroke(StrokeOptions {
-                line_width: scale_w(*width),
+            let w = scale_w(*width);
+            let mut pb = PathBuilder::stroke(px(w)).with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: w,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Default::default()
@@ -490,10 +439,8 @@ fn paint_item(item: &AnnotationItem, rect: (f32, f32, f32, f32), rot: Rotation, 
         }
         AnnotationItem::Arrow { start, end, color, width } => {
             let w = scale_w(*width);
-            let a = norm_to_screen(*start, rect, rot);
-            let b = norm_to_screen(*end, rect, rot);
-            let dx = f32::from(b.x - a.x);
-            let dy = f32::from(b.y - a.y);
+            let (a, b) = (norm_to_screen(*start, rect, rot), norm_to_screen(*end, rect, rot));
+            let (dx, dy) = (f32::from(b.x - a.x), f32::from(b.y - a.y));
             let len = dx.hypot(dy);
             if len < 1. {
                 return;
@@ -524,15 +471,13 @@ fn paint_item(item: &AnnotationItem, rect: (f32, f32, f32, f32), rot: Rotation, 
             }
         }
         AnnotationItem::Rect { start, end, color, width, filled } => {
-            let a = norm_to_screen(*start, rect, rot);
-            let b = norm_to_screen(*end, rect, rot);
+            let (a, b) = (norm_to_screen(*start, rect, rot), norm_to_screen(*end, rect, rot));
             let bounds = Bounds::from_corners(point(a.x.min(b.x), a.y.min(b.y)), point(a.x.max(b.x), a.y.max(b.y)));
             let c = hsla_of(*color);
             if *filled {
                 window.paint_quad(fill(bounds, c.opacity(0.25)));
             }
-            let w = scale_w(*width);
-            let mut pb = PathBuilder::stroke(px(w));
+            let mut pb = PathBuilder::stroke(px(scale_w(*width)));
             pb.move_to(bounds.origin);
             pb.line_to(point(bounds.right(), bounds.top()));
             pb.line_to(point(bounds.right(), bounds.bottom()));
@@ -543,34 +488,24 @@ fn paint_item(item: &AnnotationItem, rect: (f32, f32, f32, f32), rot: Rotation, 
             }
         }
         AnnotationItem::Ellipse { start, end, color, width, filled } => {
-            let a = norm_to_screen(*start, rect, rot);
-            let b = norm_to_screen(*end, rect, rot);
-            let cx_p = f32::from(a.x + b.x) * 0.5;
-            let cy_p = f32::from(a.y + b.y) * 0.5;
+            let (a, b) = (norm_to_screen(*start, rect, rot), norm_to_screen(*end, rect, rot));
+            let (cx_p, cy_p) = (f32::from(a.x + b.x) * 0.5, f32::from(a.y + b.y) * 0.5);
             let rx = (f32::from(b.x - a.x).abs() * 0.5).max(1.);
             let ry = (f32::from(b.y - a.y).abs() * 0.5).max(1.);
             let c = hsla_of(*color);
-            let steps = 48usize;
-            if *filled {
-                let mut fpb = PathBuilder::fill();
-                for i in 0..steps {
-                    let ang = std::f32::consts::TAU * (i as f32) / (steps as f32);
+            let trace = |mut pb: PathBuilder| {
+                for i in 0..48usize {
+                    let ang = std::f32::consts::TAU * (i as f32) / 48.;
                     let pt = point(px(cx_p + rx * ang.cos()), px(cy_p + ry * ang.sin()));
-                    if i == 0 { fpb.move_to(pt); } else { fpb.line_to(pt); }
+                    if i == 0 { pb.move_to(pt); } else { pb.line_to(pt); }
                 }
-                fpb.close();
-                if let Ok(path) = fpb.build() {
-                    window.paint_path(path, c.opacity(0.25));
-                }
+                pb.close();
+                pb.build().ok()
+            };
+            if *filled && let Some(path) = trace(PathBuilder::fill()) {
+                window.paint_path(path, c.opacity(0.25));
             }
-            let mut pb = PathBuilder::stroke(px(scale_w(*width)));
-            for i in 0..steps {
-                let ang = std::f32::consts::TAU * (i as f32) / (steps as f32);
-                let pt = point(px(cx_p + rx * ang.cos()), px(cy_p + ry * ang.sin()));
-                if i == 0 { pb.move_to(pt); } else { pb.line_to(pt); }
-            }
-            pb.close();
-            if let Ok(path) = pb.build() {
+            if let Some(path) = trace(PathBuilder::stroke(px(scale_w(*width)))) {
                 window.paint_path(path, c);
             }
         }
@@ -579,20 +514,15 @@ fn paint_item(item: &AnnotationItem, rect: (f32, f32, f32, f32), rot: Rotation, 
                 return;
             }
             let origin = norm_to_screen(*pos, rect, rot);
-            let display_scale = (sw.max(sh) / 800.).clamp(0.5, 4.);
-            let font_px = (14. * font_scale.clamp(0.5, 4.) * display_scale).round().max(10.);
+            let font_px = (14. * font_scale.clamp(0.5, 4.) * (sw.max(sh) / 800.).clamp(0.5, 4.)).round().max(10.);
             let mut style = window.text_style();
             style.font_family = theme::ui_family().into();
             style.color = hsla_of(*color);
             let run = style.to_run(text.len());
             let shaped = window.text_system().shape_line(text.clone().into(), px(font_px), &[run], None);
-            let pad_x = px(6.);
-            let pad_y = px(3.);
+            let (pad_x, pad_y) = (px(6.), px(3.));
             if let Some(bg) = bg_color {
-                let box_bounds = Bounds {
-                    origin,
-                    size: size(shaped.width + pad_x * 2., px(font_px * 1.35) + pad_y * 2.),
-                };
+                let box_bounds = Bounds { origin, size: size(shaped.width + pad_x * 2., px(font_px * 1.35) + pad_y * 2.) };
                 window.paint_quad(fill(box_bounds, hsla_of(*bg)).corner_radii(px(4.)));
             }
             let _ = shaped.paint(point(origin.x + pad_x, origin.y + pad_y), px(font_px * 1.35), TextAlign::Left, None, window, cx);
@@ -604,18 +534,19 @@ fn paint_crop_frame(crop: CropRect, rect: (f32, f32, f32, f32), rot: Rotation, w
     let (l, t, w, h) = rect;
     let p0 = norm_to_screen(NormPoint::new(crop.left, crop.top), rect, rot);
     let p1 = norm_to_screen(NormPoint::new(crop.right, crop.bottom), rect, rot);
-    let cx0 = f32::from(p0.x.min(p1.x));
-    let cy0 = f32::from(p0.y.min(p1.y));
-    let cx1 = f32::from(p0.x.max(p1.x));
-    let cy1 = f32::from(p0.y.max(p1.y));
+    let (cx0, cy0, cx1, cy1) = (
+        f32::from(p0.x.min(p1.x)),
+        f32::from(p0.y.min(p1.y)),
+        f32::from(p0.x.max(p1.x)),
+        f32::from(p0.y.max(p1.y)),
+    );
     let scrim = theme::rgbaf(0, 0, 0, 0.55);
-    let rects = [
+    for r in [
         Bounds::from_corners(point(px(l), px(t)), point(px(l + w), px(cy0))),
         Bounds::from_corners(point(px(l), px(cy1)), point(px(l + w), px(t + h))),
         Bounds::from_corners(point(px(l), px(cy0)), point(px(cx0), px(cy1))),
         Bounds::from_corners(point(px(cx1), px(cy0)), point(px(l + w), px(cy1))),
-    ];
-    for r in rects {
+    ] {
         if r.size.width > px(0.) && r.size.height > px(0.) {
             window.paint_quad(fill(r, scrim));
         }
@@ -640,55 +571,25 @@ pub(super) fn render_annotation_canvas(
     let crop = state.session.doc.crop;
     let rot = state.session.doc.rotation;
     let draft = state.draft.clone();
-    let color = state.session.color;
-    let width = state.session.stroke_width;
-    let (left, top, sw, sh) = img_rect;
 
     let overlay_paint = canvas(
         |_, _, _| {},
         move |_, _, window, cx| {
-            let r = (left, top, sw, sh);
             for item in &items {
-                paint_item(item, r, rot, window, cx);
+                paint_item(item, img_rect, rot, window, cx);
             }
-            if let Some(d) = &draft {
-                match d {
-                    DraftShape::Stroke(pts) => paint_item(
-                        &AnnotationItem::Stroke { points: pts.clone(), color, width },
-                        r,
-                        rot,
-                        window,
-                        cx,
-                    ),
-                    DraftShape::Arrow { start, end } => paint_item(
-                        &AnnotationItem::Arrow { start: *start, end: *end, color, width },
-                        r,
-                        rot,
-                        window,
-                        cx,
-                    ),
-                    DraftShape::Rect { start, end } => paint_item(
-                        &AnnotationItem::Rect { start: *start, end: *end, color, width, filled: false },
-                        r,
-                        rot,
-                        window,
-                        cx,
-                    ),
-                    DraftShape::Ellipse { start, end } => paint_item(
-                        &AnnotationItem::Ellipse { start: *start, end: *end, color, width, filled: false },
-                        r,
-                        rot,
-                        window,
-                        cx,
-                    ),
-                    DraftShape::Crop { start, end } => {
-                        if let Some(c) = CropRect::from_points(*start, *end) {
-                            paint_crop_frame(c, r, rot, window);
-                        }
+            match &draft {
+                Some(Draft::Item(item)) => paint_item(item, img_rect, rot, window, cx),
+                Some(Draft::Crop(a, b)) => {
+                    if let Some(c) = CropRect::from_points(*a, *b) {
+                        paint_crop_frame(c, img_rect, rot, window);
                     }
                 }
-            } else if let Some(c) = crop {
-                paint_crop_frame(c, r, rot, window);
+                None => {
+                    if let Some(c) = crop {
+                        paint_crop_frame(c, img_rect, rot, window);
+                    }
+                }
             }
         },
     )
@@ -718,41 +619,41 @@ pub(super) fn render_annotation_canvas(
         .absolute()
         .inset_0()
         .cursor(CursorStyle::Crosshair)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                e.annotate_pointer_down(ev.position, img_rect, window, cx);
-            }),
-        )
+        .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            e.annotate_pointer_down(ev.position, img_rect, window, cx);
+        }))
         .on_mouse_move(cx.listener(move |e, ev: &MouseMoveEvent, _, cx| {
             if ev.pressed_button == Some(MouseButton::Left) {
                 e.annotate_pointer_move(ev.position, img_rect, cx);
             }
         }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|e, _, _, cx| {
-                cx.stop_propagation();
-                e.annotate_pointer_up(cx);
-            }),
-        )
+        .on_mouse_up(MouseButton::Left, cx.listener(|e, _, _, cx| {
+            cx.stop_propagation();
+            e.annotate_pointer_up(cx);
+        }))
         .child(overlay_paint)
         .children(text_box)
         .into_any_element()
 }
+
+const TOOL_BUTTONS: [(&str, &str, &str, &str, AnnotateTool); 6] = [
+    ("ann-pen", "pen-line", "Pen", "画笔", AnnotateTool::Pen),
+    ("ann-arrow", "move", "Arrow", "箭头", AnnotateTool::Arrow),
+    ("ann-rect", "square-plus", "Rect", "矩形", AnnotateTool::Rect),
+    ("ann-ellipse", "circle-filled", "Ellipse", "椭圆", AnnotateTool::Ellipse),
+    ("ann-text", "type", "Text", "文字", AnnotateTool::Text),
+    ("ann-crop", "crop", "Crop", "裁剪", AnnotateTool::Crop),
+];
 
 pub(super) fn render_annotate_toolbar(state: &AnnotatorState, vw: f32, cx: &mut Context<Editor>) -> AnyElement {
     let white = gpui::white();
     let active_tool = state.session.tool;
     let active_color = state.session.color;
     let active_width = state.session.stroke_width;
-    let can_undo = state.session.can_undo();
-    let can_redo = state.session.can_redo();
-    let dirty = state.session.is_dirty();
+    let sep = || div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(theme::rgbaf(255, 255, 255, 0.2));
 
-    let tool_btn = |key: &'static str, ic: &'static str, lbl: &'static str, tool: AnnotateTool| {
-        let on = active_tool == tool;
+    let pill_btn = |key: &'static str, ic: &'static str, lbl: &'static str, on: bool| {
         div()
             .id(key)
             .h(px(30.))
@@ -768,21 +669,30 @@ pub(super) fn render_annotate_toolbar(state: &AnnotatorState, vw: f32, cx: &mut 
             .text_color(white)
             .child(icon(ic, 15., white))
             .child(lbl)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |e, _, _, cx| {
-                    cx.stop_propagation();
-                    e.annotate_set_tool(tool, cx);
-                }),
-            )
     };
 
-    let sep = || div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(theme::rgbaf(255, 255, 255, 0.2));
+    let hist_btn = |key: &'static str, ic: &'static str, enabled: bool, on_click: fn(&mut Editor, &mut Context<Editor>), cx: &mut Context<Editor>| {
+        div()
+            .id(key)
+            .size(px(28.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(enabled, |d| {
+                d.cursor_control()
+                    .hover(|s| s.bg(theme::rgbaf(255, 255, 255, 0.16)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, _, cx| {
+                        cx.stop_propagation();
+                        on_click(e, cx);
+                    }))
+            })
+            .when(!enabled, |d| d.opacity(0.35))
+            .child(icon(ic, 16., white))
+    };
 
-    let mut swatches = div().flex().items_center().gap(px(4.));
-    for (idx, c) in RgbaColor::PALETTE.into_iter().enumerate() {
-        let selected = c == active_color;
-        swatches = swatches.child(
+    let swatches = div().flex().items_center().gap(px(4.)).children(
+        RgbaColor::PALETTE.into_iter().enumerate().map(|(idx, c)| {
             div()
                 .id(("ann-color", idx))
                 .size(px(18.))
@@ -790,22 +700,17 @@ pub(super) fn render_annotate_toolbar(state: &AnnotatorState, vw: f32, cx: &mut 
                 .cursor_control()
                 .bg(hsla_of(c))
                 .border_2()
-                .border_color(if selected { white } else { theme::rgbaf(255, 255, 255, 0.25) })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, _, cx| {
-                        cx.stop_propagation();
-                        e.annotate_set_color(c, cx);
-                    }),
-                ),
-        );
-    }
+                .border_color(if c == active_color { white } else { theme::rgbaf(255, 255, 255, 0.25) })
+                .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, _, cx| {
+                    cx.stop_propagation();
+                    e.annotate_set_color(c, cx);
+                }))
+        }),
+    );
 
-    let mut widths = div().flex().items_center().gap(px(4.));
-    for (idx, w) in AnnotationSession::STROKE_PRESETS.into_iter().enumerate() {
-        let selected = (w - active_width).abs() < 0.5;
-        let dot = (4. + idx as f32 * 2.5).min(12.);
-        widths = widths.child(
+    let widths = div().flex().items_center().gap(px(4.)).children(
+        AnnotationSession::STROKE_PRESETS.into_iter().enumerate().map(|(idx, w)| {
+            let dot = (4. + idx as f32 * 2.5).min(12.);
             div()
                 .id(("ann-w", idx))
                 .size(px(24.))
@@ -814,17 +719,14 @@ pub(super) fn render_annotate_toolbar(state: &AnnotatorState, vw: f32, cx: &mut 
                 .items_center()
                 .justify_center()
                 .cursor_control()
-                .bg(if selected { theme::rgbaf(255, 255, 255, 0.22) } else { theme::rgbaf(255, 255, 255, 0.04) })
+                .bg(if (w - active_width).abs() < 0.5 { theme::rgbaf(255, 255, 255, 0.22) } else { theme::rgbaf(255, 255, 255, 0.04) })
                 .child(div().size(px(dot)).rounded_full().bg(white))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, _, cx| {
-                        cx.stop_propagation();
-                        e.annotate_set_width(w, cx);
-                    }),
-                ),
-        );
-    }
+                .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, _, cx| {
+                    cx.stop_propagation();
+                    e.annotate_set_width(w, cx);
+                }))
+        }),
+    );
 
     let bar = div()
         .id("ann-toolbar")
@@ -841,111 +743,49 @@ pub(super) fn render_annotate_toolbar(state: &AnnotatorState, vw: f32, cx: &mut 
         .font_family(theme::ui_family())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(tool_btn("ann-pen", "pen-line", pick("Pen", "画笔"), AnnotateTool::Pen))
-        .child(tool_btn("ann-arrow", "move", pick("Arrow", "箭头"), AnnotateTool::Arrow))
-        .child(tool_btn("ann-rect", "square-plus", pick("Rect", "矩形"), AnnotateTool::Rect))
-        .child(tool_btn("ann-ellipse", "circle-filled", pick("Ellipse", "椭圆"), AnnotateTool::Ellipse))
-        .child(tool_btn("ann-text", "type", pick("Text", "文字"), AnnotateTool::Text))
-        .child(tool_btn("ann-crop", "crop", pick("Crop", "裁剪"), AnnotateTool::Crop))
-        .child(
-            div()
-                .id("ann-rotate")
-                .h(px(30.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .cursor_control()
-                .bg(theme::rgbaf(255, 255, 255, 0.06))
-                .hover(|s| s.bg(theme::rgbaf(255, 255, 255, 0.16)))
-                .text_size(px(12.))
-                .text_color(white)
-                .child(icon("rotate-ccw-square", 15., white))
-                .child(pick("Rotate", "旋转"))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|e, _, _, cx| {
-                        cx.stop_propagation();
-                        e.annotate_rotate(cx);
-                    }),
-                ),
-        )
+        .children(TOOL_BUTTONS.into_iter().map(|(key, ic, en, zh, tool)| {
+            pill_btn(key, ic, pick(en, zh), active_tool == tool).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |e, _, _, cx| {
+                    cx.stop_propagation();
+                    e.annotate_set_tool(tool, cx);
+                }),
+            )
+        }))
+        .child(pill_btn("ann-rotate", "rotate-ccw-square", pick("Rotate", "旋转"), false).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|e, _, _, cx| {
+                cx.stop_propagation();
+                e.annotate_rotate(cx);
+            }),
+        ))
         .child(sep())
         .child(swatches)
         .child(sep())
         .child(widths)
         .child(sep())
-        .child(
-            div()
-                .id("ann-undo")
-                .size(px(28.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(can_undo, |d| {
-                    d.cursor_control()
-                        .hover(|s| s.bg(theme::rgbaf(255, 255, 255, 0.16)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|e, _, _, cx| {
-                                cx.stop_propagation();
-                                e.annotate_undo(cx);
-                            }),
-                        )
-                })
-                .when(!can_undo, |d| d.opacity(0.35))
-                .child(icon("undo", 16., white)),
-        )
-        .child(
-            div()
-                .id("ann-redo")
-                .size(px(28.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(can_redo, |d| {
-                    d.cursor_control()
-                        .hover(|s| s.bg(theme::rgbaf(255, 255, 255, 0.16)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|e, _, _, cx| {
-                                cx.stop_propagation();
-                                e.annotate_redo(cx);
-                            }),
-                        )
-                })
-                .when(!can_redo, |d| d.opacity(0.35))
-                .child(icon("redo", 16., white)),
-        )
+        .child(hist_btn("ann-undo", "undo", state.session.can_undo(), Editor::annotate_undo, cx))
+        .child(hist_btn("ann-redo", "redo", state.session.can_redo(), Editor::annotate_redo, cx))
         .child(sep())
         .child(
             Button::new("ann-save", ButtonVariant::Primary)
                 .sized(ButtonSize::Sm)
                 .editor_icon("check")
                 .label(pick("Save", "保存"))
-                .disabled(!dirty)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|e, _, _, cx| {
-                        cx.stop_propagation();
-                        e.annotate_open_save_modal(cx);
-                    }),
-                ),
+                .disabled(!state.session.is_dirty())
+                .on_mouse_down(MouseButton::Left, cx.listener(|e, _, _, cx| {
+                    cx.stop_propagation();
+                    e.annotate_open_save_modal(cx);
+                })),
         )
         .child(
             Button::ghost("ann-exit")
                 .sized(ButtonSize::Sm)
                 .editor_icon("x")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|e, _, _, cx| {
-                        cx.stop_propagation();
-                        e.annotate_exit(cx);
-                    }),
-                ),
+                .on_mouse_down(MouseButton::Left, cx.listener(|e, _, _, cx| {
+                    cx.stop_propagation();
+                    e.annotate_exit(cx);
+                })),
         );
 
     div()
@@ -983,6 +823,10 @@ pub(super) fn render_save_modal(state: &AnnotatorState, cx: &mut Context<Editor>
         None
     };
 
+    let banner = |bg: Hsla, fg: Hsla, msg: SharedString| {
+        div().p(px(8.)).rounded(px(6.)).bg(bg).text_size(px(12.)).text_color(fg).child(msg)
+    };
+
     let mut list = div()
         .id("ann-ref-list")
         .max_h(px(160.))
@@ -1004,24 +848,33 @@ pub(super) fn render_save_modal(state: &AnnotatorState, cx: &mut Context<Editor>
                 .child(pick("No other document references detected.", "未检测到其他文档引用此图片。")),
         );
     } else {
-        for r in &modal.scan.references {
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .text_size(px(12.))
-                    .child(div().text_color(Theme::text()).truncate().child(r.doc_rel_path.clone()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(Theme::text_caption())
-                            .child(format!("×{}", r.match_count)),
-                    ),
-            );
-        }
+        list = list.children(modal.scan.references.iter().map(|r| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .child(div().text_color(Theme::text()).truncate().child(r.doc_rel_path.clone()))
+                .child(div().flex_none().text_color(Theme::text_caption()).child(format!("×{}", r.match_count)))
+        }));
     }
+
+    let allow_all = can_overwrite_in_place(&state.source_path, state.base_crop)
+        && !has_locked_refs
+        && !has_encrypted_vault_docs;
+    let save_btn = |id: &'static str, variant: ButtonVariant, label: &'static str, mode: SaveMode, allowed: bool, cx: &mut Context<Editor>| {
+        Button::new(id, variant)
+            .sized(ButtonSize::Sm)
+            .label(label)
+            .disabled(modal.saving || !allowed)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                cx.stop_propagation();
+                if allowed {
+                    e.annotate_commit_save(mode, window, cx);
+                }
+            }))
+    };
 
     let card = div()
         .id("ann-save-modal")
@@ -1054,49 +907,22 @@ pub(super) fn render_save_modal(state: &AnnotatorState, cx: &mut Context<Editor>
                     Button::ghost("ann-modal-close")
                         .sized(ButtonSize::Sm)
                         .editor_icon("x")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|e, _, _, cx| {
-                                cx.stop_propagation();
-                                e.annotate_close_save_modal(cx);
-                            }),
-                        ),
+                        .on_mouse_down(MouseButton::Left, cx.listener(|e, _, _, cx| {
+                            cx.stop_propagation();
+                            e.annotate_close_save_modal(cx);
+                        })),
                 ),
         )
         .child(div().text_size(px(12.5)).text_color(Theme::text_caption()).child(subtitle))
         .child(list)
         .when_some(overwrite_block_note, |d, note| {
-            d.child(
-                div()
-                    .p(px(8.))
-                    .rounded(px(6.))
-                    .bg(crate::design::color::muted_half())
-                    .text_size(px(12.))
-                    .text_color(Theme::text_caption())
-                    .child(note),
-            )
+            d.child(banner(crate::design::color::muted_half(), Theme::text_caption(), note.into()))
         })
         .when_some(modal.concurrent_warning.clone(), |d, warn| {
-            d.child(
-                div()
-                    .p(px(8.))
-                    .rounded(px(6.))
-                    .bg(Theme::danger().opacity(0.12))
-                    .text_size(px(12.))
-                    .text_color(Theme::danger())
-                    .child(warn),
-            )
+            d.child(banner(Theme::danger().opacity(0.12), Theme::danger(), warn.into()))
         })
         .when_some(modal.error.clone(), |d, err| {
-            d.child(
-                div()
-                    .p(px(8.))
-                    .rounded(px(6.))
-                    .bg(Theme::danger().opacity(0.12))
-                    .text_size(px(12.))
-                    .text_color(Theme::danger())
-                    .child(err),
-            )
+            d.child(banner(Theme::danger().opacity(0.12), Theme::danger(), err.into()))
         })
         .child(
             div()
@@ -1105,50 +931,9 @@ pub(super) fn render_save_modal(state: &AnnotatorState, cx: &mut Context<Editor>
                 .items_center()
                 .justify_end()
                 .gap(px(8.))
-                .child(
-                    Button::outline("ann-save-copy")
-                        .sized(ButtonSize::Sm)
-                        .label(pick("Save Copy", "保存副本"))
-                        .disabled(modal.saving)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|e, _, window, cx| {
-                                cx.stop_propagation();
-                                e.annotate_commit_save(SaveMode::Copy, window, cx);
-                            }),
-                        ),
-                )
-                .child(
-                    Button::outline("ann-save-current")
-                        .sized(ButtonSize::Sm)
-                        .label(pick("Overwrite Current Ref", "仅覆盖当前引用"))
-                        .disabled(modal.saving)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|e, _, window, cx| {
-                                cx.stop_propagation();
-                                e.annotate_commit_save(SaveMode::CurrentRef, window, cx);
-                            }),
-                        ),
-                )
-                .child({
-                    let allow_all = can_overwrite_in_place(&state.source_path, state.base_crop)
-                        && !has_locked_refs
-                        && !has_encrypted_vault_docs;
-                    Button::new("ann-save-all", ButtonVariant::Primary)
-                        .sized(ButtonSize::Sm)
-                        .label(crate::settings::tr("覆盖全部引用", "Overwrite All Refs"))
-                        .disabled(modal.saving || !allow_all)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |e, _, window, cx| {
-                                cx.stop_propagation();
-                                if allow_all {
-                                    e.annotate_commit_save(SaveMode::AllRefs, window, cx);
-                                }
-                            }),
-                        )
-                }),
+                .child(save_btn("ann-save-copy", ButtonVariant::Outline, pick("Save Copy", "保存副本"), SaveMode::Copy, true, cx))
+                .child(save_btn("ann-save-current", ButtonVariant::Outline, pick("Overwrite Current Ref", "仅覆盖当前引用"), SaveMode::CurrentRef, true, cx))
+                .child(save_btn("ann-save-all", ButtonVariant::Primary, crate::settings::tr("覆盖全部引用", "Overwrite All Refs"), SaveMode::AllRefs, allow_all, cx)),
         );
 
     Some(
@@ -1160,13 +945,10 @@ pub(super) fn render_save_modal(state: &AnnotatorState, cx: &mut Context<Editor>
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|e, _, _, cx| {
-                    cx.stop_propagation();
-                    e.annotate_close_save_modal(cx);
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(|e, _, _, cx| {
+                cx.stop_propagation();
+                e.annotate_close_save_modal(cx);
+            }))
             .child(card)
             .into_any_element(),
     )
@@ -1194,8 +976,7 @@ mod tests {
         assert_eq!((clamped.x, clamped.y), (0., 1.));
         for rot in [Rotation::Deg90, Rotation::Deg180, Rotation::Deg270] {
             let pt = point(px(220.), px(110.));
-            let n = screen_to_norm(pt, rect, rot);
-            let round = norm_to_screen(n, rect, rot);
+            let round = norm_to_screen(screen_to_norm(pt, rect, rot), rect, rot);
             assert!((f32::from(round.x) - 220.).abs() < 1e-2 && (f32::from(round.y) - 110.).abs() < 1e-2, "{rot:?}");
         }
         assert_eq!(cw_to_lb_rot(Rotation::Deg0), 0);
@@ -1263,17 +1044,18 @@ mod tests {
         let scan = scan_image_references(r, ".assets/sample.png");
         assert_eq!(scan.references.len(), 2);
 
-        let copy_res = execute_save_mode(SaveMode::Copy, r, &png_path, None, Some(&r.join("doc1.md")), &scan, &session.doc);
+        let copy_res = execute_save_mode(SaveMode::Copy, r, &png_path, None, None, &scan, &session.doc);
         assert!(matches!(copy_res, SaveExecution::SavedCopy { .. }));
 
-        let cur_res = execute_save_mode(SaveMode::CurrentRef, r, &png_path, None, Some(&r.join("doc1.md")), &scan, &session.doc);
+        let cur_res = execute_save_mode(SaveMode::CurrentRef, r, &png_path, None, None, &scan, &session.doc);
         assert!(matches!(cur_res, SaveExecution::OverwroteCurrent { .. }));
 
-        let stale_all = execute_save_mode(SaveMode::AllRefs, r, &png_path, None, Some(&r.join("doc1.md")), &scan, &session.doc);
+        std::fs::write(r.join("doc1.md"), "![](.assets/sample-annotated.png)\n").unwrap();
+        let stale_all = execute_save_mode(SaveMode::AllRefs, r, &png_path, None, None, &scan, &session.doc);
         assert!(matches!(stale_all, SaveExecution::ConcurrentChange(_)));
 
         let fresh = scan_image_references(r, ".assets/sample.png");
-        let ok_all = execute_save_mode(SaveMode::AllRefs, r, &png_path, None, Some(&r.join("doc2.md")), &fresh, &session.doc);
+        let ok_all = execute_save_mode(SaveMode::AllRefs, r, &png_path, None, None, &fresh, &session.doc);
         assert!(matches!(ok_all, SaveExecution::OverwroteAll { ref_count: 1, .. }));
 
         let _ = std::fs::remove_dir_all(&dir);

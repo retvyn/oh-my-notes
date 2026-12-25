@@ -35,8 +35,7 @@
   <a href="#sincronización-y-copia-de-seguridad">Sincronización</a> ·
   <a href="#trabajo-con-agentes-de-ia">Agentes IA</a> ·
   <a href="#rendimiento-y-arquitectura">Rendimiento</a> ·
-  <a href="../../docs/BUILD_PLATFORMS.md">Compilación y empaquetado</a> ·
-  <a href="../../CONTRIBUTING.md">Contribuir</a>
+  <a href="#contribuir">Contribuir</a>
 </p>
 
 <p align="center">
@@ -89,7 +88,7 @@ Inserta pizarras compatibles con Excalidraw en cualquier nota o guarda archivos 
 - **Espacios, pestañas y paneles divididos:** **Espacios** con color (`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`) y **Favoritos globales**, pestañas fijadas (`⌘T` / `⌘⇧T`), división horizontal y vertical ajustable, multiventana, Siempre visible (Always-on-Top) y Notas rápidas en macOS (`⌥ Space`).
 - **Carpetas reales, búsqueda y protección:** Pilas de tarjetas o listas ordenables, carpetas anidadas con arrastre reversible, edición directa de `.md` y `.mdz`, búsqueda de texto completo en el espacio activo (`⌘J`) con revelación automática en la barra lateral, buscar y reemplazar con expresiones regulares, **bloqueo de documentos y carpetas** (protección de solo lectura del sistema), **cifrado XChaCha20-Poly1305 para documentos y carpetas** (ocultos en búsquedas y vistas previas mientras estén bloqueados, con autobloqueo por inactividad) y retención configurable de la papelera.
 - **Cristal nativo, ambientes, temas y 10 idiomas:** Translucidez nativa de macOS Liquid Glass / Vibrancy y Windows DWM, 6 **ambientes del espacio** (**Pradera soleada**, **Niebla celadón**, **Papel cálido**, **Estudio limpio**, **Noche obsidiana**, **Cresta nocturna**) con paisajes fotorrealistas en escritorio y Android, 4 temas de documento (**Feishu**, **Craft**, **Notion**, **Obsidian**), 5 **tonos de papel**, modo oscuro adaptativo (`⌃⌘D`), CSS personalizado con recarga en vivo ([docs/THEMES.md](../../docs/THEMES.md)), 10 idiomas de interfaz (incluido árabe RTL) y atajos reasignables (`⌘ /`).
-- **Importación, exportación e historial:** Importación no destructiva desde **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** o cualquier carpeta Markdown; exportación a **Word (`.docx`)**, **EPUB (`.epub`)**, paquetes autocontenidos **`.mdz`**, Markdown, HTML, SVG, PDF o impresión; instantáneas locales automáticas (hasta 30) con vista de diferencias/restauración en línea y `omn assets clean`.
+- **Importación, exportación e historial:** Importación no destructiva desde **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** o cualquier carpeta Markdown; exportación a **Word (`.docx`)**, **EPUB (`.epub`)**, paquetes autocontenidos **`.mdz`**, Markdown, HTML, SVG, PDF o impresión; instantáneas locales automáticas con retención configurable (conservadas indefinidamente por defecto), vista de diferencias/restauración en línea y `omn assets clean`.
 
 ## Descargas
 
@@ -105,9 +104,9 @@ Inserta pizarras compatibles con Excalidraw en cualquier nota o guarda archivos 
 - **macOS:** Abre el `.dmg` correspondiente y arrastra **Oh My Notes** a Aplicaciones (el `.zip` contiene la misma `.app`).
 - **Instalador de Windows (`-setup.exe`):** Instala por usuario, añade `omn.exe` al `PATH` y nunca borra tus notas al desinstalar (pulsa **Más información → Ejecutar de todas formas** si aparece SmartScreen).
 - **Windows portátil (`-portable.zip`):** Descomprime y ejecuta `oh_my_notes.exe`; los ajustes y cachés se guardan al lado en `data/`.
-- **Android (`.apk`):** Instala `android-arm64-v8a.apk` (~8.6 MB) en teléfonos y tabletas ARM de 64 bits modernos, o `android-universal.apk` (~21 MB) en dispositivos ARM de 32 bits o `x86_64` y emuladores. Comparte el mismo motor Rust `fdl_core` con diseño adaptable automático para tableta/móvil, documentos enriquecidos, pizarras, bases de datos SQLite, sincronización WebDAV/S3/Cloudflare y copia local Zip64.
+- **Android (`.apk`):** Instala `android-arm64-v8a.apk` (~8.7 MB) en teléfonos y tabletas ARM de 64 bits modernos, o `android-universal.apk` (~21 MB) en dispositivos ARM de 32 bits o `x86_64` y emuladores. Comparte el mismo motor Rust `fdl_core` con diseño adaptable automático para tableta/móvil, documentos enriquecidos, pizarras, bases de datos SQLite, sincronización WebDAV/S3/Cloudflare y copia local Zip64.
 
-Los binarios y `SHA256SUMS.txt` se publican en [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases); la compilación desde el código fuente se detalla en [docs/BUILD_PLATFORMS.md](../../docs/BUILD_PLATFORMS.md). En el primer inicio se abre una carpeta **Oh My Notes** en Documentos con una guía interactiva **Getting started** sin modificar archivos existentes.
+Los binarios y `SHA256SUMS.txt` se publican en [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases). En el primer inicio se abre una carpeta **Oh My Notes** en Documentos con una guía interactiva **Getting started** sin modificar archivos existentes.
 
 ## Sincronización y copia de seguridad
 
@@ -120,7 +119,7 @@ Elige cómo sincronizar y respaldar, sin nube alojada oficial:
 
 ## Trabajo con agentes de IA
 
-La CLI `omn` incluida comparte `fdl_core` con la aplicación de escritorio para leer y editar esquemas y bloques (`--expect-rev`, `--dry-run`), recortar páginas web, configurar vistas de bases de datos, editar pizarras y comentarios, ejecutar transacciones JS atómicas (`omn run`) y servir MCP por stdio (`omn mcp` / `omn mcp --app`), reflejando los cambios al instante en las ventanas abiertas con instantáneas automáticas.
+La CLI `omn` incluida comparte `fdl_core` con la aplicación de escritorio para leer y editar esquemas y bloques (`--expect-rev`, `--dry-run`), recortar páginas web, configurar vistas de bases de datos, editar pizarras y comentarios, ejecutar transacciones JS atómicas (`omn run`) y servir MCP por stdio (`omn mcp`), reflejando los cambios al instante en las ventanas abiertas con instantáneas automáticas.
 
 1. **Instala la skill del agente** ([skills/oh-my-notes/SKILL.md](../../skills/oh-my-notes/SKILL.md), requiere Node.js):
 
@@ -133,7 +132,7 @@ La CLI `omn` incluida comparte `fdl_core` con la aplicación de escritorio para 
 
 ### Plugins MCP para Codex y Claude
 
-Exponen las herramientas `omn` y `omn_run` (y MCP Apps en panel lateral donde sea compatible):
+Exponen directamente las herramientas MCP por stdio `omn` y `omn_run` a Codex y Claude:
 
 ```sh
 # Codex
@@ -157,11 +156,11 @@ Tiempo de fotograma en 100 operaciones consecutivas sobre un documento mixto de 
 | Retroceso | **4.99 ms** | 5.55 ms |
 | Desplazamiento | **2.08 ms** | 4.14 ms |
 
-**Tamaño:** paquete macOS de ~18 MB · instalador Windows de ~14 MB · APK Android `arm64-v8a` de ~8.6 MB · sin demonio en segundo plano.
+**Tamaño:** DMG macOS `arm64` de ~26 MB · instalador Windows `x64` de ~27 MB · APK Android `arm64-v8a` de ~8.7 MB · sin demonio en segundo plano.
 
-**Motor central y verificación:** Búsqueda SIMD sin asignaciones (~0.09–0.11 ms en documentos de 1.35 MB; 26× más rápida en CJK / 5× en ASCII), Myers diff (hasta 35× más rápido), alternancia de marcas en un bloque (>1 000× más rápida), copias locales Zip64 a ~1.3 GB/s, además de **69 pruebas formales de invariantes en Z3** (`formal/z3/verify.sh`) y pruebas basadas en propiedades del historial de errores.
+**Motor central y verificación:** Búsqueda SIMD sin asignaciones (~0.09–0.11 ms en documentos de 1.35 MB; 26× más rápida en CJK / 5× en ASCII), Myers diff (hasta 35× más rápido), alternancia de marcas en un bloque (>1 000× más rápida), copias locales Zip64 a ~1.3 GB/s, saneamiento XSS/SVG basado en lista blanca en Android WebView con aislamiento de origen para archivos de la biblioteca y guardado/restauración seguros ante condiciones de carrera, aislamiento de biblioteca fijada en MCP, además de **115 pruebas formales de invariantes en Z3** (`formal/z3/verify.sh`), pruebas de idempotencia y propiedades del historial de errores y 15 puertas de higiene estática (`python3 scripts/lint.py`).
 
-<sub>Medido en Apple M5 Pro / 48 GiB, macOS 26.5, compilación release. Scripts de reproducción, puerta de presupuesto de asignaciones (`tools/perf/check_core_budget.py`) y benchmark GUI de 5 escenarios (`tools/perf/oh_my_notes_bench.py`): [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md).</sub>
+<sub>Medido en Apple M5 Pro / 48 GiB, macOS 26.5, compilación release. Puerta determinista de presupuesto de asignaciones y latencia: `python3 tools/perf/check_core_budget.py`; suite completa de verificación: `python3 scripts/check.py --full`.</sub>
 
 ### Crates del espacio de trabajo
 
@@ -175,7 +174,7 @@ Tiempo de fotograma en 100 operaciones consecutivas sobre un documento mixto de 
 
 ## Contribuir
 
-Los reportes de errores y solicitudes de funciones corresponden en [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues). Las instrucciones de compilación, niveles de pruebas, comprobaciones de lint estático (`python3 scripts/lint.py`) y convenciones están en [CONTRIBUTING.md](../../CONTRIBUTING.md) y [docs/BUILD_PLATFORMS.md](../../docs/BUILD_PLATFORMS.md). Consulta todos los [Contribuidores](https://github.com/retvyn/oh-my-notes/graphs/contributors).
+Los reportes de errores y solicitudes de funciones corresponden en [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues). La verificación local se ejecuta mediante `python3 scripts/lint.py`, `bash formal/z3/verify.sh` y `python3 scripts/check.py --full`. Consulta todos los [Contribuidores](https://github.com/retvyn/oh-my-notes/graphs/contributors).
 
 ## Licencia
 

@@ -58,6 +58,7 @@ pub(crate) struct ClipFormState {
     pub source_clipboard: bool,
     pub initial_url: Option<String>,
     pub busy: bool,
+    pub saving: bool,
     pub waiting_save: bool,
     pub error: Option<String>,
     pub cancel: Option<Arc<AtomicBool>>,
@@ -75,6 +76,7 @@ impl ClipFormState {
             source_clipboard: false,
             initial_url: clipboard_url,
             busy: false,
+            saving: false,
             waiting_save: false,
             error: None,
             cancel: None,
@@ -104,6 +106,7 @@ impl ClipFormState {
             source_clipboard,
             initial_url: Some(url),
             busy: false,
+            saving: false,
             waiting_save: false,
             error: None,
             cancel: None,
@@ -133,6 +136,7 @@ impl ClipFormState {
         let flag = Arc::new(AtomicBool::new(false));
         self.cancel = Some(flag.clone());
         self.busy = true;
+        self.saving = false;
         self.waiting_save = false;
         self.error = None;
         (self.seq, flag)
@@ -143,6 +147,7 @@ impl ClipFormState {
             flag.store(true, Ordering::SeqCst);
         }
         self.busy = false;
+        self.saving = false;
         self.waiting_save = false;
     }
 
@@ -151,6 +156,7 @@ impl ClipFormState {
             return false;
         }
         self.busy = false;
+        self.saving = false;
         self.waiting_save = false;
         self.cancel = None;
         self.error = Some(msg);
@@ -166,6 +172,7 @@ impl ClipFormState {
             return false;
         }
         self.busy = false;
+        self.saving = false;
         self.waiting_save = false;
         self.cancel = None;
         true
@@ -371,6 +378,15 @@ impl Workspace {
     }
 
     fn install_web_clipper(&mut self, state: ClipFormState, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cur) = &self.web_clipper
+            && (cur.state.saving || cur.state.busy)
+            && let Some(incoming) = state.initial_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+        {
+            let active_url = cur.url.read(cx).text.trim();
+            if active_url == incoming || cur.state.initial_url.as_deref().map(str::trim) == Some(incoming) {
+                return;
+            }
+        }
         let keep_focus = self.web_clipper.is_some() || self.dialog_focus.is_open();
         self.web_clipper = None;
         let initial = state.initial_url.clone();
@@ -435,6 +451,7 @@ impl Workspace {
         if let Some(c) = self.web_clipper.as_mut() {
             c.folder_menu = false;
             c.state.busy = false;
+            c.state.saving = false;
             c.state.waiting_save = false;
             c.state.cancel = None;
             c.state.error = Some(msg);
@@ -521,7 +538,7 @@ impl Workspace {
                     return;
                 }
                 match res {
-                    Ok(note) => w.commit_clipped_note(note, target, clip_id, window, cx),
+                    Ok(note) => w.commit_clipped_note(note, target, clip_id, cancel.clone(), window, cx),
                     Err(ClipError::Cancelled) => {}
                     Err(err) => w.set_clip_error_for(clip_id, format_clip_error(&err), cx),
                 }
@@ -531,8 +548,16 @@ impl Workspace {
         cx.notify();
     }
 
-    fn commit_clipped_note(&mut self, note: ClippedNote, target: ClipTarget, clip_id: ClipId, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.web_clipper.as_ref().is_some_and(|c| c.state.matches_id(clip_id)) {
+    fn commit_clipped_note(
+        &mut self,
+        note: ClippedNote,
+        target: ClipTarget,
+        clip_id: ClipId,
+        cancel: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cancel.load(Ordering::SeqCst) || !self.web_clipper.as_ref().is_some_and(|c| c.state.matches_id(clip_id)) {
             return;
         }
         if let Some(c) = self.web_clipper.as_mut() {
@@ -544,18 +569,19 @@ impl Workspace {
         if self.tree_writes_pending() {
             let held = Rc::new(RefCell::new(Some(note)));
             let target_later = target.clone();
+            let cancel_later = cancel.clone();
             self.after_tree_writes(move |w, window, cx| {
                 if let Some(note) = held.borrow_mut().take() {
-                    w.commit_clipped_note(note, target_later, clip_id, window, cx);
+                    w.commit_clipped_note(note, target_later, clip_id, cancel_later.clone(), window, cx);
                 }
             });
             return;
         }
         let held = Rc::new(RefCell::new(Some(note)));
-        let (again, retry_target) = (held.clone(), target.clone());
+        let (again, retry_target, retry_cancel) = (held.clone(), target.clone(), cancel.clone());
         if !self.save_before(cx, move |w, window, cx| {
             if let Some(note) = again.borrow_mut().take() {
-                w.commit_clipped_note(note, retry_target.clone(), clip_id, window, cx);
+                w.commit_clipped_note(note, retry_target.clone(), clip_id, retry_cancel.clone(), window, cx);
             }
         }) {
             if matches!(self.confirm, Some(crate::app::Confirm::SaveFailed)) {
@@ -582,6 +608,11 @@ impl Workspace {
         let Some(task_guard) = self.store.begin_file_task() else {
             return self.set_clip_error_for(clip_id, tr("当前有正在进行的文件操作，请稍后再试", "Another file operation is in progress; try again shortly").to_string(), cx);
         };
+        if let Some(c) = self.web_clipper.as_mut()
+            && c.state.matches_id(clip_id)
+        {
+            c.state.saving = true;
+        }
         let markdown = self.quick_markdown(Some(&dest_key));
         let parent = self.store.real_parent(Some(&dest_key)).map(str::to_string);
         let place = match target.dest.as_deref() {
@@ -593,16 +624,29 @@ impl Workspace {
         };
         let report = note.images;
         let title = display_title(&note.doc.title.text);
+        let cancel_write = cancel.clone();
         let write_task = cx.background_executor().spawn(async move {
+            if cancel_write.load(Ordering::SeqCst) {
+                return None;
+            }
             let journal = writer.track_file_changes();
             let saved = fdl_core::clipper::save_clipped_note(&mut writer, &note.doc, parent.as_deref(), markdown);
             let changes = journal.take();
-            (saved, changes, crate::transfer::Listed::of(key, writer))
+            Some((saved, changes, crate::transfer::Listed::of(key, writer)))
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (saved, changes, listed) = write_task.await;
+            let done = write_task.await;
             drop(task_guard);
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some((saved, changes, listed)) = done else {
+                return;
+            };
             let _ = this.update_in(cx, |w, window, cx| {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
                 w.take_import(listed, cx);
                 match saved {
                     Ok(id) => {

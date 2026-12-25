@@ -615,7 +615,7 @@ impl Session {
     pub(crate) fn check_tables(&self) -> R<()> {
         for t in self.tables.iter().filter(|t| t.dirty()) {
             if sqlite::stamp(&t.path) != t.stamp {
-                return Err(fail("conflict", format!("{} changed on disk while this ran; nothing was written", t.src)).hint("read it again and redo the edit"));
+                return Err(fail("conflict", format!("{} changed on disk while this ran; nothing was written", t.src)).hint("re-read the table with `omn table` for the latest rows, then re-apply the edit"));
             }
         }
         Ok(())

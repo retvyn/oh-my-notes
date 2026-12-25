@@ -107,7 +107,7 @@ pub fn is_insufficient_scope_error(msg: &str) -> bool {
 struct DriveCache {
     root_id: Option<String>,
     folder_ids: HashMap<String, String>,
-    file_ids: HashMap<String, String>,
+    file_ids: HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -271,6 +271,13 @@ impl GoogleDriveClient {
         if clean_parent.is_empty() { return Err("Google Drive parent folder ID must not be empty".to_string()); }
         if clean_name.is_empty() { return Err("Google Drive folder name must not be empty".to_string()); }
         if clean_name.contains(['/', '\\']) { return Err("Google Drive folder name must not contain path separators".to_string()); }
+        if let Some(existing) = self.find_children(clean_parent, clean_name, true)?.into_iter().next() {
+            return Ok(DriveFolderInfo {
+                id: existing.id.trim().to_string(),
+                name: if existing.name.trim().is_empty() { clean_name.to_string() } else { existing.name },
+                drive_id: trim_nonempty(existing.drive_id),
+            });
+        }
         let created = self.create_folder_raw(clean_parent, clean_name, "id,name,driveId", true)?;
         Ok(DriveFolderInfo {
             id: created.id.trim().to_string(),
@@ -374,14 +381,28 @@ impl GoogleDriveClient {
         Ok(Some(resolved))
     }
 
-    fn find_child(&self, parent_id: &str, name: &str, is_folder: bool) -> Result<Option<String>, String> {
+    fn find_children(&self, parent_id: &str, name: &str, is_folder: bool) -> Result<Vec<DriveFile>, String> {
         let op = if is_folder { "=" } else { "!=" };
         let q = format!("name = '{}' and '{}' in parents and mimeType {op} '{FOLDER_MIME}' and trashed = false", escape_q(name), escape_q(parent_id));
-        let fields = if is_folder { "files(id,name)" } else { "files(id,name,mimeType)" };
-        let mut params = vec![("q", q.as_str()), ("spaces", self.space()), ("pageSize", "10"), ("fields", fields)];
+        let fields = if is_folder { "files(id,name,driveId,modifiedTime)" } else { "files(id,name,mimeType,modifiedTime)" };
+        let mut params = vec![("q", q.as_str()), ("spaces", self.space()), ("pageSize", "100"), ("fields", fields)];
         self.append_drive_params(&mut params, true);
         let list: ListPage<DriveFile> = self.get_json("/drive/v3/files", &params, &format!("Google Drive find {} '{name}' failed", if is_folder { "folder" } else { "file" }))?;
-        Ok(list.items.into_iter().find(|f| f.name == name && !f.id.is_empty() && (is_folder || !f.mime_type.starts_with(GOOGLE_APPS_MIME_PREFIX))).map(|f| f.id))
+        let mut matches: Vec<DriveFile> = list
+            .items
+            .into_iter()
+            .filter(|f| f.name == name && !f.id.is_empty() && (is_folder || !f.mime_type.starts_with(GOOGLE_APPS_MIME_PREFIX)))
+            .collect();
+        matches.sort_by(|a, b| {
+            let am = a.modified_time.as_deref().and_then(parse_rfc3339_ms).unwrap_or(0);
+            let bm = b.modified_time.as_deref().and_then(parse_rfc3339_ms).unwrap_or(0);
+            bm.cmp(&am).then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(matches)
+    }
+
+    fn find_child(&self, parent_id: &str, name: &str, is_folder: bool) -> Result<Option<String>, String> {
+        Ok(self.find_children(parent_id, name, is_folder)?.into_iter().next().map(|f| f.id))
     }
 
     fn resolve_folder_path(&self, rel_dir: &str, create: bool) -> Result<Option<String>, String> {
@@ -389,13 +410,24 @@ impl GoogleDriveClient {
         self.walk_folders(root_id, rel_dir, create, true)
     }
 
-    fn resolve_file_id(&self, clean_rel: &str, use_cache: bool) -> Result<Option<String>, String> {
-        if use_cache && let Some(id) = self.cache().file_ids.get(clean_rel).cloned() { return Ok(Some(id)); }
+    fn resolve_file_ids(&self, clean_rel: &str, use_cache: bool) -> Result<Vec<String>, String> {
+        if use_cache
+            && let Some(ids) = self.cache().file_ids.get(clean_rel).cloned()
+            && !ids.is_empty()
+        {
+            return Ok(ids);
+        }
         let (parent_dir, name) = clean_rel.rsplit_once('/').unwrap_or(("", clean_rel));
-        let Some(parent_id) = self.resolve_folder_path(parent_dir, false)? else { return Ok(None); };
-        let found = self.find_child(&parent_id, name, false)?;
-        if let Some(ref id) = found { self.cache().file_ids.insert(clean_rel.to_string(), id.clone()); }
-        Ok(found)
+        let Some(parent_id) = self.resolve_folder_path(parent_dir, false)? else { return Ok(Vec::new()); };
+        let ids: Vec<String> = self.find_children(&parent_id, name, false)?.into_iter().map(|f| f.id).collect();
+        if !ids.is_empty() {
+            self.cache().file_ids.insert(clean_rel.to_string(), ids.clone());
+        }
+        Ok(ids)
+    }
+
+    fn resolve_file_id(&self, clean_rel: &str, use_cache: bool) -> Result<Option<String>, String> {
+        Ok(self.resolve_file_ids(clean_rel, use_cache)?.into_iter().next())
     }
 
     fn fetch_files_by_query(&self, query: &str) -> Result<Vec<DriveFile>, String> {
@@ -459,21 +491,34 @@ impl GoogleDriveClient {
             }
         }
 
-        let mut by_key: HashMap<String, (RemoteObject, String)> = HashMap::new();
+        let mut by_key: HashMap<String, (RemoteObject, Vec<String>)> = HashMap::new();
         for f in &all_files {
             if f.id.is_empty() || f.name.is_empty() || f.mime_type.starts_with(GOOGLE_APPS_MIME_PREFIX) { continue; }
             let Some(dir) = f.parents.iter().find_map(|pid| memo.get(pid.as_str()).and_then(Option::as_deref)) else { continue; };
             let rel = if dir.is_empty() { f.name.clone() } else { format!("{dir}/{}", f.name) };
             let mtime_ms = f.modified_time.as_deref().and_then(parse_rfc3339_ms);
-            if by_key.get(&rel).is_some_and(|(cur, _)| mtime_ms.unwrap_or(0) < cur.mtime_ms.unwrap_or(0)) { continue; }
             let size = f.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            by_key.insert(rel.clone(), (RemoteObject { key: rel, etag: drive_etag(f, size), size, mtime_ms }, f.id.clone()));
+            let obj = RemoteObject { key: rel.clone(), etag: drive_etag(f, size), size, mtime_ms };
+            match by_key.get_mut(&rel) {
+                Some((cur, ids)) => {
+                    if mtime_ms.unwrap_or(0) >= cur.mtime_ms.unwrap_or(0) {
+                        *cur = obj;
+                        if let Some(pos) = ids.iter().position(|id| id == &f.id) { ids.remove(pos); }
+                        ids.insert(0, f.id.clone());
+                    } else if !ids.contains(&f.id) {
+                        ids.push(f.id.clone());
+                    }
+                }
+                None => {
+                    by_key.insert(rel, (obj, vec![f.id.clone()]));
+                }
+            }
         }
 
         let mut new_file_ids = HashMap::with_capacity(by_key.len());
         let mut objects = Vec::with_capacity(by_key.len());
-        for (rel, (obj, fid)) in by_key {
-            new_file_ids.insert(rel, fid);
+        for (rel, (obj, fids)) in by_key {
+            new_file_ids.insert(rel, fids);
             objects.push(obj);
         }
         objects.sort_by(|a, b| a.key.cmp(&b.key));
@@ -507,22 +552,47 @@ impl GoogleDriveClient {
         let clean = require_clean_rel(rel_path)?;
         let (parent_dir, name) = clean.rsplit_once('/').unwrap_or(("", clean));
         let parent_id = self.resolve_folder_path(parent_dir, true)?.ok_or_else(|| "Google Drive root folder could not be resolved".to_string())?;
-        let existing_id = match self.cache().file_ids.get(clean).cloned() {
+        let cached_id = self.cache().file_ids.get(clean).and_then(|v| v.first()).cloned();
+        let existing_id = match cached_id {
             Some(id) => Some(id),
-            None => self.find_child(&parent_id, name, false)?,
+            None => {
+                let ids: Vec<String> = self.find_children(&parent_id, name, false)?.into_iter().map(|f| f.id).collect();
+                let first = ids.first().cloned();
+                if !ids.is_empty() {
+                    self.cache().file_ids.insert(clean.to_string(), ids);
+                }
+                first
+            }
         };
         let uploaded = match existing_id {
             Some(ref fid) => match self.upload_bytes(Some(fid), &parent_id, name, bytes, mtime_ms) {
                 Ok(f) => f,
                 Err(UploadErr::NotFound) => {
                     self.cache().file_ids.remove(clean);
-                    self.upload_bytes(None, &parent_id, name, bytes, mtime_ms).map_err(UploadErr::into_string)?
+                    let fresh_ids: Vec<String> = self
+                        .find_children(&parent_id, name, false)?
+                        .into_iter()
+                        .map(|f| f.id)
+                        .filter(|id| id != fid)
+                        .collect();
+                    let next_id = fresh_ids.first().cloned();
+                    if !fresh_ids.is_empty() {
+                        self.cache().file_ids.insert(clean.to_string(), fresh_ids);
+                    }
+                    self.upload_bytes(next_id.as_deref(), &parent_id, name, bytes, mtime_ms).map_err(UploadErr::into_string)?
                 }
                 Err(e) => return Err(e.into_string()),
             },
             None => self.upload_bytes(None, &parent_id, name, bytes, mtime_ms).map_err(UploadErr::into_string)?,
         };
-        if !uploaded.id.is_empty() { self.cache().file_ids.insert(clean.to_string(), uploaded.id.clone()); }
+        if !uploaded.id.is_empty() {
+            let mut guard = self.cache();
+            let entry = guard.file_ids.entry(clean.to_string()).or_default();
+            if let Some(pos) = entry.iter().position(|id| id == &uploaded.id) {
+                entry.remove(pos);
+            }
+            entry.insert(0, uploaded.id.clone());
+        }
         Ok(drive_etag_opt(&uploaded))
     }
 
@@ -596,24 +666,35 @@ impl GoogleDriveClient {
         Ok(f.modified_time.as_deref().and_then(parse_rfc3339_ms))
     }
 
-    pub fn delete_object(&self, rel_path: &str) -> Result<(), String> {
-        let clean = require_clean_rel(rel_path)?;
-        let Some(file_id) = self.resolve_file_id(clean, true)? else { return Ok(()); };
-        let url = self.file_url(&file_id, &[]);
+    fn delete_file_id(&self, clean: &str, file_id: &str) -> Result<(), String> {
+        let url = self.file_url(file_id, &[]);
         let resp = self.send("DELETE", &url, &[], None, true)?;
         if (200..300).contains(&resp.status) || resp.status == 404 {
-            self.cache().file_ids.remove(clean);
             return Ok(());
         }
         if resp.status == 403 && !self.config.use_app_data {
             let trash = self.send("PATCH", &url, &[JSON_CT], Some(br#"{"trashed":true}"#), true)?;
             if (200..300).contains(&trash.status) || trash.status == 404 {
-                self.cache().file_ids.remove(clean);
                 return Ok(());
             }
             return Err(drive_error(&format!("Google Drive delete '{clean}' (trash fallback) failed"), trash.status, &trash.body));
         }
         Err(drive_error(&format!("Google Drive delete '{clean}' failed"), resp.status, &resp.body))
+    }
+
+    pub fn delete_object(&self, rel_path: &str) -> Result<(), String> {
+        let clean = require_clean_rel(rel_path)?;
+        let ids = self.resolve_file_ids(clean, true)?;
+        if ids.is_empty() { return Ok(()); }
+        for (i, file_id) in ids.iter().enumerate() {
+            if let Err(e) = self.delete_file_id(clean, file_id) {
+                let remaining = ids[i..].to_vec();
+                self.cache().file_ids.insert(clean.to_string(), remaining);
+                return Err(e);
+            }
+        }
+        self.cache().file_ids.remove(clean);
+        Ok(())
     }
 }
 
@@ -986,5 +1067,63 @@ mod tests {
             assert_eq!(memo.get("X").and_then(Option::as_deref), None, "order={order:?}");
             assert_eq!(memo.get("Y").and_then(Option::as_deref), None, "order={order:?}");
         }
+    }
+
+    #[test]
+    fn dedupes_folder_creation_patches_on_cache_miss_and_deletes_all_twins() {
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let folder_posts = Arc::new(AtomicUsize::new(0));
+        let file_posts = Arc::new(AtomicUsize::new(0));
+        let file_patches = Arc::new(AtomicUsize::new(0));
+        let (d_bg, fp_bg, up_post_bg, up_patch_bg) = (deleted.clone(), folder_posts.clone(), file_posts.clone(), file_patches.clone());
+        let server = MockServer::start(move |req| {
+            let dq = percent_decode(&req.query().replace('+', " "));
+            match (req.method.as_str(), req.path()) {
+                ("GET", "/drive/v3/files") if dq.contains("name = 'ExistingFolder'") => {
+                    MockResp::json(200, r#"{"files":[{"id":"fld-existing","name":"ExistingFolder","driveId":"0ATeam"}]}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("name = 'twin.md'") => {
+                    MockResp::json(200, r#"{"files":[{"id":"f-old","name":"twin.md","mimeType":"text/markdown","modifiedTime":"2026-12-16T09:00:00Z"},{"id":"f-new","name":"twin.md","mimeType":"text/markdown","modifiedTime":"2026-12-16T10:00:00Z"}]}"#)
+                }
+                ("GET", "/drive/v3/files") => {
+                    MockResp::json(200, r#"{"files":[{"id":"f-old","name":"twin.md","mimeType":"text/markdown","size":"3","modifiedTime":"2026-12-16T09:00:00Z","md5Checksum":"m1","parents":["appDataFolder"]},{"id":"f-new","name":"twin.md","mimeType":"text/markdown","size":"4","modifiedTime":"2026-12-16T10:00:00Z","md5Checksum":"m2","parents":["appDataFolder"]}]}"#)
+                }
+                ("POST", "/drive/v3/files") => {
+                    fp_bg.fetch_add(1, Ordering::SeqCst);
+                    MockResp::json(200, r#"{"id":"fld-dup","name":"ExistingFolder"}"#)
+                }
+                ("POST", "/upload/drive/v3/files") => {
+                    up_post_bg.fetch_add(1, Ordering::SeqCst);
+                    MockResp::json(200, r#"{"id":"f-dup","md5Checksum":"mdup"}"#)
+                }
+                ("PATCH", "/upload/drive/v3/files/f-new") => {
+                    up_patch_bg.fetch_add(1, Ordering::SeqCst);
+                    MockResp::json(200, r#"{"id":"f-new","md5Checksum":"mpatch"}"#)
+                }
+                ("DELETE", p) if p.starts_with("/drive/v3/files/") => {
+                    d_bg.lock().unwrap().push(p.trim_start_matches("/drive/v3/files/").to_string());
+                    MockResp::empty(204)
+                }
+                _ => MockResp::json(404, "{}"),
+            }
+        });
+
+        let client = test_client("gd-twins", GoogleDriveConfig { client_id: "cid".into(), use_app_data: true, ..Default::default() }, "tok-ok", &server);
+        let fld = client.create_child_folder("0ATeam", "ExistingFolder").unwrap();
+        assert_eq!(fld.id, "fld-existing");
+        assert_eq!(folder_posts.load(Ordering::SeqCst), 0);
+
+        let etag = client.put_object("twin.md", b"updated").unwrap();
+        assert_eq!(etag.as_deref(), Some("mpatch"));
+        assert_eq!((file_posts.load(Ordering::SeqCst), file_patches.load(Ordering::SeqCst)), (0, 1));
+
+        let listed = client.list_objects().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].etag, "m2");
+
+        client.delete_object("twin.md").unwrap();
+        let mut del = deleted.lock().unwrap().clone();
+        del.sort();
+        assert_eq!(del, vec!["f-new".to_string(), "f-old".to_string()]);
     }
 }

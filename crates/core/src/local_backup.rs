@@ -100,8 +100,44 @@ pub fn backup_filename_for(secs: u64, seq: u32) -> String {
 }
 
 fn next_unique_backup_filename(backup_dir: &Path, secs: u64) -> Result<String> {
-    (1..=9_999u32).map(|seq| backup_filename_for(secs, seq)).find(|n| !backup_dir.join(n).exists())
+    let base_name = backup_filename_for(secs, 1);
+    let base_key = backup_name_sort_key(&base_name).0;
+    let mut max_seq = 0u32;
+    if let Ok(rd) = std::fs::read_dir(backup_dir) {
+        for entry in rd.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            if !is_backup_filename(&name) { continue }
+            let (stem_head, seq) = backup_name_sort_key(&name);
+            if stem_head == base_key {
+                max_seq = max_seq.max(seq);
+            }
+        }
+    }
+    let start = max_seq.saturating_add(1).max(1);
+    (start..=9_999u32).map(|seq| backup_filename_for(secs, seq)).find(|n| !backup_dir.join(n).exists())
         .ok_or_else(|| anyhow::anyhow!("备份目录中同一秒内已存在过多备份文件"))
+}
+
+struct BackupLockGuard(std::fs::File);
+
+impl Drop for BackupLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_backup_lock(backup_dir: &Path) -> Result<BackupLockGuard> {
+    std::fs::create_dir_all(backup_dir).with_context(|| format!("创建备份目录失败：{}", backup_dir.display()))?;
+    let lock_path = backup_dir.join(".backup.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("打开备份锁文件失败：{}", lock_path.display()))?;
+    file.lock().with_context(|| format!("获取备份锁失败：{}", lock_path.display()))?;
+    Ok(BackupLockGuard(file))
 }
 
 fn backup_name_sort_key(name: &str) -> (String, u32) {
@@ -224,7 +260,7 @@ pub fn create_backup_from(
     backup_dir: &Path, spaces: &[BackupSpaceInput], settings_dir: &Path, folders_file: &Path,
     trigger: BackupTrigger, max_count: Option<usize>, app_version: &str,
 ) -> Result<CreateBackupReport> {
-    std::fs::create_dir_all(backup_dir).with_context(|| format!("创建备份目录失败：{}", backup_dir.display()))?;
+    let _lock = acquire_backup_lock(backup_dir)?;
     let (backup_dir_canon, now) = (canonical_or_plain(backup_dir), crate::time::now());
     let (mut valid_spaces, mut seen) = (Vec::new(), HashSet::new());
     for sp in spaces {
@@ -271,7 +307,10 @@ pub fn create_backup_from(
     })?;
     drop(temp_guard);
 
-    let pruned_files = prune_backups(backup_dir, max_count).unwrap_or_default();
+    let pruned_files = match max_count.filter(|&n| n > 0) {
+        Some(limit) => prune_backups_unlocked(backup_dir, limit).unwrap_or_default(),
+        None => Vec::new(),
+    };
     Ok(CreateBackupReport { path: out_path, file_name, created_at: now, trigger, space_count: spaces_meta.len(), file_count: total_files, total_bytes, archive_bytes, pruned_files })
 }
 
@@ -320,13 +359,19 @@ pub fn list_backups(backup_dir: &Path) -> Result<Vec<LocalBackupEntry>> {
     Ok(entries)
 }
 
-pub fn prune_backups(backup_dir: &Path, max_count: Option<usize>) -> Result<Vec<String>> {
-    let Some(limit) = max_count.filter(|&n| n > 0) else { return Ok(Vec::new()) };
+fn prune_backups_unlocked(backup_dir: &Path, limit: usize) -> Result<Vec<String>> {
     let mut valid: Vec<_> = list_backups(backup_dir)?.into_iter().filter(|e| e.valid).collect();
     if valid.len() <= limit { return Ok(Vec::new()) }
     valid.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| backup_name_sort_key(&a.file_name).cmp(&backup_name_sort_key(&b.file_name))));
     let excess = valid.len() - limit;
     Ok(valid.into_iter().take(excess).filter_map(|e| delete_backup(backup_dir, &e.file_name).ok().map(|()| e.file_name)).collect())
+}
+
+pub fn prune_backups(backup_dir: &Path, max_count: Option<usize>) -> Result<Vec<String>> {
+    let Some(limit) = max_count.filter(|&n| n > 0) else { return Ok(Vec::new()) };
+    if !backup_dir.exists() { return Ok(Vec::new()) }
+    let _lock = acquire_backup_lock(backup_dir)?;
+    prune_backups_unlocked(backup_dir, limit)
 }
 
 pub fn delete_backup(backup_dir: &Path, file_name: &str) -> Result<()> {
@@ -865,5 +910,24 @@ mod tests {
         list_ms.sort_by(|a, b| a.total_cmp(b));
         eprintln!("BENCH create_backup: median={:.2}ms runs={:?} files={} raw={}B archive={}B", create_ms[create_ms.len() / 2], create_ms, rep.file_count, rep.total_bytes, rep.archive_bytes);
         eprintln!("BENCH list_backups(40x{:.1}MB, {} files/zip): median={:.2}ms runs={:?}", sample.archive_bytes as f64 / (1024.0 * 1024.0), sample.file_count, list_ms[list_ms.len() / 2], list_ms);
+    }
+
+    #[test]
+    fn concurrent_backups_serialize_via_lock_without_collision() {
+        let wrap = crate::vfs::TestDir::new("omn-local-bak-lock");
+        let (space, settings_dir, folders_file, backup_dir) = (wrap.join("Space"), wrap.join("settings"), wrap.join("folders.json"), wrap.join("backups"));
+        seed_space(&space, "doc.md", "concurrent");
+        let spaces = vec![BackupSpaceInput { key: "k".into(), name: "Space".into(), path: space }];
+        seed_settings(&settings_dir, &folders_file, &spaces, &backup_dir);
+
+        let handles: Vec<_> = (0..4).map(|_| {
+            let (bd, sp, sd, ff) = (backup_dir.clone(), spaces.clone(), settings_dir.clone(), folders_file.clone());
+            std::thread::spawn(move || create_backup_from(&bd, &sp, &sd, &ff, BackupTrigger::Auto, Some(3), "0.0.5").unwrap())
+        }).collect();
+        let names: HashSet<String> = handles.into_iter().map(|h| h.join().unwrap().file_name).collect();
+        assert_eq!(names.len(), 4);
+        let listed = list_backups(&backup_dir).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|e| e.valid));
     }
 }

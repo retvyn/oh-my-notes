@@ -1,5 +1,4 @@
 import type {
-  BacklinkDto,
   BoardDto,
   CloudSyncRunDto,
   CloudSyncStatusDto,
@@ -29,11 +28,9 @@ import type {
   VersionDto,
 } from './types';
 
-interface Envelope<T> {
-  ok: boolean;
-  data?: T;
-  error?: { code: string; message: string };
-}
+type Envelope<T> =
+  | { ok: true; data: T }
+  | { ok: false; error: { code: string; message: string } };
 
 interface PendingCall {
   resolve: (value: unknown) => void;
@@ -73,7 +70,7 @@ if (typeof window !== 'undefined') {
   };
 }
 
-export function rpc<T>(method: string, args: Record<string, unknown> = {}): Promise<T> {
+export function rpc<T>(method: string, args: object = {}): Promise<T> {
   if (!window.OmnNative) {
     return Promise.reject(new Error(`Native bridge unavailable for ${method}`));
   }
@@ -131,9 +128,9 @@ export const api = {
     icon: string | null;
     cover: CoverDto | null;
     blocks: RichBlockDto[];
-  }) => rpc<RichDocumentDto>('saveRichDocument', payload as unknown as Record<string, unknown>),
+  }) => rpc<RichDocumentDto>('saveRichDocument', payload),
   saveDocumentMarkdown: (id: string, title: string, markdownBody: string) =>
-    rpc<unknown>('saveDocument', { id, title, markdownBody }),
+    rpc<RichDocumentDto>('saveDocument', { id, title, markdownBody }),
   updateDocumentMeta: (payload: {
     id: string;
     title?: string;
@@ -143,7 +140,7 @@ export const api = {
     coverX?: number;
     coverY?: number;
     clearCover?: boolean;
-  }) => rpc<RichDocumentDto>('updateDocumentMeta', payload as unknown as Record<string, unknown>),
+  }) => rpc<RichDocumentDto>('updateDocumentMeta', payload),
 
   createRichDocument: (opts: {
     title: string;
@@ -152,12 +149,11 @@ export const api = {
     initialMarkdown?: string | null;
     icon?: string | null;
     coverSrc?: string | null;
-  }) => rpc<RichDocumentDto>('createRichDocument', opts as unknown as Record<string, unknown>),
+  }) => rpc<RichDocumentDto>('createRichDocument', opts),
 
   createFolder: (title: string, parentId?: string | null) =>
     rpc<EntryDto>('createFolder', { title, parentId: parentId ?? null }),
   renameEntry: (id: string, newTitle: string) => rpc<EntryDto>('renameEntry', { id, newTitle }),
-  moveEntry: (id: string, parentId: string | null) => rpc<EntryDto>('moveEntry', { id, parentId }),
   setPinned: (id: string, pinned: boolean) => rpc<EntryDto>('setPinned', { id, pinned }),
   duplicateEntry: (id: string, newTitle?: string | null) =>
     rpc<EntryDto>('duplicateEntry', { id, newTitle: newTitle ?? null }),
@@ -167,7 +163,6 @@ export const api = {
   emptyTrash: () => rpc<{ purgedCount: number }>('emptyTrash'),
 
   searchDocuments: (query: string) => rpc<SearchHitDto[]>('searchDocuments', { query }),
-  getBacklinks: (id: string) => rpc<BacklinkDto[]>('getBacklinks', { id }),
   exportMarkdown: (id: string) => rpc<string>('exportMarkdown', { id }),
 
   listVersions: (id: string) => rpc<VersionDto[]>('listVersions', { id }),

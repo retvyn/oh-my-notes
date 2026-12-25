@@ -18,9 +18,19 @@ export async function appendKey(env: Env, user: string, req: Request): Promise<K
   const b = await body<AppendKey>(req);
   if (!b || !Number.isSafeInteger(b.seq) || b.seq < 1 || !text(b.body)) fail("bad_request", "seq and body");
   const last = (await env.DB.prepare("SELECT MAX(seq) AS n FROM key_log WHERE user_id = ?").bind(user).first<any>())?.n ?? 0;
+  if (b.seq <= last) {
+    const existing = await env.DB.prepare("SELECT body FROM key_log WHERE user_id = ? AND seq = ?").bind(user, b.seq).first<{ body: string }>();
+    if (existing && existing.body === b.body) return keyLog(env, user, b.seq - 1);
+    fail("head_moved", "the device list moved on", { head: { commit: null, seq: last } });
+  }
   if (b.seq !== last + 1) fail("head_moved", "the device list moved on", { head: { commit: null, seq: last } });
   try { await env.DB.prepare("INSERT INTO key_log (user_id, seq, body, created_at) VALUES (?, ?, ?, ?)").bind(user, b.seq, b.body, now()).run(); }
-  catch { fail("head_moved", "the device list moved on"); }
+  catch {
+    const existing = await env.DB.prepare("SELECT body FROM key_log WHERE user_id = ? AND seq = ?").bind(user, b.seq).first<{ body: string }>();
+    if (existing && existing.body === b.body) return keyLog(env, user, b.seq - 1);
+    const cur = (await env.DB.prepare("SELECT MAX(seq) AS n FROM key_log WHERE user_id = ?").bind(user).first<any>())?.n ?? last;
+    fail("head_moved", "the device list moved on", { head: { commit: null, seq: cur } });
+  }
   return keyLog(env, user, b.seq - 1);
 }
 
@@ -53,9 +63,13 @@ export function checkLibraryKeys(keys: unknown): LibraryKey[] {
   return keys as LibraryKey[];
 }
 
-export async function putLibraryKeys(env: Env, lib: string, keys: LibraryKey[]): Promise<LibraryKeys> {
-  const t = now();
-  if (keys.length) await env.DB.batch(keys.map((k) => env.DB.prepare("INSERT OR IGNORE INTO library_keys (library_id, epoch, box, created_at) VALUES (?, ?, ?, ?)").bind(lib, k.epoch, k.box, t)));
+export function putLibraryKeysStmts(env: Env, lib: string, keys: LibraryKey[], t: number, replace = false): D1PreparedStatement[] {
+  const verb = replace ? "REPLACE" : "IGNORE";
+  return keys.map((k) => env.DB.prepare(`INSERT OR ${verb} INTO library_keys (library_id, epoch, box, created_at) VALUES (?, ?, ?, ?)`).bind(lib, k.epoch, k.box, t));
+}
+
+export async function putLibraryKeys(env: Env, lib: string, keys: LibraryKey[], replace = false): Promise<LibraryKeys> {
+  if (keys.length) await env.DB.batch(putLibraryKeysStmts(env, lib, keys, now(), replace));
   return libraryKeys(env, lib);
 }
 
@@ -106,6 +120,8 @@ export function postPair(sql: SqlStorage, id: string, msg: string, session: stri
     if (b.peer_role !== null ? b.peer_role !== role : other(b.owner_role)) return { error: "forbidden" };
     if (b.peer === null) sql.exec("UPDATE pair_boxes SET peer = ?, peer_role = ? WHERE id = ?", session, role, id);
   } else return { error: "forbidden" };
+  const dup = sql.exec("SELECT n FROM pair_messages WHERE id = ? AND body = ? LIMIT 1", id, msg).toArray()[0];
+  if (dup) return { messages: [{ n: dup.n as number, body: msg }] };
   const n = (sql.exec("SELECT COUNT(*) AS n FROM pair_messages WHERE id = ?", id).one().n as number) + 1;
   if (n > PAIR_MESSAGES) return { error: "rate_limited" };
   sql.exec("INSERT INTO pair_messages (id, n, body) VALUES (?, ?, ?)", id, n, msg);

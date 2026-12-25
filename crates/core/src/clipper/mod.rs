@@ -149,12 +149,51 @@ pub fn localize_clipped_images(
     report
 }
 
+const CLIP_DEDUP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ClipKey {
+    root: std::path::PathBuf,
+    parent: Option<String>,
+    markdown: bool,
+    digest: [u8; 32],
+}
+
+fn clip_dedup_cache() -> &'static std::sync::Mutex<std::collections::HashMap<ClipKey, (web_time::Instant, String)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<ClipKey, (web_time::Instant, String)>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 pub fn save_clipped_note(store: &mut Store, doc: &Document, parent: Option<&str>, markdown: bool) -> anyhow::Result<String> {
-    if markdown {
-        store.create_markdown_in(doc, "", parent)
-    } else {
-        store.create_from_in(doc, parent)
+    use crate::vfs::PathExt as _;
+    use sha2::{Digest as _, Sha256};
+
+    let xml = crate::docxml::serialize(doc);
+    let digest: [u8; 32] = Sha256::digest(xml.as_bytes()).into();
+    let key = ClipKey {
+        root: store.top_dir().to_path_buf(),
+        parent: parent.map(str::to_owned),
+        markdown,
+        digest,
+    };
+    let now = web_time::Instant::now();
+    {
+        let mut cache = clip_dedup_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < CLIP_DEDUP_TTL);
+        if let Some((_, existing_id)) = cache.get(&key)
+            && store.file_path(existing_id).is_some_and(|p| p.fs_is_file())
+        {
+            return Ok(existing_id.clone());
+        }
     }
+    let id = if markdown {
+        store.create_markdown_in(doc, "", parent)?
+    } else {
+        store.create_from_in(doc, parent)?
+    };
+    let mut cache = clip_dedup_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(key, (web_time::Instant::now(), id.clone()));
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -179,6 +218,29 @@ mod tests {
         let loaded = store.load(&xml_id).unwrap();
         assert_eq!(loaded.title.text, "Clip Saved");
         assert!(loaded.props.as_deref().is_some_and(|p| p.contains("https://example.com/grace")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_clipped_note_is_idempotent_within_ttl_and_recreates_if_deleted() {
+        let dir = crate::vfs::TestDir::new("clip-idempotent");
+        let mut store = Store::open_at(dir.join("lib")).unwrap();
+        let html = "<html><head><title>Idempotent Clip</title></head><body><article><p>Repeated clip request body with enough characters for extraction.</p></article></body></html>";
+        let note = clip_html(html, "https://example.com/idem", &ClipOptions::default()).unwrap();
+
+        let first = save_clipped_note(&mut store, &note.doc, None, true).unwrap();
+        let second = save_clipped_note(&mut store, &note.doc, None, true).unwrap();
+        assert_eq!(first, second);
+
+        let xml_id = save_clipped_note(&mut store, &note.doc, None, false).unwrap();
+        assert_ne!(first, xml_id);
+        assert_eq!(save_clipped_note(&mut store, &note.doc, None, false).unwrap(), xml_id);
+
+        let md_path = store.file_path(&first).unwrap();
+        std::fs::remove_file(&md_path).unwrap();
+        let recreated = save_clipped_note(&mut store, &note.doc, None, true).unwrap();
+        assert_ne!(first, recreated);
+        assert!(store.file_path(&recreated).unwrap().is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

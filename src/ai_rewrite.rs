@@ -5,14 +5,15 @@ use crate::design::{
 use crate::input::{TextField, TextFieldEvent};
 use crate::settings::{Lang, lang};
 use fdl_core::ai_rewrite::{
-    CancelToken, DiffSeg, RewriteAction, RewriteRequest, RewriteTarget, StreamEvent, apply_insert_below, apply_replace,
-    capture_target, diff_stats, inline_diff, spawn_rewrite, validate_endpoint_url,
+    AiConfig, AiConfigStore, AiError, AiProfile, AiProtocol, CancelToken, DiffSeg, DiffStats, RewriteAction,
+    RewriteRequest, RewriteTarget, StreamEvent, apply_insert_below, apply_replace, capture_target, diff_stats,
+    inline_diff, spawn_rewrite, stream_rewrite, validate_endpoint_url,
 };
-pub use fdl_core::ai_rewrite::{AiConfig, AiConfigStore, AiProfile, AiProtocol};
 use fdl_core::editor::core::Core;
 use gpui::{prelude::FluentBuilder, *};
 use std::ops::Range;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
@@ -63,18 +64,12 @@ pub fn build_diff_runs(segs: &[DiffSeg]) -> (String, Vec<(Range<usize>, DiffRunK
     (text, runs)
 }
 
-fn diff_styled_text(segs: &[DiffSeg]) -> StyledText {
-    let (text, runs) = build_diff_runs(segs);
-    if text.is_empty() {
-        return StyledText::new(" ");
-    }
-    let dark = crate::theme::dark();
+fn build_highlights(runs: &[(Range<usize>, DiffRunKind)], dark: bool) -> Vec<(Range<usize>, HighlightStyle)> {
     let del_fg = color::destructive();
     let del_bg = color::destructive_soft();
     let ins_fg = color::success();
     let ins_bg = alpha(ins_fg, if dark { 0.22 } else { 0.14 });
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = runs
-        .into_iter()
+    runs.iter()
         .map(|(range, kind)| {
             let style = match kind {
                 DiffRunKind::Delete => HighlightStyle {
@@ -92,10 +87,60 @@ fn diff_styled_text(segs: &[DiffSeg]) -> StyledText {
                     ..Default::default()
                 },
             };
-            (range, style)
+            (range.clone(), style)
         })
-        .collect();
-    StyledText::new(text).with_highlights(highlights)
+        .collect()
+}
+
+struct DiffCache {
+    text: SharedString,
+    runs: Vec<(Range<usize>, DiffRunKind)>,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    stats: DiffStats,
+    dark: bool,
+}
+
+impl Default for DiffCache {
+    fn default() -> Self {
+        Self {
+            text: SharedString::from(" "),
+            runs: Vec::new(),
+            highlights: Vec::new(),
+            stats: DiffStats::default(),
+            dark: false,
+        }
+    }
+}
+
+impl DiffCache {
+    fn rebuild(&mut self, orig: &str, proposal: &str) {
+        let segs = inline_diff(orig, proposal);
+        self.stats = diff_stats(&segs);
+        let (text, runs) = build_diff_runs(&segs);
+        self.text = if text.is_empty() { SharedString::from(" ") } else { SharedString::from(text) };
+        self.dark = crate::theme::dark();
+        self.highlights = build_highlights(&runs, self.dark);
+        self.runs = runs;
+    }
+
+    fn sync_theme(&mut self) {
+        let dark = crate::theme::dark();
+        if self.dark != dark {
+            self.dark = dark;
+            self.highlights = build_highlights(&self.runs, dark);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.text = SharedString::from(" ");
+        self.runs.clear();
+        self.highlights.clear();
+        self.stats = DiffStats::default();
+    }
+
+    fn styled_text(&self) -> StyledText {
+        StyledText::new(self.text.clone()).with_highlights(self.highlights.clone())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,7 +183,7 @@ pub struct AiRewritePopover {
     stream_error: Option<String>,
     proposal: String,
     diff_mode: bool,
-    diff_segs: Vec<DiffSeg>,
+    diff_cache: DiffCache,
     cancel: Option<CancelToken>,
     poll_task: Option<Task<()>>,
     preview_scroll: ScrollHandle,
@@ -161,14 +206,9 @@ impl Drop for AiRewritePopover {
 
 impl AiRewritePopover {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let store = AiConfigStore::default_store();
-        let config = store.load();
         let instruction_field = cx.new(|cx| {
             TextField::new(
-                loc(
-                    "Enter instruction and press Enter...",
-                    "输入改写指令按 Enter，或点击上方预设…",
-                ),
+                loc("Enter instruction and press Enter...", "输入改写指令按 Enter，或点击上方预设…"),
                 cx,
             )
         });
@@ -181,9 +221,7 @@ impl AiRewritePopover {
                     this.accept(cx);
                 }
             }
-            TextFieldEvent::Cancel => {
-                this.close(cx);
-            }
+            TextFieldEvent::Cancel => this.close(cx),
             _ => cx.notify(),
         });
         AiRewritePopover {
@@ -193,14 +231,14 @@ impl AiRewritePopover {
             anchor: None,
             instruction_field,
             _subs: vec![sub],
-            store,
-            config,
+            store: AiConfigStore::default_store(),
+            config: AiConfig::default(),
             active_action: None,
             phase: RewritePhase::Idle,
             stream_error: None,
             proposal: String::new(),
             diff_mode: true,
-            diff_segs: Vec::new(),
+            diff_cache: DiffCache::default(),
             cancel: None,
             poll_task: None,
             preview_scroll: ScrollHandle::new(),
@@ -208,17 +246,9 @@ impl AiRewritePopover {
         }
     }
 
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
-    pub fn is_streaming(&self) -> bool {
-        self.phase == RewritePhase::Streaming
-    }
-
-    pub fn anchor_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.anchor
-    }
+    pub fn is_open(&self) -> bool { self.open }
+    pub fn is_streaming(&self) -> bool { self.phase == RewritePhase::Streaming }
+    pub fn anchor_bounds(&self) -> Option<Bounds<Pixels>> { self.anchor }
 
     pub fn open_for_core(
         &mut self,
@@ -227,9 +257,7 @@ impl AiRewritePopover {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(target) = capture_target(core) else {
-            return false;
-        };
+        let Some(target) = capture_target(core) else { return false };
         self.open_with_target(target, anchor, window, cx);
         true
     }
@@ -248,18 +276,11 @@ impl AiRewritePopover {
         self.active_action = None;
         self.stream_error = None;
         self.proposal.clear();
-        self.diff_segs.clear();
+        self.diff_cache.clear();
         self.copied_at = None;
-        self.phase = if self.config.is_ready() {
-            RewritePhase::Idle
-        } else {
-            RewritePhase::Unconfigured
-        };
+        self.phase = if self.config.is_ready() { RewritePhase::Idle } else { RewritePhase::Unconfigured };
         self.open = true;
-        let placeholder = loc(
-            "Enter instruction and press Enter...",
-            "输入改写指令按 Enter，或点击上方预设…",
-        );
+        let placeholder = loc("Enter instruction and press Enter...", "输入改写指令按 Enter，或点击上方预设…");
         self.instruction_field.update(cx, |f, cx| {
             f.set_placeholder(placeholder, cx);
             f.set_text("", cx);
@@ -279,11 +300,7 @@ impl AiRewritePopover {
     pub fn stop_streaming(&mut self, cx: &mut Context<Self>) {
         self.abort_stream();
         if self.phase == RewritePhase::Streaming {
-            self.phase = if self.proposal.is_empty() {
-                RewritePhase::Idle
-            } else {
-                RewritePhase::Ready
-            };
+            self.phase = if self.proposal.is_empty() { RewritePhase::Idle } else { RewritePhase::Ready };
         }
         cx.notify();
     }
@@ -303,24 +320,23 @@ impl AiRewritePopover {
 
     pub fn run_action(&mut self, action: RewriteAction, cx: &mut Context<Self>) {
         self.abort_stream();
-        self.config = self.store.load();
         if !self.config.is_ready() {
-            self.phase = RewritePhase::Unconfigured;
-            cx.notify();
-            return;
+            self.config = self.store.load();
+            if !self.config.is_ready() {
+                self.phase = RewritePhase::Unconfigured;
+                cx.notify();
+                return;
+            }
         }
-        let Some(target) = self.target.clone() else {
-            return;
-        };
+        let Some(target) = self.target.clone() else { return };
         let mut req = RewriteRequest::new(target.original_text.clone(), action.clone());
         req.context_before = target.context_before.clone();
         req.context_after = target.context_after.clone();
-        req.preserve_markdown = true;
 
         self.active_action = Some(action);
         self.stream_error = None;
         self.proposal.clear();
-        self.diff_segs.clear();
+        self.diff_cache.clear();
         self.copied_at = None;
         self.phase = RewritePhase::Streaming;
 
@@ -335,16 +351,8 @@ impl AiRewritePopover {
                 loop {
                     match rx.try_recv() {
                         Ok(StreamEvent::Delta(chunk)) => batch.push(chunk),
-                        Ok(StreamEvent::Done { full_text }) => {
-                            terminal = Some(StreamEvent::Done { full_text });
-                            break;
-                        }
-                        Ok(StreamEvent::Cancelled) => {
-                            terminal = Some(StreamEvent::Cancelled);
-                            break;
-                        }
-                        Ok(StreamEvent::Error(err)) => {
-                            terminal = Some(StreamEvent::Error(err));
+                        Ok(ev) => {
+                            terminal = Some(ev);
                             break;
                         }
                         Err(TryRecvError::Empty) => break,
@@ -355,7 +363,6 @@ impl AiRewritePopover {
                     }
                 }
                 if !batch.is_empty() || terminal.is_some() {
-                    let orig_ref = original.clone();
                     let finished = terminal.is_some();
                     let ok = this.update(cx, |me, cx| {
                         for chunk in batch {
@@ -364,18 +371,14 @@ impl AiRewritePopover {
                         match terminal {
                             Some(StreamEvent::Done { full_text }) => {
                                 me.proposal = full_text;
-                                me.diff_segs = inline_diff(&orig_ref, &me.proposal);
+                                me.diff_cache.rebuild(&original, &me.proposal);
                                 me.phase = RewritePhase::Ready;
                                 me.cancel = None;
                                 me.poll_task = None;
                             }
                             Some(StreamEvent::Cancelled) => {
-                                me.diff_segs = inline_diff(&orig_ref, &me.proposal);
-                                me.phase = if me.proposal.is_empty() {
-                                    RewritePhase::Idle
-                                } else {
-                                    RewritePhase::Ready
-                                };
+                                me.diff_cache.rebuild(&original, &me.proposal);
+                                me.phase = if me.proposal.is_empty() { RewritePhase::Idle } else { RewritePhase::Ready };
                                 me.cancel = None;
                                 me.poll_task = None;
                             }
@@ -383,16 +386,14 @@ impl AiRewritePopover {
                                 if me.proposal.trim().is_empty() {
                                     me.phase = RewritePhase::Error(err.to_string());
                                 } else {
-                                    me.diff_segs = inline_diff(&orig_ref, &me.proposal);
+                                    me.diff_cache.rebuild(&original, &me.proposal);
                                     me.stream_error = Some(err.to_string());
                                     me.phase = RewritePhase::Ready;
                                 }
                                 me.cancel = None;
                                 me.poll_task = None;
                             }
-                            _ => {
-                                me.diff_segs = inline_diff(&orig_ref, &me.proposal);
-                            }
+                            _ => me.diff_cache.rebuild(&original, &me.proposal),
                         }
                         cx.notify();
                     });
@@ -400,9 +401,7 @@ impl AiRewritePopover {
                         break;
                     }
                 }
-                cx.background_executor()
-                    .timer(Duration::from_millis(POLL_INTERVAL_MS))
-                    .await;
+                cx.background_executor().timer(Duration::from_millis(POLL_INTERVAL_MS)).await;
             }
         }));
         cx.notify();
@@ -419,37 +418,25 @@ impl AiRewritePopover {
         }
     }
 
-    pub fn accept(&mut self, cx: &mut Context<Self>) {
+    fn finish_apply(&mut self, insert_below: bool, cx: &mut Context<Self>) {
         if self.proposal.is_empty() || self.is_streaming() {
             return;
         }
-        let Some(target) = self.target.clone() else {
-            return;
-        };
+        let Some(target) = self.target.take() else { return };
         let text = self.proposal.clone();
         self.abort_stream();
         self.open = false;
-        self.target = None;
         self.anchor = None;
-        cx.emit(AiRewriteEvent::Accept { target, text });
+        cx.emit(if insert_below {
+            AiRewriteEvent::InsertBelow { target, text }
+        } else {
+            AiRewriteEvent::Accept { target, text }
+        });
         cx.notify();
     }
 
-    pub fn insert_below(&mut self, cx: &mut Context<Self>) {
-        if self.proposal.is_empty() || self.is_streaming() {
-            return;
-        }
-        let Some(target) = self.target.clone() else {
-            return;
-        };
-        let text = self.proposal.clone();
-        self.abort_stream();
-        self.open = false;
-        self.target = None;
-        self.anchor = None;
-        cx.emit(AiRewriteEvent::InsertBelow { target, text });
-        cx.notify();
-    }
+    pub fn accept(&mut self, cx: &mut Context<Self>) { self.finish_apply(false, cx); }
+    pub fn insert_below(&mut self, cx: &mut Context<Self>) { self.finish_apply(true, cx); }
 
     pub fn copy_proposal(&mut self, cx: &mut Context<Self>) {
         if self.proposal.is_empty() {
@@ -522,26 +509,23 @@ impl AiRewritePopover {
     }
 
     fn render_presets(&self, cx: &mut Context<Self>) -> Div {
-        let presets = RewriteAction::quick_presets();
         let streaming = self.is_streaming();
         let unconfigured = self.phase == RewritePhase::Unconfigured;
-        let mut row = div().w_full().flex().flex_wrap().gap(px(6.));
-        for (idx, preset) in presets.into_iter().enumerate() {
-            let active = self.active_action.as_ref() == Some(&preset);
-            let label = action_label(&preset);
-            let run_preset = preset.clone();
-            row = row.child(
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(RewriteAction::quick_presets().into_iter().enumerate().map(|(idx, preset)| {
+                let active = self.active_action.as_ref() == Some(&preset);
+                let label = action_label(&preset);
                 Button::outline(("ai-preset", idx))
                     .sized(ButtonSize::Xs)
                     .selected(active)
                     .disabled(streaming || unconfigured)
                     .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.run_action(run_preset.clone(), cx);
-                    })),
-            );
-        }
-        row
+                    .on_click(cx.listener(move |this, _, _, cx| this.run_action(preset.clone(), cx)))
+            }))
     }
 
     fn render_prompt_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -652,7 +636,7 @@ impl AiRewritePopover {
                     .into_any_element(),
             ),
             RewritePhase::Streaming | RewritePhase::Ready => {
-                let stats = diff_stats(&self.diff_segs);
+                let stats = self.diff_cache.stats;
                 let streaming = self.is_streaming();
                 let body = if self.proposal.is_empty() && streaming {
                     div()
@@ -665,7 +649,7 @@ impl AiRewritePopover {
                         .text_size(px(g.text))
                         .line_height(px(g.text * 1.55))
                         .text_color(color::foreground())
-                        .child(diff_styled_text(&self.diff_segs))
+                        .child(self.diff_cache.styled_text())
                         .into_any_element()
                 } else {
                     div()
@@ -736,18 +720,10 @@ impl AiRewritePopover {
                                         .gap(px(6.))
                                         .text_size(px(g.text_xs))
                                         .when(stats.inserted_chars > 0, |d| {
-                                            d.child(
-                                                div()
-                                                    .text_color(color::success())
-                                                    .child(format!("+{}", stats.inserted_chars)),
-                                            )
+                                            d.child(div().text_color(color::success()).child(format!("+{}", stats.inserted_chars)))
                                         })
                                         .when(stats.deleted_chars > 0, |d| {
-                                            d.child(
-                                                div()
-                                                    .text_color(color::destructive())
-                                                    .child(format!("-{}", stats.deleted_chars)),
-                                            )
+                                            d.child(div().text_color(color::destructive()).child(format!("-{}", stats.deleted_chars)))
                                         }),
                                 ),
                         )
@@ -770,11 +746,7 @@ impl AiRewritePopover {
                                         .py(px(space::S2))
                                         .child(body),
                                 )
-                                .child(crate::design::scroll::bar(
-                                    "ai-preview-scroll",
-                                    &self.preview_scroll,
-                                    g.field_r,
-                                )),
+                                .child(crate::design::scroll::bar("ai-preview-scroll", &self.preview_scroll, g.field_r)),
                         )
                         .into_any_element(),
                 )
@@ -783,15 +755,12 @@ impl AiRewritePopover {
     }
 
     fn render_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let show = matches!(self.phase, RewritePhase::Streaming | RewritePhase::Ready);
-        if !show {
+        if !matches!(self.phase, RewritePhase::Streaming | RewritePhase::Ready) {
             return None;
         }
         let streaming = self.is_streaming();
         let can_apply = !streaming && !self.proposal.is_empty();
-        let recently_copied = self
-            .copied_at
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        let recently_copied = self.copied_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
         Some(
             div()
                 .w_full()
@@ -832,11 +801,7 @@ impl AiRewritePopover {
                                 .sized(ButtonSize::Sm)
                                 .icon(if recently_copied { "check" } else { "copy" })
                                 .disabled(self.proposal.is_empty())
-                                .label(if recently_copied {
-                                    loc("Copied", "已复制")
-                                } else {
-                                    loc("Copy", "复制")
-                                })
+                                .label(if recently_copied { loc("Copied", "已复制") } else { loc("Copy", "复制") })
                                 .on_click(cx.listener(|this, _, _, cx| this.copy_proposal(cx))),
                         )
                         .child(
@@ -863,6 +828,7 @@ impl Render for AiRewritePopover {
         if !self.open {
             return div().into_any_element();
         }
+        self.diff_cache.sync_theme();
         Popover::new("ai-rewrite-popover")
             .padded()
             .w(px(POPOVER_W))
@@ -891,9 +857,19 @@ impl Render for AiRewritePopover {
     }
 }
 
+const PRESET_BUTTONS: [(&str, &str, usize); 6] = [
+    ("ai-add-openai", "OpenAI", 0),
+    ("ai-add-anthropic", "Anthropic", 1),
+    ("ai-add-gemini", "Gemini", 2),
+    ("ai-add-deepseek", "DeepSeek", 3),
+    ("ai-add-ollama", "Ollama", 4),
+    ("ai-add-lmstudio", "LM Studio", 5),
+];
+
 pub struct AiSettingsState {
     store: AiConfigStore,
     config: AiConfig,
+    loaded: bool,
     name_field: Entity<TextField>,
     base_url_field: Entity<TextField>,
     model_field: Entity<TextField>,
@@ -914,8 +890,6 @@ impl Drop for AiSettingsState {
 
 impl AiSettingsState {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let store = AiConfigStore::default_store();
-        let config = store.load();
         let name_field = cx.new(|cx| TextField::new("OpenAI", cx));
         let base_url_field = cx.new(|cx| TextField::new("https://api.openai.com/v1", cx));
         let model_field = cx.new(|cx| TextField::new("gpt-4o-mini", cx));
@@ -924,60 +898,43 @@ impl AiSettingsState {
             f.masked = true;
             f
         });
-        let s1 = cx.subscribe(&name_field, |this, _, ev: &TextFieldEvent, cx| {
-            if *ev == TextFieldEvent::Submit {
-                this.save_current(cx);
-            } else {
-                this.status = None;
-                cx.notify();
-            }
-        });
-        let s2 = cx.subscribe(&base_url_field, |this, _, ev: &TextFieldEvent, cx| {
-            if *ev == TextFieldEvent::Submit {
-                this.save_current(cx);
-            } else {
-                this.status = None;
-                cx.notify();
-            }
-        });
-        let s3 = cx.subscribe(&model_field, |this, _, ev: &TextFieldEvent, cx| {
-            if *ev == TextFieldEvent::Submit {
-                this.save_current(cx);
-            } else {
-                this.status = None;
-                cx.notify();
-            }
-        });
-        let s4 = cx.subscribe(&api_key_field, |this, _, ev: &TextFieldEvent, cx| {
-            if *ev == TextFieldEvent::Submit {
-                this.save_current(cx);
-            } else {
-                this.status = None;
-                cx.notify();
-            }
-        });
+        let subs = [&name_field, &base_url_field, &model_field, &api_key_field]
+            .into_iter()
+            .map(|field| {
+                cx.subscribe(field, |this, _, ev: &TextFieldEvent, cx| {
+                    if *ev == TextFieldEvent::Submit {
+                        this.save_current(cx);
+                    } else {
+                        this.status = None;
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
 
-        let mut me = AiSettingsState {
-            store,
-            config,
+        AiSettingsState {
+            store: AiConfigStore::default_store(),
+            config: AiConfig::default(),
+            loaded: false,
             name_field,
             base_url_field,
             model_field,
             api_key_field,
-            _subs: vec![s1, s2, s3, s4],
+            _subs: subs,
             show_key: false,
             status: None,
             testing: false,
             test_cancel: None,
             test_task: None,
-        };
-        me.sync_fields_from_selected(cx);
-        me
+        }
     }
 
-    #[allow(dead_code)]
-    pub fn config(&self) -> &AiConfig {
-        &self.config
+    fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.loaded {
+            self.config = self.store.load();
+            self.loaded = true;
+            self.sync_fields_from_selected(cx);
+        }
     }
 
     fn abort_test(&mut self) {
@@ -989,18 +946,15 @@ impl AiSettingsState {
     }
 
     fn sync_fields_from_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(profile) = self.config.selected_profile().cloned() {
-            self.name_field.update(cx, |f, cx| f.set_text(&profile.name, cx));
-            self.base_url_field
-                .update(cx, |f, cx| f.set_text(&profile.base_url, cx));
-            self.model_field.update(cx, |f, cx| f.set_text(&profile.model, cx));
-            self.api_key_field
-                .update(cx, |f, cx| f.set_text(&profile.api_key, cx));
-        } else {
-            self.name_field.update(cx, |f, cx| f.set_text("", cx));
-            self.base_url_field.update(cx, |f, cx| f.set_text("", cx));
-            self.model_field.update(cx, |f, cx| f.set_text("", cx));
-            self.api_key_field.update(cx, |f, cx| f.set_text("", cx));
+        let vals = match self.config.selected_profile() {
+            Some(p) => [p.name.as_str(), p.base_url.as_str(), p.model.as_str(), p.api_key.as_str()],
+            None => ["", "", "", ""],
+        };
+        for (field, val) in [&self.name_field, &self.base_url_field, &self.model_field, &self.api_key_field]
+            .into_iter()
+            .zip(vals)
+        {
+            field.update(cx, |f, cx| f.set_text(val, cx));
         }
     }
 
@@ -1024,20 +978,19 @@ impl AiSettingsState {
     }
 
     pub fn toggle_enabled(&mut self, cx: &mut Context<Self>) {
+        self.ensure_loaded(cx);
         if let Err(e) = self.apply_fields_to_selected(cx) {
             self.status = Some((false, e));
             cx.notify();
             return;
         }
         self.config.enabled = !self.config.enabled;
-        match self.store.save(&self.config) {
-            Ok(()) => self.status = None,
-            Err(e) => self.status = Some((false, e.to_string())),
-        }
+        self.status = self.store.save(&self.config).err().map(|e| (false, e.to_string()));
         cx.notify();
     }
 
     pub fn select_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.ensure_loaded(cx);
         let _ = self.apply_fields_to_selected(cx);
         self.config.active_profile_id = Some(id.to_string());
         self.sync_fields_from_selected(cx);
@@ -1047,6 +1000,7 @@ impl AiSettingsState {
     }
 
     pub fn add_preset(&mut self, preset: AiProfile, cx: &mut Context<Self>) {
+        self.ensure_loaded(cx);
         let _ = self.apply_fields_to_selected(cx);
         self.config.add_profile(preset);
         self.sync_fields_from_selected(cx);
@@ -1056,9 +1010,8 @@ impl AiSettingsState {
     }
 
     pub fn delete_selected_profile(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.config.selected_profile().map(|p| p.id.clone()) else {
-            return;
-        };
+        self.ensure_loaded(cx);
+        let Some(id) = self.config.selected_profile().map(|p| p.id.clone()) else { return };
         self.config.remove_profile(&id);
         self.store.delete_api_key(&id);
         self.sync_fields_from_selected(cx);
@@ -1068,15 +1021,15 @@ impl AiSettingsState {
     }
 
     pub fn set_protocol(&mut self, protocol: AiProtocol, cx: &mut Context<Self>) {
+        self.ensure_loaded(cx);
         let _ = self.apply_fields_to_selected(cx);
         if let Some(profile) = self.config.selected_profile_mut() {
-            let old_url_default = profile.protocol.default_base_url();
-            let old_model_default = profile.protocol.default_model();
+            let (old_url, old_model) = (profile.protocol.default_base_url(), profile.protocol.default_model());
             profile.protocol = protocol;
-            if profile.base_url.is_empty() || profile.base_url == old_url_default {
+            if profile.base_url.is_empty() || profile.base_url == old_url {
                 profile.base_url = protocol.default_base_url().into();
             }
-            if profile.model.is_empty() || profile.model == old_model_default {
+            if profile.model.is_empty() || profile.model == old_model {
                 profile.model = protocol.default_model().into();
             }
         }
@@ -1096,6 +1049,7 @@ impl AiSettingsState {
     }
 
     pub fn save_current(&mut self, cx: &mut Context<Self>) {
+        self.ensure_loaded(cx);
         if let Err(err) = self.apply_fields_to_selected(cx) {
             self.status = Some((false, err));
             cx.notify();
@@ -1108,21 +1062,15 @@ impl AiSettingsState {
             cx.notify();
             return;
         }
-        match self.store.save(&self.config) {
-            Ok(()) => {
-                self.status = Some((
-                    true,
-                    loc("AI configuration saved.", "AI 配置已保存。").to_string(),
-                ));
-            }
-            Err(e) => {
-                self.status = Some((false, e.to_string()));
-            }
-        }
+        self.status = Some(match self.store.save(&self.config) {
+            Ok(()) => (true, loc("AI configuration saved.", "AI 配置已保存。").to_string()),
+            Err(e) => (false, e.to_string()),
+        });
         cx.notify();
     }
 
     pub fn test_connection(&mut self, cx: &mut Context<Self>) {
+        self.ensure_loaded(cx);
         self.abort_test();
         if let Err(err) = self.apply_fields_to_selected(cx) {
             self.status = Some((false, err));
@@ -1130,10 +1078,7 @@ impl AiSettingsState {
             return;
         }
         let Some(profile) = self.config.selected_profile().cloned() else {
-            self.status = Some((
-                false,
-                loc("Add a provider profile first.", "请先添加一个服务商配置。").to_string(),
-            ));
+            self.status = Some((false, loc("Add a provider profile first.", "请先添加一个服务商配置。").to_string()));
             cx.notify();
             return;
         };
@@ -1147,52 +1092,39 @@ impl AiSettingsState {
         test_cfg.active_profile_id = Some(profile.id.clone());
         test_cfg.max_tokens = Some(32);
         let req = RewriteRequest::new("hello", RewriteAction::Custom("Reply with OK.".into()));
-        let (rx, token) = spawn_rewrite(test_cfg, req);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
         self.testing = true;
-        self.test_cancel = Some(token);
+        self.test_cancel = Some(cancel);
         self.status = None;
         self.test_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let mut result = None;
-                loop {
-                    match rx.try_recv() {
-                        Ok(StreamEvent::Delta(_)) => {}
-                        Ok(StreamEvent::Done { .. }) => {
-                            result = Some(Ok(()));
-                            break;
-                        }
-                        Ok(StreamEvent::Cancelled) => {
-                            result = Some(Err(loc("Test cancelled.", "已取消测试。").to_string()));
-                            break;
-                        }
-                        Ok(StreamEvent::Error(e)) => {
-                            result = Some(Err(e.to_string()));
-                            break;
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            result = Some(Err(loc("Connection closed.", "连接意外关闭。").to_string()));
-                            break;
-                        }
-                    }
-                }
-                if let Some(res) = result {
-                    let _ = this.update(cx, |me, cx| {
-                        me.testing = false;
-                        me.test_cancel = None;
-                        me.test_task = None;
-                        me.status = Some(match res {
-                            Ok(()) => (true, loc("Connection succeeded.", "连接测试成功。").to_string()),
-                            Err(msg) => (false, msg),
-                        });
-                        cx.notify();
-                    });
-                    break;
-                }
-                cx.background_executor().timer(Duration::from_millis(25)).await;
-            }
+            let res = cx
+                .background_executor()
+                .spawn(async move { stream_rewrite(&test_cfg, &req, &flag, &mut |_| {}) })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                me.testing = false;
+                me.test_cancel = None;
+                me.test_task = None;
+                me.status = Some(match res {
+                    Ok(_) => (true, loc("Connection succeeded.", "连接测试成功。").to_string()),
+                    Err(AiError::Cancelled) => (false, loc("Test cancelled.", "已取消测试。").to_string()),
+                    Err(e) => (false, e.to_string()),
+                });
+                cx.notify();
+            });
         }));
         cx.notify();
+    }
+
+    fn labeled_row(label: &'static str, body: impl IntoElement) -> Div {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1))
+            .child(div().text_size(px(geo().text_xs)).text_color(color::muted_foreground()).child(label))
+            .child(body)
     }
 
     pub fn render_settings_card(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1229,89 +1161,53 @@ impl AiSettingsState {
                     .text_color(color::muted_foreground())
                     .child(loc("Provider Profiles", "服务商配置")),
             )
-            .child({
-                let mut pills = div().w_full().flex().flex_wrap().gap(px(6.));
-                for (i, prof) in self.config.profiles.iter().enumerate() {
-                    let is_sel = selected.as_ref().is_some_and(|s| s.id == prof.id);
-                    let id = prof.id.clone();
-                    pills = pills.child(
-                        Button::outline(("ai-prof", i))
-                            .sized(ButtonSize::Xs)
-                            .selected(is_sel)
-                            .label(prof.name.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| this.select_profile(&id, cx))),
-                    );
-                }
-                pills
-            })
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_wrap()
                     .gap(px(6.))
-                    .child(
-                        Button::secondary("ai-add-openai")
+                    .children(self.config.profiles.iter().enumerate().map(|(i, prof)| {
+                        let is_sel = selected.as_ref().is_some_and(|s| s.id == prof.id);
+                        let id = prof.id.clone();
+                        Button::outline(("ai-prof", i))
+                            .sized(ButtonSize::Xs)
+                            .selected(is_sel)
+                            .label(prof.name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_profile(&id, cx)))
+                    })),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(PRESET_BUTTONS.into_iter().map(|(id, label, idx)| {
+                        Button::secondary(id)
                             .sized(ButtonSize::Xs)
                             .icon("plus")
-                            .label("OpenAI")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_preset(AiProfile::preset_openai(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::secondary("ai-add-anthropic")
-                            .sized(ButtonSize::Xs)
-                            .icon("plus")
-                            .label("Anthropic")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_preset(AiProfile::preset_anthropic(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::secondary("ai-add-gemini")
-                            .sized(ButtonSize::Xs)
-                            .icon("plus")
-                            .label("Gemini")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_preset(AiProfile::preset_gemini(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::secondary("ai-add-deepseek")
-                            .sized(ButtonSize::Xs)
-                            .icon("plus")
-                            .label("DeepSeek")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_preset(AiProfile::preset_deepseek(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::secondary("ai-add-ollama")
-                            .sized(ButtonSize::Xs)
-                            .icon("plus")
-                            .label("Ollama")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_preset(AiProfile::preset_ollama(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::secondary("ai-add-lmstudio")
-                            .sized(ButtonSize::Xs)
-                            .icon("plus")
-                            .label("LM Studio")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_preset(AiProfile::preset_lm_studio(), cx);
-                            })),
-                    ),
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.add_preset(AiProfile::from_preset(idx), cx);
+                            }))
+                    })),
             );
 
         let editor_form = selected.map(|prof| {
-            let name_focused = self.name_field.read(cx).is_focused(window);
-            let url_focused = self.base_url_field.read(cx).is_focused(window);
-            let model_focused = self.model_field.read(cx).is_focused(window);
-            let key_focused = self.api_key_field.read(cx).is_focused(window);
-            let key_optional = !prof.requires_api_key();
+            let field_box = |id: &'static str, field: &Entity<TextField>, invalid: bool| {
+                Field::new(id)
+                    .sized(FieldSize::Sm)
+                    .focused(field.read(cx).is_focused(window))
+                    .invalid(invalid)
+                    .w_full()
+                    .child(field.clone())
+            };
+            let key_label = if prof.requires_api_key() {
+                loc("API Key (stored securely in keychain)", "API 密钥（安全存储于系统钥匙串）")
+            } else {
+                loc("API Key (optional for local server)", "API 密钥（本地服务可留空）")
+            };
 
             div()
                 .w_full()
@@ -1327,133 +1223,47 @@ impl AiSettingsState {
                         .items_center()
                         .justify_between()
                         .gap(px(space::S3))
-                        .child(
-                            div()
-                                .text_size(px(g.text))
-                                .text_color(color::foreground())
-                                .child(loc("Protocol", "协议类型")),
-                        )
+                        .child(div().text_size(px(g.text)).text_color(color::foreground()).child(loc("Protocol", "协议类型")))
                         .child(
                             Segmented::new()
                                 .named("ai-protocol-seg")
                                 .children(AiProtocol::ALL.into_iter().enumerate().map(|(idx, proto)| {
                                     Segment::new(("ai-proto", idx), proto.label())
                                         .selected(prof.protocol == proto)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_protocol(proto, cx);
-                                        }))
+                                        .on_click(cx.listener(move |this, _, _, cx| this.set_protocol(proto, cx)))
                                 })),
                         ),
                 )
-                .child(
+                .child(Self::labeled_row(loc("Profile Name", "配置名称"), field_box("ai-field-name", &self.name_field, false)))
+                .child(Self::labeled_row(
+                    loc("Base URL (HTTPS required; http:// allowed only for localhost / 127.0.0.1)", "接口地址（强制 HTTPS；仅本地 localhost / 127.0.0.1 允许 HTTP）"),
+                    field_box("ai-field-url", &self.base_url_field, url_invalid),
+                ))
+                .child(Self::labeled_row(loc("Model", "模型名称"), field_box("ai-field-model", &self.model_field, false)))
+                .child(Self::labeled_row(
+                    key_label,
                     div()
                         .w_full()
                         .flex()
-                        .flex_col()
-                        .gap(px(space::S1))
+                        .items_center()
+                        .gap(px(space::S2))
                         .child(
-                            div()
-                                .text_size(px(g.text_xs))
-                                .text_color(color::muted_foreground())
-                                .child(loc("Profile Name", "配置名称")),
-                        )
-                        .child(
-                            Field::new("ai-field-name")
+                            Field::new("ai-field-key")
                                 .sized(FieldSize::Sm)
-                                .focused(name_focused)
-                                .w_full()
-                                .child(self.name_field.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S1))
-                        .child(
-                            div()
-                                .text_size(px(g.text_xs))
-                                .text_color(color::muted_foreground())
-                                .child(loc(
-                                    "Base URL (HTTPS required; http:// allowed only for localhost / 127.0.0.1)",
-                                    "接口地址（强制 HTTPS；仅本地 localhost / 127.0.0.1 允许 HTTP）",
-                                )),
+                                .focused(self.api_key_field.read(cx).is_focused(window))
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.api_key_field.clone()),
                         )
                         .child(
-                            Field::new("ai-field-url")
-                                .sized(FieldSize::Sm)
-                                .focused(url_focused)
-                                .invalid(url_invalid)
-                                .w_full()
-                                .child(self.base_url_field.clone()),
+                            Button::ghost("ai-toggle-key")
+                                .sized(ButtonSize::Sm)
+                                .icon(if self.show_key { "eye-open" } else { "eye" })
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_show_key(cx))),
                         ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S1))
-                        .child(
-                            div()
-                                .text_size(px(g.text_xs))
-                                .text_color(color::muted_foreground())
-                                .child(loc("Model", "模型名称")),
-                        )
-                        .child(
-                            Field::new("ai-field-model")
-                                .sized(FieldSize::Sm)
-                                .focused(model_focused)
-                                .w_full()
-                                .child(self.model_field.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S1))
-                        .child(
-                            div()
-                                .text_size(px(g.text_xs))
-                                .text_color(color::muted_foreground())
-                                .child(if key_optional {
-                                    loc("API Key (optional for local server)", "API 密钥（本地服务可留空）")
-                                } else {
-                                    loc("API Key (stored securely in keychain)", "API 密钥（安全存储于系统钥匙串）")
-                                }),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(space::S2))
-                                .child(
-                                    Field::new("ai-field-key")
-                                        .sized(FieldSize::Sm)
-                                        .focused(key_focused)
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(self.api_key_field.clone()),
-                                )
-                                .child(
-                                    Button::ghost("ai-toggle-key")
-                                        .sized(ButtonSize::Sm)
-                                        .icon(if self.show_key { "eye-open" } else { "eye" })
-                                        .on_click(cx.listener(|this, _, _, cx| this.toggle_show_key(cx))),
-                                ),
-                        ),
-                )
+                ))
                 .when_some(self.status.clone(), |d, (ok, msg)| {
-                    d.child(
-                        div()
-                            .text_size(px(g.text_xs))
-                            .text_color(if ok { color::success() } else { color::destructive() })
-                            .child(msg),
-                    )
+                    d.child(div().text_size(px(g.text_xs)).text_color(if ok { color::success() } else { color::destructive() }).child(msg))
                 })
                 .child(
                     div()
@@ -1478,11 +1288,7 @@ impl AiSettingsState {
                                     Button::outline("ai-test-profile")
                                         .sized(ButtonSize::Sm)
                                         .disabled(self.testing)
-                                        .label(if self.testing {
-                                            loc("Testing...", "测试中…")
-                                        } else {
-                                            loc("Test Connection", "测试连接")
-                                        })
+                                        .label(if self.testing { loc("Testing...", "测试中…") } else { loc("Test Connection", "测试连接") })
                                         .on_click(cx.listener(|this, _, _, cx| this.test_connection(cx))),
                                 ),
                         )
@@ -1509,6 +1315,7 @@ impl AiSettingsState {
 
 impl Render for AiSettingsState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_loaded(cx);
         self.render_settings_card(window, cx)
     }
 }
@@ -1540,25 +1347,16 @@ mod tests {
         doc.blocks = vec![Block::text("Draft line")];
         let b0 = doc.blocks[0].id;
         let mut core = Core::new(doc);
-        core.sel = Selection {
-            anchor: Pos::new(b0, 0),
-            head: Pos::new(b0, "Draft line".len()),
-        };
+        core.sel = Selection { anchor: Pos::new(b0, 0), head: Pos::new(b0, "Draft line".len()) };
         let target = capture_target(&core).unwrap();
-        let ev = AiRewriteEvent::Accept {
-            target: target.clone(),
-            text: "Polished line".into(),
-        };
+        let ev = AiRewriteEvent::Accept { target: target.clone(), text: "Polished line".into() };
         assert!(apply_event_to_core(&mut core, &ev));
         assert_eq!(core.doc.blocks[0].text.plain_text(), "Polished line");
         assert!(core.undo());
         assert_eq!(core.doc.blocks[0].text.plain_text(), "Draft line");
         assert!(!core.undo());
 
-        let ev_below = AiRewriteEvent::InsertBelow {
-            target,
-            text: "Follow-up line".into(),
-        };
+        let ev_below = AiRewriteEvent::InsertBelow { target, text: "Follow-up line".into() };
         assert!(apply_event_to_core(&mut core, &ev_below));
         assert_eq!(core.doc.blocks.len(), 2);
         assert_eq!(core.doc.blocks[1].text.plain_text(), "Follow-up line");

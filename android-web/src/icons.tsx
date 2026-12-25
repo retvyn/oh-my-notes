@@ -1,4 +1,4 @@
-import React from 'react';
+import type { FC, ReactNode } from 'react';
 
 interface IconProps {
   size?: number;
@@ -6,457 +6,97 @@ interface IconProps {
   strokeWidth?: number;
 }
 
-const base = (size: number, strokeWidth: number, className?: string) => ({
-  width: size,
-  height: size,
-  viewBox: '0 0 24 24',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth,
-  strokeLinecap: 'round' as const,
-  strokeLinejoin: 'round' as const,
-  className,
-  'aria-hidden': true,
-});
+type SvgNode =
+  | string
+  | ['c', number, number, number, string?]
+  | ['r', number, number, number, number, number?];
 
-export const IconMenu = ({ size = 18, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <line x1="4" y1="7" x2="20" y2="7" />
-    <line x1="4" y1="12" x2="20" y2="12" />
-    <line x1="4" y1="17" x2="15" y2="17" />
-  </svg>
-);
+function renderNode(n: SvgNode, key: number): ReactNode {
+  if (typeof n === 'string') return <path key={key} d={n} />;
+  if (n[0] === 'c') {
+    const [, cx, cy, r, fill] = n;
+    const fillProps =
+      fill === 'current' ? { fill: 'currentColor', stroke: 'none' } : fill ? { fill } : {};
+    return <circle key={key} cx={cx} cy={cy} r={r} {...fillProps} />;
+  }
+  const [, x, y, width, height, rx] = n;
+  return <rect key={key} x={x} y={y} width={width} height={height} rx={rx} />;
+}
 
-export const IconSidebar = ({ size = 18, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="3" y="4" width="18" height="16" rx="3" />
-    <line x1="9" y1="4" x2="9" y2="20" />
-  </svg>
-);
+function icon(nodes: SvgNode[], defaultSize = 17, defaultStroke = 1.75): FC<IconProps> {
+  return ({ size = defaultSize, strokeWidth = defaultStroke, className }) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      {nodes.map(renderNode)}
+    </svg>
+  );
+}
 
-export const IconSearch = ({ size = 18, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <circle cx="11" cy="11" r="7" />
-    <line x1="16.65" y1="16.65" x2="21" y2="21" />
-  </svg>
-);
-
-export const IconPlus = ({ size = 18, strokeWidth = 1.9, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <line x1="12" y1="5" x2="12" y2="19" />
-    <line x1="5" y1="12" x2="19" y2="12" />
-  </svg>
-);
-
-export const IconBack = ({ size = 18, strokeWidth = 1.85, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <polyline points="15 18 9 12 15 6" />
-  </svg>
-);
-
-export const IconChevronRight = ({ size = 15, strokeWidth = 1.8, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <polyline points="9 18 15 12 9 6" />
-  </svg>
-);
-
-export const IconClose = ({ size = 18, strokeWidth = 1.8, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <line x1="18" y1="6" x2="6" y2="18" />
-    <line x1="6" y1="6" x2="18" y2="18" />
-  </svg>
-);
-
-export const IconDoc = ({ size = 18, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
-    <polyline points="14 3 14 8 19 8" />
-    <line x1="9" y1="13" x2="15" y2="13" />
-    <line x1="9" y1="17" x2="13" y2="17" />
-  </svg>
-);
-
-export const IconFolder = ({ size = 18, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-  </svg>
-);
-
-export const IconBoard = ({ size = 18, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="3" y="4" width="18" height="16" rx="2.5" />
-    <circle cx="9" cy="10" r="2" />
-    <path d="M14 9l3 3-3 3" />
-    <path d="M7 16c2-2 4-2 6 0" />
-  </svg>
-);
-
-export const IconDatabase = ({ size = 18, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="3" y="4" width="18" height="16" rx="2.5" />
-    <line x1="3" y1="9" x2="21" y2="9" />
-    <line x1="3" y1="14.5" x2="21" y2="14.5" />
-    <line x1="9.5" y1="9" x2="9.5" y2="20" />
-  </svg>
-);
-
-export const IconPin = ({ size = 17, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M12 17v5" />
-    <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-  </svg>
-);
-
-export const IconClock = ({ size = 17, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <circle cx="12" cy="12" r="9" />
-    <polyline points="12 7 12 12 15.5 14" />
-  </svg>
-);
-
-export const IconTrash = ({ size = 17, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <polyline points="3 6 5 6 21 6" />
-    <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
-    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-  </svg>
-);
-
-export const IconSettings = ({ size = 18, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <circle cx="12" cy="12" r="3" />
-    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-  </svg>
-);
-
-export const IconGrid = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="3" y="3" width="7.5" height="7.5" rx="1.5" />
-    <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" />
-    <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" />
-    <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" />
-  </svg>
-);
-
-export const IconList = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <line x1="8" y1="6" x2="21" y2="6" />
-    <line x1="8" y1="12" x2="21" y2="12" />
-    <line x1="8" y1="18" x2="21" y2="18" />
-    <circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" />
-    <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
-    <circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" />
-  </svg>
-);
-
-export const IconMore = ({ size = 18, strokeWidth = 1.8, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
-    <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
-    <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" />
-  </svg>
-);
-
-export const IconPalette = ({ size = 18, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <circle cx="12" cy="12" r="9" />
-    <circle cx="9.5" cy="9" r="1.1" fill="currentColor" stroke="none" />
-    <circle cx="14.5" cy="9" r="1.1" fill="currentColor" stroke="none" />
-    <circle cx="8" cy="13.5" r="1.1" fill="currentColor" stroke="none" />
-    <circle cx="15" cy="14" r="1.6" fill="currentColor" stroke="none" />
-  </svg>
-);
-
-export const IconInspector = ({ size = 18, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="3" y="4" width="18" height="16" rx="3" />
-    <line x1="15" y1="4" x2="15" y2="20" />
-  </svg>
-);
-
-export const IconHistory = ({ size = 17, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-    <polyline points="3 3 3 8 8 8" />
-    <polyline points="12 7 12 12 15 14" />
-  </svg>
-);
-
-export const IconImage = ({ size = 17, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="3" y="4" width="18" height="16" rx="2.5" />
-    <circle cx="8.5" cy="9.5" r="1.5" />
-    <polyline points="21 16 15.5 10.5 7 19" />
-  </svg>
-);
-
-export const IconSparkle = ({ size = 17, strokeWidth = 1.7, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
-  </svg>
-);
-
-export const IconUndo = ({ size = 17, strokeWidth = 1.8, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <polyline points="9 14 4 9 9 4" />
-    <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
-  </svg>
-);
-
-export const IconRedo = ({ size = 17, strokeWidth = 1.8, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <polyline points="15 14 20 9 15 4" />
-    <path d="M4 20v-7a4 4 0 0 1 4-4h12" />
-  </svg>
-);
-
-export const IconCheck = ({ size = 16, strokeWidth = 2.2, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <polyline points="20 6 9 17 4 12" />
-  </svg>
-);
-
-export const IconCopy = ({ size = 16, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="9" y="9" width="11" height="11" rx="2" />
-    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-  </svg>
-);
-
-export const IconShare = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
-    <polyline points="16 6 12 2 8 6" />
-    <line x1="12" y1="2" x2="12" y2="15" />
-  </svg>
-);
-
-export const IconKanban = ({ size = 16, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="3" y="4" width="5" height="15" rx="1.2" />
-    <rect x="9.5" y="4" width="5" height="10" rx="1.2" />
-    <rect x="16" y="4" width="5" height="13" rx="1.2" />
-  </svg>
-);
-
-export const IconKeyboardHide = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="3" y="4" width="18" height="11" rx="2" />
-    <line x1="7" y1="8" x2="7.01" y2="8" />
-    <line x1="11" y1="8" x2="11.01" y2="8" />
-    <line x1="15" y1="8" x2="15.01" y2="8" />
-    <line x1="8" y1="12" x2="16" y2="12" />
-    <polyline points="9 18 12 21 15 18" />
-  </svg>
-);
-
-export const IconArrowUp = ({ size = 16, strokeWidth = 1.9, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <line x1="12" y1="19" x2="12" y2="5" />
-    <polyline points="6 11 12 5 18 11" />
-  </svg>
-);
-
-export const IconArrowDown = ({ size = 16, strokeWidth = 1.9, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <line x1="12" y1="5" x2="12" y2="19" />
-    <polyline points="6 13 12 19 18 13" />
-  </svg>
-);
-
-export const IconCode = ({ size = 16, strokeWidth = 1.8, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <polyline points="16 18 22 12 16 6" />
-    <polyline points="8 6 2 12 8 18" />
-  </svg>
-);
-
-export const IconLink = ({ size = 16, strokeWidth = 1.8, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-  </svg>
-);
-
-export const IconRestore = ({ size = 16, strokeWidth = 1.8, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-    <polyline points="3 3 3 8 8 8" />
-  </svg>
-);
-
-export const IconCursor = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M5 3l14 7.5-6.2 1.8-2.6 6.2z" />
-  </svg>
-);
-
-export const IconHand = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M18 11V6a2 2 0 0 0-4 0v4" />
-    <path d="M14 10V4a2 2 0 0 0-4 0v6" />
-    <path d="M10 10.5V6a2 2 0 0 0-4 0v8" />
-    <path d="M6 12a2 2 0 0 0-2 2v1a7 7 0 0 0 14 0v-4a2 2 0 0 0-4 0" />
-  </svg>
-);
-
-export const IconPen = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M12 20h9" />
-    <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-  </svg>
-);
-
-export const IconRect = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="4" y="5" width="16" height="14" rx="2.5" />
-  </svg>
-);
-
-export const IconCircle = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <circle cx="12" cy="12" r="8" />
-  </svg>
-);
-
-export const IconDiamond = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <polygon points="12 3 21 12 12 21 3 12 12 3" />
-  </svg>
-);
-
-export const IconArrowUpRight = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <line x1="6" y1="18" x2="18" y2="6" />
-    <polyline points="9 6 18 6 18 15" />
-  </svg>
-);
-
-export const IconSlashLine = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <line x1="5" y1="19" x2="19" y2="5" />
-  </svg>
-);
-
-export const IconType = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <polyline points="4 7 4 4 20 4 20 7" />
-    <line x1="9" y1="20" x2="15" y2="20" />
-    <line x1="12" y1="4" x2="12" y2="20" />
-  </svg>
-);
-
-export const IconStickyNote = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M15.5 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z" />
-    <polyline points="15 3 15 9 21 9" />
-  </svg>
-);
-
-export const IconEraser = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
-    <path d="M22 21H7" />
-    <path d="m5 11 9 9" />
-  </svg>
-);
-
-export const IconCloud = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M17.5 19H7a4.5 4.5 0 0 1-.5-8.97A6 6 0 0 1 18.2 9.1 4 4 0 0 1 17.5 19Z" />
-  </svg>
-);
-
-export const IconSync = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M21 12a9 9 0 0 0-15.5-6.36L3 8" />
-    <polyline points="3 3 3 8 8 8" />
-    <path d="M3 12a9 9 0 0 0 15.5 6.36L21 16" />
-    <polyline points="21 21 21 16 16 16" />
-  </svg>
-);
-
-export const IconShield = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3Z" />
-    <polyline points="9.5 12.2 11.3 14 15 10" />
-  </svg>
-);
-
-export const IconSliders = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <line x1="4" y1="6" x2="20" y2="6" />
-    <line x1="4" y1="12" x2="20" y2="12" />
-    <line x1="4" y1="18" x2="20" y2="18" />
-    <circle cx="9" cy="6" r="2" fill="var(--bg-popover)" />
-    <circle cx="15" cy="12" r="2" fill="var(--bg-popover)" />
-    <circle cx="10" cy="18" r="2" fill="var(--bg-popover)" />
-  </svg>
-);
-
-export const IconGlobe = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <circle cx="12" cy="12" r="9" />
-    <line x1="3" y1="12" x2="21" y2="12" />
-    <path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z" />
-  </svg>
-);
-
-export const IconHardDrive = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="3" y="13" width="18" height="7" rx="2" />
-    <path d="M5.5 13 7.5 5.5A2 2 0 0 1 9.4 4h5.2a2 2 0 0 1 1.9 1.5L18.5 13" />
-    <circle cx="7.5" cy="16.5" r="0.8" fill="currentColor" stroke="none" />
-  </svg>
-);
-
-export const IconServer = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="3" y="4" width="18" height="6.5" rx="2" />
-    <rect x="3" y="13.5" width="18" height="6.5" rx="2" />
-    <circle cx="7" cy="7.25" r="0.9" fill="currentColor" stroke="none" />
-    <circle cx="7" cy="16.75" r="0.9" fill="currentColor" stroke="none" />
-  </svg>
-);
-
-export const IconRotate = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <rect x="5" y="3" width="10" height="15" rx="2" />
-    <path d="M19 10v5a4 4 0 0 1-4 4h-2" />
-    <polyline points="15 17 13 19 15 21" />
-  </svg>
-);
-
-export const IconInfo = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <circle cx="12" cy="12" r="9" />
-    <line x1="12" y1="16" x2="12" y2="11.5" />
-    <circle cx="12" cy="8.2" r="0.8" fill="currentColor" stroke="none" />
-  </svg>
-);
-
-export const IconEdit = ({ size = 17, strokeWidth = 1.75, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M12 20h9" />
-    <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4 11.5-11.5Z" />
-  </svg>
-);
-
-export const IconDownload = ({ size = 16, strokeWidth = 1.8, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-    <polyline points="7 10 12 15 17 10" />
-    <line x1="12" y1="15" x2="12" y2="3" />
-  </svg>
-);
-
-export const IconUpload = ({ size = 16, strokeWidth = 1.8, className }: IconProps) => (
-  <svg {...base(size, strokeWidth, className)}>
-    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-    <polyline points="17 8 12 3 7 8" />
-    <line x1="12" y1="3" x2="12" y2="15" />
-  </svg>
-);
+export const IconSidebar = icon([['r', 3, 4, 18, 16, 3], 'M9 4v16'], 18);
+export const IconSearch = icon([['c', 11, 11, 7], 'M16.65 16.65L21 21'], 18);
+export const IconPlus = icon(['M12 5v14M5 12h14'], 18, 1.9);
+export const IconBack = icon(['M15 18l-6-6 6-6'], 18, 1.85);
+export const IconChevronRight = icon(['M9 18l6-6-6-6'], 15, 1.8);
+export const IconClose = icon(['M18 6L6 18M6 6l12 12'], 18, 1.8);
+export const IconDoc = icon(['M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9 13h6M9 17h4'], 18, 1.7);
+export const IconFolder = icon(['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'], 18, 1.7);
+export const IconBoard = icon([['r', 3, 4, 18, 16, 2.5], ['c', 9, 10, 2], 'M14 9l3 3-3 3M7 16c2-2 4-2 6 0'], 18, 1.7);
+export const IconDatabase = icon([['r', 3, 4, 18, 16, 2.5], 'M3 9h18M3 14.5h18M9.5 9v11'], 18, 1.7);
+export const IconPin = icon(['M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z'], 17, 1.7);
+export const IconClock = icon([['c', 12, 12, 9], 'M12 7v5l3.5 2'], 17, 1.7);
+export const IconTrash = icon(['M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6'], 17, 1.7);
+export const IconSettings = icon([['c', 12, 12, 3], 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z'], 18, 1.7);
+export const IconGrid = icon([['r', 3, 3, 7.5, 7.5, 1.5], ['r', 13.5, 3, 7.5, 7.5, 1.5], ['r', 3, 13.5, 7.5, 7.5, 1.5], ['r', 13.5, 13.5, 7.5, 7.5, 1.5]]);
+export const IconList = icon(['M8 6h13M8 12h13M8 18h13', ['c', 4, 6, 1, 'current'], ['c', 4, 12, 1, 'current'], ['c', 4, 18, 1, 'current']]);
+export const IconMore = icon([['c', 5, 12, 1.4, 'current'], ['c', 12, 12, 1.4, 'current'], ['c', 19, 12, 1.4, 'current']], 18, 1.8);
+export const IconPalette = icon([['c', 12, 12, 9], ['c', 9.5, 9, 1.1, 'current'], ['c', 14.5, 9, 1.1, 'current'], ['c', 8, 13.5, 1.1, 'current'], ['c', 15, 14, 1.6, 'current']], 18, 1.7);
+export const IconInspector = icon([['r', 3, 4, 18, 16, 3], 'M15 4v16'], 18);
+export const IconHistory = icon(['M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3.5 2'], 17, 1.7);
+export const IconImage = icon([['r', 3, 4, 18, 16, 2.5], ['c', 8.5, 9.5, 1.5], 'M21 16l-5.5-5.5L7 19'], 17, 1.7);
+export const IconSparkle = icon(['M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z'], 17, 1.7);
+export const IconUndo = icon(['M9 14L4 9l5-5M20 20v-7a4 4 0 0 0-4-4H4'], 17, 1.8);
+export const IconRedo = icon(['M15 14l5-5-5-5M4 20v-7a4 4 0 0 1 4-4h12'], 17, 1.8);
+export const IconCheck = icon(['M20 6L9 17l-5-5'], 16, 2.2);
+export const IconCopy = icon([['r', 9, 9, 11, 11, 2], 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'], 16);
+export const IconShare = icon(['M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M16 6l-4-4-4 4M12 2v13']);
+export const IconKanban = icon([['r', 3, 4, 5, 15, 1.2], ['r', 9.5, 4, 5, 10, 1.2], ['r', 16, 4, 5, 13, 1.2]], 16);
+export const IconKeyboardHide = icon([['r', 3, 4, 18, 11, 2], 'M7 8h.01M11 8h.01M15 8h.01M8 12h8M9 18l3 3 3-3']);
+export const IconArrowUp = icon(['M12 19V5M6 11l6-6 6 6'], 16, 1.9);
+export const IconArrowDown = icon(['M12 5v14M6 13l6 6 6-6'], 16, 1.9);
+export const IconCode = icon(['M16 18l6-6-6-6M8 6l-6 6 6 6'], 16, 1.8);
+export const IconLink = icon(['M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'], 16, 1.8);
+export const IconRestore = icon(['M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5'], 16, 1.8);
+export const IconCursor = icon(['M5 3l14 7.5-6.2 1.8-2.6 6.2z']);
+export const IconHand = icon(['M18 11V6a2 2 0 0 0-4 0v4M14 10V4a2 2 0 0 0-4 0v6M10 10.5V6a2 2 0 0 0-4 0v8M6 12a2 2 0 0 0-2 2v1a7 7 0 0 0 14 0v-4a2 2 0 0 0-4 0']);
+export const IconPen = icon(['M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z']);
+export const IconRect = icon([['r', 4, 5, 16, 14, 2.5]]);
+export const IconCircle = icon([['c', 12, 12, 8]]);
+export const IconDiamond = icon(['M12 3l9 9-9 9-9-9z']);
+export const IconArrowUpRight = icon(['M6 18L18 6M9 6h9v9']);
+export const IconSlashLine = icon(['M5 19L19 5']);
+export const IconType = icon(['M4 7V4h16v3M9 20h6M12 4v16']);
+export const IconStickyNote = icon(['M15.5 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3ZM15 3v6h6']);
+export const IconEraser = icon(['m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21M22 21H7M5 11l9 9']);
+export const IconCloud = icon(['M17.5 19H7a4.5 4.5 0 0 1-.5-8.97A6 6 0 0 1 18.2 9.1 4 4 0 0 1 17.5 19Z']);
+export const IconSync = icon(['M21 12a9 9 0 0 0-15.5-6.36L3 8M3 3v5h5M3 12a9 9 0 0 0 15.5 6.36L21 16M21 21v-5h-5']);
+export const IconShield = icon(['M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3ZM9.5 12.2L11.3 14 15 10']);
+export const IconSliders = icon(['M4 6h16M4 12h16M4 18h16', ['c', 9, 6, 2, 'var(--bg-popover)'], ['c', 15, 12, 2, 'var(--bg-popover)'], ['c', 10, 18, 2, 'var(--bg-popover)']]);
+export const IconGlobe = icon([['c', 12, 12, 9], 'M3 12h18M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z']);
+export const IconHardDrive = icon([['r', 3, 13, 18, 7, 2], 'M5.5 13 7.5 5.5A2 2 0 0 1 9.4 4h5.2a2 2 0 0 1 1.9 1.5L18.5 13', ['c', 7.5, 16.5, 0.8, 'current']]);
+export const IconServer = icon([['r', 3, 4, 18, 6.5, 2], ['r', 3, 13.5, 18, 6.5, 2], ['c', 7, 7.25, 0.9, 'current'], ['c', 7, 16.75, 0.9, 'current']]);
+export const IconEdit = icon(['M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4 11.5-11.5Z']);
+export const IconDownload = icon(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'], 16, 1.8);
+export const IconUpload = icon(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12'], 16, 1.8);
 
 export const IconFolioFolder = () => (
   <svg width="56" height="44" viewBox="0 0 56 44" fill="none" aria-hidden="true">

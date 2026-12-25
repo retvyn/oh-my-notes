@@ -56,7 +56,7 @@ impl R<'_> {
                 e.menu = None;
                 e.core.block_sel = None;
                 e.core.cell_sel = None;
-                e.core.sel = Selection::caret(Pos::new(id, e.core.len_of(id)));
+                e.core.set_single_sel(Selection::caret(Pos::new(id, e.core.len_of(id))));
                 cx.notify();
             })))
             .children(self.ed.cat_entries.iter().filter(|e| e.id != TITLE).enumerate().map(|(i, h)| {

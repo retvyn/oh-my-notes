@@ -14,12 +14,14 @@ use gpui::{prelude::FluentBuilder, *};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) const MAX_EMBED_DEPTH: usize = 1;
-const SUMMARY_MAX_BYTES: u64 = 512 * 1024;
+const SUMMARY_MAX_BYTES: u64 = 32 * 1024;
+const FULL_SUMMARY_MAX_BYTES: u64 = 512 * 1024;
 const EXCERPT_CHARS: usize = 160;
 
 fn pick(en: &'static str, zh: &'static str) -> &'static str {
@@ -39,12 +41,7 @@ pub(crate) enum EmbedTargetKind {
 }
 
 pub(crate) fn target_kind(path: &Path) -> EmbedTargetKind {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("md" | "markdown" | "mdown" | "mdx") => EmbedTargetKind::Markdown,
         Some("xml") => EmbedTargetKind::DocxXml,
         Some("excalidraw") => EmbedTargetKind::Excalidraw,
@@ -76,10 +73,7 @@ fn allowed_embed_roots(doc_dir: Option<&Path>, library_root: &Path, store: Optio
 }
 
 fn path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
-    let Ok(canon) = path.fs_canonicalize() else {
-        return false;
-    };
-    roots.iter().any(|r| canon.starts_with(r))
+    path.fs_canonicalize().is_ok_and(|canon| roots.iter().any(|r| canon.starts_with(r)))
 }
 
 pub(crate) fn resolve_embed_path_with_store(
@@ -105,11 +99,9 @@ pub(crate) fn resolve_embed_path_with_store(
         .and_then(|st| doc_dir.and_then(|d| st.folder_of_path(d)).and_then(|k| st.top_path(&k)))
         .unwrap_or_else(|| library_root.to_path_buf());
     resolve_embed_path_in_roots(clean, doc_dir, &space_root, &roots).or_else(|| {
-        if space_root != library_root {
-            resolve_embed_path_in_roots(clean, doc_dir, library_root, &roots)
-        } else {
-            None
-        }
+        (space_root != library_root)
+            .then(|| resolve_embed_path_in_roots(clean, doc_dir, library_root, &roots))
+            .flatten()
     })
 }
 
@@ -119,17 +111,14 @@ fn resolve_embed_path_in_roots(
     library_root: &Path,
     roots: &[PathBuf],
 ) -> Option<PathBuf> {
+    let valid_doc = |p: &Path| p.fs_is_file() && fdl_core::markdown::is_embed_doc_path(p) && path_within_roots(p, roots);
     let direct = PathBuf::from(clean);
-    if direct.fs_is_absolute()
-        && direct.fs_is_file()
-        && fdl_core::markdown::is_embed_doc_path(&direct)
-        && path_within_roots(&direct, roots)
-    {
+    if direct.fs_is_absolute() && valid_doc(&direct) {
         return Some(direct);
     }
     if let Some(dir) = doc_dir {
         let rel = dir.join(clean);
-        if rel.fs_is_file() && fdl_core::markdown::is_embed_doc_path(&rel) && path_within_roots(&rel, roots) {
+        if valid_doc(&rel) {
             return Some(rel);
         }
         if let Some(found) = fdl_core::markdown::resolve_embed_target(clean, dir, Some(library_root))
@@ -139,21 +128,11 @@ fn resolve_embed_path_in_roots(
         }
     }
     let from_lib = library_root.join(clean.trim_start_matches('/'));
-    if from_lib.fs_is_file() && fdl_core::markdown::is_embed_doc_path(&from_lib) && path_within_roots(&from_lib, roots) {
+    if valid_doc(&from_lib) {
         return Some(from_lib);
     }
     fdl_core::markdown::resolve_embed_target(clean, library_root, Some(library_root))
         .filter(|found| path_within_roots(found, roots))
-}
-
-#[cfg(test)]
-pub(crate) fn resolve_embed_path(target: &str, doc_dir: Option<&Path>, library_root: &Path) -> Option<PathBuf> {
-    let clean = target.trim();
-    if clean.is_empty() {
-        return None;
-    }
-    let roots = allowed_embed_roots(doc_dir, library_root, None);
-    resolve_embed_path_in_roots(clean, doc_dir, library_root, &roots)
 }
 
 pub(crate) fn is_embed_target_encrypted(path: &Path) -> bool {
@@ -164,9 +143,7 @@ pub(crate) fn is_embed_target_locked(path: &Path, target: &str, store: Option<&S
     if fdl_core::lock::lock_flag(path) {
         return true;
     }
-    let Some(st) = store else {
-        return false;
-    };
+    let Some(st) = store else { return false };
     if !target.is_empty() && st.is_locked(target) {
         return true;
     }
@@ -176,16 +153,10 @@ pub(crate) fn is_embed_target_locked(path: &Path, target: &str, store: Option<&S
         }
         if let Some(top) = st.top_path(&key) {
             let rel_path = path.strip_prefix(&top).ok().map(Path::to_path_buf).or_else(|| {
-                let p = path.fs_canonicalize().ok()?;
-                let t = top.fs_canonicalize().ok()?;
-                p.strip_prefix(&t).ok().map(Path::to_path_buf)
+                path.fs_canonicalize().ok()?.strip_prefix(top.fs_canonicalize().ok()?).ok().map(Path::to_path_buf)
             });
             if let Some(rel_path) = rel_path {
-                let rel = rel_path
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/");
+                let rel = rel_path.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
                 let found = st.listed(|tops| {
                     tops.iter()
                         .filter(|r| r.0 == key)
@@ -193,9 +164,7 @@ pub(crate) fn is_embed_target_locked(path: &Path, target: &str, store: Option<&S
                         .find(|e| e.meta.rel == rel)
                         .map(|e| e.id.clone())
                 });
-                if let Some(id) = found
-                    && st.is_locked(&id)
-                {
+                if let Some(id) = found && st.is_locked(&id) {
                     return true;
                 }
             }
@@ -217,16 +186,12 @@ pub(crate) struct EmbedSummary {
 fn trim_excerpt(text: &str) -> String {
     let mut out = String::new();
     let mut count = 0usize;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
+    for line in text.lines().map(str::trim).filter(|t| !t.is_empty()) {
         if !out.is_empty() {
             out.push(' ');
             count += 1;
         }
-        for ch in t.chars() {
+        for ch in line.chars() {
             if count >= EXCERPT_CHARS {
                 out.push('…');
                 return out;
@@ -258,124 +223,75 @@ pub(crate) fn load_embed_summary_with_store(
     load_embed_summary_from_path(&path, fallback_title)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn load_embed_summary(embed: &EmbedBlock, doc_dir: Option<&Path>, library_root: &Path) -> EmbedSummary {
-    load_embed_summary_with_store(embed, doc_dir, library_root, None)
+fn read_prefix(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let file = fdl_core::vfs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 fn load_embed_summary_from_path(path: &Path, fallback_title: String) -> EmbedSummary {
-    let path = path.to_path_buf();
-    let kind = target_kind(&path);
-    if fdl_core::doc_crypto::is_encrypted_ext(&path) {
-        return EmbedSummary {
-            title: fallback_title,
-            excerpt: pick("Encrypted document — open to unlock", "已加密文档 — 请打开后解锁").to_string(),
-            kind,
-            path: Some(path),
-            missing: false,
-            encrypted: true,
-        };
+    let canon = path.fs_canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let kind = target_kind(&canon);
+    let make = |title: String, excerpt: String, encrypted: bool| EmbedSummary {
+        title,
+        excerpt,
+        kind,
+        path: Some(canon.clone()),
+        missing: false,
+        encrypted,
+    };
+    if fdl_core::doc_crypto::is_encrypted_ext(&canon) {
+        return make(fallback_title, pick("Encrypted document — open to unlock", "已加密文档 — 请打开后解锁").to_string(), true);
     }
-    let Ok(bytes) = fdl_core::store::read_bounded(&path, SUMMARY_MAX_BYTES) else {
-        return EmbedSummary {
-            title: fallback_title,
-            excerpt: pick("Unable to read embedded document", "无法读取嵌入文档").to_string(),
-            kind,
-            path: Some(path),
-            missing: false,
-            encrypted: false,
-        };
+    let bytes_res = if kind == EmbedTargetKind::Markdown {
+        read_prefix(&canon, SUMMARY_MAX_BYTES).map_err(anyhow::Error::from)
+    } else {
+        fdl_core::store::read_bounded(&canon, FULL_SUMMARY_MAX_BYTES)
+    };
+    let Ok(bytes) = bytes_res else {
+        return make(fallback_title, pick("Unable to read embedded document", "无法读取嵌入文档").to_string(), false);
     };
     if fdl_core::doc_crypto::is_encrypted_bytes(&bytes) {
-        return EmbedSummary {
-            title: fallback_title,
-            excerpt: pick("Encrypted document — open to unlock", "已加密文档 — 请打开后解锁").to_string(),
-            kind,
-            path: Some(path),
-            missing: false,
-            encrypted: true,
-        };
+        return make(fallback_title, pick("Encrypted document — open to unlock", "已加密文档 — 请打开后解锁").to_string(), true);
     }
     let text = String::from_utf8_lossy(&bytes);
+    let stem_title = || {
+        canon
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| fallback_title.clone())
+    };
     match kind {
         EmbedTargetKind::DocxXml => match fdl_core::docxml::parse(&text) {
             Ok(doc) => {
                 let t = doc.title.text.trim();
                 let title = if t.is_empty() { fallback_title } else { t.to_string() };
-                EmbedSummary {
-                    title,
-                    excerpt: trim_excerpt(&doc.plain_text()),
-                    kind,
-                    path: Some(path),
-                    missing: false,
-                    encrypted: false,
-                }
+                make(title, trim_excerpt(&doc.plain_text()), false)
             }
-            Err(_) => EmbedSummary {
-                title: fallback_title,
-                excerpt: String::new(),
-                kind,
-                path: Some(path),
-                missing: false,
-                encrypted: false,
-            },
+            Err(_) => make(fallback_title, String::new(), false),
         },
         EmbedTargetKind::Markdown => {
-            let doc = fdl_core::markdown::parse_file(&text, &fallback_title, path.parent());
-            let title = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or(fallback_title);
-            EmbedSummary {
-                title,
-                excerpt: trim_excerpt(&doc.plain_text()),
-                kind,
-                path: Some(path),
-                missing: false,
-                encrypted: false,
-            }
+            let doc = fdl_core::markdown::parse_file(&text, &fallback_title, canon.parent());
+            make(stem_title(), trim_excerpt(&doc.plain_text()), false)
         }
         EmbedTargetKind::Excalidraw => {
-            let title = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or(fallback_title);
             let excerpt = match Board::from_scene(&text, EMBED_DEFAULT_HEIGHT) {
                 Some(bd) => {
                     let pt = trim_excerpt(&bd.plain_text());
                     if pt.is_empty() {
-                        format!(
-                            "{} {}",
-                            bd.elements.len(),
-                            pick("whiteboard elements", "个画板元素")
-                        )
+                        format!("{} {}", bd.elements.len(), pick("whiteboard elements", "个画板元素"))
                     } else {
                         pt
                     }
                 }
                 None => pick("Excalidraw whiteboard", "白板文件").to_string(),
             };
-            EmbedSummary {
-                title,
-                excerpt,
-                kind,
-                path: Some(path),
-                missing: false,
-                encrypted: false,
-            }
+            make(stem_title(), excerpt, false)
         }
-        EmbedTargetKind::Unknown => EmbedSummary {
-            title: fallback_title,
-            excerpt: String::new(),
-            kind,
-            path: Some(path),
-            missing: false,
-            encrypted: false,
-        },
+        EmbedTargetKind::Unknown => make(fallback_title, String::new(), false),
     }
 }
 
@@ -389,18 +305,12 @@ fn ensure_embed_writable(path: &Path, target: &str, store: Option<&SharedStore>)
     Ok(())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    ensure_embed_writable(path, "", None)?;
-    let parent = path.parent().ok_or_else(|| anyhow::anyhow!("Invalid target path"))?;
-    fdl_core::vfs::create_dir_all(parent)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
-    let tmp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    fdl_core::vfs::write(&tmp, bytes)?;
-    if let Err(err) = fdl_core::zip_io::replace_file(&tmp, path) {
-        let _ = fdl_core::vfs::remove_file(&tmp);
-        return Err(err.into());
+fn write_checked_atomic(path: &Path, target: &str, store: Option<&SharedStore>, bytes: &[u8]) -> anyhow::Result<()> {
+    ensure_embed_writable(path, target, store)?;
+    if let Some(parent) = path.parent() {
+        fdl_core::vfs::create_dir_all(parent)?;
     }
-    Ok(())
+    fdl_core::remote::write_atomic(path, bytes)
 }
 
 fn save_embedded_doc_checked(
@@ -429,12 +339,7 @@ fn save_embedded_doc_checked(
     } else {
         fdl_core::docxml::serialize(doc).into_bytes()
     };
-    atomic_write(path, &bytes)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn save_embedded_doc(path: &Path, doc: &Document, is_markdown: bool, library_root: &Path) -> anyhow::Result<()> {
-    save_embedded_doc_checked(path, "", doc, is_markdown, library_root, None)
+    write_checked_atomic(path, target, store, &bytes)
 }
 
 fn save_embedded_board_checked(
@@ -444,43 +349,76 @@ fn save_embedded_board_checked(
     library_root: &Path,
     store: Option<&SharedStore>,
 ) -> anyhow::Result<()> {
-    ensure_embed_writable(path, target, store)?;
-    let json = board.file_json_in(library_root);
-    atomic_write(path, json.as_bytes())
+    write_checked_atomic(path, target, store, board.file_json_in(library_root).as_bytes())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn save_embedded_board(path: &Path, board: &Board, library_root: &Path) -> anyhow::Result<()> {
-    save_embedded_board_checked(path, "", board, library_root, None)
+fn flush_doc_surface(
+    child: &Entity<Editor>,
+    path: &Path,
+    target: &str,
+    is_md: bool,
+    library_root: &Path,
+    saved_gen: &Cell<u64>,
+    disk_mtime: &Cell<u64>,
+    force: bool,
+    cx: &mut App,
+) -> anyhow::Result<bool> {
+    if child.read(cx).read_only {
+        return Ok(false);
+    }
+    let cur_gen = child.read(cx).core.generation;
+    if !force && cur_gen == saved_gen.get() {
+        return Ok(false);
+    }
+    let store = cx.try_global::<SharedStore>().cloned();
+    let committed = child.read(cx).core.committed_doc();
+    save_embedded_doc_checked(path, target, committed.as_ref(), is_md, library_root, store.as_ref())?;
+    saved_gen.set(cur_gen);
+    if let Some((_, m)) = fdl_core::vfs::file_times(path) {
+        disk_mtime.set(m);
+    }
+    crate::cloud::Cloud::saved(path, cx);
+    Ok(true)
+}
+
+fn flush_doc_and_notify(
+    host: &mut Editor,
+    child: &Entity<Editor>,
+    path: &Path,
+    target: &str,
+    is_md: bool,
+    library_root: &Path,
+    saved_gen: &Cell<u64>,
+    disk_mtime: &Cell<u64>,
+    force: bool,
+    cx: &mut Context<Editor>,
+) {
+    match flush_doc_surface(child, path, target, is_md, library_root, saved_gen, disk_mtime, force, cx) {
+        Ok(true) => cx.emit(EditorEvent::LibraryChanged),
+        Ok(false) => {}
+        Err(e) => {
+            log::error!("embedded doc save failed {}: {e:#}", path.display());
+            host.toast_kind(
+                crate::ui::ToastKind::Error,
+                &crate::localized_format!("保存失败：{}", "Could not save: {}", crate::settings::diagnostic(&e.to_string())),
+                cx,
+            );
+        }
+    }
 }
 
 pub(crate) fn clamp_embed_height(h: f32) -> f32 {
-    if !h.is_finite() {
-        return EMBED_DEFAULT_HEIGHT;
-    }
-    h.clamp(EMBED_MIN_HEIGHT, EMBED_MAX_HEIGHT)
+    if h.is_finite() { h.clamp(EMBED_MIN_HEIGHT, EMBED_MAX_HEIGHT) } else { EMBED_DEFAULT_HEIGHT }
 }
 
 pub(crate) fn embed_to_link_block_with_id(embed: &EmbedBlock, resolved_id: Option<&str>) -> Block {
-    let title = embed.display_title();
     let mut rt = RichText::default();
     let inline = fdl_core::docxml::to_inline(InlineKind::DocLink(InlineDocLink {
         id: resolved_id.unwrap_or(&embed.target).to_string(),
-        title,
+        title: embed.display_title(),
     }));
-    rt.push(
-        "\u{fffc}",
-        Marks {
-            inline: Some(inline),
-            ..Marks::default()
-        },
-    );
+    rt.push("\u{fffc}", Marks { inline: Some(inline), ..Marks::default() });
     Block::new(crate::model::BlockKind::Text, rt)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn embed_to_link_block(embed: &EmbedBlock) -> Block {
-    embed_to_link_block_with_id(embed, None)
 }
 
 pub(crate) fn create_embed_block(target: &str, title: Option<&str>, view: EmbedView) -> Block {
@@ -532,46 +470,37 @@ pub(crate) struct EmbedUi {
     pub ancestors: HashSet<PathBuf>,
 }
 
+fn insert_ancestor(set: &mut HashSet<PathBuf>, path: &Path) {
+    set.insert(path.to_path_buf());
+    if let Ok(canon) = path.fs_canonicalize() {
+        set.insert(canon);
+    }
+}
+
 impl EmbedUi {
     pub fn with_guard(depth: usize, ancestors: HashSet<PathBuf>) -> Self {
-        Self {
-            depth,
-            ancestors,
-            ..Default::default()
-        }
+        Self { depth, ancestors, ..Default::default() }
     }
 
     pub fn set_self_path(&mut self, path: &Path) {
-        self.ancestors
-            .insert(path.fs_canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+        insert_ancestor(&mut self.ancestors, path);
         self.synced.set(None);
     }
 
-    pub fn sync_key(&self) -> Option<(u64, bool, u64)> {
-        self.synced.get()
-    }
-
-    pub fn mark_synced(&self, key: (u64, bool, u64)) {
-        self.synced.set(Some(key));
-    }
+    pub fn sync_key(&self) -> Option<(u64, bool, u64)> { self.synced.get() }
+    pub fn mark_synced(&self, key: (u64, bool, u64)) { self.synced.set(Some(key)); }
 
     pub fn is_cyclic(&self, target_path: Option<&Path>) -> bool {
-        target_path.is_some_and(|p| {
-            let norm = p.fs_canonicalize().unwrap_or_else(|_| p.to_path_buf());
-            self.ancestors.contains(&norm) || self.ancestors.contains(p)
-        })
+        target_path.is_some_and(|p| self.ancestors.contains(p))
     }
 
     pub fn allows_preview(&self, target_path: Option<&Path>) -> bool {
-        if self.depth >= MAX_EMBED_DEPTH {
-            return false;
-        }
-        !self.is_cyclic(target_path)
+        self.depth < MAX_EMBED_DEPTH && !self.is_cyclic(target_path)
     }
 
     pub fn child_guard(&self, target_path: &Path) -> (usize, HashSet<PathBuf>) {
         let mut next = self.ancestors.clone();
-        next.insert(target_path.fs_canonicalize().unwrap_or_else(|_| target_path.to_path_buf()));
+        insert_ancestor(&mut next, target_path);
         (self.depth.saturating_add(1), next)
     }
 
@@ -600,9 +529,7 @@ impl EmbedUi {
         self.summary_gen.set(self.summary_gen.get().wrapping_add(1));
     }
 
-    pub fn invalidate_sync(&self) {
-        self.synced.set(None);
-    }
+    pub fn invalidate_sync(&self) { self.synced.set(None); }
 
     pub fn invalidate_cache(&mut self) {
         self.summaries.borrow_mut().clear();
@@ -620,24 +547,15 @@ impl EmbedUi {
                 let er = ed.read(cx);
                 (!er.read_only && er.core.generation != saved_gen.get()) || er.has_aux_unsaved(cx)
             }
-            EmbedSurface::Board(bv, _, _, dirty) => {
-                dirty.get() || bv.read(cx).has_unsaved_drawer()
-            }
+            EmbedSurface::Board(bv, _, _, dirty) => dirty.get() || bv.read(cx).has_unsaved_drawer(),
         })
     }
 
-    pub fn summary_gen(&self) -> u64 {
-        self.summary_gen.get()
-    }
+    pub fn summary_gen(&self) -> u64 { self.summary_gen.get() }
 
     pub fn start_height_drag(&mut self, block: BlockId, start_y: f32, start_h: f32) {
         let h = clamp_embed_height(start_h);
-        self.height_drag = Some(EmbedHeightDrag {
-            block,
-            start_y,
-            start_h: h,
-            live_h: h,
-        });
+        self.height_drag = Some(EmbedHeightDrag { block, start_y, start_h: h, live_h: h });
     }
 
     pub fn update_height_drag(&mut self, cur_y: f32) -> Option<f32> {
@@ -659,10 +577,9 @@ impl EmbedUi {
         }
         if self.surface_gen > 0 {
             for &id in self.surfaces.keys() {
-                if self.height_drag.is_some_and(|d| d.block == id) {
-                    continue;
+                if self.height_drag.is_none_or(|d| d.block != id) {
+                    out.push((id, self.surface_gen.wrapping_mul(0x9e37_79b9) | 1));
                 }
-                out.push((id, self.surface_gen.wrapping_mul(0x9e37_79b9) | 1));
             }
         }
         out
@@ -698,29 +615,12 @@ impl EmbedUi {
                     child.save_board_notes(cx);
                     child.save_embeds(cx);
                 });
-                let read_only = ed.read(cx).read_only;
-                let cur_gen = ed.read(cx).core.generation;
-                if !read_only
-                    && cur_gen != saved_gen.get()
-                    && !is_embed_target_encrypted(&path)
+                if !is_embed_target_encrypted(&path)
                     && !is_embed_target_locked(&path, &target, store.as_ref())
+                    && let Err(e) = flush_doc_surface(&ed, &path, &target, is_md, library_root, &saved_gen, &disk_mtime, false, cx)
                 {
-                    let committed = ed.read(cx).core.committed_doc();
-                    match save_embedded_doc_checked(&path, &target, committed.as_ref(), is_md, library_root, store.as_ref()) {
-                        Ok(()) => {
-                            saved_gen.set(cur_gen);
-                            if let Some((_, m)) = fdl_core::vfs::file_times(&path) {
-                                disk_mtime.set(m);
-                            }
-                            crate::cloud::Cloud::saved(&path, cx);
-                        }
-                        Err(e) => {
-                            log::error!("embedded doc save failed {}: {e:#}", path.display());
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
+                    log::error!("embedded doc save failed {}: {e:#}", path.display());
+                    first_err.get_or_insert(e);
                 }
             }
             if let Some((bv, path, target, dirty)) = board_item {
@@ -738,9 +638,7 @@ impl EmbedUi {
                         }
                         Err(e) => {
                             log::error!("embedded board save failed {}: {e:#}", path.display());
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
+                            first_err.get_or_insert(e);
                         }
                     }
                 }
@@ -764,24 +662,17 @@ impl EmbedUi {
     ) {
         let store = cx.try_global::<SharedStore>().cloned();
         let resolved = resolve_embed_path_with_store(&embed.target, doc_dir, library_root, store.as_ref());
-        if embed.view != EmbedView::Preview || !self.allows_preview(resolved.as_deref()) {
+        let canon = resolved.as_ref().map(|p| p.fs_canonicalize().unwrap_or_else(|_| p.clone()));
+        if embed.view != EmbedView::Preview
+            || !self.allows_preview(canon.as_deref())
+            || resolved.as_ref().is_none_or(|p| is_embed_target_encrypted(p))
+        {
             if self.surfaces.remove(&id).is_some() {
                 self.surface_gen = self.surface_gen.wrapping_add(1);
             }
             return;
         }
-        let Some(path) = resolved else {
-            if self.surfaces.remove(&id).is_some() {
-                self.surface_gen = self.surface_gen.wrapping_add(1);
-            }
-            return;
-        };
-        if is_embed_target_encrypted(&path) {
-            if self.surfaces.remove(&id).is_some() {
-                self.surface_gen = self.surface_gen.wrapping_add(1);
-            }
-            return;
-        }
+        let path = resolved.unwrap();
         let effective_read_only = read_only || is_embed_target_locked(&path, &embed.target, store.as_ref());
         let key = path.to_string_lossy().into_owned();
         if let Some((k, surface, _)) = self.surfaces.get(&id)
@@ -793,25 +684,14 @@ impl EmbedUi {
                     if ed.read(cx).read_only != effective_read_only {
                         ed.update(cx, |child, cx| child.set_read_only(effective_read_only, cx));
                     }
-                    let clean = ed.read(cx).core.generation == saved_gen.get();
-                    if clean
+                    if ed.read(cx).core.generation == saved_gen.get()
                         && let Some((_, now_m)) = fdl_core::vfs::file_times(p)
                         && now_m != disk_mtime.get()
                         && let Ok(bytes) = fdl_core::store::read_bounded(p, 8 * 1024 * 1024)
                         && !fdl_core::doc_crypto::is_encrypted_bytes(&bytes)
                     {
                         let text = String::from_utf8_lossy(&bytes);
-                        let parsed = if *is_md {
-                            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-                            let mut d = fdl_core::markdown::parse_file(&text, stem, p.parent());
-                            if let Some(dir) = p.parent() {
-                                fdl_core::markdown::wiki_images(&mut d.blocks, dir, Some(library_root));
-                                fdl_core::markdown::wiki_embeds_resolve(&mut d.blocks, dir, Some(library_root));
-                            }
-                            Some(d)
-                        } else {
-                            fdl_core::docxml::parse(&text).ok()
-                        };
+                        let parsed = parse_embed_doc(&text, p, *is_md, library_root);
                         if let Some(doc) = parsed {
                             disk_mtime.set(now_m);
                             ed.update(cx, |child, cx| {
@@ -832,9 +712,7 @@ impl EmbedUi {
             return;
         }
         let kind = target_kind(&path);
-        let Ok(bytes) = fdl_core::store::read_bounded(&path, 8 * 1024 * 1024) else {
-            return;
-        };
+        let Ok(bytes) = fdl_core::store::read_bounded(&path, 8 * 1024 * 1024) else { return };
         if fdl_core::doc_crypto::is_encrypted_bytes(&bytes) {
             return;
         }
@@ -844,20 +722,7 @@ impl EmbedUi {
         match kind {
             EmbedTargetKind::DocxXml | EmbedTargetKind::Markdown => {
                 let is_md = kind == EmbedTargetKind::Markdown;
-                let doc = if is_md {
-                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-                    let mut d = fdl_core::markdown::parse_file(&text, stem, path.parent());
-                    if let Some(dir) = path.parent() {
-                        fdl_core::markdown::wiki_images(&mut d.blocks, dir, Some(library_root));
-                        fdl_core::markdown::wiki_embeds_resolve(&mut d.blocks, dir, Some(library_root));
-                    }
-                    d
-                } else {
-                    match fdl_core::docxml::parse(&text) {
-                        Ok(d) => d,
-                        Err(_) => return,
-                    }
-                };
+                let Some(doc) = parse_embed_doc(&text, &path, is_md, library_root) else { return };
                 let modified = fdl_core::vfs::file_times(&path).map_or(0, |(_, m)| m);
                 let child_dir = path.parent().map(Path::to_path_buf);
                 let child_path = path.clone();
@@ -885,76 +750,27 @@ impl EmbedUi {
                 let sub = cx.subscribe_in(&ed, window, move |host, child, ev: &EditorEvent, _window, cx| match ev {
                     EditorEvent::Save => {
                         pending_save.borrow_mut().take();
-                        if child.update(cx, |c, cx| c.reject_read_only_edit(cx)) {
-                            return;
-                        }
-                        if child.read(cx).read_only {
-                            return;
-                        }
-                        let st = cx.try_global::<SharedStore>();
-                        let committed = child.read(cx).core.committed_doc();
-                        match save_embedded_doc_checked(&save_path, &target_sub, committed.as_ref(), is_md, &root_buf, st) {
-                            Ok(()) => {
-                                saved_gen_sub.set(child.read(cx).core.generation);
-                                if let Some((_, m)) = fdl_core::vfs::file_times(&save_path) {
-                                    disk_mtime_sub.set(m);
-                                }
-                                crate::cloud::Cloud::saved(&save_path, cx);
-                                cx.emit(EditorEvent::LibraryChanged);
-                            }
-                            Err(e) => {
-                                log::error!("embedded doc save failed {}: {e:#}", save_path.display());
-                                host.toast_kind(
-                                    crate::ui::ToastKind::Error,
-                                    &crate::localized_format!("保存失败：{}", "Could not save: {}", crate::settings::diagnostic(&e.to_string())),
-                                    cx,
-                                );
-                            }
+                        if !child.update(cx, |c, cx| c.reject_read_only_edit(cx)) {
+                            flush_doc_and_notify(host, child, &save_path, &target_sub, is_md, &root_buf, &saved_gen_sub, &disk_mtime_sub, true, cx);
                         }
                     }
                     EditorEvent::Changed => {
-                        if child.update(cx, |c, cx| c.reject_read_only_edit(cx)) {
+                        if child.update(cx, |c, cx| c.reject_read_only_edit(cx)) || child.read(cx).read_only {
                             return;
                         }
-                        if child.read(cx).read_only {
-                            return;
-                        }
-                        let child_w = child.downgrade();
-                        let save_path = save_path.clone();
-                        let target_sub = target_sub.clone();
-                        let root_buf = root_buf.clone();
-                        let saved_gen_sub = saved_gen_sub.clone();
-                        let disk_mtime_sub = disk_mtime_sub.clone();
+                        let (child_w, save_path, target_sub, root_buf, saved_gen_sub, disk_mtime_sub) = (
+                            child.downgrade(),
+                            save_path.clone(),
+                            target_sub.clone(),
+                            root_buf.clone(),
+                            saved_gen_sub.clone(),
+                            disk_mtime_sub.clone(),
+                        );
                         *pending_save.borrow_mut() = Some(cx.spawn(async move |host_w, cx| {
                             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                             let _ = host_w.update(cx, |host, cx| {
-                                let Some(ch) = child_w.upgrade() else { return };
-                                if ch.read(cx).read_only {
-                                    return;
-                                }
-                                let cur_gen = ch.read(cx).core.generation;
-                                if cur_gen == saved_gen_sub.get() {
-                                    return;
-                                }
-                                let st = cx.try_global::<SharedStore>();
-                                let committed = ch.read(cx).core.committed_doc();
-                                match save_embedded_doc_checked(&save_path, &target_sub, committed.as_ref(), is_md, &root_buf, st) {
-                                    Ok(()) => {
-                                        saved_gen_sub.set(cur_gen);
-                                        if let Some((_, m)) = fdl_core::vfs::file_times(&save_path) {
-                                            disk_mtime_sub.set(m);
-                                        }
-                                        crate::cloud::Cloud::saved(&save_path, cx);
-                                        cx.emit(EditorEvent::LibraryChanged);
-                                    }
-                                    Err(e) => {
-                                        log::error!("embedded doc autosave failed {}: {e:#}", save_path.display());
-                                        host.toast_kind(
-                                            crate::ui::ToastKind::Error,
-                                            &crate::localized_format!("保存失败：{}", "Could not save: {}", crate::settings::diagnostic(&e.to_string())),
-                                            cx,
-                                        );
-                                    }
+                                if let Some(ch) = child_w.upgrade() {
+                                    flush_doc_and_notify(host, &ch, &save_path, &target_sub, is_md, &root_buf, &saved_gen_sub, &disk_mtime_sub, false, cx);
                                 }
                             });
                         }));
@@ -971,9 +787,7 @@ impl EmbedUi {
                 self.surface_gen = self.surface_gen.wrapping_add(1);
             }
             EmbedTargetKind::Excalidraw => {
-                let Some(board) = Board::from_scene(&text, embed.clamped_height()) else {
-                    return;
-                };
+                let Some(board) = Board::from_scene(&text, embed.clamped_height()) else { return };
                 let view = cx.new(|cx| {
                     let mut bv = BoardView::new(Arc::new(board), None, window, cx);
                     if effective_read_only {
@@ -1041,6 +855,20 @@ impl EmbedUi {
     }
 }
 
+fn parse_embed_doc(text: &str, path: &Path, is_md: bool, library_root: &Path) -> Option<Document> {
+    if is_md {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let mut d = fdl_core::markdown::parse_file(text, stem, path.parent());
+        if let Some(dir) = path.parent() {
+            fdl_core::markdown::wiki_images(&mut d.blocks, dir, Some(library_root));
+            fdl_core::markdown::wiki_embeds_resolve(&mut d.blocks, dir, Some(library_root));
+        }
+        Some(d)
+    } else {
+        fdl_core::docxml::parse(text).ok()
+    }
+}
+
 fn target_icon_name(kind: EmbedTargetKind) -> &'static str {
     match kind {
         EmbedTargetKind::Excalidraw => "board",
@@ -1064,11 +892,13 @@ pub(crate) fn render_embed_hover_bar(
     let is_card = embed.view == EmbedView::Card || !can_preview;
     let is_preview = embed.view == EmbedView::Preview && can_preview;
 
-    let act_link = on_action.clone();
-    let act_card = on_action.clone();
-    let act_preview = on_action.clone();
-    let act_open = on_action.clone();
-    let act_delete = on_action;
+    let (act_link, act_card, act_preview, act_open, act_delete) = (
+        on_action.clone(),
+        on_action.clone(),
+        on_action.clone(),
+        on_action.clone(),
+        on_action,
+    );
 
     Toolbar::new(("embed-bar", id.0))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -1081,26 +911,20 @@ pub(crate) fn render_embed_hover_bar(
                     .editor_icon("view-text")
                     .label(pick("Link", "链接视图"))
                     .pressed(false)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |e, _, window, cx| {
-                            cx.stop_propagation();
-                            act_link(EmbedAction::ConvertToLink(id), e, window, cx);
-                        }),
-                    ),
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        act_link(EmbedAction::ConvertToLink(id), e, window, cx);
+                    })),
             )
             .child(
                 Toggle::new(("embed-v-card", id.0))
                     .editor_icon("view-card")
                     .label(pick("Card", "卡片视图"))
                     .pressed(is_card)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |e, _, window, cx| {
-                            cx.stop_propagation();
-                            act_card(EmbedAction::SwitchView(id, EmbedView::Card), e, window, cx);
-                        }),
-                    ),
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        act_card(EmbedAction::SwitchView(id, EmbedView::Card), e, window, cx);
+                    })),
             )
             .child(
                 Toggle::new(("embed-v-preview", id.0))
@@ -1108,15 +932,12 @@ pub(crate) fn render_embed_hover_bar(
                     .label(pick("Preview", "预览视图"))
                     .pressed(is_preview)
                     .disabled(!can_preview)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |e, _, window, cx| {
-                            cx.stop_propagation();
-                            if can_preview {
-                                act_preview(EmbedAction::SwitchView(id, EmbedView::Preview), e, window, cx);
-                            }
-                        }),
-                    ),
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        if can_preview {
+                            act_preview(EmbedAction::SwitchView(id, EmbedView::Preview), e, window, cx);
+                        }
+                    })),
             )
             .child(ButtonGroupSeparator::new())
         })
@@ -1126,26 +947,20 @@ pub(crate) fn render_embed_hover_bar(
                 .editor_icon("maximize")
                 .label(pick("Open", "打开"))
                 .disabled(summary.missing)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, window, cx| {
-                        cx.stop_propagation();
-                        act_open(EmbedAction::OpenTarget(id, target.clone(), path.clone()), e, window, cx);
-                    }),
-                ),
+                .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                    cx.stop_propagation();
+                    act_open(EmbedAction::OpenTarget(id, target.clone(), path.clone()), e, window, cx);
+                })),
         )
         .when(!read_only, |d| {
             d.child(ButtonGroupSeparator::new()).child(
                 Button::ghost(("embed-v-del", id.0))
                     .sized(ButtonSize::Sm)
                     .editor_icon("trash-2")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |e, _, window, cx| {
-                            cx.stop_propagation();
-                            act_delete(EmbedAction::Delete(id), e, window, cx);
-                        }),
-                    ),
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        act_delete(EmbedAction::Delete(id), e, window, cx);
+                    })),
             )
         })
         .into_any_element()
@@ -1192,13 +1007,10 @@ pub(crate) fn render_embed_card(
         .bg(Theme::bg_overlay())
         .hover(|s| s.border_color(Theme::primary()))
         .when(!summary.missing, |d| {
-            d.cursor_control().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |e, _, window, cx| {
-                    cx.stop_propagation();
-                    open_act(EmbedAction::OpenTarget(id, target.clone(), path.clone()), e, window, cx);
-                }),
-            )
+            d.cursor_control().on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                cx.stop_propagation();
+                open_act(EmbedAction::OpenTarget(id, target.clone(), path.clone()), e, window, cx);
+            }))
         })
         .child(
             div()
@@ -1264,15 +1076,7 @@ pub(crate) fn render_embed_card(
                         }),
                 ),
         )
-        .child(
-            div()
-                .absolute()
-                .top(px(6.))
-                .right(px(8.))
-                .invisible()
-                .group_hover(group, |s| s.visible())
-                .child(hover_bar),
-        )
+        .child(div().absolute().top(px(6.)).right(px(8.)).invisible().group_hover(group, |s| s.visible()).child(hover_bar))
         .into_any_element()
 }
 
@@ -1287,9 +1091,8 @@ pub(crate) fn render_embed_preview(
     cx: &mut Context<Editor>,
 ) -> AnyElement {
     let cyclic = ui.is_cyclic(summary.path.as_deref());
-    let guard_allows = ui.allows_preview(summary.path.as_deref());
-    let preview_allowed = guard_allows && !summary.encrypted;
-    if embed.view == EmbedView::Card || !preview_allowed || summary.missing {
+    let guard_allows = ui.depth < MAX_EMBED_DEPTH && !cyclic;
+    if embed.view == EmbedView::Card || !guard_allows || summary.encrypted || summary.missing {
         return render_embed_card(id, embed, summary, !guard_allows, cyclic, read_only, on_action, cx);
     }
 
@@ -1297,8 +1100,7 @@ pub(crate) fn render_embed_preview(
     let height = ui
         .height_drag
         .filter(|d| d.block == id)
-        .map(|d| d.live_h)
-        .unwrap_or_else(|| embed.clamped_height());
+        .map_or_else(|| embed.clamped_height(), |d| d.live_h);
     let target = embed.target.clone();
     let path = summary.path.clone();
     let open_act = on_action.clone();
@@ -1347,13 +1149,10 @@ pub(crate) fn render_embed_preview(
             .justify_center()
             .cursor(CursorStyle::ResizeUpDown)
             .hover(|s| s.bg(Theme::fill_hover()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    on_resize_start(id, f32::from(ev.position.y), height, e, window, cx);
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                on_resize_start(id, f32::from(ev.position.y), height, e, window, cx);
+            }))
             .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(Theme::line_border()))
     });
 
@@ -1386,13 +1185,10 @@ pub(crate) fn render_embed_preview(
                         .gap(px(6.))
                         .min_w_0()
                         .cursor_control()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |e, _, window, cx| {
-                                cx.stop_propagation();
-                                open_act(EmbedAction::OpenTarget(id, target.clone(), path.clone()), e, window, cx);
-                            }),
-                        )
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            open_act(EmbedAction::OpenTarget(id, target.clone(), path.clone()), e, window, cx);
+                        }))
                         .child(icon(target_icon_name(summary.kind), 14., Theme::primary()))
                         .child(
                             div()
@@ -1406,53 +1202,68 @@ pub(crate) fn render_embed_preview(
         )
         .child(div().w_full().h(px(height)).overflow_hidden().child(body))
         .children(resize_handle)
-        .child(
-            div()
-                .absolute()
-                .top(px(4.))
-                .right(px(8.))
-                .invisible()
-                .group_hover(group, |s| s.visible())
-                .child(hover_bar),
-        )
+        .child(div().absolute().top(px(4.)).right(px(8.)).invisible().group_hover(group, |s| s.visible()).child(hover_bar))
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        EmbedTargetKind, EmbedUi, clamp_embed_height, embed_to_link_block, load_embed_summary,
-        save_embedded_doc,
-    };
+    use super::*;
     use crate::model::{Block, Document, EMBED_MAX_HEIGHT, EMBED_MIN_HEIGHT, EmbedBlock, EmbedView, RichText};
-    use fdl_core::vfs::PathExt as _;
     use std::collections::HashSet;
 
-    #[test]
+    fn resolve_embed_path(target: &str, doc_dir: Option<&Path>, library_root: &Path) -> Option<PathBuf> {
+        let clean = target.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let roots = allowed_embed_roots(doc_dir, library_root, None);
+        resolve_embed_path_in_roots(clean, doc_dir, library_root, &roots)
+    }
+
+    fn load_embed_summary(embed: &EmbedBlock, doc_dir: Option<&Path>, library_root: &Path) -> EmbedSummary {
+        load_embed_summary_with_store(embed, doc_dir, library_root, None)
+    }
+
+    fn save_embedded_doc(path: &Path, doc: &Document, is_markdown: bool, library_root: &Path) -> anyhow::Result<()> {
+        save_embedded_doc_checked(path, "", doc, is_markdown, library_root, None)
+    }
+
+    fn save_embedded_board(path: &Path, board: &Board, library_root: &Path) -> anyhow::Result<()> {
+        save_embedded_board_checked(path, "", board, library_root, None)
+    }
+
+    fn embed_to_link_block(embed: &EmbedBlock) -> Block {
+        embed_to_link_block_with_id(embed, None)
+    }
+
+    #[::core::prelude::v1::test]
     fn recursion_guard_blocks_nested_depth_and_cycles() {
         let dir = fdl_core::vfs::TestDir::new("omn-embed-guard");
         let page = dir.join("self.md");
         std::fs::write(&page, "# Self\n").unwrap();
+        let canon = page.fs_canonicalize().unwrap_or_else(|_| page.clone());
 
         let root_ui = EmbedUi::default();
-        assert!(root_ui.allows_preview(Some(&page)));
+        assert!(root_ui.allows_preview(Some(&canon)));
 
         let nested_ui = EmbedUi::with_guard(1, HashSet::new());
-        assert!(!nested_ui.allows_preview(Some(&page)));
+        assert!(!nested_ui.allows_preview(Some(&canon)));
 
         let mut ancestors = HashSet::new();
-        ancestors.insert(page.fs_canonicalize().unwrap_or_else(|_| page.clone()));
+        ancestors.insert(canon.clone());
         let cyclic_ui = EmbedUi::with_guard(0, ancestors);
-        assert!(!cyclic_ui.allows_preview(Some(&page)));
+        assert!(!cyclic_ui.allows_preview(Some(&canon)));
 
         let (child_depth, child_ancestors) = root_ui.child_guard(&page);
         let child_ui = EmbedUi::with_guard(child_depth, child_ancestors);
         assert!(!child_ui.allows_preview(Some(&page)));
+        assert!(!child_ui.allows_preview(Some(&canon)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn summary_and_round_trip_save_work_for_md_xml_and_excalidraw() {
         let dir = fdl_core::vfs::TestDir::new("omn-embed-io");
         let r = dir.path();
@@ -1464,19 +1275,13 @@ mod tests {
         std::fs::write(&board_path, r#"{"type":"excalidraw","elements":[]}"#).unwrap();
 
         let md_sum = load_embed_summary(&EmbedBlock::new("Plan", EmbedView::Card), Some(r), r);
-        assert!(!md_sum.missing);
-        assert_eq!(md_sum.kind, EmbedTargetKind::Markdown);
-        assert!(md_sum.excerpt.contains("Initial line"), "{}", md_sum.excerpt);
+        assert!(!md_sum.missing && md_sum.kind == EmbedTargetKind::Markdown && md_sum.excerpt.contains("Initial line"));
 
         let xml_sum = load_embed_summary(&EmbedBlock::new("Spec", EmbedView::Card), Some(r), r);
-        assert!(!xml_sum.missing);
-        assert_eq!(xml_sum.kind, EmbedTargetKind::DocxXml);
-        assert_eq!(xml_sum.title, "Spec Title");
-        assert!(xml_sum.excerpt.contains("First XML paragraph"), "{}", xml_sum.excerpt);
+        assert!(!xml_sum.missing && xml_sum.kind == EmbedTargetKind::DocxXml && xml_sum.title == "Spec Title" && xml_sum.excerpt.contains("First XML paragraph"));
 
         let bd_sum = load_embed_summary(&EmbedBlock::new("Canvas", EmbedView::Card), Some(r), r);
-        assert!(!bd_sum.missing);
-        assert_eq!(bd_sum.kind, EmbedTargetKind::Excalidraw);
+        assert!(!bd_sum.missing && bd_sum.kind == EmbedTargetKind::Excalidraw);
 
         let miss_sum = load_embed_summary(&EmbedBlock::new("Ghost", EmbedView::Card), Some(r), r);
         assert!(miss_sum.missing);
@@ -1501,11 +1306,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn encrypted_and_locked_targets_do_not_leak_or_overwrite() {
-        use super::{is_embed_target_encrypted, is_embed_target_locked, save_embedded_board};
-        use crate::whiteboard::Board;
-
         let dir = fdl_core::vfs::TestDir::new("omn-embed-sec");
         let r = dir.path();
 
@@ -1518,10 +1320,7 @@ mod tests {
         assert!(is_embed_target_encrypted(&enc_path));
 
         let sum = load_embed_summary(&EmbedBlock::new("Secret.md", EmbedView::Preview), Some(r), r);
-        assert!(sum.encrypted);
-        assert!(!sum.missing);
-        assert!(!sum.excerpt.contains("OMN-ENCRYPTED-V1"));
-        assert!(!sum.excerpt.contains("SECRET_CIPHERTEXT_TOKEN"));
+        assert!(sum.encrypted && !sum.missing && !sum.excerpt.contains("OMN-ENCRYPTED-V1") && !sum.excerpt.contains("SECRET_CIPHERTEXT_TOKEN"));
 
         let overwrite_doc = Document { title: RichText::plain("Pwned"), blocks: vec![Block::text("Plaintext")], ..Default::default() };
         assert!(save_embedded_doc(&enc_path, &overwrite_doc, true, r).is_err());
@@ -1548,10 +1347,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn embed_resolution_blocks_traversal_and_absolute_escape() {
-        use super::resolve_embed_path;
-
         let outside = fdl_core::vfs::TestDir::new("omn-embed-outside");
         let vault = fdl_core::vfs::TestDir::new("omn-embed-vault");
         let secret = outside.path().join("SecretOutside.md");
@@ -1563,10 +1360,7 @@ mod tests {
         let rel_escape = format!("../{outside_name}/SecretOutside.md");
         assert!(resolve_embed_path(&rel_escape, Some(vault.path()), vault.path()).is_none());
         assert!(resolve_embed_path(&secret.to_string_lossy(), Some(vault.path()), vault.path()).is_none());
-        assert_eq!(
-            resolve_embed_path("Inside.md", Some(vault.path()), vault.path()).as_deref(),
-            Some(inside.as_path())
-        );
+        assert_eq!(resolve_embed_path("Inside.md", Some(vault.path()), vault.path()).as_deref(), Some(inside.as_path()));
 
         let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(&vault);

@@ -1,6 +1,6 @@
-use crate::editor::core::{Path, Seg, TITLE, block_at, block_at_mut};
+use crate::editor::core::{Path, Seg, TITLE, block_at};
 use crate::markdown_split::{OutlineRow, clamp_outline_width};
-use crate::model::{Block, BlockId, BlockKind, Document, RichText};
+use crate::model::{Block, BlockId, BlockKind, Document};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -53,16 +53,6 @@ pub fn each_block(blocks: &[Block], f: &mut dyn FnMut(&Block)) {
         each_block(&b.children, f);
         if let BlockKind::Table(t) = &b.kind {
             t.rows.iter().flatten().for_each(|cell| each_block(&cell.blocks, f));
-        }
-    }
-}
-
-pub fn each_block_mut(blocks: &mut [Block], f: &mut dyn FnMut(&mut Block)) {
-    for b in blocks {
-        f(b);
-        each_block_mut(&mut b.children, f);
-        if let BlockKind::Table(t) = &mut b.kind {
-            t.rows.iter_mut().flatten().for_each(|cell| each_block_mut(&mut cell.blocks, f));
         }
     }
 }
@@ -220,60 +210,6 @@ impl Kept {
             }
         };
         (Kept { head: head_of(doc), blocks }, bytes)
-    }
-
-    pub fn to_doc(&self) -> Document {
-        Document { blocks: self.blocks.iter().map(|b| (**b).clone()).collect(), ..head_of(&self.head) }
-    }
-
-    pub fn trade(&self, mut now: Document) -> (Document, Kept, usize) {
-        let Same { a, n, w, mid } = same_blocks(&now.blocks, &self.blocks, None);
-        let middle: Vec<Block> = now.blocks.drain(a..n).collect();
-        let mut folded = FxHashMap::default();
-        for (b, j) in middle.iter().zip(&mid) {
-            if j.is_none() {
-                each_block(std::slice::from_ref(b), &mut |b| { folded.insert(b.id, b.folded); });
-            }
-        }
-        let mut bytes = now.title.text.len() + (now.blocks.len() + middle.len()) * std::mem::size_of::<usize>();
-        let mut staying: Vec<Option<Block>> = vec![None; w - a];
-        let mut kept = Vec::with_capacity(now.blocks.len() + middle.len());
-        kept.extend_from_slice(&self.blocks[..a]);
-        for (b, j) in middle.into_iter().zip(mid) {
-            kept.push(match j {
-                Some(j) => {
-                    staying[j - a] = Some(b);
-                    self.blocks[j].clone()
-                }
-                None => {
-                    bytes += block_bytes(&b);
-                    Arc::new(b)
-                }
-            });
-        }
-        kept.extend_from_slice(&self.blocks[w..]);
-        let back = self.blocks[a..w].iter().zip(staying).map(|(k, b)| {
-            b.unwrap_or_else(|| {
-                let mut b = (**k).clone();
-                each_block_mut(std::slice::from_mut(&mut b), &mut |b| if let Some(f) = folded.get(&b.id) { b.folded = *f; });
-                b
-            })
-        });
-        now.blocks.splice(a..a, back);
-        let h = &self.head;
-        let doc = Document {
-            title: h.title.clone(),
-            icon: now.icon.clone(),
-            cover: h.cover.clone(),
-            props: h.props.clone(),
-            comments: now.comments.clone(),
-            blocks: std::mem::take(&mut now.blocks),
-        };
-        (doc, Kept { head: now, blocks: kept }, bytes)
-    }
-
-    pub fn each(&self, f: &mut dyn FnMut(&Block)) {
-        for b in &self.blocks { each_block(std::slice::from_ref(&**b), f); }
     }
 }
 
@@ -463,57 +399,6 @@ impl Places {
     pub fn find(&self, blocks: &[Block], id: BlockId) -> Option<Path> {
         self.find_inline(blocks, id).map(InlinePath::into_vec)
     }
-
-    pub fn get(&self, id: BlockId) -> Option<(Path, BlockId)> {
-        let mut i = *self.at.get(&id)? as usize;
-        let mut p = vec![];
-        loop {
-            let (up, s, b) = self.steps[i];
-            p.push(s);
-            if up == 0 {
-                p.reverse();
-                return Some((p, b));
-            }
-            i = up as usize - 1;
-        }
-    }
-}
-
-pub struct DocCopy {
-    base: CopyBase,
-    texts: Vec<(Option<Path>, BlockId, RichText)>,
-}
-
-enum CopyBase {
-    Own(Document),
-    Shared(Arc<Kept>),
-}
-
-impl DocCopy {
-    pub fn from_owned(doc: Document, texts: Vec<(Option<Path>, BlockId, RichText)>) -> Self {
-        DocCopy { base: CopyBase::Own(doc), texts }
-    }
-
-    pub fn from_kept(kept: Arc<Kept>, texts: Vec<(Option<Path>, BlockId, RichText)>) -> Self {
-        DocCopy { base: CopyBase::Shared(kept), texts }
-    }
-
-    pub fn make(self) -> Option<Document> {
-        let mut doc = match self.base {
-            CopyBase::Own(d) => d,
-            CopyBase::Shared(k) => k.to_doc(),
-        };
-        for (p, id, text) in self.texts {
-            match p {
-                None => doc.title = text,
-                Some(p) => {
-                    let b = block_at_mut(&mut doc.blocks, &p).filter(|b| b.id == id)?;
-                    b.text = text;
-                }
-            }
-        }
-        Some(doc)
-    }
 }
 
 pub struct SlowCopy {
@@ -523,7 +408,7 @@ pub struct SlowCopy {
 }
 
 pub enum Copying {
-    Done(DocCopy),
+    Done(Document),
     More(SlowCopy),
     Changed(Document),
 }
@@ -548,15 +433,8 @@ impl SlowCopy {
 
     pub fn generation(&self) -> u64 { self.generation }
 
-    pub fn copy_some(
-        mut self,
-        doc: &Document,
-        generation: u64,
-        trail: &EditTrail,
-        path_of: impl Fn(BlockId) -> Option<Path>,
-        budget: Duration,
-    ) -> Copying {
-        if trail.text_edits_since(self.generation, generation).is_none() || doc.blocks.len() < self.next {
+    pub fn copy_some(mut self, doc: &Document, generation: u64, budget: Duration) -> Copying {
+        if self.generation != generation || doc.blocks.len() < self.next {
             return Copying::Changed(self.doc);
         }
         let start = Instant::now();
@@ -566,54 +444,8 @@ impl SlowCopy {
             if start.elapsed() >= budget { break; }
         }
         if self.next < doc.blocks.len() { return Copying::More(self); }
-        let mut own = Some((self.generation, self.doc));
-        match plan_copy(doc, generation, trail, &mut own, None, path_of, false) {
-            Some(copy) if own.is_none() => Copying::Done(copy),
-            _ => Copying::Changed(own.map(|o| o.1).unwrap_or_default()),
-        }
+        Copying::Done(self.doc)
     }
-}
-
-pub fn texts_since(
-    doc: &Document,
-    generation: u64,
-    since: u64,
-    trail: &EditTrail,
-    path_of: impl Fn(BlockId) -> Option<Path>,
-) -> Option<Vec<(Option<Path>, BlockId, RichText)>> {
-    trail
-        .text_edits_since(since, generation)?
-        .iter()
-        .map(|&id| {
-            if id == TITLE { return Some((None, id, doc.title.clone())); }
-            let p = path_of(id)?;
-            let t = block_at(&doc.blocks, &p)?.text.clone();
-            Some((Some(p), id, t))
-        })
-        .collect()
-}
-
-pub fn plan_copy(
-    doc: &Document,
-    generation: u64,
-    trail: &EditTrail,
-    own: &mut Option<(u64, Document)>,
-    latest_kept: Option<(u64, Arc<Kept>)>,
-    path_of: impl Fn(BlockId) -> Option<Path>,
-    whole: bool,
-) -> Option<DocCopy> {
-    if let Some((g, _)) = own
-        && let Some(texts) = texts_since(doc, generation, *g, trail, &path_of)
-        && let Some((_, d)) = own.take()
-    {
-        return Some(DocCopy::from_owned(d, texts));
-    }
-    if let Some((g, kept)) = latest_kept
-        && let Some(texts) = texts_since(doc, generation, g, trail, &path_of)
-    {
-        return Some(DocCopy::from_kept(kept, texts));
-    }
-    whole.then(|| DocCopy::from_owned(doc.clone(), vec![]))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -672,22 +504,6 @@ fn push_rows(
         }
         path.pop();
     }
-}
-
-pub fn list_rows(
-    blocks: &[Block],
-    head_key: u64,
-    tail_key: u64,
-    margins: &dyn Fn(&Block) -> (f32, f32),
-    flattens: &dyn Fn(&Block) -> bool,
-    row_key: &dyn Fn(f32, usize, &Block) -> u64,
-) -> (Vec<RowItem>, Vec<u64>) {
-    let mut items = vec![RowItem::Header];
-    let mut keys = vec![head_key];
-    push_rows(blocks, &mut vec![], 0.0, margins, flattens, row_key, &mut items, &mut keys);
-    items.push(RowItem::Below);
-    keys.push(tail_key);
-    (items, keys)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -865,7 +681,24 @@ impl OutlineWidthCache {
 mod tests {
     use super::*;
     use crate::editor::core::find_path;
+    use crate::model::RichText;
     use std::hash::{Hash, Hasher};
+
+    fn list_rows(
+        blocks: &[Block],
+        head_key: u64,
+        tail_key: u64,
+        margins: &dyn Fn(&Block) -> (f32, f32),
+        flattens: &dyn Fn(&Block) -> bool,
+        row_key: &dyn Fn(f32, usize, &Block) -> u64,
+    ) -> (Vec<RowItem>, Vec<u64>) {
+        let mut items = vec![RowItem::Header];
+        let mut keys = vec![head_key];
+        push_rows(blocks, &mut vec![], 0.0, margins, flattens, row_key, &mut items, &mut keys);
+        items.push(RowItem::Below);
+        keys.push(tail_key);
+        (items, keys)
+    }
 
     fn make_doc(blocks: Vec<Block>) -> Document {
         Document { title: RichText::plain("Title"), blocks, ..Default::default() }
@@ -908,37 +741,22 @@ mod tests {
     }
 
     #[test]
-    fn doc_copy_and_slow_copy_reconstruct_exact_document() {
-        let mut doc = make_doc(vec![Block::text("one"), Block::text("two"), Block::text("three")]);
-        let (b0, b1) = (doc.blocks[0].id, doc.blocks[1].id);
-        let (kept0, _) = Kept::of(&doc, None, None);
-        let kept0 = Arc::new(kept0);
-        let mut trail = EditTrail::default();
-        doc.title = RichText::plain("Updated");
-        trail.note_text(0, 1, TITLE);
-        doc.blocks[1].text = RichText::plain("two edited");
-        trail.note_text(1, 2, b1);
-
-        let mut own = None;
-        let copy = plan_copy(&doc, 2, &trail, &mut own, Some((0, kept0.clone())), |id| find_path(&doc.blocks, id), false).unwrap();
-        assert_eq!(copy.make().as_ref(), Some(&doc));
-
+    fn slow_copy_reconstructs_exact_document_and_aborts_on_generation_change() {
+        let doc = make_doc(vec![Block::text("one"), Block::text("two"), Block::text("three")]);
         let mut slow = SlowCopy::start(&doc, 2);
-        doc.blocks[0].text = RichText::plain("one edited");
-        trail.note_text(2, 3, b0);
         loop {
-            match slow.copy_some(&doc, 3, &trail, |id| find_path(&doc.blocks, id), Duration::ZERO) {
+            match slow.copy_some(&doc, 2, Duration::ZERO) {
                 Copying::More(s) => slow = s,
                 Copying::Done(c) => {
-                    assert_eq!(c.make().as_ref(), Some(&doc));
+                    assert_eq!(c, doc);
                     break;
                 }
                 Copying::Changed(_) => panic!("unexpected structural change"),
             }
         }
 
-        let slow2 = SlowCopy::start(&doc, 3);
-        assert!(matches!(slow2.copy_some(&doc, 4, &trail, |id| find_path(&doc.blocks, id), Duration::ZERO), Copying::Changed(_)));
+        let slow2 = SlowCopy::start(&doc, 2);
+        assert!(matches!(slow2.copy_some(&doc, 3, Duration::ZERO), Copying::Changed(_)));
     }
 
     #[test]
@@ -965,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn kept_shares_unchanged_blocks_and_trade_preserves_folding() {
+    fn kept_shares_unchanged_blocks() {
         let mut h = Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("H1"));
         h.folded = false;
         let p1 = Block::text("p1");
@@ -979,11 +797,6 @@ mod tests {
         assert!(Arc::ptr_eq(&k0.blocks[0], &k1.blocks[0]));
         assert!(!Arc::ptr_eq(&k0.blocks[1], &k1.blocks[1]));
         assert!(Arc::ptr_eq(&k0.blocks[2], &k1.blocks[2]));
-
-        d1.blocks[0].folded = true;
-        let (restored, _, _) = k0.trade(d1);
-        assert_eq!(restored.blocks[1].text.text, "p1");
-        assert!(restored.blocks[0].folded);
     }
 
     #[test]

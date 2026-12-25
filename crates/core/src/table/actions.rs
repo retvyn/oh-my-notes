@@ -2,7 +2,117 @@ use super::field;
 use super::formula;
 use super::model::*;
 use super::ops::{BaseOp, Doc, Op};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+struct LinkSync<'a> {
+    base: &'a Base,
+    new_tid: TableId,
+    new_recs: &'a mut [(usize, Record)],
+    new_map: HashMap<RecId, usize>,
+    edits: BTreeMap<(TableId, RecId, FieldId), Vec<RecId>>,
+}
+
+impl<'a> LinkSync<'a> {
+    fn new(base: &'a Base, new_tid: TableId, new_recs: &'a mut [(usize, Record)]) -> Self {
+        let new_map = new_recs.iter().enumerate().map(|(i, (_, r))| (r.id, i)).collect();
+        LinkSync { base, new_tid, new_recs, new_map, edits: BTreeMap::new() }
+    }
+
+    fn get_links(&self, tid: TableId, rid: RecId, fid: FieldId) -> Vec<RecId> {
+        if tid == self.new_tid && let Some(&idx) = self.new_map.get(&rid) {
+            return match self.new_recs[idx].1.get(fid) { Value::Links(l) => l.clone(), _ => vec![] };
+        }
+        if let Some(l) = self.edits.get(&(tid, rid, fid)) {
+            return l.clone();
+        }
+        self.base.table(tid).and_then(|t| t.record(rid)).map(|r| match r.get(fid) {
+            Value::Links(l) => l.clone(),
+            _ => vec![],
+        }).unwrap_or_default()
+    }
+
+    fn set_links(&mut self, tid: TableId, rid: RecId, fid: FieldId, ids: Vec<RecId>) {
+        if tid == self.new_tid && let Some(&idx) = self.new_map.get(&rid) {
+            self.new_recs[idx].1.set(fid, Value::Links(ids).normal());
+        } else {
+            self.edits.insert((tid, rid, fid), ids);
+        }
+    }
+
+    fn sanitize(&self, f: &Field, raw: Vec<RecId>) -> Vec<RecId> {
+        let mut targets = match Value::Links(raw).normal() { Value::Links(l) => l, _ => vec![] };
+        if let Some(ot_id) = f.opts.link_table && let Some(ot) = self.base.table(ot_id) {
+            targets.retain(|&dst| ot.record(dst).is_some() || (ot_id == self.new_tid && self.new_map.contains_key(&dst)));
+        }
+        if f.opts.single && targets.len() > 1 {
+            targets = vec![targets[targets.len() - 1]];
+        }
+        targets
+    }
+
+    fn write(&mut self, src_t: TableId, src_r: RecId, src_f: FieldId, raw: Vec<RecId>, is_new: bool) {
+        let Some(f) = self.base.table(src_t).and_then(|t| t.field(src_f)).filter(|f| f.ty == FieldType::Link) else { return };
+        let targets = self.sanitize(f, raw);
+        let old = self.get_links(src_t, src_r, src_f);
+        if !is_new && old == targets { return; }
+        self.set_links(src_t, src_r, src_f, targets.clone());
+        let (Some(other_t), Some(back_f)) = (f.opts.link_table, f.opts.back) else { return };
+        let Some(bf) = self.base.table(other_t).and_then(|ot| ot.field(back_f)).filter(|bf| bf.ty == FieldType::Link) else { return };
+        let back_single = bf.opts.single;
+        for &dst in &old {
+            if !targets.contains(&dst) {
+                let mut bl = self.get_links(other_t, dst, back_f);
+                bl.retain(|&id| id != src_r);
+                self.set_links(other_t, dst, back_f, bl);
+            }
+        }
+        for &dst in &targets {
+            let mut bl = self.get_links(other_t, dst, back_f);
+            if back_single {
+                for &old_peer in &bl {
+                    if old_peer != src_r {
+                        let mut pl = self.get_links(src_t, old_peer, src_f);
+                        pl.retain(|&id| id != dst);
+                        self.set_links(src_t, old_peer, src_f, pl);
+                    }
+                }
+                self.set_links(other_t, dst, back_f, vec![src_r]);
+            } else if !bl.contains(&src_r) {
+                bl.push(src_r);
+                self.set_links(other_t, dst, back_f, bl);
+            }
+        }
+    }
+
+    fn into_ops(self, tid: TableId, mut tid_cells: Vec<(RecId, FieldId, Value)>) -> Vec<BaseOp> {
+        let mut by_table: BTreeMap<TableId, Vec<(RecId, FieldId, Value)>> = BTreeMap::new();
+        for ((t, r, f), ids) in self.edits {
+            let v = Value::Links(ids).normal();
+            let same = self.base.table(t).and_then(|tb| tb.record(r)).is_some_and(|rec| *rec.get(f) == v);
+            if same { continue; }
+            if t == tid {
+                tid_cells.push((r, f, v));
+            } else {
+                by_table.entry(t).or_default().push((r, f, v));
+            }
+        }
+        let mut ops = vec![];
+        if !tid_cells.is_empty() {
+            ops.push(BaseOp::Table(tid, Op::SetCells(tid_cells)));
+        }
+        for (other, cells) in by_table {
+            if !cells.is_empty() {
+                ops.push(BaseOp::Table(other, Op::SetCells(cells)));
+            }
+        }
+        ops
+    }
+}
+
+fn back_is_single(base: &Base, f: &Field) -> bool {
+    let (Some(other), Some(back)) = (f.opts.link_table, f.opts.back) else { return false };
+    base.table(other).and_then(|ot| ot.field(back)).is_some_and(|bf| bf.ty == FieldType::Link && bf.opts.single)
+}
 
 impl Doc {
     pub fn table(&self, t: TableId) -> Option<&Table> { self.base.table(t) }
@@ -22,41 +132,34 @@ impl Doc {
         let new = self.base.new_rec_ids(tid, n);
         let Some(t) = self.base.table(tid) else { return vec![] };
         let at = at.unwrap_or(t.records.len()).min(t.records.len());
-        let recs: Vec<(usize, Record)> = (0..n).map(|i| {
+        let mut pending_links: Vec<(RecId, FieldId, Vec<RecId>)> = vec![];
+        let mut recs: Vec<(usize, Record)> = (0..n).map(|i| {
             let mut r = self.blank_record(t, new[i], i as u64);
             for (f, v) in with {
-                if let Some(fl) = t.field(*f).filter(|f| !f.ty.computed()) {
-                    let v = match v {
-                        Value::Links(l) if fl.opts.single && l.len() > 1 => Value::Links(vec![l[l.len() - 1]]),
-                        _ => v.clone(),
-                    };
-                    r.set(*f, v);
+                if t.field(*f).is_some_and(|f| !f.ty.computed()) {
+                    r.set(*f, v.clone());
+                }
+            }
+            for f in t.fields.iter().filter(|f| f.ty == FieldType::Link) {
+                if let Some(v) = r.cells.remove(&f.id) {
+                    let raw = match v { Value::Links(l) => l, _ => vec![] };
+                    if !raw.is_empty() {
+                        pending_links.push((r.id, f.id, raw));
+                    }
                 }
             }
             (at + i, r)
         }).collect();
-        let mut mirror: HashMap<(TableId, FieldId), HashMap<RecId, Vec<RecId>>> = HashMap::new();
-        for (_, r) in &recs {
-            for (fid, v) in &r.cells {
-                let Some(f) = t.field(*fid).filter(|f| f.ty == FieldType::Link) else { continue };
-                let (Some(other), Some(back)) = (f.opts.link_table, f.opts.back) else { continue };
-                let Value::Links(l) = v else { continue };
-                let m = mirror.entry((other, back)).or_default();
-                for &target in l { m.entry(target).or_default().push(r.id); }
-            }
-        }
         let ids: Vec<RecId> = recs.iter().map(|r| r.1.id).collect();
+        let extra_ops = {
+            let mut sync = LinkSync::new(&self.base, tid, &mut recs);
+            for (rid, fid, raw) in pending_links {
+                sync.write(tid, rid, fid, raw, true);
+            }
+            sync.into_ops(tid, vec![])
+        };
         let mut ops = vec![BaseOp::Table(tid, Op::InsertRecords(recs))];
-        for ((other, back), changes) in mirror {
-            let Some(ot) = self.base.table(other) else { continue };
-            let set: Vec<(RecId, FieldId, Value)> = changes.into_iter().filter_map(|(rid, add)| {
-                let r = ot.record(rid)?;
-                let mut l: Vec<RecId> = match r.get(back) { Value::Links(l) => l.clone(), _ => vec![] };
-                for id in add { if !l.contains(&id) { l.push(id); } }
-                Some((rid, back, Value::Links(l)))
-            }).collect();
-            if !set.is_empty() { ops.push(BaseOp::Table(other, Op::SetCells(set))); }
-        }
+        ops.extend(extra_ops);
         self.run(ops);
         ids
     }
@@ -66,10 +169,23 @@ impl Doc {
         let new = self.base.new_rec_ids(tid, count);
         let Some(t) = self.base.table(tid) else { return vec![] };
         let mut recs = vec![];
+        let mut pending_links: Vec<(RecId, FieldId, Vec<RecId>)> = vec![];
         let mut n = 0;
         for (i, r) in t.records.iter().enumerate().filter(|(_, r)| ids.contains(&r.id)) {
             let mut c = self.blank_record(t, new[n as usize], n);
-            c.cells = r.cells.iter().filter(|(f, _)| t.field(**f).is_some_and(|f| f.ty.copies())).map(|(f, v)| (*f, v.clone())).collect();
+            c.cells.clear();
+            for f in &t.fields {
+                if !f.ty.copies() { continue; }
+                let Some(v) = r.cells.get(&f.id) else { continue };
+                if f.ty == FieldType::Link {
+                    if back_is_single(&self.base, f) { continue; }
+                    if let Value::Links(l) = v && !l.is_empty() {
+                        pending_links.push((c.id, f.id, l.clone()));
+                    }
+                } else {
+                    c.cells.insert(f.id, v.clone());
+                }
+            }
             if let Some(b) = r.body_text() {
                 c.body = Some(b.to_string());
                 c.body_updated = Some(c.modified);
@@ -78,7 +194,16 @@ impl Doc {
             recs.push((i + n as usize, c));
         }
         let out = recs.iter().map(|r| r.1.id).collect();
-        self.run_in(tid, vec![Op::InsertRecords(recs)]);
+        let extra_ops = {
+            let mut sync = LinkSync::new(&self.base, tid, &mut recs);
+            for (rid, fid, raw) in pending_links {
+                sync.write(tid, rid, fid, raw, true);
+            }
+            sync.into_ops(tid, vec![])
+        };
+        let mut ops = vec![BaseOp::Table(tid, Op::InsertRecords(recs))];
+        ops.extend(extra_ops);
+        self.run(ops);
         out
     }
 
@@ -155,35 +280,29 @@ impl Doc {
 
     fn cell_ops(&self, tid: TableId, cells: Vec<(RecId, FieldId, Value)>) -> Vec<BaseOp> {
         let Some(t) = self.base.table(tid) else { return vec![] };
-        let cells: Vec<(RecId, FieldId, Value)> = cells.into_iter().filter(|(r, f, _)| t.field(*f).is_some_and(|f| !f.ty.computed()) && !self.base.locked.contains(&(*r, *f))).map(|(r, f, v)| {
-            let v = match (&v, t.field(f)) { (Value::Links(l), Some(fl)) if fl.opts.single && l.len() > 1 => Value::Links(vec![l[l.len() - 1]]), _ => v };
-            (r, f, v)
-        }).collect();
-        let mut ops = vec![];
-        let mut mirror: HashMap<(TableId, FieldId), HashMap<RecId, (Vec<RecId>, Vec<RecId>)>> = HashMap::new();
-        for (rid, fid, v) in &cells {
-            let Some(f) = t.field(*fid).filter(|f| f.ty == FieldType::Link) else { continue };
-            let (Some(other), Some(back)) = (f.opts.link_table, f.opts.back) else { continue };
-            let Some(r) = t.record(*rid) else { continue };
-            let old: Vec<RecId> = match r.get(*fid) { Value::Links(l) => l.clone(), _ => vec![] };
-            let new: Vec<RecId> = match v { Value::Links(l) => l.clone(), _ => vec![] };
-            let m = mirror.entry((other, back)).or_default();
-            for id in new.iter().filter(|id| !old.contains(id)) { m.entry(*id).or_default().0.push(*rid); }
-            for id in old.iter().filter(|id| !new.contains(id)) { m.entry(*id).or_default().1.push(*rid); }
+        let mut other_cells = vec![];
+        let mut link_cells = vec![];
+        for (r, f, v) in cells {
+            let Some(fl) = t.field(f).filter(|fl| !fl.ty.computed()) else { continue };
+            if self.base.locked.contains(&(r, f)) { continue; }
+            if fl.ty == FieldType::Link {
+                if t.record(r).is_some() {
+                    let raw = match v { Value::Links(l) => l, _ => vec![] };
+                    link_cells.push((r, f, raw));
+                }
+            } else {
+                other_cells.push((r, f, v));
+            }
         }
-        ops.push(BaseOp::Table(tid, Op::SetCells(cells)));
-        for ((other, back), changes) in mirror {
-            let Some(ot) = self.base.table(other) else { continue };
-            let set: Vec<(RecId, FieldId, Value)> = changes.into_iter().filter_map(|(rid, (add, del))| {
-                let r = ot.record(rid)?;
-                let mut l: Vec<RecId> = match r.get(back) { Value::Links(l) => l.clone(), _ => vec![] };
-                l.retain(|id| !del.contains(id));
-                for id in add { if !l.contains(&id) { l.push(id); } }
-                Some((rid, back, Value::Links(l)))
-            }).collect();
-            if !set.is_empty() { ops.push(BaseOp::Table(other, Op::SetCells(set))); }
+        if link_cells.is_empty() {
+            return if other_cells.is_empty() { vec![] } else { vec![BaseOp::Table(tid, Op::SetCells(other_cells))] };
         }
-        ops
+        let mut empty_recs = [];
+        let mut sync = LinkSync::new(&self.base, tid, &mut empty_recs);
+        for (rid, fid, raw) in link_cells {
+            sync.write(tid, rid, fid, raw, false);
+        }
+        sync.into_ops(tid, other_cells)
     }
 
     pub fn add_field(&mut self, tid: TableId, at: Option<usize>, name: &str, ty: FieldType, opts: FieldOpts) -> Option<FieldId> {
@@ -244,7 +363,47 @@ impl Doc {
         let gone_opts = old.opts.options.iter().any(|o| new.option(o.id).is_none());
         let cells = if new.ty != old.ty || (new.ty == FieldType::Link && new.opts.link_table != old.opts.link_table) {
             if new.ty != old.ty && !new.ty.select() { new.opts.options.clear(); }
-            Some(t.records.iter().filter_map(|r| { let v = field::convert(&old, &mut new, r.get(old.id), &mut ids); (!v.is_empty()).then_some((r.id, v)) }).collect::<Vec<_>>())
+            let link_ot = if new.ty == FieldType::Link { new.opts.link_table.and_then(|ot| self.base.table(ot)) } else { None };
+            Some(t.records.iter().filter_map(|r| {
+                let mut v = field::convert(&old, &mut new, r.get(old.id), &mut ids);
+                if new.ty == FieldType::Link && let Value::Links(mut l) = v {
+                    if let Some(ot) = link_ot { l.retain(|&dst| ot.record(dst).is_some()); }
+                    if new.opts.single && l.len() > 1 { l = vec![l[l.len() - 1]]; }
+                    v = Value::Links(l).normal();
+                }
+                (!v.is_empty()).then_some((r.id, v))
+            }).collect::<Vec<_>>())
+        } else if new.ty == FieldType::Link && !old.opts.single && new.opts.single {
+            let mut back_evict: BTreeMap<RecId, Vec<RecId>> = BTreeMap::new();
+            let mut changed = false;
+            let mut next_cells = vec![];
+            for r in &t.records {
+                let Value::Links(l) = r.get(old.id) else { continue };
+                if l.len() > 1 {
+                    changed = true;
+                    let keep = l[l.len() - 1];
+                    for &dropped in &l[..l.len() - 1] {
+                        back_evict.entry(dropped).or_default().push(r.id);
+                    }
+                    next_cells.push((r.id, Value::Links(vec![keep])));
+                } else if !l.is_empty() {
+                    next_cells.push((r.id, Value::Links(l.clone())));
+                }
+            }
+            if changed {
+                if let (Some(other), Some(back)) = (old.opts.link_table, old.opts.back) && let Some(ot) = self.base.table(other) {
+                    let set: Vec<(RecId, FieldId, Value)> = back_evict.into_iter().filter_map(|(dst, drop_src)| {
+                        let rec = ot.record(dst)?;
+                        let Value::Links(cur) = rec.get(back) else { return None };
+                        let next: Vec<RecId> = cur.iter().copied().filter(|id| !drop_src.contains(id)).collect();
+                        (next.len() != cur.len()).then_some((dst, back, Value::Links(next).normal()))
+                    }).collect();
+                    if !set.is_empty() { ops.push(BaseOp::Table(other, Op::SetCells(set))); }
+                }
+                Some(next_cells)
+            } else {
+                None
+            }
         } else if gone_opts && new.ty.select() {
             Some(t.records.iter().filter_map(|r| match r.get(old.id) {
                 Value::Select(ids) => { let v = Value::Select(ids.iter().copied().filter(|id| new.option(*id).is_some()).collect()).normal(); (!v.is_empty()).then_some((r.id, v)) }
@@ -373,26 +532,64 @@ impl Doc {
         let new = self.base.new_rec_ids(tid, extra);
         let mut ids = self.base.take_ids();
         let Some(t) = self.base.table(tid) else { self.base.ids = ids; return false };
-        let mut ops: Vec<Op> = vec![];
+        let mut table_ops: Vec<Op> = vec![];
         let mut new_recs: Vec<(usize, Record)> = (0..extra).map(|i| (t.records.len() + i, self.blank_record(t, new[i], i as u64))).collect();
+        let mut default_links: Vec<(RecId, FieldId, Vec<RecId>)> = vec![];
+        for (_, r) in &mut new_recs {
+            for f in t.fields.iter().filter(|f| f.ty == FieldType::Link) {
+                if let Some(Value::Links(l)) = r.cells.remove(&f.id) && !l.is_empty() {
+                    default_links.push((r.id, f.id, l));
+                }
+            }
+        }
         let mut fields_now: HashMap<FieldId, Field> = HashMap::new();
-        let mut cells = vec![];
+        let mut existing_non_link = vec![];
+        let mut pending_links: Vec<(RecId, FieldId, Vec<RecId>, bool)> = vec![];
         for (ri, line) in text.iter().enumerate() {
             for (ci, s) in line.iter().enumerate() {
                 let Some(fid) = fields.get(ci) else { break };
                 let Some(f) = t.field(*fid).filter(|f| f.ty.copies()) else { continue };
+                let is_link = f.ty == FieldType::Link;
                 let f = fields_now.entry(*fid).or_insert_with(|| f.clone());
                 let v = field::parse_new(f, s, &mut ids);
                 match rows.get(ri) {
-                    Some(rid) => cells.push((*rid, *fid, v)),
-                    None => new_recs[ri - rows.len()].1.set(*fid, v),
+                    Some(&rid) => {
+                        if self.base.locked.contains(&(rid, *fid)) { continue; }
+                        if is_link {
+                            if t.record(rid).is_some() {
+                                let raw = match v { Value::Links(l) => l, _ => vec![] };
+                                pending_links.push((rid, *fid, raw, false));
+                            }
+                        } else {
+                            existing_non_link.push((rid, *fid, v));
+                        }
+                    }
+                    None => {
+                        let rec = &mut new_recs[ri - rows.len()].1;
+                        if is_link {
+                            let raw = match v { Value::Links(l) => l, _ => vec![] };
+                            pending_links.push((rec.id, *fid, raw, true));
+                        } else {
+                            rec.set(*fid, v);
+                        }
+                    }
                 }
             }
         }
-        for (fid, f) in fields_now { if t.field(fid) != Some(&f) { ops.push(Op::SetField { field: f, cells: None }); } }
-        if !new_recs.is_empty() { ops.push(Op::InsertRecords(new_recs)); }
-        let mut ops: Vec<BaseOp> = ops.into_iter().map(|o| BaseOp::Table(tid, o)).collect();
-        ops.extend(self.cell_ops(tid, cells));
+        for (fid, f) in fields_now { if t.field(fid) != Some(&f) { table_ops.push(Op::SetField { field: f, cells: None }); } }
+        let extra_ops = {
+            let mut sync = LinkSync::new(&self.base, tid, &mut new_recs);
+            for (rid, fid, raw) in default_links {
+                sync.write(tid, rid, fid, raw, true);
+            }
+            for (rid, fid, raw, is_new) in pending_links {
+                sync.write(tid, rid, fid, raw, is_new);
+            }
+            sync.into_ops(tid, existing_non_link)
+        };
+        if !new_recs.is_empty() { table_ops.push(Op::InsertRecords(new_recs)); }
+        let mut ops: Vec<BaseOp> = table_ops.into_iter().map(|o| BaseOp::Table(tid, o)).collect();
+        ops.extend(extra_ops);
         self.base.ids = ids;
         self.run(ops)
     }
@@ -515,5 +712,85 @@ mod tests {
         assert!(d.redo());
         assert_eq!(d.base.table(projects).unwrap().record(p_rec).unwrap().get(back), &Value::Links(vec![new_id]));
         assert_eq!(d.base.table(tasks).unwrap().record(new_id).unwrap().get(status), &Value::Empty);
+        d.check_invariants();
+    }
+
+    #[test]
+    fn duplicate_paste_and_single_backlink_eviction_preserve_z7_symmetry() {
+        let mut d = Doc::new(Base::blank_seeded(0, 29));
+        let tasks = d.base.tables[0].id;
+        let projects = d.add_table("项目");
+        let t_recs: Vec<RecId> = d.base.table(tasks).unwrap().records.iter().map(|r| r.id).collect();
+        let p_recs: Vec<RecId> = d.base.table(projects).unwrap().records.iter().map(|r| r.id).collect();
+        let link = d.add_field(tasks, None, "所属项目", FieldType::Link, FieldOpts {
+            link_table: Some(projects),
+            back: Some(0),
+            ..Default::default()
+        }).unwrap();
+        let back = d.base.table(tasks).unwrap().field(link).unwrap().opts.back.unwrap();
+
+        assert!(d.set_cells(tasks, vec![(t_recs[0], link, Value::Links(vec![p_recs[0], p_recs[1]]))]));
+        d.check_invariants();
+
+        let dup = d.duplicate_records(tasks, &[t_recs[0]]);
+        assert_eq!(dup.len(), 1);
+        d.check_invariants();
+        assert_eq!(d.base.table(projects).unwrap().record(p_recs[0]).unwrap().get(back), &Value::Links(vec![t_recs[0], dup[0]]));
+        assert!(d.undo());
+        d.check_invariants();
+        assert_eq!(d.base.table(projects).unwrap().record(p_recs[0]).unwrap().get(back), &Value::Links(vec![t_recs[0]]));
+
+        assert!(d.paste(tasks, &[], &[link], &[vec![format!("{}, {}", p_recs[0], p_recs[2])]]));
+        let pasted_id = d.base.table(tasks).unwrap().records.last().unwrap().id;
+        d.check_invariants();
+        assert_eq!(d.base.table(projects).unwrap().record(p_recs[2]).unwrap().get(back), &Value::Links(vec![pasted_id]));
+        assert!(d.undo());
+        d.check_invariants();
+        assert_eq!(d.base.table(projects).unwrap().record(p_recs[2]).unwrap().get(back), &Value::Empty);
+
+        let mut bf = d.base.table(projects).unwrap().field(back).unwrap().clone();
+        bf.opts.single = true;
+        assert!(d.change_field(projects, bf));
+        d.check_invariants();
+
+        assert!(d.set_cells(tasks, vec![(t_recs[1], link, Value::Links(vec![p_recs[0]]))]));
+        d.check_invariants();
+        assert_eq!(d.base.table(tasks).unwrap().record(t_recs[0]).unwrap().get(link), &Value::Links(vec![p_recs[1]]));
+        assert_eq!(d.base.table(tasks).unwrap().record(t_recs[1]).unwrap().get(link), &Value::Links(vec![p_recs[0]]));
+        assert_eq!(d.base.table(projects).unwrap().record(p_recs[0]).unwrap().get(back), &Value::Links(vec![t_recs[1]]));
+
+        assert!(d.set_cells(tasks, vec![
+            (t_recs[2], link, Value::Links(vec![p_recs[0]])),
+            (t_recs[3], link, Value::Links(vec![p_recs[0]])),
+        ]));
+        d.check_invariants();
+        assert_eq!(d.base.table(tasks).unwrap().record(t_recs[1]).unwrap().get(link), &Value::Empty);
+        assert_eq!(d.base.table(tasks).unwrap().record(t_recs[2]).unwrap().get(link), &Value::Empty);
+        assert_eq!(d.base.table(tasks).unwrap().record(t_recs[3]).unwrap().get(link), &Value::Links(vec![p_recs[0]]));
+        assert_eq!(d.base.table(projects).unwrap().record(p_recs[0]).unwrap().get(back), &Value::Links(vec![t_recs[3]]));
+
+        let dup_single = d.duplicate_records(tasks, &[t_recs[3]]);
+        assert_eq!(dup_single.len(), 1);
+        d.check_invariants();
+        assert_eq!(d.base.table(tasks).unwrap().record(t_recs[3]).unwrap().get(link), &Value::Links(vec![p_recs[0]]));
+        assert_eq!(d.base.table(tasks).unwrap().record(dup_single[0]).unwrap().get(link), &Value::Empty);
+
+        let added = d.add_records(tasks, None, 2, &[(link, Value::Links(vec![p_recs[0]]))]);
+        d.check_invariants();
+        assert_eq!(d.base.table(tasks).unwrap().record(t_recs[3]).unwrap().get(link), &Value::Empty);
+        assert_eq!(d.base.table(tasks).unwrap().record(added[0]).unwrap().get(link), &Value::Empty);
+        assert_eq!(d.base.table(tasks).unwrap().record(added[1]).unwrap().get(link), &Value::Links(vec![p_recs[0]]));
+        assert_eq!(d.base.table(projects).unwrap().record(p_recs[0]).unwrap().get(back), &Value::Links(vec![added[1]]));
+
+        assert!(d.paste(tasks, &[], &[link], &[vec![p_recs[0].to_string()]]));
+        let pasted2 = d.base.table(tasks).unwrap().records.last().unwrap().id;
+        d.check_invariants();
+        assert_eq!(d.base.table(tasks).unwrap().record(added[1]).unwrap().get(link), &Value::Empty);
+        assert_eq!(d.base.table(tasks).unwrap().record(pasted2).unwrap().get(link), &Value::Links(vec![p_recs[0]]));
+        assert_eq!(d.base.table(projects).unwrap().record(p_recs[0]).unwrap().get(back), &Value::Links(vec![pasted2]));
+
+        assert!(d.undo());
+        d.check_invariants();
+        assert_eq!(d.base.table(projects).unwrap().record(p_recs[0]).unwrap().get(back), &Value::Links(vec![added[1]]));
     }
 }

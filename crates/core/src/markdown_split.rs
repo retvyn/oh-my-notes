@@ -9,8 +9,31 @@ pub fn split_point(text: &str) -> Option<usize> {
     split_point_at(text, FIRST_PART_BYTES)
 }
 
+fn has_ref_def(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    let mut scan = 0usize;
+    while let Some(rel) = tail[scan..].find("]:") {
+        let pos = scan + rel;
+        let ls = bytes[..pos].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let mut indent = 0usize;
+        while ls + indent < pos && bytes[ls + indent] == b' ' {
+            indent += 1;
+        }
+        if indent <= 3 && bytes.get(ls + indent) == Some(&b'[') {
+            return true;
+        }
+        scan = match bytes[pos + 2..].iter().position(|&b| b == b'\n') {
+            Some(nl) => pos + 2 + nl + 1,
+            None => break,
+        };
+    }
+    false
+}
+
 pub fn split_point_at(text: &str, min: usize) -> Option<usize> {
+    if min >= text.len() { return None }
     let front = text.len() - crate::markdown::front_matter(text.trim_start_matches('\u{feff}')).1.len();
+    let threshold = min.max(front);
     let (mut at, mut fence, mut math, mut blank, mut html, mut closed, mut found) = (0usize, None::<(u8, usize)>, false, true, false, false, None);
     for line in text.split_inclusive('\n') {
         let start = at;
@@ -18,22 +41,24 @@ pub fn split_point_at(text: &str, min: usize) -> Option<usize> {
         let l = line.trim_end_matches(['\n', '\r']);
         let t = l.trim_start_matches(' ');
         let indent = l.len() - t.len();
-        if indent <= 3 && t.starts_with('[') && t.contains("]:") { return None }
-        if found.is_some() { continue }
+        let tb = t.as_bytes();
+        if indent <= 3 && tb.first() == Some(&b'[') && t.contains("]:") { return None }
         if let Some((c, n)) = fence {
-            let run = t.bytes().take_while(|b| *b == c).count();
+            let run = tb.iter().take_while(|&&b| b == c).count();
             if run >= n && t[run..].trim().is_empty() { fence = None }
             blank = false;
             continue
         }
-        let run = |c: u8| t.bytes().take_while(|b| *b == c).count();
-        let (bt, tl) = (run(b'`'), run(b'~'));
-        if bt >= 3 || tl >= 3 {
-            fence = Some(if bt >= 3 { (b'`', bt) } else { (b'~', tl) });
-            blank = false;
-            continue
+        if matches!(tb.first(), Some(b'`' | b'~')) {
+            let c = tb[0];
+            let run = tb.iter().take_while(|&&b| b == c).count();
+            if run >= 3 {
+                fence = Some((c, run));
+                blank = false;
+                continue
+            }
         }
-        if t.starts_with("$$") {
+        if tb.starts_with(b"$$") {
             if !(t.len() > 2 && t.trim_end().ends_with("$$")) { math = !math }
             blank = false;
             continue
@@ -44,14 +69,20 @@ pub fn split_point_at(text: &str, min: usize) -> Option<usize> {
             if closed { html = false }
             continue
         }
-        if blank && !html && t.starts_with('<') { (html, closed) = (true, false) }
-        if html && t.starts_with("</") { closed = true }
-        if blank && !html && indent == 0 && start >= min.max(front) && t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') && t.len() - t.trim_start_matches('#').len() <= 6 {
-            found = Some(start);
+        if blank && !html && tb.first() == Some(&b'<') { (html, closed) = (true, false) }
+        if html && tb.starts_with(b"</") { closed = true }
+        if blank && !html && indent == 0 && start >= threshold && tb.first() == Some(&b'#') {
+            let hashes = tb.iter().take_while(|&&b| b == b'#').count();
+            if hashes <= 6 && tb.get(hashes) == Some(&b' ') {
+                found = Some(start);
+                break
+            }
         }
         blank = false;
     }
-    found
+    let found = found?;
+    if has_ref_def(&text[at..]) { return None }
+    Some(found)
 }
 
 fn zero_ids(blocks: &mut [Block]) {
@@ -102,28 +133,6 @@ pub fn clamp_outline_width(raw: f32, min_w: f32, max_w: f32, step: f32) -> f32 {
     ((clamped / step).ceil() * step).min(max_w)
 }
 
-pub fn estimate_outline_widest<'a>(
-    rows: &[OutlineRow<'a>],
-    indent: f32,
-    padding: f32,
-    min_w: f32,
-    max_w: f32,
-    step: f32,
-    mut measure: impl FnMut(&OutlineRow<'a>) -> f32,
-) -> f32 {
-    let mut order: Vec<(f32, &OutlineRow<'a>)> = rows.iter().map(|r| (r.upper_bound(indent), r)).collect();
-    order.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut widest = 0.0f32;
-    for (most, row) in order {
-        if most <= widest || clamp_outline_width(widest + padding, min_w, max_w, step) >= max_w {
-            break
-        }
-        let w = row.premeasured.unwrap_or_else(|| measure(row));
-        widest = widest.max(indent * row.level.saturating_sub(1) as f32 + w);
-    }
-    widest
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +172,10 @@ mod tests {
 
         let with_tail_def = format!("{large}\n[later]: https://example.com\n");
         assert_eq!(split_point(&with_tail_def), None);
+        let with_indented_non_def = format!("{large}\n    [code]: not-a-ref\nprose ]: also not a ref ]: end\n");
+        assert_eq!(split_point(&with_indented_non_def), Some(at));
+        let with_three_space_def = format!("{large}\n   [spaced]: https://example.com\n");
+        assert_eq!(split_point(&with_three_space_def), None);
     }
 
     #[test]
@@ -178,13 +191,14 @@ mod tests {
         }).collect();
         rows.push(OutlineRow { id: BlockId(99999), text: long_title, level: 2, font_size: 13.0, premeasured: None });
 
+        let mut cache = crate::editor::perf_trail::OutlineWidthCache::default();
         let mut measured = 0usize;
-        let widest = estimate_outline_widest(&rows, 12.0, 33.0, 120.0, 260.0, 16.0, |r| {
+        let width = cache.measure_widest("Inter", &rows, 12.0, 33.0, 120.0, 260.0, 16.0, |t, _| {
             measured += 1;
-            r.text.chars().count() as f32 * 7.5
+            t.chars().count() as f32 * 7.5
         });
         assert!(measured < 10, "expected early exit, measured {measured} rows");
-        assert_eq!(clamp_outline_width(widest + 33.0, 120.0, 260.0, 16.0), 260.0);
+        assert_eq!(width, 260.0);
 
         let moderate = [
             OutlineRow { id: BlockId(1), text: "Short", level: 1, font_size: 13.0, premeasured: None },
@@ -192,15 +206,16 @@ mod tests {
             OutlineRow { id: BlockId(3), text: "Tiny", level: 1, font_size: 13.0, premeasured: None },
             OutlineRow { id: BlockId(4), text: "Rich", level: 3, font_size: 13.0, premeasured: Some(140.0) },
         ];
+        let mut cache_mod = crate::editor::perf_trail::OutlineWidthCache::default();
         let mut count_mod = 0usize;
-        let fast = estimate_outline_widest(&moderate, 12.0, 33.0, 120.0, 400.0, 16.0, |r| {
+        let fast = cache_mod.measure_widest("Inter", &moderate, 12.0, 33.0, 120.0, 400.0, 16.0, |t, _| {
             count_mod += 1;
-            r.text.chars().count() as f32 * 8.0
+            t.chars().count() as f32 * 8.0
         });
         let exact = moderate.iter().map(|r| {
             12.0 * (r.level - 1) as f32 + r.premeasured.unwrap_or_else(|| r.text.chars().count() as f32 * 8.0)
         }).fold(0.0f32, f32::max);
-        assert_eq!(fast, exact);
+        assert_eq!(fast, clamp_outline_width(exact + 33.0, 120.0, 400.0, 16.0));
         assert!(count_mod <= 2, "only rows whose upper bound can beat widest are measured: {count_mod}");
     }
 }

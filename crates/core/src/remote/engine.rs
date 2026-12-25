@@ -106,8 +106,6 @@ pub fn titles(paths: &[String]) -> Vec<String> {
     out
 }
 
-const GITIGNORE_START: &str = "# >>> Oh My Notes（自动生成，请勿修改这一段）";
-const GITIGNORE_END: &str = "# <<< Oh My Notes";
 const GITIGNORE: &[&str] = &[
     ".ohmynote/.lock", ".ohmynote/index.json", ".ohmynote/index.json.bak", ".ohmynote/*.corrupt-*", ".ohmynote/settings.json",
     ".ohmynote/history/", ".ohmynote/history-trash/", ".ohmynote/before-folders-*/", ".ohmynote/trash/index.json", ".ohmynote/trash/index.json.v5", ".assets/thumbs/",
@@ -118,19 +116,6 @@ const GITIGNORE: &[&str] = &[
 pub fn omn_gitignore() -> String {
     let rules = GITIGNORE.iter().filter_map(|r| r.strip_prefix(".ohmynote/").or((!r.contains('/')).then_some(*r)));
     format!("# Oh My Notes：本机文件，不进 git\n{}\n", rules.collect::<Vec<_>>().join("\n"))
-}
-
-pub fn gitignore(existing: &str) -> String {
-    let block = format!("{GITIGNORE_START}\n{}\n{GITIGNORE_END}\n", GITIGNORE.join("\n"));
-    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
-    let start = lines.iter().position(|l| l.trim_end().starts_with("# >>> Oh My Note"));
-    let Some(start) = start else {
-        if existing.is_empty() { return block }
-        let sep = if existing.ends_with("\n\n") { "" } else if existing.ends_with('\n') { "\n" } else { "\n\n" };
-        return format!("{existing}{sep}{block}");
-    };
-    let end = lines[start..].iter().position(|l| l.trim_end().starts_with("# <<< Oh My Note")).map_or(lines.len(), |i| start + i + 1);
-    format!("{}{block}{}", lines[..start].concat(), lines[end..].concat())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,19 +359,6 @@ impl State {
         if vfs::read(&p).is_ok_and(|b| b == bytes) { return Ok(()) }
         crate::store::write_atomic(&p, &bytes).map_err(|e| Error::Local(format!("{}: {e}", p.display())))
     }
-}
-
-pub fn unsynced(folder: &dyn Folder, dir: &Path) -> Result<Vec<String>> {
-    let mut state = State::load(dir)?;
-    let ours = scan(folder, &mut state)?;
-    let first = state.commit.is_none();
-    Ok(ours.into_iter().filter(|(p, s)| state.files.get(p) != Some(s) && !(first && own_only(p))).map(|(p, _)| p).collect())
-}
-
-pub fn release(dir: &Path, path: &str) -> Result<()> {
-    let mut s = State::load(dir)?;
-    if s.held.remove(path) { s.save(dir)? }
-    Ok(())
 }
 
 pub enum Merged {
@@ -756,10 +728,13 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
                 };
                 if is_vault_manifest {
                     let copy = free_name(folder, &(o.conflict_copy)(&p), &taken_copies);
+                    state.held.insert(copy.clone());
+                    state.save(dir)?;
                     if write_or_record(folder, &copy, &other, state, &sha)? {
                         taken_copies.insert(copy.clone());
-                        state.held.insert(copy.clone());
                         out.conflicts.push((p, copy, 0));
+                    } else {
+                        state.held.remove(&copy);
                     }
                     continue;
                 }
@@ -809,9 +784,10 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
                             Some(record) if !crate::doc_crypto::is_encrypted_bytes(&mine) && !crate::doc_crypto::is_encrypted_bytes(&t) => { record(&Found { path: &p, merged: &m, theirs: &t, places: &places, reverse: false, commit: head.as_deref() })?; kept.push(p.clone()); String::new() }
                             _ => {
                                 let copy = free_name(folder, &(o.conflict_copy)(&p), &taken_copies);
+                                state.held.insert(copy.clone());
+                                state.save(dir)?;
                                 folder.write(&copy, &t)?;
                                 taken_copies.insert(copy.clone());
-                                state.held.insert(copy.clone());
                                 copy
                             }
                         };
@@ -986,8 +962,6 @@ fn follow_moves(folder: &dyn Folder, base: &mut BTreeMap<String, Sha>, ours: &mu
     }
     Ok(remote)
 }
-
-fn scan(folder: &dyn Folder, state: &mut State) -> Result<BTreeMap<String, Sha>> { scan_timed(folder, state, &mut HashMap::new()) }
 
 fn scan_timed(folder: &dyn Folder, state: &mut State, times: &mut HashMap<String, u64>) -> Result<BTreeMap<String, Sha>> {
     let files = folder.list()?;

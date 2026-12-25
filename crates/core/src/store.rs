@@ -19,7 +19,7 @@ pub use shape::FolderShape;
 use layout::{parent_rel, base_name, stem_of, join_rel};
 #[path = "migrate.rs"] mod migrate;
 #[path = "meta.rs"] mod meta;
-pub use meta::{Device, DeviceInfo, device, set_device_name, set_device_platform, origins};
+pub use meta::{Device, device, set_device_name, set_device_platform, origins};
 pub use migrate::{MigrationState, ConsentReason, DeviceHint, MigrationReport, RestoreReport, SyncService, sync_of, sync_drive, set_ubiquity_probe};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -345,12 +345,13 @@ pub struct Store {
     synced: std::cell::RefCell<Option<Synced>>,
     tables_kept: std::cell::RefCell<HashMap<String, (meta::Seen, String)>>,
     name_later: std::cell::Cell<Option<bool>>,
-    saving: std::cell::RefCell<HashMap<String, u32>>,
+    saving: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
     outside: std::cell::RefCell<HashMap<String, OutsideMerge>>,
     here: meta::Here,
     clean_due: Option<bool>,
     v4_stars: std::cell::OnceCell<HashMap<String, u64>>,
     keys: std::sync::Arc<crate::doc_crypto::SharedKeyCache>,
+    top_locked_cache: std::cell::Cell<Option<bool>>,
 }
 
 struct Synced {
@@ -746,8 +747,6 @@ pub struct OutsideMerge {
 }
 
 static ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
-#[cfg(target_family = "wasm")]
-static WEB_SETTINGS: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 fn replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -760,7 +759,7 @@ fn replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
     crate::vfs::rename(tmp, path)
 }
 
-pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> { write_atomic_then(path, bytes, true) }
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> { write_atomic_then(path, bytes, true) }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Flush {
@@ -857,14 +856,14 @@ static HELD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn hold_dataless(path: &Path) -> bool {
     if !crate::vfs::is_dataless(path) { return false }
-    let mut h = HELD.lock().unwrap();
+    let mut h = HELD.lock().unwrap_or_else(|e| e.into_inner());
     if !h.iter().any(|p| p == path) { h.push(path.to_path_buf()); }
     true
 }
 
-fn held(path: &Path) -> bool { HELD.lock().unwrap().iter().any(|p| p == path) }
+fn held(path: &Path) -> bool { HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == path) }
 
-pub(crate) fn unhold(path: &Path) { HELD.lock().unwrap().retain(|p| p != path); }
+pub(crate) fn unhold(path: &Path) { HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != path); }
 
 pub(crate) fn placeholder_only(path: &Path) -> bool { !path.fs_exists() && layout::placeholder(path).is_some_and(|p| p.fs_exists()) }
 
@@ -901,12 +900,12 @@ pub(crate) fn fetch(paths: &[PathBuf]) -> bool {
     for p in paths { ask_download(p); }
     let here = || paths.iter().all(|p| !in_cloud(p));
     #[cfg(not(target_family = "wasm"))]
-    if !here() && GAVE_UP.lock().unwrap().is_none_or(|t| t.elapsed() >= FETCH_RESPITE) {
+    if !here() && GAVE_UP.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| t.elapsed() >= FETCH_RESPITE) {
         let start = web_time::Instant::now();
         while !here() && start.elapsed() < FETCH_WAIT { std::thread::sleep(std::time::Duration::from_millis(40)); }
-        if !here() { *GAVE_UP.lock().unwrap() = Some(web_time::Instant::now()); }
+        if !here() { *GAVE_UP.lock().unwrap_or_else(|e| e.into_inner()) = Some(web_time::Instant::now()); }
     }
-    HELD.lock().unwrap().retain(|h| !paths.contains(h) || in_cloud(h));
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| !paths.contains(h) || in_cloud(h));
     here()
 }
 
@@ -1084,21 +1083,14 @@ fn ext_of(m: &Meta) -> &str {
     match name.rsplit_once('.') { Some((_, e)) if DocKind::of_name(name) == Some((m.kind, m.markdown)) => e, _ => m.kind.ext(m.markdown) }
 }
 
-fn is_sync_conflict_rel(rel: &str) -> bool {
-    rel.contains(" (conflict ") || rel.contains("（冲突 ") || rel.contains(".conflict-")
-}
-
 impl Store {
     pub fn active_dir() -> PathBuf {
-        if let Some(p) = ROOT.read().unwrap().clone() { return p }
+        if let Some(p) = ROOT.read().unwrap_or_else(|e| e.into_inner()).clone() { return p }
         Self::legacy_dir()
     }
 
-    #[cfg(target_family = "wasm")]
-    pub fn set_web_settings_dir(d: PathBuf) { *WEB_SETTINGS.write().unwrap() = Some(d); }
-
     pub fn set_active_dir(root: &Path) {
-        let mut r = ROOT.write().unwrap();
+        let mut r = ROOT.write().unwrap_or_else(|e| e.into_inner());
         if r.as_deref() != Some(root) { *r = Some(root.to_path_buf()); }
     }
 
@@ -1197,8 +1189,6 @@ impl Store {
         #[cfg(not(test))]
         {
             let legacy = || { let root = Self::legacy_dir(); if Self::flat_at(&root) { root } else { root.join(INTERNAL) } };
-            #[cfg(target_family = "wasm")]
-            if let Some(d) = WEB_SETTINGS.read().unwrap().clone() { return d }
             if crate::app_dirs::home_env().is_some() || cfg!(target_family = "wasm") {
                 let d = legacy();
                 let _ = crate::vfs::create_dir_all(&d);
@@ -1223,41 +1213,6 @@ impl Store {
             }
             d
         }
-    }
-
-    pub fn look_at(root: &Path) -> FolderLook {
-        let internal = if Self::flat_at(root) { root.to_path_buf() } else { root.join(INTERNAL) };
-        if Self::format_at(root) >= 5 {
-            let o = meta::load_item(root, &device().id, meta::FOLDER_ITEM, &mut vec![]).root_object("look.");
-            if o.as_object().is_some_and(|o| !o.is_empty()) { return serde_json::from_value(o).unwrap_or_default(); }
-        }
-        #[derive(Deserialize, Default)]
-        struct Holder { #[serde(default)] look: Option<FolderLook> }
-        if let Some(l) = reread::<Holder>(&internal.join("settings.json")).and_then(|h| h.look) { return l; }
-        #[derive(Deserialize, Default)]
-        struct Old { #[serde(default)] theme: Option<String>, #[serde(default)] feishu: Option<bool>, #[serde(default)] doc_family: Option<String> }
-        let o: Old = reread(&internal.join("preferences.json")).unwrap_or_default();
-        FolderLook { theme: o.theme, feishu: o.feishu, doc_family: o.doc_family, doc_size: None }
-    }
-
-    pub fn save_look_at(root: &Path, look: &FolderLook) -> Result<()> {
-        let internal = if Self::flat_at(root) { root.to_path_buf() } else { root.join(INTERNAL) };
-        if Self::format_at(root) >= 5 {
-            let was = meta::load(root, &device().id, &mut vec![]).root_object("look.");
-            let now = serde_json::to_value(look)?;
-            let mut keys: BTreeMap<String, ()> = BTreeMap::new();
-            for v in [&was, &now] { if let Some(o) = v.as_object() { keys.extend(o.keys().map(|k| (k.clone(), ()))); } }
-            let changes: Vec<_> = keys.into_keys().filter(|k| was.get(k) != now.get(k))
-                .map(|k| (meta::FOLDER_ITEM.to_string(), format!("look.{k}"), now.get(&k).cloned().unwrap_or(serde_json::Value::Null))).collect();
-            if changes.is_empty() { return Ok(()) }
-            return meta::commit(root, &device(), &std::cell::Cell::new(0), changes, &mut vec![]).map(|_| ());
-        }
-        let path = internal.join("settings.json");
-        let mut v: serde_json::Value = reread(&path).unwrap_or_else(|| serde_json::json!({}));
-        if !v.is_object() { v = serde_json::json!({}); }
-        v["look"] = serde_json::to_value(look)?;
-        crate::vfs::create_dir_all(&internal)?;
-        save_json(&path, &v)
     }
 
     pub fn themes_dir_of(root: &Path) -> PathBuf { if Self::flat_at(root) { root.join("themes") } else { root.join(INTERNAL).join("themes") } }
@@ -1539,7 +1494,7 @@ impl Store {
     pub fn remember_dir(root: PathBuf) -> Result<()> {
         if crate::app_dirs::home_env().is_some() || crate::app_dirs::folders_env().is_some() {}
         else { Self::remember_dir_to(&Self::location_file(), &Self::documents(), &root)?; }
-        *ROOT.write().unwrap() = Some(root);
+        *ROOT.write().unwrap_or_else(|e| e.into_inner()) = Some(root);
         Ok(())
     }
 
@@ -1750,7 +1705,7 @@ impl Store {
         let v5 = !flat && Self::format_at(&root) >= 5;
         let v6 = v5 && Self::format_at(&root) >= 6;
         let mut store = Store { file_changes: vec![], top_dir: root, index: HashMap::new(), foreign: DiskIndex::new(), trash, flat, warnings, migrated: None, loaded: Default::default(), written: Default::default(), copied: Default::default(), reads_as: Default::default(), comment_seen: Default::default(), parsed: Default::default(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(),
-            v5, me, clock: Default::default(), seen: Default::default(), merged: Default::default(), key: key.to_string(), place_by_hand: true, v6, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), saving: Default::default(), outside: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default(), keys: std::sync::Arc::new(crate::doc_crypto::SharedKeyCache::default()) };
+            v5, me, clock: Default::default(), seen: Default::default(), merged: Default::default(), key: key.to_string(), place_by_hand: true, v6, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), saving: Default::default(), outside: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default(), keys: std::sync::Arc::new(crate::doc_crypto::SharedKeyCache::default()), top_locked_cache: std::cell::Cell::new(None) };
         if flat {
             store.index = load_json(&base.join("index.json"), "文档索引", &mut store.warnings);
             store.index.retain(|id, _| safe_entry_id(id));
@@ -2076,30 +2031,6 @@ impl Store {
     pub fn key(&self) -> &str { &self.key }
     pub fn set_place_by_hand(&mut self, on: bool) { self.place_by_hand = on; }
 
-    pub fn devices(&self) -> Vec<DeviceInfo> { if self.v5 { meta::devices(&self.top_dir) } else { vec![] } }
-
-    pub fn retire_device(&mut self, id: &str) -> Result<()> {
-        anyhow::ensure!(self.v5, "这个文档库还没有按设备记录元数据");
-        anyhow::ensure!(id != self.me.id, "不能移除当前设备");
-        let _lock = self.begin_write()?;
-        *self.merged.get_mut() = meta::retire(&self.top_dir, &self.me, id, &mut vec![])?;
-        let before = std::mem::take(&mut self.index);
-        self.load_meta(&mut vec![]);
-        self.reclaim_open(before);
-        self.mark_synced(true, HashSet::new());
-        Ok(())
-    }
-
-    pub fn import_attachment(&self, src: &Path) -> Result<String> {
-        anyhow::ensure!(src.fs_is_file(), "找不到要导入的文件：{}", src.display());
-        let dir = Self::assets_in(&self.top_dir);
-        let ext = src.extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty() && e.len() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric()));
-        let name = match ext { Some(e) => format!("{}.{e}", uuid::Uuid::new_v4()), None => uuid::Uuid::new_v4().to_string() };
-        crate::vfs::create_dir_all(&dir)?;
-        crate::vfs::copy(src, dir.join(&name))?;
-        Ok(format!("{}/{name}", dir.file_name().unwrap_or_default().to_string_lossy()))
-    }
-
     fn adopt_path_data(root: &Path, key: &str) {
         let old = library_key(root);
         if old == key { return }
@@ -2112,6 +2043,7 @@ impl Store {
 
     pub fn moved_to(&mut self, root: PathBuf) {
         self.top_dir = root;
+        self.top_locked_cache.set(None);
         self.writes.set(self.writes.get() + 1);
     }
 
@@ -3171,6 +3103,9 @@ impl Store {
     }
 
     pub fn list_with(&mut self, progress: Option<&ListProgress>, parse: bool) -> Vec<Entry> {
+        if !self.v5 {
+            self.top_locked_cache.set(None);
+        }
         if self.flat {
             let lock = self.lock_for_list();
             return self.list_flat(lock.is_some());
@@ -3246,8 +3181,24 @@ impl Store {
         if dirty {
             let local = self.local_state();
             let fresh = self.from_disk(&disk, &local);
-            self.index = fresh;
-            self.parsed.clear();
+            let old = std::mem::replace(&mut self.index, fresh);
+            for (id, _) in &gone {
+                self.parsed.remove(id);
+            }
+            let renamed_rels: HashSet<&str> = renamed.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
+            self.parsed.retain(|id, _| {
+                match (old.get(id), self.index.get(id)) {
+                    (Some(a), Some(b)) => {
+                        a.rel == b.rel
+                            && a.path == b.path
+                            && a.folder.is_some() == b.folder.is_some()
+                            && a.kind == b.kind
+                            && a.markdown == b.markdown
+                            && !renamed_rels.contains(b.rel.as_str())
+                    }
+                    _ => false,
+                }
+            });
         }
         let pending: HashSet<&str> = found.pending.iter().map(String::as_str).collect();
         let shown = |k: &str| keys.contains(k) || (found.partial && !hidden(k));
@@ -3271,14 +3222,18 @@ impl Store {
                 continue;
             }
             let md = crate::vfs::metadata(&p).ok();
-            if !m.local() && !crate::vfs::is_dataless(&p) && let Some(ref md) = md {
+            #[cfg(test)]
+            let dataless = crate::vfs::is_test_dataless(&p) || md.as_ref().is_some_and(crate::vfs::metadata_is_dataless);
+            #[cfg(not(test))]
+            let dataless = md.as_ref().is_some_and(crate::vfs::metadata_is_dataless);
+            if !m.local() && !dataless && let Some(ref md) = md {
                 seen_locks.push((id.clone(), crate::lock::lock_flag_of(md)));
             }
             if !m.local() && let Some(f) = md.as_ref().and_then(|md| crate::file_ids::look(self.inodes.get(&id), &m.rel, &p, md)) { inodes.insert(id.clone(), f); }
             let stamp = md.as_ref().and_then(|m| Some((m.modified().ok()?, m.len())));
             let parsed = match self.parsed.get(&id).filter(|c| stamp == Some((c.0, c.1))) {
                 Some(c) => c.2.clone(),
-                None if crate::vfs::is_dataless(&p) || (!parse && !m.local()) => Parsed { title: stem_of(base_name(&m.rel)).to_string(), ..Default::default() },
+                None if dataless || (!parse && !m.local()) => Parsed { title: stem_of(base_name(&m.rel)).to_string(), ..Default::default() },
                 None => {
                     #[cfg(test)]
                     DOC_READS.with(|n| n.set(n.get() + 1));
@@ -3319,25 +3274,36 @@ impl Store {
             out.push(Entry { id: id.clone(), meta: meta.clone(), title, icon: None, body: Default::default(), props: None, reminders: vec![], links: vec![], note: None, top: String::new(), tags: vec![], aliases: vec![] });
         }
         if !seen_locks.is_empty() {
-            let mut lock_state = self.lock_state(true);
-            let outcome = lock_state.reconcile_os_flags(
-                &seen_locks,
-                |k| self.index.get(k).filter(|m| m.folder.is_none()).map(|_| self.path(k)),
-                _lock.is_some(),
-            );
-            if !outcome.metadata_updates.is_empty() {
-                for (id, on) in &outcome.metadata_updates {
-                    if let Some(m) = self.index.get_mut(id) { m.locked = *on; }
-                    if let Some(e) = out.iter_mut().find(|e| e.id == *id) { e.meta.locked = *on; }
+            let needs_reconcile = seen_locks.iter().any(|(_, m)| *m)
+                || self.top_locked()
+                || self.index.values().any(|m| m.locked);
+            let marked = if needs_reconcile {
+                Some(self.read_local().marked)
+            } else {
+                let m = self.read_local().marked;
+                (!m.is_empty()).then_some(m)
+            };
+            if let Some(marked) = marked {
+                let mut lock_state = self.lock_state_with(marked);
+                let outcome = lock_state.reconcile_os_flags(
+                    &seen_locks,
+                    |k| self.index.get(k).filter(|m| m.folder.is_none()).map(|_| self.path(k)),
+                    _lock.is_some(),
+                );
+                if !outcome.metadata_updates.is_empty() {
+                    for (id, on) in &outcome.metadata_updates {
+                        if let Some(m) = self.index.get_mut(id) { m.locked = *on; }
+                        if let Some(e) = out.iter_mut().find(|e| e.id == *id) { e.meta.locked = *on; }
+                    }
+                    dirty = true;
                 }
-                dirty = true;
+                if outcome.marked_changed && _lock.is_some() {
+                    let mut local = self.local_state();
+                    local.marked = lock_state.marked;
+                    if self.save_local(&local).is_ok() { self.local_written(); }
+                }
+                self.warnings.extend(outcome.warnings);
             }
-            if outcome.marked_changed && _lock.is_some() {
-                let mut local = self.local_state();
-                local.marked = lock_state.marked;
-                if self.save_local(&local).is_ok() { self.local_written(); }
-            }
-            self.warnings.extend(outcome.warnings);
         }
         if inodes != self.inodes { self.inodes = inodes; self.inodes_due.set(true); }
         self.save_inodes();
@@ -3368,6 +3334,7 @@ impl Store {
         let old_meta = (replace(&mut self.seen, take(&mut from.seen)), replace(&mut self.merged, take(&mut from.merged)), replace(&mut self.synced, take(&mut from.synced)),
             replace(&mut self.seen_trash, take(&mut from.seen_trash)), replace(&mut self.here, take(&mut from.here)));
         self.clock.set(self.clock.get().max(from.clock.get()));
+        self.top_locked_cache.set(None);
         self.writes.set(self.writes.get() + 1);
         crate::drop_later::drop_later((old, old_meta, spare));
     }
@@ -3466,14 +3433,27 @@ impl Store {
         let info = crate::doc_crypto::inspect_envelope(&bytes)?;
         match info.mode {
             crate::doc_crypto::EnvelopeMode::Standalone => {
+                let ctx = self.doc_context(id);
+                if info.doc_id != ctx.doc_id {
+                    return Err(crate::doc_crypto::CryptoError::ContextMismatch {
+                        expected: format!("doc_id={}", ctx.doc_id),
+                        actual: format!("doc_id={}", info.doc_id),
+                    }.into());
+                }
                 let key = self.keys.with(|c| {
-                    c.get(&crate::doc_crypto::KeyScope::Document(id.to_string()))
-                        .copied()
-                        .or_else(|| c.get(&crate::doc_crypto::KeyScope::Document(info.doc_id.clone())).copied())
+                    c.get(&crate::doc_crypto::KeyScope::Document(id.to_string())).copied()
                 }).ok_or_else(|| crate::doc_crypto::CryptoError::Locked(id.to_string()))?;
                 let key = crate::doc_crypto::Zeroizing::new(key);
-                let expected = (info.doc_id == id).then(|| self.doc_context(id));
-                let plain = crate::doc_crypto::decrypt_bytes_with_key(&bytes, &key, expected.as_ref())?;
+                let plain = match crate::doc_crypto::decrypt_bytes_with_key(&bytes, &key, Some(&ctx)) {
+                    Ok(plain) => plain,
+                    Err(crate::doc_crypto::CryptoError::ContextMismatch { .. })
+                        if info.doc_id == ctx.doc_id && crate::doc_crypto::is_sync_conflict_rel(&info.rel, &ctx.rel_path) =>
+                    {
+                        let stored_ctx = crate::doc_crypto::DocContext::new(&info.doc_id, &info.rel, &info.orig_ext);
+                        crate::doc_crypto::decrypt_bytes_with_key(&bytes, &key, Some(&stored_ctx))?
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 Ok(String::from_utf8(plain.to_vec())?)
             }
             crate::doc_crypto::EnvelopeMode::Folder => {
@@ -3487,7 +3467,7 @@ impl Store {
                 let plain = match crate::doc_crypto::decrypt_folder_doc_bytes(&bytes, fid, &fmk, expected.as_ref()) {
                     Ok(plain) => plain,
                     Err(crate::doc_crypto::CryptoError::ContextMismatch { .. })
-                        if expected.as_ref().is_some_and(|ctx| is_sync_conflict_rel(&ctx.rel_path)) =>
+                        if expected.as_ref().is_some_and(|ctx| crate::doc_crypto::is_sync_conflict_rel(&info.rel, &ctx.rel_path)) =>
                     {
                         let stored_ctx = crate::doc_crypto::DocContext::new(&info.doc_id, &info.rel, &info.orig_ext);
                         crate::doc_crypto::decrypt_folder_doc_bytes(&bytes, fid, &fmk, Some(&stored_ctx))?
@@ -4235,7 +4215,12 @@ impl Store {
 
     pub fn restore(&mut self, id: &str) -> Result<bool> {
         let _lock = self.begin_write()?;
-        anyhow::ensure!(self.trash.contains_key(id), "回收站中没有这篇文档");
+        if !self.trash.contains_key(id) {
+            if self.index_has(id) {
+                return Ok(false);
+            }
+            anyhow::bail!("回收站中没有这篇文档");
+        }
         let mut group = self.trash_group(id);
         let depth = |k: &String| { let mut n = 0; let mut p = self.trash.get(k).and_then(|t| t.meta.parent.clone()); while let Some(q) = p.filter(|_| n < 64) { n += 1; p = self.trash.get(&q).and_then(|t| t.meta.parent.clone()); } n };
         group.sort_by_key(|k| (depth(k), k.clone()));
@@ -4273,13 +4258,24 @@ impl Store {
                 }
             }
         }
+        let mut restored_any = false;
+        let mut err = None;
         for k in &group {
             let Some(t) = self.trash.get(k) else { continue };
             let parent = if k == id && moved { None } else { t.meta.parent.clone().filter(|p| self.index.get(p).is_some_and(|m| m.folder.is_some())) };
-            self.untrash(k, parent, None).with_context(|| format!("恢复文档 {k} 失败，已恢复的文档保留在文档库"))?;
+            match self.untrash(k, parent, None).with_context(|| format!("恢复文档 {k} 失败，已恢复的文档保留在文档库")) {
+                Ok(()) => restored_any = true,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
         }
-        if let Err(e) = self.save_trash() {
+        if restored_any && let Err(e) = self.save_trash() {
             self.warnings.push(format!("文档已恢复，回收站索引清理失败：{e}"));
+        }
+        if let Some(e) = err {
+            return Err(e);
         }
         Ok(moved)
     }
@@ -4288,6 +4284,10 @@ impl Store {
         let t = self.trash.get(id).cloned().ok_or_else(|| anyhow::anyhow!("恢复内容已不在回收站"))?;
         anyhow::ensure!(safe_entry_id(id), BAD_ID);
         let src = self.trash_path(id);
+        if !src.fs_exists() && !src.fs_symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && self.index.contains_key(id) {
+            self.trash.remove(id);
+            return Ok(());
+        }
         let root = self.top_dir.fs_canonicalize()?;
         anyhow::ensure!(src.parent().unwrap().fs_canonicalize()?.starts_with(&root) && !src.fs_symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()), OUTSIDE);
         let outside = t.meta.path.is_some();
@@ -4763,6 +4763,7 @@ impl Store {
         if self.flat {
             let was = self.settings();
             write_atomic(&self.internal().join("settings.json"), &serde_json::to_vec_pretty(&s)?)?;
+            self.top_locked_cache.set(Some(s.top_locked));
             if s.history_retention_days() > 0 && was.history_retention_days() != s.history_retention_days() { self.prune_history(s.history_retention_days()); }
             return Ok(())
         }
@@ -4792,6 +4793,7 @@ impl Store {
         let shared = Settings { window_origin: None, window_display: None, window_maximized: false, window_size: None, quick_note_size: None, document_window_size: None, ..s.clone() };
         crate::vfs::create_dir_all(self.internal())?;
         write_atomic(&self.internal().join("settings.json"), &serde_json::to_vec_pretty(&shared)?)?;
+        self.top_locked_cache.set(Some(shared.top_locked));
         if was.local_history != s.local_history || was.history_retention_days != s.history_retention_days { crate::objects::enable(&self.top_dir, self.objects_setup()); }
         if s.history_retention_days() > 0 && was.history_retention_days() != s.history_retention_days() { self.prune_history(s.history_retention_days()); }
         Ok(())
@@ -4919,24 +4921,42 @@ impl Store {
         self.save_index()
     }
 
-    fn lock_state(&self, with_marked: bool) -> crate::lock::LockState {
+    fn lock_title(&self, id: &str) -> String {
+        let Some(m) = self.index.get(id) else {
+            return id.to_string();
+        };
+        if let Some(name) = &m.folder {
+            name.clone()
+        } else if m.named_by_file() {
+            self.markdown_title(id)
+        } else {
+            self.parsed.get(id).map(|p| p.2.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| stem_of(base_name(&m.rel)).to_string())
+        }
+    }
+
+    fn locked_error(&self, id: &str, by: crate::lock::LockedBy) -> crate::lock::LockedError {
+        let folder = match &by {
+            crate::lock::LockedBy::Folder(fid) => self.index.get(fid).map(|_| self.lock_title(fid)).unwrap_or_default(),
+            crate::lock::LockedBy::Top => self.top_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            crate::lock::LockedBy::Own => String::new(),
+        };
+        let title = if id.is_empty() {
+            self.top_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        } else {
+            self.lock_title(id)
+        };
+        crate::lock::LockedError { title, by, folder }
+    }
+
+    fn lock_state_with(&self, marked: std::collections::BTreeSet<String>) -> crate::lock::LockState {
         let top_name = self.top_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut state = crate::lock::LockState::new(top_name);
         state.top_locked = self.top_locked();
-        if with_marked {
-            state.marked = self.read_local().marked;
-        }
+        state.marked = marked;
         for (id, m) in &self.index {
-            let title = if let Some(name) = &m.folder {
-                name.clone()
-            } else if m.named_by_file() {
-                self.markdown_title(id)
-            } else {
-                self.parsed.get(id).map(|p| p.2.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| stem_of(base_name(&m.rel)).to_string())
-            };
             state.upsert_item(crate::lock::LockItem {
                 id: id.clone(),
-                title,
+                title: self.lock_title(id),
                 rel: if m.local() { m.path.clone().unwrap_or_default() } else { m.rel.clone() },
                 parent: m.parent.clone(),
                 is_folder: m.folder.is_some(),
@@ -4947,20 +4967,51 @@ impl Store {
         state
     }
 
+    fn lock_state(&self, with_marked: bool) -> crate::lock::LockState {
+        let marked = if with_marked { self.read_local().marked } else { std::collections::BTreeSet::new() };
+        self.lock_state_with(marked)
+    }
+
     pub fn top_locked(&self) -> bool {
         if self.v5 {
             self.merged.borrow().get(meta::FOLDER_ITEM, "locked").and_then(|v| v.as_bool()).unwrap_or(false)
+        } else if let Some(v) = self.top_locked_cache.get() {
+            v
         } else {
-            reread::<Settings>(&self.internal().join("settings.json")).is_some_and(|s| s.top_locked)
+            let v = reread::<Settings>(&self.internal().join("settings.json")).is_some_and(|s| s.top_locked);
+            self.top_locked_cache.set(Some(v));
+            v
         }
     }
 
+    fn held_by_meta(&self, id: &str, m: &Meta) -> Option<crate::lock::LockedBy> {
+        let mut cur = m.parent.as_deref();
+        for _ in 0..=self.index.len() {
+            let Some(key) = cur else { break };
+            if key == id { break; }
+            let Some(folder) = self.index.get(key) else { break };
+            if folder.locked {
+                return Some(crate::lock::LockedBy::Folder(key.to_string()));
+            }
+            cur = folder.parent.as_deref();
+        }
+        self.top_locked().then_some(crate::lock::LockedBy::Top)
+    }
+
     pub fn lock_of(&self, id: &str) -> Option<crate::lock::LockedBy> {
-        self.lock_state(false).lock_of(id)
+        let m = self.index.get(id)?;
+        if m.local() {
+            return None;
+        }
+        if m.locked {
+            return Some(crate::lock::LockedBy::Own);
+        }
+        self.held_by_meta(id, m)
     }
 
     pub fn held_by(&self, id: &str) -> Option<crate::lock::LockedBy> {
-        self.lock_state(false).held_by(id)
+        let m = self.index.get(id).filter(|m| !m.local())?;
+        self.held_by_meta(id, m)
     }
 
     pub fn is_locked(&self, id: &str) -> bool {
@@ -4976,34 +5027,81 @@ impl Store {
     }
 
     pub fn ensure_unlocked(&self, id: &str) -> Result<()> {
-        self.lock_state(false).ensure_unlocked(id)
+        match self.lock_of(id) {
+            Some(by) => Err(self.locked_error(id, by).into()),
+            None => Ok(()),
+        }
     }
 
     pub fn ensure_open_folder(&self, parent: Option<&str>) -> Result<()> {
-        self.lock_state(false).ensure_open_folder(parent)
+        match parent {
+            Some(p) => self.ensure_unlocked(p),
+            None if self.top_locked() => Err(self.locked_error("", crate::lock::LockedBy::Top).into()),
+            None => Ok(()),
+        }
+    }
+
+    fn is_descendant_in_index(&self, id: &str, m: &Meta, folder_id: &str, folder_rel: &str) -> bool {
+        let folder_rel = folder_rel.trim_matches('/');
+        if !folder_rel.is_empty()
+            && let Some(rest) = m.rel.trim_matches('/').strip_prefix(folder_rel)
+            && rest.starts_with('/')
+        {
+            return true;
+        }
+        let mut cur = m.parent.as_deref();
+        for _ in 0..=self.index.len() {
+            let Some(key) = cur else { break };
+            if key == folder_id {
+                return true;
+            }
+            if key == id {
+                break;
+            }
+            cur = self.index.get(key).and_then(|x| x.parent.as_deref());
+        }
+        false
     }
 
     pub fn ensure_none_locked_in(&self, id: &str) -> Result<()> {
-        self.lock_state(false).ensure_none_locked_in(id)
+        let Some(folder) = self.index.get(id).filter(|m| m.folder.is_some() && !m.local()) else {
+            return Ok(());
+        };
+        for (k, m) in &self.index {
+            if k == id || m.local() || !m.locked {
+                continue;
+            }
+            if self.is_descendant_in_index(k, m, id, &folder.rel) {
+                return Err(self.locked_error(k, crate::lock::LockedBy::Own).into());
+            }
+        }
+        Ok(())
     }
 
     pub fn ensure_none_locked_in_root(&self) -> Result<()> {
-        let state = self.lock_state(false);
-        state.ensure_open_folder(None)?;
+        self.ensure_open_folder(None)?;
         for (k, m) in &self.index {
-            if !m.local() {
-                state.ensure_unlocked(k)?;
+            if !m.local() && m.locked {
+                return Err(self.locked_error(k, crate::lock::LockedBy::Own).into());
             }
         }
         Ok(())
     }
 
     pub fn ensure_can_move(&self, id: &str, new_parent: Option<&str>) -> Result<()> {
-        self.lock_state(false).ensure_can_move(id, new_parent)
+        self.ensure_unlocked(id)?;
+        let old_parent = self.index.get(id).and_then(|m| m.parent.as_deref());
+        self.ensure_open_folder(old_parent)?;
+        self.ensure_open_folder(new_parent)?;
+        Ok(())
     }
 
     pub fn ensure_can_delete(&self, id: &str) -> Result<()> {
-        self.lock_state(false).ensure_can_delete(id)
+        self.ensure_unlocked(id)?;
+        let parent = self.index.get(id).and_then(|m| m.parent.as_deref());
+        self.ensure_open_folder(parent)?;
+        self.ensure_none_locked_in(id)?;
+        Ok(())
     }
 
     pub fn set_locked(&mut self, id: &str, on: bool) -> Result<crate::lock::LockChange> {
@@ -5038,6 +5136,7 @@ impl Store {
             s.top_locked = on;
             self.save_settings(&s)?;
         }
+        self.top_locked_cache.set(Some(on));
         if change.marked_changed {
             let mut local = self.local_state();
             local.marked = state.marked;
@@ -5197,10 +5296,10 @@ impl Store {
         }
         let Ok(Some(info)) = crate::doc_crypto::inspect_file(&path) else { return false };
         match info.mode {
-            crate::doc_crypto::EnvelopeMode::Standalone => self.keys.with(|c| {
-                c.is_unlocked(&crate::doc_crypto::KeyScope::Document(id.to_string()))
-                    || c.is_unlocked(&crate::doc_crypto::KeyScope::Document(info.doc_id))
-            }),
+            crate::doc_crypto::EnvelopeMode::Standalone => {
+                info.doc_id == id
+                    && self.keys.with(|c| c.is_unlocked(&crate::doc_crypto::KeyScope::Document(id.to_string())))
+            }
             crate::doc_crypto::EnvelopeMode::Folder => info.folder_id.is_some_and(|fid| {
                 self.keys.with(|c| c.is_unlocked(&crate::doc_crypto::KeyScope::Folder(fid)))
             }),
@@ -5213,14 +5312,17 @@ impl Store {
             let info = crate::doc_crypto::inspect_file(&path)?.ok_or(crate::doc_crypto::CryptoError::NotEncrypted)?;
             return match info.mode {
                 crate::doc_crypto::EnvelopeMode::Standalone => {
+                    let ctx = self.doc_context(id);
+                    if info.doc_id != ctx.doc_id {
+                        return Err(crate::doc_crypto::CryptoError::ContextMismatch {
+                            expected: format!("doc_id={}", ctx.doc_id),
+                            actual: format!("doc_id={}", info.doc_id),
+                        }.into());
+                    }
                     let key = self.keys.with(|c| {
-                        c.get(&crate::doc_crypto::KeyScope::Document(id.to_string()))
-                            .copied()
-                            .or_else(|| c.get(&crate::doc_crypto::KeyScope::Document(info.doc_id.clone())).copied())
+                        c.get(&crate::doc_crypto::KeyScope::Document(id.to_string())).copied()
                     }).ok_or_else(|| crate::doc_crypto::CryptoError::Locked(id.to_string()))?;
                     let key = crate::doc_crypto::Zeroizing::new(key);
-                    let rel = self.index.get(id).map(|m| if m.local() { m.path.clone().unwrap_or_default() } else { m.rel.clone() }).unwrap_or(info.rel);
-                    let ctx = crate::doc_crypto::DocContext::new(&info.doc_id, rel, &info.orig_ext);
                     crate::doc_crypto::save_encrypted_file_atomic(&path, plaintext, &key, &ctx)?;
                     Ok(())
                 }
@@ -5352,15 +5454,16 @@ impl Store {
         let info = crate::doc_crypto::inspect_file(&path)?.ok_or(crate::doc_crypto::CryptoError::NotEncrypted)?;
         match info.mode {
             crate::doc_crypto::EnvelopeMode::Standalone => {
-                let current_ctx = self.doc_context(id);
-                let expected = (info.doc_id == id).then(|| current_ctx.clone());
-                let res = crate::doc_crypto::decrypt_file_to_memory(&path, password, expected.as_ref());
+                let ctx = self.doc_context(id);
+                let res = crate::doc_crypto::decrypt_file_to_memory(&path, password, Some(&ctx));
                 let key = match res {
                     Ok((_plain, key)) => key,
-                    Err(crate::doc_crypto::CryptoError::ContextMismatch { .. }) if is_sync_conflict_rel(&current_ctx.rel_path) => {
+                    Err(crate::doc_crypto::CryptoError::ContextMismatch { .. })
+                        if info.doc_id == ctx.doc_id && crate::doc_crypto::is_sync_conflict_rel(&info.rel, &ctx.rel_path) =>
+                    {
                         let stored_ctx = crate::doc_crypto::DocContext::new(&info.doc_id, &info.rel, &info.orig_ext);
                         let (_plain, key) = crate::doc_crypto::decrypt_file_to_memory(&path, password, Some(&stored_ctx))?;
-                        let new_ctx = crate::doc_crypto::DocContext::new(&info.doc_id, &current_ctx.rel_path, &current_ctx.orig_ext);
+                        let new_ctx = crate::doc_crypto::DocContext::new(&info.doc_id, &ctx.rel_path, &ctx.orig_ext);
                         let _ = crate::doc_crypto::rebind_file_context_atomic(&path, &key, &stored_ctx, &new_ctx);
                         key
                     }
@@ -5404,9 +5507,9 @@ impl Store {
         let _lock = self.begin_write()?;
         self.ensure_unlocked(id)?;
         let path = self.path(id);
-        let info = crate::doc_crypto::inspect_file(&path)?.ok_or(crate::doc_crypto::CryptoError::NotEncrypted)?;
-        let expected = (info.doc_id == id).then(|| self.doc_context(id));
-        let key = crate::doc_crypto::change_file_password_atomic(&path, old_password, new_password, expected.as_ref(), params)?;
+        let _info = crate::doc_crypto::inspect_file(&path)?.ok_or(crate::doc_crypto::CryptoError::NotEncrypted)?;
+        let ctx = self.doc_context(id);
+        let key = crate::doc_crypto::change_file_password_atomic(&path, old_password, new_password, Some(&ctx), params)?;
         self.keys.with(|c| c.unlock_document(id.to_string(), key));
         Ok(())
     }
@@ -5416,8 +5519,8 @@ impl Store {
         self.ensure_unlocked(id)?;
         let path = self.path(id);
         let info = crate::doc_crypto::inspect_file(&path)?.ok_or(crate::doc_crypto::CryptoError::NotEncrypted)?;
-        let expected = (info.doc_id == id).then(|| self.doc_context(id));
-        crate::doc_crypto::decrypt_file_permanently_atomic(&path, password, expected.as_ref())?;
+        let ctx = self.doc_context(id);
+        crate::doc_crypto::decrypt_file_permanently_atomic(&path, password, Some(&ctx))?;
         self.keys.with(|c| {
             c.lock(&crate::doc_crypto::KeyScope::Document(id.to_string()));
             c.lock(&crate::doc_crypto::KeyScope::Document(info.doc_id));
@@ -5434,6 +5537,7 @@ impl Store {
             None => self.ensure_none_locked_in_root()?,
         }
         let dir = self.folder_dir(id).ok_or_else(|| anyhow::anyhow!("找不到文件夹"))?;
+        crate::doc_crypto::check_no_nested_vault(&dir, Some(&self.top_dir))?;
         let folder_id = id.map(str::to_string).unwrap_or_else(|| self.key.clone());
         let (report, fmk) = crate::doc_crypto::encrypt_folder_recursive(&dir, &folder_id, password, params)?;
         let manifest = crate::doc_crypto::read_folder_manifest(&dir)?;
@@ -7809,52 +7913,6 @@ mod tests {
     }
 
     #[test]
-    fn retiring_a_device_keeps_the_merged_view() {
-        let lib = Lib::new("retire");
-        let mut a = Store::open_as(lib.0.to_path_buf(), &library_key(&lib.0), dev("aaaa")).unwrap();
-        let x = a.create_from(&doc("甲")).unwrap();
-        let y = a.create_from(&doc("乙")).unwrap();
-        let file = |d: &str| meta::dir(&lib.0).join(format!("{d}.json"));
-        let t = crate::time::now_ms();
-        crate::vfs::write(file("eeee"), serde_json::to_vec(&serde_json::json!({ "v": 1, "device": { "id": "eeee", "name": "旧电脑", "platform": "windows" },
-            "items": { (x.clone()): { "pinned": [true, t], "width": ["full", 1] }, (y.clone()): { "width": ["wide", t] } } })).unwrap()).unwrap();
-        crate::vfs::write(file("dddd"), serde_json::to_vec(&serde_json::json!({ "v": 1, "device": { "id": "dddd" },
-            "items": { (y.clone()): { "width": ["full", t] } } })).unwrap()).unwrap();
-        a.set_width(&x, PageWidth::Wide).unwrap();
-        let view = || {
-            let m = meta::load(&lib.0, "aaaa", &mut vec![]);
-            m.items.into_iter().map(|(i, f)| (i, f.into_iter().map(|(k, w)| (k, w.v)).collect::<BTreeMap<_, _>>())).collect::<BTreeMap<_, _>>()
-        };
-        let before = view();
-        assert_eq!(before[&y]["width"], "wide");
-        let listed: Vec<String> = a.devices().into_iter().map(|d| d.device.id).collect();
-        assert!(listed.contains(&"eeee".to_string()) && listed.contains(&"aaaa".to_string()));
-        assert_eq!(a.devices().into_iter().find(|d| d.device.id == "eeee").unwrap().last, t);
-        assert!(a.retire_device("aaaa").is_err() && a.retire_device("ffff").is_err());
-        a.retire_device("eeee").unwrap();
-        assert_eq!(view(), before);
-        assert!(!file("eeee").fs_exists() && file("dddd").fs_exists());
-        assert!(!a.devices().iter().any(|d| d.device.id == "eeee"));
-        let m = a.list().into_iter().find(|e| e.id == x).unwrap().meta;
-        assert!(m.pinned && m.width == Some(PageWidth::Wide));
-    }
-
-    #[test]
-    fn attachments_come_in_under_new_names() {
-        let lib = Lib::new("attach");
-        let s = lib.open();
-        let src = lib.0.with_extension("src");
-        crate::vfs::create_dir_all(&src).unwrap();
-        crate::vfs::write(src.join("截图.PNG"), b"png").unwrap();
-        let one = s.import_attachment(&src.join("截图.PNG")).unwrap();
-        let two = s.import_attachment(&src.join("截图.PNG")).unwrap();
-        assert!(one.starts_with(".assets/") && one.ends_with(".PNG") && one != two, "{one} {two}");
-        assert_eq!(crate::vfs::read(lib.0.join(&one)).unwrap(), b"png");
-        assert!(s.import_attachment(&src.join("没有.png")).is_err());
-        let _ = crate::vfs::remove_dir_all(&src);
-    }
-
-    #[test]
     fn format_4_moves_to_device_files() {
         let lib = Lib::new("v4to5");
         STAY_4.with(|k| k.set(true));
@@ -7867,8 +7925,8 @@ mod tests {
         let mut st = s.settings();
         st.set_history_retention_days(30);
         st.scroll_top.insert(a.clone(), [3., 12.5]);
+        st.look = Some(FolderLook { theme: Some("墨".into()), ..Default::default() });
         s.save_settings(&st).unwrap();
-        Store::save_look_at(&lib.0, &FolderLook { theme: Some("墨".into()), ..Default::default() }).unwrap();
         drop(s);
         assert_eq!(Store::format_at(&lib.0), 4);
         STAY_4.with(|k| k.set(false));
@@ -7880,7 +7938,7 @@ mod tests {
         assert!(by(&a).pinned && by(&b).width == Some(PageWidth::Wide) && by(&b).parent.as_deref() == Some(f.as_str()));
         assert_eq!(s.history_retention_days(), 30);
         assert_eq!(s.scroll_top(&a), Some((3, 12.5)));
-        assert_eq!(Store::look_at(&lib.0).theme.as_deref(), Some("墨"));
+        assert_eq!(meta::load(&lib.0, &device().id, &mut vec![]).get(meta::FOLDER_ITEM, "look.theme").and_then(|v| v.as_str()), Some("墨"));
         STAY_4.with(|k| k.set(true));
         let lib4 = Lib::new("v4open");
         let mut old = lib4.open();
@@ -8586,31 +8644,6 @@ mod tests {
     }
 
     #[test]
-    fn look_keeps_each_devices_field() {
-        let lib = Lib::new("look");
-        lib.open();
-        meta::commit(&lib.0, &dev("other"), &Default::default(), vec![(meta::FOLDER_ITEM.into(), "look.doc_family".into(), "宋体".into())], &mut vec![]).unwrap();
-        let mut look = Store::look_at(&lib.0);
-        assert_eq!(look.doc_family.as_deref(), Some("宋体"));
-        look.theme = Some("纸".into());
-        Store::save_look_at(&lib.0, &look).unwrap();
-        meta::commit(&lib.0, &dev("other"), &Default::default(), vec![(meta::FOLDER_ITEM.into(), "look.doc_family".into(), "黑体".into())], &mut vec![]).unwrap();
-        let look = Store::look_at(&lib.0);
-        assert_eq!((look.theme.as_deref(), look.doc_family.as_deref()), (Some("纸"), Some("黑体")));
-    }
-
-    #[test]
-    fn first_look_saved_keeps_fields_the_old_preferences_share() {
-        let lib = Lib::new("look-first");
-        lib.open();
-        let look = FolderLook { theme: Some("notion".into()), feishu: Some(false), doc_family: Some("LXGW WenKai".into()), doc_size: Some(String::new()) };
-        crate::vfs::write(lib.0.join(INTERNAL).join("preferences.json"), r#"{"theme":"notion","feishu":false,"doc_family":"LXGW WenKai"}"#).unwrap();
-        Store::save_look_at(&lib.0, &look).unwrap();
-        crate::vfs::write(lib.0.join(INTERNAL).join("preferences.json"), "{}").unwrap();
-        assert_eq!(Store::look_at(&lib.0), look);
-    }
-
-    #[test]
     fn corrupt_index_falls_back_to_backup() {
         let lib = Lib::new("corrupt");
         let mut s = lib.open();
@@ -9072,7 +9105,7 @@ mod tests {
         let index = crate::vfs::read(trash.join("index.json")).unwrap();
         crate::vfs::rename(&trash, lib.0.join(".ohmynote/trash-away")).unwrap();
         crate::vfs::write(&trash, b"").unwrap();
-        let mut s = Store { file_changes: vec![], top_dir: lib.0.to_path_buf(), index: HashMap::new(), foreign: DiskIndex::new(), flat: false, migrated: None, trash: serde_json::from_slice(&index).unwrap(), warnings: vec![], loaded: Default::default(), written: Default::default(), copied: Default::default(), reads_as: Default::default(), comment_seen: Default::default(), parsed: Default::default(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(), v5: false, me: device(), clock: Default::default(), seen: Default::default(), merged: Default::default(), key: library_key(&lib.0), place_by_hand: true, v6: false, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), saving: Default::default(), outside: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default(), keys: Default::default() };
+        let mut s = Store { file_changes: vec![], top_dir: lib.0.to_path_buf(), index: HashMap::new(), foreign: DiskIndex::new(), flat: false, migrated: None, trash: serde_json::from_slice(&index).unwrap(), warnings: vec![], loaded: Default::default(), written: Default::default(), copied: Default::default(), reads_as: Default::default(), comment_seen: Default::default(), parsed: Default::default(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(), v5: false, me: device(), clock: Default::default(), seen: Default::default(), merged: Default::default(), key: library_key(&lib.0), place_by_hand: true, v6: false, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default(), saving: Default::default(), outside: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default(), keys: Default::default(), top_locked_cache: std::cell::Cell::new(None) };
         assert_eq!(s.list_trash().len(), 1);
         assert_eq!(s.trash.len(), 1);
     }
@@ -10734,18 +10767,6 @@ mod tests {
     }
 
     #[test]
-    fn look_keeps_doc_size() {
-        let lib = Lib::new("look");
-        lib.migrated();
-        let old = FolderLook { theme: Some("craft".into()), feishu: Some(true), doc_family: Some("Songti SC".into()), doc_size: None };
-        Store::save_look_at(&lib.0, &old).unwrap();
-        assert_eq!(Store::look_at(&lib.0).doc_size, None);
-        let look = FolderLook { doc_size: Some("large".into()), ..old };
-        Store::save_look_at(&lib.0, &look).unwrap();
-        assert_eq!(Store::look_at(&lib.0), look);
-    }
-
-    #[test]
     fn cloud_only_documents_are_listed_unread() {
         let lib = Lib::new("dataless");
         let mut s = lib.open();
@@ -11345,23 +11366,6 @@ mod tests {
     }
 
     #[test]
-    fn the_look_reads_the_root_items_shard_alone() {
-        let lib = Lib::new("look-shard");
-        lib.open();
-        let other = Device { id: "other".into(), name: "other".into(), platform: "macos".into() };
-        let items: Vec<(String, String, serde_json::Value)> = (0..200).map(|n| (format!("页-{n}"), "title".into(), format!("第 {n} 篇").into())).collect();
-        meta::commit(&lib.0, &other, &Default::default(), items, &mut vec![]).unwrap();
-        Store::save_look_at(&lib.0, &FolderLook { theme: Some("纸".into()), ..Default::default() }).unwrap();
-        meta::commit(&lib.0, &other, &Default::default(), vec![(meta::FOLDER_ITEM.into(), "look.doc_family".into(), "宋体".into())], &mut vec![]).unwrap();
-        let whole = meta::load(&lib.0, &device().id, &mut vec![]);
-        let alone = meta::load_item(&lib.0, &device().id, meta::FOLDER_ITEM, &mut vec![]);
-        assert_eq!(alone.root_object("look."), whole.root_object("look."));
-        assert!(alone.items.len() < whole.items.len());
-        let look = Store::look_at(&lib.0);
-        assert_eq!((look.theme.as_deref(), look.doc_family.as_deref()), (Some("纸"), Some("宋体")));
-    }
-
-    #[test]
     fn the_parse_cache_is_read_on_its_own_thread() {
         let d: Deferred<Vec<u32>> = Deferred::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(30));
@@ -11659,6 +11663,103 @@ mod tests {
         assert!(cold.save_version_now(&locked_plain).is_err());
         assert!(cold.restore_version(&locked_plain, &ver_name).is_err());
         cold.set_locked(&locked_plain, false).unwrap();
+    }
+
+    #[test]
+    fn ce1_standalone_ciphertext_swap_fails_with_context_mismatch() {
+        let lib = Lib::new("ce1-swap");
+        let mut s = lib.open();
+        let a = s.create_from(&doc_with("NoteA", "ALPHA_SECRET")).unwrap();
+        let b = s.create_from(&doc_with("NoteB", "BETA_SECRET")).unwrap();
+        s.list();
+        let params = crate::doc_crypto::KdfParams::fast_for_test();
+        s.encrypt_doc(&a, "pass-a-123", params).unwrap();
+        s.encrypt_doc(&b, "pass-b-456", params).unwrap();
+
+        let path_a = s.file_path(&a).unwrap();
+        let path_b = s.file_path(&b).unwrap();
+        let ct_b = std::fs::read(&path_b).unwrap();
+        std::fs::write(&path_a, &ct_b).unwrap();
+
+        assert!(matches!(
+            s.load(&a).unwrap_err().downcast_ref::<crate::doc_crypto::CryptoError>(),
+            Some(crate::doc_crypto::CryptoError::ContextMismatch { .. })
+        ));
+        assert!(matches!(
+            s.unlock_doc(&a, "pass-b-456").unwrap_err().downcast_ref::<crate::doc_crypto::CryptoError>(),
+            Some(crate::doc_crypto::CryptoError::ContextMismatch { .. })
+        ));
+        assert!(matches!(
+            s.change_doc_password(&a, "pass-b-456", "pass-c-789", params).unwrap_err().downcast_ref::<crate::doc_crypto::CryptoError>(),
+            Some(crate::doc_crypto::CryptoError::ContextMismatch { .. })
+        ));
+        assert!(matches!(
+            s.remove_doc_password(&a, "pass-b-456").unwrap_err().downcast_ref::<crate::doc_crypto::CryptoError>(),
+            Some(crate::doc_crypto::CryptoError::ContextMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn ce2_nested_folder_encryption_is_rejected() {
+        let lib = Lib::new("ce2-nest");
+        let mut s = lib.open();
+        let outer = s.create_folder("Outer", None).unwrap();
+        let inner = s.create_folder("Inner", Some(&outer)).unwrap();
+        let _n = s.create_from_in(&doc_with("Inside", "secret"), Some(&inner)).unwrap();
+        s.list();
+        let params = crate::doc_crypto::KdfParams::fast_for_test();
+
+        s.encrypt_folder(Some(&outer), "outer-pass-1", params).unwrap();
+        assert!(s.encrypt_folder(Some(&inner), "inner-pass-1", params).is_err());
+        assert!(!s.is_folder_encrypted(Some(&inner)));
+
+        s.remove_folder_password(Some(&outer), "outer-pass-1").unwrap();
+        s.encrypt_folder(Some(&inner), "inner-pass-1", params).unwrap();
+        assert!(s.encrypt_folder(Some(&outer), "outer-pass-1", params).is_err());
+        assert!(s.encrypt_folder(None, "root-pass-1", params).is_err());
+        assert!(!s.is_folder_encrypted(Some(&outer)));
+    }
+
+    #[test]
+    fn ce5_restore_idempotent_retry_keeps_trash_and_index_disjoint() {
+        let lib = Lib::new("ce5-trash-disjoint");
+        let mut s = lib.open();
+        let f = s.create_folder("Folder", None).unwrap();
+        let c1 = s.create_from_in(&doc_with("Child1", "one"), Some(&f)).unwrap();
+        let c2 = s.create_from_in(&doc_with("Child2", "two"), Some(&f)).unwrap();
+        s.list();
+        s.delete(&f, None).unwrap();
+        assert!(!s.index.contains_key(&f) && s.trash.contains_key(&f));
+
+        let saved_f = s.trash[&f].clone();
+        let saved_c1 = s.trash[&c1].clone();
+        s.untrash(&f, None, None).unwrap();
+        s.untrash(&c1, Some(f.clone()), None).unwrap();
+        s.trash.insert(f.clone(), saved_f);
+        s.trash.insert(c1.clone(), saved_c1);
+
+        s.restore(&f).unwrap();
+        assert!(s.index.contains_key(&f) && s.index.contains_key(&c1) && s.index.contains_key(&c2));
+        assert!(!s.trash.contains_key(&f) && !s.trash.contains_key(&c1) && !s.trash.contains_key(&c2));
+
+        let reopened = lib.open();
+        assert!(reopened.index.contains_key(&f) && reopened.index.contains_key(&c1) && reopened.index.contains_key(&c2));
+        assert!(reopened.trash.is_empty());
+    }
+
+    #[test]
+    fn list_with_dirty_preserves_cached_parses_for_unchanged_files() {
+        let lib = Lib::new("inc-list");
+        let mut s = lib.open();
+        for i in 0..10 {
+            s.create_from(&doc_with(&format!("Note{i}"), &format!("body {i}"))).unwrap();
+        }
+        s.list();
+        crate::vfs::write(lib.0.join("BrandNew.md"), "# BrandNew\n\nfresh\n").unwrap();
+        DOC_READS.with(|n| n.set(0));
+        let entries = s.list();
+        assert!(entries.iter().any(|e| e.title == "BrandNew"));
+        assert_eq!(DOC_READS.with(|n| n.get()), 1);
     }
 
 }

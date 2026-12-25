@@ -1,5 +1,6 @@
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
+use std::hash::Hash;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { Same, Added, Removed }
@@ -117,13 +118,8 @@ fn myers_ops(a: &[u32], b: &[u32]) -> Vec<(Kind, usize)> {
     rev_ops
 }
 
-pub fn diff(old: &str, new: &str, markdown: bool) -> Vec<Line> {
-    let body_a = readable_cow(old, markdown);
-    let body_b = readable_cow(new, markdown);
-    let a = split_lines(&body_a);
-    let b = split_lines(&body_b);
+pub fn myers_slices<T: Eq + Hash>(a: &[T], b: &[T]) -> Vec<(Kind, usize)> {
     let (n, m) = (a.len(), b.len());
-
     let mut pref = 0usize;
     let min_len = n.min(m);
     while pref < min_len && a[pref] == b[pref] {
@@ -139,38 +135,58 @@ pub fn diff(old: &str, new: &str, markdown: bool) -> Vec<Line> {
     let mb = &b[pref..end_b];
     if ma.is_empty() || mb.is_empty() {
         let mut out = Vec::with_capacity(n + m - pref - (n - end_a));
-        for &s in &a[..pref] { out.push(Line { kind: Kind::Same, text: s.to_string() }); }
-        for &s in ma { out.push(Line { kind: Kind::Removed, text: s.to_string() }); }
-        for &s in mb { out.push(Line { kind: Kind::Added, text: s.to_string() }); }
-        for &s in &a[end_a..] { out.push(Line { kind: Kind::Same, text: s.to_string() }); }
+        for i in 0..pref { out.push((Kind::Same, i)); }
+        for i in pref..end_a { out.push((Kind::Removed, i)); }
+        for i in pref..end_b { out.push((Kind::Added, i)); }
+        for i in end_a..n { out.push((Kind::Same, i)); }
         return out;
     }
 
-    let mut ids: FxHashMap<&str, u32> = FxHashMap::with_capacity_and_hasher(ma.len() + mb.len(), Default::default());
+    fn intern_slice<'a, T: Eq + Hash>(
+        slice: &'a [T],
+        ids: &mut FxHashMap<&'a T, u32>,
+        next_id: &mut u32,
+    ) -> Vec<u32> {
+        let mut out = Vec::with_capacity(slice.len());
+        for item in slice {
+            let id = *ids.entry(item).or_insert_with(|| {
+                let v = *next_id;
+                *next_id += 1;
+                v
+            });
+            out.push(id);
+        }
+        out
+    }
+    let mut ids: FxHashMap<&T, u32> = FxHashMap::with_capacity_and_hasher(ma.len() + mb.len(), Default::default());
     let mut next_id = 0u32;
-    let mut ia = Vec::with_capacity(ma.len());
-    for &s in ma {
-        let id = *ids.entry(s).or_insert_with(|| { let v = next_id; next_id += 1; v });
-        ia.push(id);
-    }
-    let mut ib = Vec::with_capacity(mb.len());
-    for &s in mb {
-        let id = *ids.entry(s).or_insert_with(|| { let v = next_id; next_id += 1; v });
-        ib.push(id);
-    }
+    let ia = intern_slice(ma, &mut ids, &mut next_id);
+    let ib = intern_slice(mb, &mut ids, &mut next_id);
 
     let ops = myers_ops(&ia, &ib);
     let mut out = Vec::with_capacity(pref + ops.len() + (n - end_a));
-    for &s in &a[..pref] { out.push(Line { kind: Kind::Same, text: s.to_string() }); }
-    for (kind, idx) in ops {
-        let text = match kind {
-            Kind::Same | Kind::Removed => ma[idx],
-            Kind::Added => mb[idx],
-        };
-        out.push(Line { kind, text: text.to_string() });
-    }
-    for &s in &a[end_a..] { out.push(Line { kind: Kind::Same, text: s.to_string() }); }
+    for i in 0..pref { out.push((Kind::Same, i)); }
+    for (kind, idx) in ops { out.push((kind, pref + idx)); }
+    for i in end_a..n { out.push((Kind::Same, i)); }
     out
+}
+
+pub fn diff(old: &str, new: &str, markdown: bool) -> Vec<Line> {
+    let body_a = readable_cow(old, markdown);
+    let body_b = readable_cow(new, markdown);
+    let a = split_lines(&body_a);
+    let b = split_lines(&body_b);
+    myers_slices(&a, &b)
+        .into_iter()
+        .map(|(kind, idx)| Line {
+            kind,
+            text: match kind {
+                Kind::Same | Kind::Removed => a[idx],
+                Kind::Added => b[idx],
+            }
+            .to_string(),
+        })
+        .collect()
 }
 
 pub fn counts(lines: &[Line]) -> (usize, usize) {

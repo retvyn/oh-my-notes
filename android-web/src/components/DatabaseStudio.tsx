@@ -1,10 +1,10 @@
-import React, { useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../bridge';
 import { DB_PILL_PALETTE } from '../covers';
 import type { Dict } from '../i18n';
-import { IconCheck, IconClose, IconGrid, IconKanban, IconList, IconPlus, IconSearch, IconTrash } from '../icons';
+import { IconCheck, IconGrid, IconKanban, IconList, IconPlus, IconSearch, IconTrash } from '../icons';
 import type { DatabaseDto, DbFieldDto, DbRecordDto } from '../types';
+import { ModalShell } from './StudioModals';
 
 export interface DatabaseStudioProps {
   db: DatabaseDto;
@@ -34,6 +34,19 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
   const [newFieldType, setNewFieldType] = useState('text');
   const [newFieldOptions, setNewFieldOptions] = useState('');
   const [busy, setBusy] = useState(false);
+  const [progressDraft, setProgressDraft] = useState<Record<string, number>>({});
+  const latestDbIdRef = useRef(db.id);
+  const inflightCountRef = useRef(0);
+  const mutSeqRef = useRef(0);
+  latestDbIdRef.current = db.id;
+
+  useEffect(() => {
+    setTableIdx(0);
+    setFilterText('');
+    setEditingRecord(null);
+    setShowAddField(false);
+    setProgressDraft({});
+  }, [db.id]);
 
   const table = db.tables[Math.min(tableIdx, Math.max(0, db.tables.length - 1))];
 
@@ -57,9 +70,14 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
   }, [table, filterText]);
 
   const runMutation = async (mutation: Record<string, unknown>) => {
+    if (db.locked) return;
+    const targetId = db.id;
+    const seq = ++mutSeqRef.current;
+    inflightCountRef.current += 1;
     setBusy(true);
     try {
-      const updated = await api.mutateDatabase(db.id, mutation);
+      const updated = await api.mutateDatabase(targetId, mutation);
+      if (latestDbIdRef.current !== targetId || seq !== mutSeqRef.current) return;
       onDbUpdated(updated);
       if (editingRecord && table) {
         const nextTable = updated.tables.find((t) => t.id === table.id);
@@ -70,7 +88,8 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      inflightCountRef.current = Math.max(0, inflightCountRef.current - 1);
+      if (inflightCountRef.current === 0) setBusy(false);
     }
   };
 
@@ -270,6 +289,7 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
             type="button"
             className="pill-btn subtle"
             style={{ height: 32, fontSize: 12.5 }}
+            disabled={db.locked}
             onClick={() => setShowAddField(true)}
           >
             + {dict.dbAddColumn}
@@ -279,7 +299,7 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
             type="button"
             className="pill-btn primary"
             style={{ height: 32, fontSize: 12.5 }}
-            disabled={busy}
+            disabled={busy || db.locked}
             onClick={() => {
               const cells: Record<string, unknown> = {};
               if (primaryField) cells[primaryField.id] = `${dict.dbAddRecord} ${table.records.length + 1}`;
@@ -363,9 +383,11 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                                 fontSize: 11.5,
                               }}
                               value={opt.id === '__none__' ? '' : opt.id}
+                              disabled={db.locked}
                               onClick={(e) => e.stopPropagation()}
                               onChange={(e) => {
                                 e.stopPropagation();
+                                if (!e.target.value) return;
                                 void runMutation({
                                   op: 'moveKanbanCard',
                                   tableId: table.id,
@@ -375,6 +397,11 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                                 });
                               }}
                             >
+                              {opt.id === '__none__' && (
+                                <option value="" disabled>
+                                  → …
+                                </option>
+                              )}
                               {stackField.options.map((target) => (
                                 <option key={target.id} value={target.id}>
                                   → {target.name}
@@ -437,31 +464,27 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
       )}
 
       {/* RECORD DETAIL EDITOR MODAL */}
-      {editingRecord &&
-        createPortal(
-          <div className="modal-overlay" onClick={() => setEditingRecord(null)}>
-            <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-              <div className="modal-head">
-                <h3 className="modal-title">{dict.dbRecordDetail} #{editingRecord.auto}</h3>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    type="button"
-                    className="pill-btn danger"
-                    style={{ height: 32, fontSize: 12.5 }}
-                    onClick={() => {
-                      const rid = editingRecord.id;
-                      setEditingRecord(null);
-                      void runMutation({ op: 'deleteRecord', tableId: table.id, recordId: rid });
-                    }}
-                  >
-                    <IconTrash size={14} /> {dict.dbDeleteRecord}
-                  </button>
-                  <button type="button" className="icon-btn" onClick={() => setEditingRecord(null)}>
-                    <IconClose size={18} />
-                  </button>
-                </div>
-              </div>
-              <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {editingRecord && (
+        <ModalShell
+          portal
+          title={`${dict.dbRecordDetail} #${editingRecord.auto}`}
+          bodyStyle={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+          onClose={() => setEditingRecord(null)}
+          headerActions={
+            <button
+              type="button"
+              className="pill-btn danger"
+              style={{ height: 32, fontSize: 12.5 }}
+              onClick={() => {
+                const rid = editingRecord.id;
+                setEditingRecord(null);
+                void runMutation({ op: 'deleteRecord', tableId: table.id, recordId: rid });
+              }}
+            >
+              <IconTrash size={14} /> {dict.dbDeleteRecord}
+            </button>
+          }
+        >
                 {table.fields.map((f) => {
                   const cell = editingRecord.cells[f.id];
                   return (
@@ -573,73 +596,91 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                             </button>
                           ))}
                         </div>
-                      ) : f.ty === 'progress' ? (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      ) : f.ty === 'progress' ? (() => {
+                        const draftKey = `${editingRecord.id}:${f.id}`;
+                        const committedPct = Math.round((cell?.number || 0) * 100);
+                        const pct = progressDraft[draftKey] ?? committedPct;
+                        const commitPct = (nextPct: number) => {
+                          setProgressDraft((prev) => {
+                            const copy = { ...prev };
+                            delete copy[draftKey];
+                            return copy;
+                          });
+                          if (nextPct === committedPct) return;
+                          void runMutation({
+                            op: 'updateCell',
+                            tableId: table.id,
+                            recordId: editingRecord.id,
+                            fieldId: f.id,
+                            value: nextPct / 100,
+                          });
+                        };
+                        return (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              step={5}
+                              disabled={db.locked}
+                              value={pct}
+                              style={{ flex: 1 }}
+                              onChange={(e) => {
+                                const next = parseInt(e.target.value, 10);
+                                setProgressDraft((prev) => ({ ...prev, [draftKey]: next }));
+                              }}
+                              onMouseUp={(e) => commitPct(parseInt(e.currentTarget.value, 10))}
+                              onTouchEnd={(e) => commitPct(parseInt(e.currentTarget.value, 10))}
+                              onKeyUp={(e) => commitPct(parseInt(e.currentTarget.value, 10))}
+                              onBlur={(e) => commitPct(parseInt(e.currentTarget.value, 10))}
+                            />
+                            <span style={{ minWidth: 42, fontWeight: 650 }}>
+                              {pct}%
+                            </span>
+                          </div>
+                        );
+                      })() : (() => {
+                        const initialVal =
+                          f.ty === 'number' || f.ty === 'currency'
+                            ? cell?.number !== undefined
+                              ? String(cell.number)
+                              : ''
+                            : cell?.display || '';
+                        return (
                           <input
-                            type="range"
-                            min={0}
-                            max={100}
-                            step={5}
-                            value={Math.round((cell?.number || 0) * 100)}
-                            style={{ flex: 1 }}
-                            onChange={(e) =>
+                            key={`${editingRecord.id}:${f.id}:${initialVal}`}
+                            className="field-input"
+                            readOnly={db.locked}
+                            defaultValue={initialVal}
+                            onBlur={(e) => {
+                              if (db.locked) return;
+                              const raw = e.target.value;
+                              if (raw === initialVal) return;
                               void runMutation({
                                 op: 'updateCell',
                                 tableId: table.id,
                                 recordId: editingRecord.id,
                                 fieldId: f.id,
-                                value: parseInt(e.target.value, 10) / 100,
-                              })
-                            }
+                                value: raw,
+                              });
+                            }}
                           />
-                          <span style={{ minWidth: 42, fontWeight: 650 }}>
-                            {Math.round((cell?.number || 0) * 100)}%
-                          </span>
-                        </div>
-                      ) : (
-                        <input
-                          className="field-input"
-                          defaultValue={
-                            f.ty === 'number' || f.ty === 'currency'
-                              ? cell?.number !== undefined
-                                ? String(cell.number)
-                                : ''
-                              : cell?.display || ''
-                          }
-                          onBlur={(e) => {
-                            const raw = e.target.value;
-                            if (raw === (cell?.display || '')) return;
-                            void runMutation({
-                              op: 'updateCell',
-                              tableId: table.id,
-                              recordId: editingRecord.id,
-                              fieldId: f.id,
-                              value: raw,
-                            });
-                          }}
-                        />
-                      )}
+                        );
+                      })()}
                     </div>
                   );
                 })}
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
+        </ModalShell>
+      )}
 
       {/* ADD FIELD MODAL */}
-      {showAddField &&
-        createPortal(
-          <div className="modal-overlay" onClick={() => setShowAddField(false)}>
-            <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-              <div className="modal-head">
-                <h3 className="modal-title">{dict.dbAddColumn}</h3>
-                <button type="button" className="icon-btn" onClick={() => setShowAddField(false)}>
-                  <IconClose size={18} />
-                </button>
-              </div>
-              <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {showAddField && (
+        <ModalShell
+          portal
+          title={dict.dbAddColumn}
+          bodyStyle={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+          onClose={() => setShowAddField(false)}
+        >
                 <div>
                   <label style={{ fontSize: 12.5, fontWeight: 650, display: 'block', marginBottom: 6 }}>
                     {dict.dbNewColName}
@@ -715,11 +756,8 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                     {dict.create}
                   </button>
                 </div>
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
+        </ModalShell>
+      )}
     </div>
   );
 };

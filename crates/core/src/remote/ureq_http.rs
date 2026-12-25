@@ -1,14 +1,137 @@
 use super::proxy::{self, Route, Source};
+use super::storage_sync::normalize_etag;
 use super::{Error, Http, PAUSED, Request, Response, Result};
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[derive(Clone)]
-pub struct UreqHttp { fixed: Option<Route>, local: bool, agents: Arc<Mutex<HashMap<Option<String>, ureq::Agent>>>, good: Arc<Mutex<Option<Option<String>>>> }
-
 const MAX_BODY: u64 = 64 * 1024 * 1024;
+const MAX_HTTP_BODY: u64 = 110 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct AgentSpec {
+    https_only: bool,
+    allow_non_standard_methods: bool,
+    follow_redirects: bool,
+    timeout_connect: Option<Duration>,
+    timeout_rw: Option<Duration>,
+    timeout_global: Option<Duration>,
+    max_idle_age: Option<Duration>,
+    with_ua: bool,
+}
+
+fn build_agent(way: &Option<String>, spec: AgentSpec) -> std::result::Result<ureq::Agent, String> {
+    let proxy = match way {
+        Some(p) => Some(ureq::Proxy::new(p).map_err(|e| format!("{p}: {e}"))?),
+        None => None,
+    };
+    let mut b = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .proxy(proxy)
+        .timeout_global(spec.timeout_global);
+    if spec.https_only {
+        b = b.https_only(true);
+    }
+    if spec.allow_non_standard_methods {
+        b = b.allow_non_standard_methods(true);
+    }
+    if !spec.follow_redirects {
+        b = b.max_redirects(0).max_redirects_will_error(false);
+    }
+    if let Some(t) = spec.timeout_connect {
+        b = b.timeout_connect(Some(t));
+    }
+    if let Some(t) = spec.timeout_rw {
+        b = b.timeout_per_read(Some(t)).timeout_per_write(Some(t));
+    }
+    if let Some(age) = spec.max_idle_age {
+        b = b.max_idle_age(age);
+    }
+    if spec.with_ua {
+        b = b.user_agent(concat!("Oh My Notes/", env!("CARGO_PKG_VERSION")));
+    }
+    Ok(b.build().into())
+}
+
+fn is_stale_msg(m: &str) -> bool {
+    m.contains("end of file") || m.contains("reset") || m.contains("broken pipe")
+}
+
+fn connecting(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::*;
+    match e {
+        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound | ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => true,
+        ureq::Error::Timeout(t) => matches!(t, ureq::Timeout::Connect | ureq::Timeout::Resolve),
+        ureq::Error::Io(io) => matches!(
+            io.kind(),
+            ConnectionRefused | ConnectionReset | ConnectionAborted | TimedOut | AddrNotAvailable | NotConnected | HostUnreachable | NetworkUnreachable | PermissionDenied
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn extract_host_from_authority(authority: &str) -> &str {
+    let no_user = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = no_user.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        no_user.split(':').next().unwrap_or("")
+    }
+}
+
+fn should_bypass_proxy(host: &str, bypass_list: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h == "127.0.0.1" || h == "::1" || h.starts_with("127.") {
+        return true;
+    }
+    for entry in bypass_list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let e = entry.trim_start_matches(['*', '.']).to_ascii_lowercase();
+        if e.is_empty() { continue; }
+        if e == "*" || h == e || h.ends_with(&format!(".{e}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_response_body(
+    resp: &mut ureq::http::Response<ureq::Body>,
+    limit: u64,
+    got: &dyn Fn(u64),
+    stop: Option<&AtomicBool>,
+    deadline: Option<web_time::Instant>,
+) -> std::result::Result<Vec<u8>, Error> {
+    let halt = || stop.is_some_and(|s| s.load(Ordering::SeqCst));
+    let mut body = Vec::new();
+    let mut from = resp.body_mut().with_config().limit(limit).reader();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if halt() { return Err(Error::Offline(PAUSED.into())); }
+        if deadline.is_some_and(|u| web_time::Instant::now() >= u) {
+            return Err(Error::Offline("download timed out".into()));
+        }
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                body.extend_from_slice(&buf[..n]);
+                got(body.len() as u64);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(Error::Offline(e.to_string())),
+        }
+    }
+    Ok(body)
+}
+
+#[derive(Clone)]
+pub struct UreqHttp {
+    fixed: Option<Route>,
+    local: bool,
+    agents: Arc<Mutex<HashMap<Option<String>, ureq::Agent>>>,
+    good: Arc<Mutex<Option<Option<String>>>>,
+}
 
 impl UreqHttp {
     pub fn new(proxy: Option<&str>) -> Self {
@@ -23,22 +146,36 @@ impl UreqHttp {
     fn agent(&self, way: &Option<String>) -> std::result::Result<ureq::Agent, String> {
         let mut agents = self.agents.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(a) = agents.get(way) { return Ok(a.clone()) }
-        let proxy = match way { Some(p) => Some(ureq::Proxy::new(p).map_err(|e| format!("{p}: {e}"))?), None => None };
-        let agent: ureq::Agent = if self.local {
-            ureq::Agent::config_builder().http_status_as_error(false).proxy(None).timeout_global(Some(Duration::from_secs(300))).build().into()
+        let (effective_way, spec) = if self.local {
+            (
+                None,
+                AgentSpec {
+                    https_only: false,
+                    allow_non_standard_methods: false,
+                    follow_redirects: true,
+                    timeout_connect: None,
+                    timeout_rw: None,
+                    timeout_global: Some(Duration::from_secs(300)),
+                    max_idle_age: None,
+                    with_ua: false,
+                },
+            )
         } else {
-            ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .https_only(true)
-                .proxy(proxy)
-                .timeout_connect(Some(Duration::from_secs(15)))
-                .max_idle_age(Duration::from_secs(55))
-                .timeout_per_read(Some(Duration::from_secs(60)))
-                .timeout_per_write(Some(Duration::from_secs(60)))
-                .timeout_global(Some(Duration::from_secs(3 * 3600)))
-                .user_agent(concat!("Oh My Notes/", env!("CARGO_PKG_VERSION")))
-                .build().into()
+            (
+                way.clone(),
+                AgentSpec {
+                    https_only: true,
+                    allow_non_standard_methods: false,
+                    follow_redirects: true,
+                    timeout_connect: Some(Duration::from_secs(15)),
+                    timeout_rw: Some(Duration::from_secs(60)),
+                    timeout_global: Some(Duration::from_secs(3 * 3600)),
+                    max_idle_age: Some(Duration::from_secs(55)),
+                    with_ua: true,
+                },
+            )
         };
+        let agent = build_agent(&effective_way, spec)?;
         agents.insert(way.clone(), agent.clone());
         Ok(agent)
     }
@@ -48,13 +185,19 @@ impl UreqHttp {
         if let Some(g) = self.good.lock().unwrap_or_else(|e| e.into_inner()).clone() && let Some(i) = ways.iter().position(|w| *w == g) { let w = ways.remove(i); ways.insert(0, w) }
         let (n, mut said) = (ways.len(), vec![]);
         for way in ways {
+            if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                return Err((Error::Offline(PAUSED.into()), false));
+            }
             if deadline.is_some_and(|u| u.saturating_duration_since(web_time::Instant::now()).is_zero()) {
                 return Err((Error::Offline("download timed out".into()), false));
             }
             let agent = match self.agent(&way) { Ok(a) => a, Err(e) => { said.push(e); continue } };
-            let stale = |r: &std::result::Result<Response, (Error, bool)>| matches!(r, Err((Error::Offline(m), _)) if m.contains("end of file") || m.contains("reset") || m.contains("broken pipe"));
+            let stale = |r: &std::result::Result<Response, (Error, bool)>| matches!(r, Err((Error::Offline(m), _)) if is_stale_msg(m));
             let mut r = once(&agent, req.clone(), sent, got, stop, deadline);
-            for _ in 0..2 { if !stale(&r) { break } r = once(&agent, req.clone(), sent, got, stop, deadline) }
+            for _ in 0..2 {
+                if !stale(&r) || stop.is_some_and(|s| s.load(Ordering::SeqCst)) { break }
+                r = once(&agent, req.clone(), sent, got, stop, deadline);
+            }
             match r {
                 Ok(x) => { *self.good.lock().unwrap_or_else(|e| e.into_inner()) = Some(way); return Ok(x) }
                 Err((Error::Offline(m), true)) => said.push(match &way { Some(p) => format!("{p}: {m}"), None if n > 1 => format!("direct: {m}"), None => m }),
@@ -73,23 +216,7 @@ impl Http for UreqHttp {
 
     fn send_until(&self, req: Request, sent: &dyn Fn(u64), stop: &Arc<AtomicBool>) -> Result<Response> {
         if stop.load(Ordering::SeqCst) { return Err(Error::Offline(PAUSED.into())) }
-        let (me, flag) = (self.clone(), stop.clone());
-        let (done_tx, done) = std::sync::mpsc::channel();
-        let (went_tx, went) = std::sync::mpsc::channel::<u64>();
-        std::thread::Builder::new().name("cloud-request".into()).spawn(move || {
-            let r = me.send_maybe(req, &|n| { let _ = went_tx.send(n); }, &|_| {}, Some(&*flag), None);
-            let _ = done_tx.send(r);
-        }).map_err(|e| Error::Other(e.to_string()))?;
-        loop {
-            let r = done.recv_timeout(std::time::Duration::from_millis(50));
-            for n in went.try_iter() { sent(n) }
-            match r {
-                Ok(r) => return r,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stop.load(Ordering::SeqCst) => return Err(Error::Offline(PAUSED.into())),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Other("a request thread stopped".into())),
-            }
-        }
+        self.send_maybe(req, sent, &|_| {}, Some(&**stop), None)
     }
 }
 
@@ -152,34 +279,12 @@ fn once(agent: &ureq::Agent, req: Request, counted: &dyn Fn(u64), got: &dyn Fn(u
     let mut r = sent.map_err(|e| if halt() { (Error::Offline(PAUSED.into()), false) } else { let c = connecting(&e); (offline(e), c) })?;
     let status = r.status().as_u16();
     let headers = r.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
-    let mut body = vec![];
-    let mut from = r.body_mut().with_config().limit(MAX_BODY).reader();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        if halt() { return Err((Error::Offline(PAUSED.into()), false)) }
-        if deadline.is_some_and(|u| web_time::Instant::now() >= u) { return Err((Error::Offline("download timed out".into()), false)) }
-        match std::io::Read::read(&mut from, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => { body.extend_from_slice(&buf[..n]); got(body.len() as u64) }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err((Error::Offline(e.to_string()), false)),
-        }
-    }
+    let body = read_response_body(&mut r, MAX_BODY, got, stop, deadline).map_err(|e| (e, false))?;
     Ok(Response { status, headers, body })
 }
 
-fn connecting(e: &ureq::Error) -> bool {
-    use std::io::ErrorKind::*;
-    match e {
-        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound | ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => true,
-        ureq::Error::Timeout(t) => matches!(t, ureq::Timeout::Connect | ureq::Timeout::Resolve),
-        ureq::Error::Io(io) => matches!(io.kind(), ConnectionRefused | ConnectionReset | ConnectionAborted | TimedOut | AddrNotAvailable | NotConnected | HostUnreachable | NetworkUnreachable | PermissionDenied),
-        _ => false,
-    }
-}
-
 struct Counted<'a> { body: std::io::Cursor<Vec<u8>>, sent: &'a dyn Fn(u64), at: u64, stop: Option<&'a AtomicBool> }
-impl std::io::Read for Counted<'_> {
+impl Read for Counted<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.stop.is_some_and(|s| s.load(Ordering::SeqCst)) { return Err(std::io::Error::other(PAUSED)) }
         let n = self.body.read(buf)?;
@@ -194,6 +299,147 @@ fn offline(e: ureq::Error) -> Error {
         | ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => Error::Offline(e.to_string()),
         e => Error::Other(e.to_string()),
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HttpResp {
+    pub status: u16,
+    pub etag: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResp {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct HttpPool {
+    agents: Arc<Mutex<HashMap<(Option<String>, bool), ureq::Agent>>>,
+}
+
+impl HttpPool {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn agent(&self, way: &Option<String>, follow_redirects: bool) -> std::result::Result<ureq::Agent, String> {
+        let key = (way.clone(), follow_redirects);
+        let mut guard = self.agents.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = guard.get(&key) {
+            return Ok(a.clone());
+        }
+        let agent = build_agent(
+            way,
+            AgentSpec {
+                https_only: false,
+                allow_non_standard_methods: true,
+                follow_redirects,
+                timeout_connect: Some(Duration::from_secs(15)),
+                timeout_rw: Some(Duration::from_secs(60)),
+                timeout_global: Some(Duration::from_secs(300)),
+                max_idle_age: Some(Duration::from_secs(55)),
+                with_ua: true,
+            },
+        )?;
+        guard.insert(key, agent.clone());
+        Ok(agent)
+    }
+
+    pub(crate) fn send(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> std::result::Result<HttpResp, String> {
+        self.send_inner(method, url, headers, body, true)
+    }
+
+    pub(crate) fn send_no_redirect(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> std::result::Result<HttpResp, String> {
+        self.send_inner(method, url, headers, body, false)
+    }
+
+    fn send_inner(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, follow_redirects: bool) -> std::result::Result<HttpResp, String> {
+        let host = url
+            .split_once("://")
+            .map_or("", |(_, rest)| rest.split(['/', '?']).next().unwrap_or(rest));
+        let host_only = extract_host_from_authority(host);
+        let ways = if should_bypass_proxy(host_only, "") {
+            vec![None]
+        } else {
+            let route = proxy::route();
+            if should_bypass_proxy(host_only, &route.bypass) {
+                vec![None]
+            } else {
+                route.ways()
+            }
+        };
+
+        let mut errs: Vec<String> = Vec::new();
+        for way in ways {
+            let agent = match self.agent(&way, follow_redirects) {
+                Ok(a) => a,
+                Err(e) => {
+                    errs.push(e);
+                    continue;
+                }
+            };
+            let mut res = send_pool_once(&agent, method, url, headers, body);
+            for _ in 0..2 {
+                if !matches!(&res, Err((m, _)) if is_stale_msg(m)) { break; }
+                res = send_pool_once(&agent, method, url, headers, body);
+            }
+            match res {
+                Ok(resp) => return Ok(resp),
+                Err((msg, true)) => {
+                    errs.push(match &way {
+                        Some(p) => format!("{p}: {msg}"),
+                        None => msg,
+                    });
+                }
+                Err((msg, false)) => return Err(format!("{host}: {msg}")),
+            }
+        }
+        Err(format!("{host}: {}", errs.join("; ")))
+    }
+}
+
+fn send_pool_once(agent: &ureq::Agent, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> std::result::Result<HttpResp, (String, bool)> {
+    let m = ureq::http::Method::from_bytes(method.as_bytes()).map_err(|e| (format!("invalid method {method}: {e}"), false))?;
+    let mut b = ureq::http::Request::builder().method(m).uri(url);
+    let mut has_len = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") { has_len = true; }
+        b = b.header(*k, *v);
+    }
+    let call_res = match body {
+        Some(bytes) => {
+            if !has_len {
+                b = b.header("Content-Length", bytes.len().to_string());
+            }
+            let mut cursor = std::io::Cursor::new(bytes);
+            let req = b.body(ureq::SendBody::from_reader(&mut cursor)).map_err(|e| (e.to_string(), false))?;
+            agent.run(req)
+        }
+        None => {
+            let req = b.body(()).map_err(|e| (e.to_string(), false))?;
+            agent.run(req)
+        }
+    };
+    let mut resp = call_res.map_err(|e| (e.to_string(), connecting(&e)))?;
+    let status = resp.status().as_u16();
+    let resp_headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let etag = resp_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
+        .map(|(_, v)| normalize_etag(v))
+        .filter(|s| !s.is_empty());
+    let body = read_response_body(&mut resp, MAX_HTTP_BODY, &|_| {}, None, None).map_err(|e| (e.to_string(), false))?;
+    Ok(HttpResp { status, etag, headers: resp_headers, body })
 }
 
 #[cfg(test)]
@@ -236,5 +482,37 @@ mod tests {
         assert!(matches!(r, Err(Error::Offline(_))), "{r:?}");
         assert!(start.elapsed() < Duration::from_secs(2), "shared deadline took {:?}", start.elapsed());
         let _ = hold.join();
+    }
+
+    #[test]
+    fn send_until_cancels_before_and_during_upload_without_thread_spawn() {
+        let local = UreqHttp::local();
+        let pre_stop = Arc::new(AtomicBool::new(true));
+        let r = local.send_until(
+            Request { method: "GET".into(), url: "http://127.0.0.1:1/never".into(), headers: vec![], body: None },
+            &|_| {},
+            &pre_stop,
+        );
+        assert_eq!(r, Err(Error::Offline(PAUSED.into())));
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_on_send = stop.clone();
+        let body = vec![b'a'; 1024 * 1024];
+        let r2 = local.send_until(
+            Request { method: "POST".into(), url: format!("http://127.0.0.1:{port}/up"), headers: vec![], body: Some(body) },
+            &move |n| if n > 0 { stop_on_send.store(true, Ordering::SeqCst); },
+            &stop,
+        );
+        assert_eq!(r2, Err(Error::Offline(PAUSED.into())));
+        let _ = srv.join();
     }
 }

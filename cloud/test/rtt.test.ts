@@ -57,7 +57,7 @@ describe("push in one request", () => {
     expect(await (await call(t, "POST", "/v1/objects/missing", { shas: c2.objs.map((o) => o[0]) })).json()).toEqual({ missing: [] });
     const log = await (await call(t, "GET", `/v1/libraries/${lib}/log`)).json() as any;
     expect(log.commits.map((c: any) => c.commit)).toEqual([c2.sha, c1.sha]);
-    const hist = await eventually(async () => (await call(t, "POST", `/v1/libraries/${lib}/history`, { path: "b.md" })).json() as Promise<any>, (h) => h.versions.length === 2);
+    const hist = (await (await call(t, "POST", `/v1/libraries/${lib}/history`, { path: "b.md" })).json()) as any;
     expect(hist.versions.map((v: any) => v.commit)).toEqual([c2.sha, c1.sha]);
     const row = await eventually(() => E.DB.prepare("SELECT head, seq, bytes, files FROM libraries WHERE id = ?").bind(lib).first(), (x: any) => x.seq === 2);
     expect(row).toMatchObject({ head: c2.sha, bytes: 3, files: 2 });

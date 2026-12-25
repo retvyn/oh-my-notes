@@ -39,7 +39,7 @@ inside the Oh My Notes app:
 If Oh My Notes is not installed or its app has no `omn` inside, tell the user to
 install the latest Oh My Notes from
 https://github.com/retvyn/oh-my-notes/releases (or build from source per
-`docs/BUILD_PLATFORMS.md`) and open it once, then continue.
+`scripts/check.py`) and open it once, then continue.
 
 ## 2. Install the skill
 

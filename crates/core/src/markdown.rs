@@ -1601,26 +1601,195 @@ pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
     while pieces.iter().rev().take_while(|p| blank(p)).count() > own { pieces.pop(); }
     let canonical = joined(&pieces);
     let body = match opts.original {
-        Some(original) => [(false, true), (true, true), (false, false), (true, false)].into_iter().map(|(strict, least)| preserve(original, &pieces, &opts, strict, least))
-            .find(|body| reads_as(body, &canonical, &opts))
-            .unwrap_or_else(|| if reads_as(&canonical, &canonical, &opts) { canonical } else { preserve(original, &pieces, &opts, false, true) }),
-        None => canonical,
+        Some(original) => preserve_best(original, &pieces, &canonical, &opts),
+        None => canonical.clone(),
     };
-    let body = grouped_lines(&body, &opts).filter(|s| reads_as(s, &joined(&pieces), &opts)).unwrap_or(body);
+    let body = grouped_lines(&body, &opts).filter(|s| reads_as(s, &canonical, &opts)).unwrap_or(body);
     let body = if front.is_empty() { not_front_matter(body) } else { body };
     let text = if body.trim().is_empty() { front.to_string() } else if front.is_empty() || front.ends_with('\n') { format!("{front}{body}") } else { format!("{front}\n{body}") };
     Export { text, files: w.files, generated: vec![], missing: 0 }
 }
 
-fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, least: bool) -> String {
-    let (_, body) = front_matter(original.trim_start_matches('\u{feff}'));
-    let crlf = body.contains("\r\n");
-    let norm = body.replace("\r\n", "\n");
-    let mut out = preserve_body(&norm, pieces, opts, strict, least);
-    let lines: Vec<&str> = norm.lines().collect();
+struct PreparedBody<'a> {
+    norm: &'a str,
+    line_ranges: Vec<(usize, usize)>,
+    old: Vec<(String, (usize, usize), bool)>,
+    matched: Vec<Option<usize>>,
+    at: Vec<Option<usize>>,
+}
+
+impl<'a> PreparedBody<'a> {
+    fn new(norm: &'a str, pieces: &[Piece], opts: &Options) -> Option<Self> {
+        let (mut blocks, mut spans) = file_blocks(norm);
+        decode_annotation_spans(&mut blocks);
+        if blocks.len() != spans.len() { return None; }
+        let mut line_ranges = Vec::new();
+        let mut start = 0usize;
+        for (idx, b) in norm.bytes().enumerate() {
+            if b == b'\n' {
+                line_ranges.push((start, idx));
+                start = idx + 1;
+            }
+        }
+        line_ranges.push((start, norm.len()));
+        let last = line_ranges.len() - norm.ends_with('\n') as usize;
+        for (a, b) in &mut spans { (*a, *b) = ((*a).min(last), (*b).min(last)); }
+        let absolute: Vec<bool> = blocks.iter().map(|b| opts.dir.is_some() && stale(b, opts, true)).collect();
+        if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
+        if let Some(dir) = opts.dir { resolve_present(&mut blocks, dir); }
+        if let Some((dir, vault)) = opts.wiki { wiki_images(&mut blocks, dir, vault); }
+        let mut old: Vec<(String, (usize, usize), bool)> = Vec::with_capacity(blocks.len());
+        {
+            let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
+            let mut prev_list = false;
+            let mut seq = 0u32;
+            for ((b, span), absolute) in blocks.iter().zip(&spans).zip(absolute) {
+                let list = b.kind.is_list();
+                match &b.kind {
+                    BlockKind::Ordered { seq: Some(n) } => seq = *n,
+                    BlockKind::Ordered { seq: None } => seq = if prev_list && seq > 0 { seq + 1 } else { 1 },
+                    _ => seq = 0,
+                }
+                let s = w.block(b, seq);
+                if s.is_empty() && !list { continue; }
+                let s = match s.strip_prefix(' ') { Some(rest) if prev_list && !list && opts.file && b.kind == BlockKind::Text => format!("&#32;{rest}"), _ => s };
+                let s = if absolute || (opts.dir.is_some() && stale(b, opts, false)) { format!("{s}\u{0}") } else { s };
+                old.push((s, *span, b.kind == BlockKind::Text && b.children.is_empty()));
+                prev_list = list;
+            }
+        }
+        let old_refs: Vec<&str> = old.iter().map(|o| o.0.as_str()).collect();
+        let new_refs: Vec<&str> = pieces.iter().map(|p| p.text.as_str()).collect();
+        let matched = match_pieces(&old_refs, &new_refs);
+        let mut used = vec![false; old.len()];
+        for &m in &matched {
+            if let Some(k) = m {
+                used[k] = true;
+            }
+        }
+        let mut at: Vec<Option<usize>> = vec![None; pieces.len()];
+        for j in 0..pieces.len() {
+            at[j] = matched[j].or_else(|| {
+                let next = if j == 0 { 0 } else { at[j - 1]? + 1 };
+                (next < old.len() && !used[next]).then_some(next)
+            });
+        }
+        Some(Self { norm, line_ranges, old, matched, at })
+    }
+
+    fn slice_lines(&self, (a, b): (usize, usize)) -> &'a str {
+        if a >= b { return ""; }
+        &self.norm[self.line_ranges[a].0..self.line_ranges[b - 1].1]
+    }
+
+    fn line_str(&self, idx: usize) -> &'a str {
+        let (s, e) = self.line_ranges[idx];
+        &self.norm[s..e]
+    }
+
+    fn push_gap(&self, out: &mut String, a: usize, b: usize) {
+        out.push('\n');
+        if a < b {
+            out.push_str(self.slice_lines((a, b)));
+            out.push('\n');
+        }
+    }
+
+    fn render(&self, pieces: &[Piece], opts: &Options, strict: bool, least: bool) -> String {
+        let tight_at = |k: usize| k > 0 && k < self.old.len() && self.old[k - 1].2 && self.old[k].2 && self.old[k - 1].1.1 == self.old[k].1.0;
+        let mut out = String::with_capacity(self.norm.len() + 64);
+        let soft_writer = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
+        let breaks = |k: usize| tight_at(k + 1) && { let t = self.slice_lines(self.old[k].1); crate::paste::escaped(t.as_bytes(), t.len()) };
+        let mut hold_next = String::new();
+        for (j, p) in pieces.iter().enumerate() {
+            let m = self.matched[j];
+            let end = out.len();
+            let sep = if !strict && j > 0 && p.para && pieces[j - 1].para && p.sep == "\n\n"
+                && (self.at[j].is_some_and(tight_at) || self.at[j - 1].is_some_and(|k| tight_at(k + 1) || (k + 1 == self.old.len() && tight_at(k)))) { "\n" } else { p.sep };
+            match (j, self.at[j]) {
+                (0, Some(0)) => {
+                    let lead_end = self.old[0].1.0;
+                    if lead_end > 0 {
+                        out.push_str(self.slice_lines((0, lead_end)));
+                        out.push('\n');
+                    }
+                }
+                (0, _) => {}
+                (_, Some(k)) if k > 0 && self.at[j - 1] == Some(k - 1) => {
+                    let (ga, gb) = (self.old[k - 1].1.1, self.old[k].1.0);
+                    let (line_count, tight) = (1 + (gb - ga), sep == "\n");
+                    let edited = m.is_none() || self.matched[j - 1].is_none();
+                    let lists = pieces[j - 1].list && p.list;
+                    let soft = soft_writer.soft(&pieces[j - 1], p);
+                    let html = pieces[j - 1].html || p.html;
+                    let keep = if soft || html && !strict { true } else if strict { (line_count == 1) == tight } else { !edited || ((!tight || lists) && line_count >= 2) };
+                    if keep {
+                        self.push_gap(&mut out, ga, gb);
+                    } else {
+                        out.push_str(sep);
+                    }
+                }
+                _ => out.push_str(sep),
+            }
+            let hold = std::mem::take(&mut hold_next);
+            if p.para && &out[end..] == "\n" { out.insert_str(end, &hold); }
+            match m {
+                Some(k) if breaks(k) => {
+                    let t = self.slice_lines(self.old[k].1);
+                    let words = t[..t.len() - 1].trim_end();
+                    out.push_str(words);
+                    hold_next = t[words.len()..].to_string();
+                }
+                Some(k) if strict && p.text == BLANK && self.line_str(self.old[k].1.0).trim().is_empty() => out.push_str(BLANK),
+                Some(k) => out.push_str(self.slice_lines(self.old[k].1)),
+                None => {
+                    let was = self.at[j].map(|k| self.slice_lines(self.old[k].1)).unwrap_or("");
+                    let edited = |text: &str, was: &str| if least { least_escaped(&as_written(text, was, opts), text, was, opts) } else { text.to_string() };
+                    match p.nest.as_deref().and_then(|(head, kids)| nested_kept(head, kids, was, self.at[j].map(|k| self.old[k].0.as_str()), opts, strict, least, &edited)) {
+                        Some(s) => out.push_str(&s),
+                        None => out.push_str(&edited(&p.text, was)),
+                    }
+                    if p.para && self.at[j].is_some_and(breaks) { hold_next.push('\\'); }
+                }
+            }
+            if p.para && hold_next.is_empty() && crate::paste::escaped(out.as_bytes(), out.len()) { hold_next.push('\\'); }
+        }
+        match (self.at.last().copied().flatten(), self.old.last()) {
+            (Some(k), Some((_, (_, end), _))) if k + 1 == self.old.len() => {
+                out.push('\n');
+                out.push_str(self.slice_lines((*end, self.line_ranges.len())));
+                if !out.ends_with('\n') { out.push('\n'); }
+            }
+            _ if out.is_empty() => {}
+            _ => {
+                let n = out.trim_end().len();
+                out.truncate(n);
+                out.push('\n');
+            }
+        }
+        if !self.norm.trim().is_empty() && !self.norm.ends_with('\n') && out.ends_with('\n') && !out.ends_with("\n\n") { out.pop(); }
+        out
+    }
+}
+
+fn joined_window(pieces: &[Piece]) -> String {
+    let cap: usize = pieces.iter().enumerate().map(|(i, p)| if i == 0 { 0 } else { p.sep.len() } + p.text.len()).sum();
+    let mut out = String::with_capacity(cap + 1);
+    for (i, p) in pieces.iter().enumerate() {
+        if i > 0 { out.push_str(p.sep); }
+        out.push_str(&p.text);
+    }
+    let trimmed = out.trim_end().len();
+    out.truncate(trimmed);
+    out.push('\n');
+    out
+}
+
+fn restore_link_defs(mut out: String, norm: &str, link_defs: &[&str], all_blank_or_def: bool) -> String {
+    if link_defs.is_empty() { return out; }
     let kept: std::collections::HashSet<&str> = out.lines().collect();
-    let lost: Vec<&str> = crate::paste::unfenced(&lines).filter(|l| crate::paste::link_def(l).is_some() && !kept.contains(l)).collect();
-    if !lost.is_empty() && out.trim().is_empty() && lines.iter().all(|l| l.trim().is_empty() || crate::paste::link_def(l).is_some()) {
+    let lost: Vec<&str> = link_defs.iter().copied().filter(|l| !kept.contains(l)).collect();
+    if !lost.is_empty() && out.trim().is_empty() && all_blank_or_def {
         out = norm.trim_start_matches('\n').to_string();
     } else if !lost.is_empty() {
         let n = out.trim_end().len();
@@ -1628,136 +1797,194 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
         out = format!("{out}{}{}\n", if out.is_empty() { "" } else { "\n\n" }, lost.join("\n"));
         if !norm.ends_with('\n') && norm.trim_end().ends_with(lost[lost.len() - 1]) { out.pop(); }
     }
-    if crlf { out.replace('\n', "\r\n") } else { out }
+    out
+}
+
+fn preserve_norm_attempts(norm: &str, pieces: &[Piece], canonical: &str, opts: &Options) -> (Option<String>, String) {
+    let Some(prepared) = PreparedBody::new(norm, pieces, opts) else {
+        let fallback = canonical.to_string();
+        let ok = reads_as(&fallback, canonical, opts).then(|| fallback.clone());
+        return (ok, fallback);
+    };
+    let norm_lines: Vec<&str> = if norm.contains("]:") { norm.lines().collect() } else { Vec::new() };
+    let link_defs: Vec<&str> = if norm_lines.is_empty() {
+        Vec::new()
+    } else {
+        crate::paste::unfenced(&norm_lines).filter(|l| crate::paste::link_def(l).is_some()).collect()
+    };
+    let all_blank_or_def = !link_defs.is_empty() && norm_lines.iter().all(|l| l.trim().is_empty() || crate::paste::link_def(l).is_some());
+    let mut tried: Vec<String> = Vec::with_capacity(4);
+    let mut first_body: Option<String> = None;
+    for (strict, least) in [(false, true), (true, true), (false, false), (true, false)] {
+        let out = restore_link_defs(prepared.render(pieces, opts, strict, least), norm, &link_defs, all_blank_or_def);
+        if first_body.is_none() {
+            first_body = Some(out.clone());
+        }
+        if tried.iter().any(|prev| prev == &out) {
+            continue;
+        }
+        if reads_as(&out, canonical, opts) {
+            return (Some(out), first_body.unwrap_or_default());
+        }
+        tried.push(out);
+    }
+    (None, first_body.unwrap_or_default())
+}
+
+fn try_preserve_window(norm: &str, pieces: &[Piece], canonical: &str, opts: &Options) -> Option<String> {
+    if opts.dir.is_some()
+        || opts.wiki.is_some()
+        || opts.refs.is_some()
+        || opts.attach.is_some_and(|a| a.lines)
+        || norm.contains("]:")
+        || canonical.contains("]:")
+        || norm.contains(BLANK)
+        || canonical.contains(BLANK)
+        || norm.contains('\r')
+        || pieces.is_empty()
+    {
+        return None;
+    }
+    let mut starts = Vec::with_capacity(pieces.len());
+    let mut ends = Vec::with_capacity(pieces.len());
+    let mut pos = 0usize;
+    for p in pieces {
+        pos += p.sep.len();
+        starts.push(pos);
+        pos += p.text.len();
+        ends.push(pos);
+    }
+    if ends.last().copied().unwrap_or(0) + 1 != canonical.len() {
+        return None;
+    }
+    let canon_body = &canonical[..canonical.len() - 1];
+    let norm_body = norm.strip_suffix('\n').unwrap_or(norm);
+    if norm_body == canon_body {
+        return Some(norm.to_string());
+    }
+    if pieces.len() < 24 {
+        return None;
+    }
+    let nb = norm_body.as_bytes();
+    let cb = canon_body.as_bytes();
+    let min_len = nb.len().min(cb.len());
+    let pref = nb.iter().zip(cb).position(|(a, b)| a != b).unwrap_or(min_len);
+    let max_suff = min_len - pref;
+    let suff = nb.iter().rev().zip(cb.iter().rev()).take(max_suff).position(|(a, b)| a != b).unwrap_or(max_suff);
+
+    let safe_outside = |p: &Piece| !p.html && !p.text.contains("````") && !p.text.contains("~~~") && !p.text.contains("$$");
+    let clean_cut = |p: &Piece| {
+        p.para
+            && !p.html
+            && !p.list
+            && !p.text.is_empty()
+            && !p.text.contains('\n')
+            && !p.text.ends_with('\\')
+            && !p.text.starts_with(['>', '#', ' ', '\t', '|', '-', '+', '*', '<', '`', '~', '$'])
+    };
+
+    let mut cut_lo = 0usize;
+    for i in 0..pieces.len() {
+        if !safe_outside(&pieces[i]) || ends[i] > pref {
+            break;
+        }
+        if i >= 3
+            && pieces[i - 1].sep == "\n\n"
+            && pieces[i].sep == "\n\n"
+            && pieces.get(i + 1).is_none_or(|p| p.sep == "\n\n")
+            && clean_cut(&pieces[i - 2])
+            && clean_cut(&pieces[i - 1])
+            && clean_cut(&pieces[i])
+        {
+            cut_lo = i;
+        }
+    }
+
+    let mut cut_hi = pieces.len();
+    for i in (cut_lo + 1..pieces.len()).rev() {
+        if !safe_outside(&pieces[i]) {
+            break;
+        }
+        if cb.len() - starts[i - 1] > suff {
+            break;
+        }
+        if i + 3 <= pieces.len()
+            && pieces[i - 1].sep == "\n\n"
+            && pieces[i].sep == "\n\n"
+            && pieces[i + 1].sep == "\n\n"
+            && clean_cut(&pieces[i - 1])
+            && clean_cut(&pieces[i])
+            && clean_cut(&pieces[i + 1])
+        {
+            cut_hi = i;
+        }
+    }
+
+    if cut_lo >= cut_hi || cut_lo + (pieces.len() - cut_hi) < 16 {
+        return None;
+    }
+
+    let win_start = if cut_lo > 0 { starts[cut_lo] } else { 0 };
+    let win_pieces = &pieces[cut_lo..cut_hi];
+    let win_canonical = joined_window(win_pieces);
+    if cut_hi < pieces.len() {
+        let norm_cut_hi_sep = norm_body.len().checked_sub(cb.len() - ends[cut_hi - 1])?;
+        if win_start >= norm_cut_hi_sep || norm.as_bytes().get(norm_cut_hi_sep) != Some(&b'\n') {
+            return None;
+        }
+        let win_norm = &norm[win_start..norm_cut_hi_sep + 1];
+        let (Some(win_out), _) = preserve_norm_attempts(win_norm, win_pieces, &win_canonical, opts) else {
+            return None;
+        };
+        if !win_out.ends_with('\n') || win_out.ends_with("\n\n") {
+            return None;
+        }
+        let mut out = String::with_capacity(win_start + win_out.len() + (norm.len() - norm_cut_hi_sep));
+        out.push_str(&norm[..win_start]);
+        out.push_str(&win_out[..win_out.len() - 1]);
+        out.push_str(&norm[norm_cut_hi_sep..]);
+        Some(out)
+    } else {
+        let win_norm = &norm[win_start..];
+        let (Some(win_out), _) = preserve_norm_attempts(win_norm, win_pieces, &win_canonical, opts) else {
+            return None;
+        };
+        let mut out = String::with_capacity(win_start + win_out.len());
+        out.push_str(&norm[..win_start]);
+        out.push_str(&win_out);
+        Some(out)
+    }
+}
+
+fn preserve_best(original: &str, pieces: &[Piece], canonical: &str, opts: &Options) -> String {
+    let (_, orig_body) = front_matter(original.trim_start_matches('\u{feff}'));
+    let crlf = orig_body.contains("\r\n");
+    let norm: std::borrow::Cow<'_, str> = if crlf {
+        std::borrow::Cow::Owned(orig_body.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(orig_body)
+    };
+    if let Some(fast) = try_preserve_window(&norm, pieces, canonical, opts) {
+        return if crlf { fast.replace('\n', "\r\n") } else { fast };
+    }
+    let (found, first_body) = preserve_norm_attempts(&norm, pieces, canonical, opts);
+    if let Some(body) = found {
+        return if crlf { body.replace('\n', "\r\n") } else { body };
+    }
+    if reads_as(canonical, canonical, opts) {
+        canonical.to_string()
+    } else if crlf {
+        first_body.replace('\n', "\r\n")
+    } else {
+        first_body
+    }
 }
 
 fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, least: bool) -> String {
-    let (mut blocks, mut spans) = file_blocks(norm);
-    decode_annotation_spans(&mut blocks);
-    if blocks.len() != spans.len() { return joined(pieces); }
-    let last = norm.split('\n').count() - norm.ends_with('\n') as usize;
-    for (a, b) in &mut spans { (*a, *b) = ((*a).min(last), (*b).min(last)); }
-    let absolute: Vec<bool> = blocks.iter().map(|b| opts.dir.is_some() && stale(b, opts, true)).collect();
-    if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
-    if let Some(dir) = opts.dir { resolve_present(&mut blocks, dir); }
-    if let Some((dir, vault)) = opts.wiki { wiki_images(&mut blocks, dir, vault); }
-    let mut old: Vec<(String, (usize, usize), bool)> = Vec::with_capacity(blocks.len());
-    {
-        let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
-        let mut prev_list = false;
-        let mut seq = 0u32;
-        for ((b, span), absolute) in blocks.iter().zip(&spans).zip(absolute) {
-            let list = b.kind.is_list();
-            match &b.kind {
-                BlockKind::Ordered { seq: Some(n) } => seq = *n,
-                BlockKind::Ordered { seq: None } => seq = if prev_list && seq > 0 { seq + 1 } else { 1 },
-                _ => seq = 0,
-            }
-            let s = w.block(b, seq);
-            if s.is_empty() && !list { continue; }
-            let s = match s.strip_prefix(' ') { Some(rest) if prev_list && !list && opts.file && b.kind == BlockKind::Text => format!("&#32;{rest}"), _ => s };
-            let s = if absolute || (opts.dir.is_some() && stale(b, opts, false)) { format!("{s}\u{0}") } else { s };
-            old.push((s, *span, b.kind == BlockKind::Text && b.children.is_empty()));
-            prev_list = list;
-        }
+    match PreparedBody::new(norm, pieces, opts) {
+        Some(prepared) => prepared.render(pieces, opts, strict, least),
+        None => joined(pieces),
     }
-    let lines: Vec<&str> = norm.split('\n').collect();
-    let text_of = |(a, b): (usize, usize)| lines[a..b].join("\n");
-    let gap = |a: usize, b: usize| -> String {
-        let cap: usize = 1 + lines[a..b].iter().map(|l| l.len() + 1).sum::<usize>();
-        let mut g = String::with_capacity(cap);
-        g.push('\n');
-        for l in &lines[a..b] {
-            g.push_str(l);
-            g.push('\n');
-        }
-        g
-    };
-    let tight_at = |k: usize| k > 0 && k < old.len() && old[k - 1].2 && old[k].2 && old[k - 1].1.1 == old[k].1.0;
-    let old_refs: Vec<&str> = old.iter().map(|o| o.0.as_str()).collect();
-    let new_refs: Vec<&str> = pieces.iter().map(|p| p.text.as_str()).collect();
-    let matched = match_pieces(&old_refs, &new_refs);
-    let mut used = vec![false; old.len()];
-    for &m in &matched {
-        if let Some(k) = m {
-            used[k] = true;
-        }
-    }
-    let mut at: Vec<Option<usize>> = vec![None; pieces.len()];
-    for j in 0..pieces.len() {
-        at[j] = matched[j].or_else(|| {
-            let next = if j == 0 { 0 } else { at[j - 1]? + 1 };
-            (next < old.len() && !used[next]).then_some(next)
-        });
-    }
-    let mut out = String::with_capacity(norm.len() + 64);
-    let soft_writer = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
-    let breaks = |k: usize| tight_at(k + 1) && { let t = text_of(old[k].1); crate::paste::escaped(t.as_bytes(), t.len()) };
-    let mut hold_next = String::new();
-    for (j, p) in pieces.iter().enumerate() {
-        let m = matched[j];
-        let end = out.len();
-        let sep = if !strict && j > 0 && p.para && pieces[j - 1].para && p.sep == "\n\n"
-            && (at[j].is_some_and(tight_at) || at[j - 1].is_some_and(|k| tight_at(k + 1) || (k + 1 == old.len() && tight_at(k)))) { "\n" } else { p.sep };
-        match (j, at[j]) {
-            (0, Some(0)) => {
-                for l in &lines[..old[0].1.0] {
-                    out.push_str(l);
-                    out.push('\n');
-                }
-            }
-            (0, _) => {}
-            (_, Some(k)) if k > 0 && at[j - 1] == Some(k - 1) => {
-                let g = gap(old[k - 1].1.1, old[k].1.0);
-                let (line_count, tight) = (1 + (old[k].1.0 - old[k - 1].1.1), sep == "\n");
-                let edited = m.is_none() || matched[j - 1].is_none();
-                let lists = pieces[j - 1].list && p.list;
-                let soft = soft_writer.soft(&pieces[j - 1], p);
-                let html = pieces[j - 1].html || p.html;
-                let keep = if soft || html && !strict { true } else if strict { (line_count == 1) == tight } else { !edited || ((!tight || lists) && line_count >= 2) };
-                out.push_str(if keep { &g } else { sep });
-            }
-            _ => out.push_str(sep),
-        }
-        let hold = std::mem::take(&mut hold_next);
-        if p.para && &out[end..] == "\n" { out.insert_str(end, &hold); }
-        match m {
-            Some(k) if breaks(k) => {
-                let t = text_of(old[k].1);
-                let words = t[..t.len() - 1].trim_end();
-                out.push_str(words);
-                hold_next = t[words.len()..].to_string();
-            }
-            Some(k) if strict && p.text == BLANK && lines[old[k].1.0].trim().is_empty() => out.push_str(BLANK),
-            Some(k) => out.push_str(&text_of(old[k].1)),
-            None => {
-                let was = at[j].map(|k| text_of(old[k].1)).unwrap_or_default();
-                let edited = |text: &str, was: &str| if least { least_escaped(&as_written(text, was, opts), text, was, opts) } else { text.to_string() };
-                match p.nest.as_deref().and_then(|(head, kids)| nested_kept(head, kids, &was, at[j].map(|k| old[k].0.as_str()), opts, strict, least, &edited)) {
-                    Some(s) => out.push_str(&s),
-                    None => out.push_str(&edited(&p.text, &was)),
-                }
-                if p.para && at[j].is_some_and(breaks) { hold_next.push('\\'); }
-            }
-        }
-        if p.para && hold_next.is_empty() && crate::paste::escaped(out.as_bytes(), out.len()) { hold_next.push('\\'); }
-    }
-    match (at.last().copied().flatten(), old.last()) {
-        (Some(k), Some((_, (_, end), _))) if k + 1 == old.len() => {
-            let tail = lines[*end..].join("\n");
-            out.push('\n');
-            out.push_str(&tail);
-            if !out.ends_with('\n') { out.push('\n'); }
-        }
-        _ if out.is_empty() => {}
-        _ => {
-            let n = out.trim_end().len();
-            out.truncate(n);
-            out.push('\n');
-        }
-    }
-    if !norm.trim().is_empty() && !norm.ends_with('\n') && out.ends_with('\n') && !out.ends_with("\n\n") { out.pop(); }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2778,11 +3005,23 @@ fn run_on(out: &mut String, from: usize, next_a: &str, next_b: &str) -> Option<u
 pub enum Loss { IconCover, Colors, LineBreaks, Align, Indent, HeadingNumbers, DeepHeadings, CodeOptions, Callout, Grid, Table, ImageSize, Files, Objects, Board, DataTable, Countdown, SubPages, Unknown,
     FrontMatter }
 
+const ALL_LOSSES: [Loss; 20] = [
+    Loss::IconCover, Loss::Colors, Loss::LineBreaks, Loss::Align, Loss::Indent,
+    Loss::HeadingNumbers, Loss::DeepHeadings, Loss::CodeOptions, Loss::Callout,
+    Loss::Grid, Loss::Table, Loss::ImageSize, Loss::Files, Loss::Objects,
+    Loss::Board, Loss::DataTable, Loss::Countdown, Loss::SubPages, Loss::Unknown,
+    Loss::FrontMatter,
+];
+
+fn loss_bit(l: Loss) -> u32 {
+    1u32 << (l as u32)
+}
+
 pub fn losses(doc: &Document) -> Vec<Loss> {
-    let mut out = std::collections::BTreeSet::new();
-    if doc.icon.is_some() || doc.cover.is_some() { out.insert(Loss::IconCover); }
-    lost_in(&doc.blocks, false, &mut out);
-    out.into_iter().collect()
+    let mut mask = 0u32;
+    if doc.icon.is_some() || doc.cover.is_some() { mask |= loss_bit(Loss::IconCover); }
+    lost_in(&doc.blocks, false, &mut mask);
+    ALL_LOSSES.into_iter().filter(|&l| mask & loss_bit(l) != 0).collect()
 }
 
 fn round_trips(b: &Block) -> bool {
@@ -2792,51 +3031,74 @@ fn round_trips(b: &Block) -> bool {
     xml(&parse_file(&write_file(&d, "", None), "t", None)) == xml(&d)
 }
 
-fn lost_in(bs: &[Block], cell: bool, out: &mut std::collections::BTreeSet<Loss>) {
-    for b in bs {
-        if !cell && round_trips(b) { continue; }
-        let mut add = |l| { out.insert(l); };
-        if b.bg.is_some() { add(Loss::Colors); }
-        let image = matches!(b.kind, BlockKind::Image { .. });
-        if !cell && if image { b.align == Align::Justify } else { b.align != Align::Left } { add(Loss::Align); }
-        if cell && b.align == Align::Justify { add(Loss::Align); }
-        match &b.kind {
-            BlockKind::Text if !b.children.is_empty() => add(Loss::Indent),
-            BlockKind::Heading { level, seq_auto } => {
-                if *seq_auto { add(Loss::HeadingNumbers); }
-                if *level > 6 { add(Loss::DeepHeadings); }
-                if !b.children.is_empty() { add(Loss::Indent); }
-            }
-            BlockKind::Code { caption, wrap, show_code, lines, .. } if caption.is_some() || *wrap != crate::model::code_wrap() || *show_code || !*lines => add(Loss::CodeOptions),
-            BlockKind::Callout { .. } => add(Loss::Callout),
-            BlockKind::Grid | BlockKind::Column { .. } => add(Loss::Grid),
-            BlockKind::Table(t) => {
-                let todo = |c: &TableCell| c.blocks.iter().any(|b| matches!(b.kind, BlockKind::Todo { .. }));
-                let rich = |c: &TableCell| c.colspan > 1 || c.rowspan > 1 || c.bg.is_some() || c.valign.is_some()
-                    || !todo(c) && c.blocks.iter().filter(|b| !b.text.text.trim().is_empty() || !matches!(b.kind, BlockKind::Text)).count() > 1
-                    || c.blocks.iter().any(|b| !matches!(b.kind, BlockKind::Text | BlockKind::Todo { .. }) || !b.children.is_empty());
-                if t.header_rows != 1 || t.header_col || t.rows.iter().flatten().any(rich) { add(Loss::Table); }
-                for c in t.rows.iter().flatten() { lost_in(&c.blocks, true, out); }
-            }
-            BlockKind::Image { width, height, crop, .. } if width.is_some() || height.is_some() || crop.is_some() => add(Loss::ImageSize),
-            BlockKind::File(_) => add(Loss::Files),
-            BlockKind::Board(_) => add(Loss::Board),
-            BlockKind::DataTable(_) => add(Loss::DataTable),
-            BlockKind::Countdown(_) => add(Loss::Countdown),
-            BlockKind::SubPageList => add(Loss::SubPages),
-            BlockKind::Raw { .. } => add(Loss::Unknown),
-            _ => {}
+fn block_direct_losses(b: &Block, cell: bool) -> u32 {
+    let mut mask = 0u32;
+    if b.bg.is_some() { mask |= loss_bit(Loss::Colors); }
+    let image = matches!(b.kind, BlockKind::Image { .. });
+    if !cell && if image { b.align == Align::Justify } else { b.align != Align::Left } { mask |= loss_bit(Loss::Align); }
+    if cell && b.align == Align::Justify { mask |= loss_bit(Loss::Align); }
+    match &b.kind {
+        BlockKind::Text if !b.children.is_empty() => mask |= loss_bit(Loss::Indent),
+        BlockKind::Heading { level, seq_auto } => {
+            if *seq_auto { mask |= loss_bit(Loss::HeadingNumbers); }
+            if *level > 6 { mask |= loss_bit(Loss::DeepHeadings); }
+            if !b.children.is_empty() { mask |= loss_bit(Loss::Indent); }
         }
-        if !matches!(b.kind, BlockKind::Code { .. }) {
-            if b.text.text.contains('\n') { out.insert(Loss::LineBreaks); }
-            for (_, m) in b.text.spans() {
-                if m.text_color.is_some() || m.bg_color.is_some() { out.insert(Loss::Colors); }
-                match m.inline.as_ref().map(|i| &i.kind) {
-                    None | Some(InlineKind::Equation(_)) => {}
-                    Some(InlineKind::File(_)) => { out.insert(Loss::Files); }
-                    Some(_) => { out.insert(Loss::Objects); }
-                }
+        BlockKind::Code { caption, wrap, show_code, lines, .. } if caption.is_some() || *wrap != crate::model::code_wrap() || *show_code || !*lines => mask |= loss_bit(Loss::CodeOptions),
+        BlockKind::Callout { .. } => mask |= loss_bit(Loss::Callout),
+        BlockKind::Grid | BlockKind::Column { .. } => mask |= loss_bit(Loss::Grid),
+        BlockKind::Table(t) => {
+            let todo = |c: &TableCell| c.blocks.iter().any(|b| matches!(b.kind, BlockKind::Todo { .. }));
+            let rich = |c: &TableCell| c.colspan > 1 || c.rowspan > 1 || c.bg.is_some() || c.valign.is_some()
+                || !todo(c) && c.blocks.iter().filter(|b| !b.text.text.trim().is_empty() || !matches!(b.kind, BlockKind::Text)).count() > 1
+                || c.blocks.iter().any(|b| !matches!(b.kind, BlockKind::Text | BlockKind::Todo { .. }) || !b.children.is_empty());
+            if t.header_rows != 1 || t.header_col || t.rows.iter().flatten().any(rich) { mask |= loss_bit(Loss::Table); }
+        }
+        BlockKind::Image { width, height, crop, .. } if width.is_some() || height.is_some() || crop.is_some() => mask |= loss_bit(Loss::ImageSize),
+        BlockKind::File(_) => mask |= loss_bit(Loss::Files),
+        BlockKind::Board(_) => mask |= loss_bit(Loss::Board),
+        BlockKind::DataTable(_) => mask |= loss_bit(Loss::DataTable),
+        BlockKind::Countdown(_) => mask |= loss_bit(Loss::Countdown),
+        BlockKind::SubPageList => mask |= loss_bit(Loss::SubPages),
+        BlockKind::Raw { .. } => mask |= loss_bit(Loss::Unknown),
+        _ => {}
+    }
+    if !matches!(b.kind, BlockKind::Code { .. }) {
+        if b.text.text.as_bytes().contains(&b'\n') { mask |= loss_bit(Loss::LineBreaks); }
+        for r in &b.text.runs {
+            let m = &r.marks;
+            if m.text_color.is_some() || m.bg_color.is_some() { mask |= loss_bit(Loss::Colors); }
+            match m.inline.as_ref().map(|i| &i.kind) {
+                None | Some(InlineKind::Equation(_)) => {}
+                Some(InlineKind::File(_)) => { mask |= loss_bit(Loss::Files); }
+                Some(_) => { mask |= loss_bit(Loss::Objects); }
             }
+        }
+    }
+    mask
+}
+
+fn has_new_candidate(b: &Block, cell: bool, seen: u32) -> bool {
+    if block_direct_losses(b, cell) & !seen != 0 {
+        return true;
+    }
+    if let BlockKind::Table(t) = &b.kind
+        && t.rows.iter().flatten().any(|c| c.blocks.iter().any(|cb| has_new_candidate(cb, true, seen)))
+    {
+        return true;
+    }
+    b.children.iter().any(|ch| has_new_candidate(ch, cell, seen))
+}
+
+fn lost_in(bs: &[Block], cell: bool, out: &mut u32) {
+    for b in bs {
+        if !cell {
+            if !has_new_candidate(b, false, *out) { continue; }
+            if round_trips(b) { continue; }
+        }
+        *out |= block_direct_losses(b, cell);
+        if let BlockKind::Table(t) = &b.kind {
+            for c in t.rows.iter().flatten() { lost_in(&c.blocks, true, out); }
         }
         lost_in(&b.children, cell, out);
     }
@@ -4827,5 +5089,56 @@ mod html_blocks {
         assert!(malformed.blocks.iter().all(|b| b.as_image_row().is_none()));
         let empty_row = parse_file("<div class=\"image-row\"></div>\n", "Empty", None);
         assert!(empty_row.blocks.iter().all(|b| b.as_image_row().is_none()));
+    }
+
+    #[test]
+    fn losses_skips_round_trip_on_plain_blocks_and_keeps_exact_results() {
+        let mut blocks: Vec<Block> = (0..4000).map(|i| Block::text(&format!("Paragraph {i} with plain text"))).collect();
+        let plain_doc = Document { title: RichText::plain("Plain"), blocks: blocks.clone(), ..Default::default() };
+        assert!(losses(&plain_doc).is_empty());
+
+        blocks[2000] = Block::text("line1\nline2");
+        let rt_doc = Document { title: RichText::plain("RT"), blocks: blocks.clone(), ..Default::default() };
+        assert!(losses(&rt_doc).is_empty());
+
+        let mut colored = Block::text("tinted");
+        colored.bg = Some(ColorName("yellow".into()));
+        blocks[3500] = colored;
+        let loss_doc = Document { title: RichText::plain("Loss"), blocks, ..Default::default() };
+        assert_eq!(losses(&loss_doc), vec![Loss::Colors]);
+    }
+
+    #[test]
+    fn write_file_with_windowed_single_edit_on_1k_blocks_matches_exact_output() {
+        let orig: String = (0..1000).map(|i| format!("Paragraph {i} body content")).collect::<Vec<_>>().join("\n\n") + "\n";
+        let mut doc = parse_file(&orig, "Big", None);
+        assert_eq!(doc.blocks.len(), 1000);
+        assert_eq!(write_file_with(&doc, "", &Options { original: Some(&orig), ..Default::default() }).text, orig);
+
+        doc.blocks[500].text = RichText::plain("Paragraph 500 EDITED");
+        let expected = orig.replace("Paragraph 500 body content", "Paragraph 500 EDITED");
+        assert_eq!(write_file_with(&doc, "", &Options { original: Some(&orig), ..Default::default() }).text, expected);
+
+        let crlf_orig = orig.replace('\n', "\r\n");
+        let crlf_expected = expected.replace('\n', "\r\n");
+        assert_eq!(write_file_with(&doc, "", &Options { original: Some(&crlf_orig), ..Default::default() }).text, crlf_expected);
+
+        let no_nl_orig = orig.strip_suffix('\n').unwrap();
+        let no_nl_expected = expected.strip_suffix('\n').unwrap();
+        assert_eq!(write_file_with(&doc, "", &Options { original: Some(no_nl_orig), ..Default::default() }).text, no_nl_expected);
+
+        let mut head_doc = parse_file(&orig, "Big", None);
+        head_doc.blocks[0].text = RichText::plain("Paragraph 0 EDITED");
+        assert_eq!(
+            write_file_with(&head_doc, "", &Options { original: Some(&orig), ..Default::default() }).text,
+            orig.replace("Paragraph 0 body content", "Paragraph 0 EDITED"),
+        );
+
+        let mut tail_doc = parse_file(&orig, "Big", None);
+        tail_doc.blocks[999].text = RichText::plain("Paragraph 999 EDITED");
+        assert_eq!(
+            write_file_with(&tail_doc, "", &Options { original: Some(&orig), ..Default::default() }).text,
+            orig.replace("Paragraph 999 body content", "Paragraph 999 EDITED"),
+        );
     }
 }

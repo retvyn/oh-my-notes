@@ -49,15 +49,34 @@ pub fn resolve_media_url(top_dir: &Path, src: &str) -> Option<String> {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .collect();
         if !clean.is_empty() {
-            return Some(format!("/covers/{clean}.jpg"));
+            return Some(if clean.starts_with("studio-") {
+                format!("/canvases/{clean}.webp")
+            } else {
+                format!("/covers/{clean}.jpg")
+            });
         }
         return None;
     }
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("data:")
-        || trimmed.starts_with("/covers/")
-        || trimmed.starts_with("/library/")
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    if lower.starts_with("data:image/png;")
+        || lower.starts_with("data:image/jpeg;")
+        || lower.starts_with("data:image/jpg;")
+        || lower.starts_with("data:image/webp;")
+        || lower.starts_with("data:image/gif;")
+    {
+        return Some(trimmed.to_string());
+    }
+    if lower.starts_with("data:") {
+        return None;
+    }
+    if (trimmed.starts_with("/covers/")
+        || trimmed.starts_with("/canvases/")
+        || trimmed.starts_with("/library/"))
+        && !trimmed.contains("..")
+        && !trimmed.contains('\\')
     {
         return Some(trimmed.to_string());
     }
@@ -65,7 +84,12 @@ pub fn resolve_media_url(top_dir: &Path, src: &str) -> Option<String> {
     if !resolved.is_file() {
         return None;
     }
-    let rel = resolved.strip_prefix(top_dir).ok()?;
+    let canon_top = std::fs::canonicalize(top_dir).ok()?;
+    let canon_target = std::fs::canonicalize(&resolved).ok()?;
+    if !canon_target.starts_with(&canon_top) {
+        return None;
+    }
+    let rel = canon_target.strip_prefix(&canon_top).ok()?;
     let rel_str = rel
         .components()
         .filter_map(|c| match c {
@@ -116,111 +140,175 @@ fn str_to_align(s: Option<&str>) -> Align {
     }
 }
 
+fn parse_raw_inline(raw_xml: Option<&str>) -> Option<Inline> {
+    let raw = raw_xml?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    docxml::parse_inline(raw)
+        .runs
+        .into_iter()
+        .find_map(|r| r.marks.inline)
+}
+
 fn inline_to_dto(inline: &Inline) -> RichInlineDto {
     match &inline.kind {
         InlineKind::Equation(src) => RichInlineDto {
             kind: "equation".to_string(),
             text: Some(src.clone()),
-            target_id: None,
-            href: None,
-            color: None,
             raw_xml: Some(inline.xml.clone()),
+            ..Default::default()
         },
         InlineKind::DocLink(l) => RichInlineDto {
             kind: "docLink".to_string(),
             text: Some(l.title.clone()),
             target_id: Some(l.id.clone()),
-            href: None,
-            color: None,
             raw_xml: Some(inline.xml.clone()),
+            ..Default::default()
         },
         InlineKind::Reminder(r) => RichInlineDto {
             kind: "reminder".to_string(),
             text: Some(r.label(" ")),
-            target_id: None,
-            href: None,
-            color: None,
+            expire: Some(r.expire),
+            notify: Some(r.notify),
+            should_notify: Some(r.should_notify),
+            whole_day: Some(r.whole_day),
             raw_xml: Some(inline.xml.clone()),
+            ..Default::default()
         },
         InlineKind::Button(b) => RichInlineDto {
             kind: "button".to_string(),
             text: Some(b.text.clone()),
-            target_id: None,
             href: Some(b.src.clone()),
             color: Some(b.color.clone()),
             raw_xml: Some(inline.xml.clone()),
+            ..Default::default()
         },
         InlineKind::File(f) => RichInlineDto {
             kind: "file".to_string(),
             text: Some(f.name.clone()),
-            target_id: None,
             href: Some(f.src.clone()),
-            color: None,
             raw_xml: Some(inline.xml.clone()),
+            ..Default::default()
         },
         InlineKind::Footnote(id) => RichInlineDto {
             kind: "footnote".to_string(),
             text: Some(id.clone()),
             target_id: Some(id.clone()),
-            href: None,
-            color: None,
             raw_xml: Some(inline.xml.clone()),
+            ..Default::default()
         },
         InlineKind::Other { tag } => RichInlineDto {
             kind: tag.clone(),
-            text: None,
-            target_id: None,
-            href: None,
-            color: None,
             raw_xml: Some(inline.xml.clone()),
+            ..Default::default()
         },
     }
 }
 
 fn dto_to_inline(dto: &RichInlineDto) -> Inline {
-    let xml = dto.raw_xml.clone().unwrap_or_default();
-    let kind = match dto.kind.as_str() {
-        "equation" => InlineKind::Equation(dto.text.clone().unwrap_or_default()),
-        "docLink" => InlineKind::DocLink(InlineDocLink {
-            id: dto.target_id.clone().unwrap_or_default(),
-            title: dto.text.clone().unwrap_or_default(),
-        }),
-        "reminder" => InlineKind::Reminder(InlineReminder {
-            expire: 0,
-            notify: 0,
-            should_notify: false,
-            whole_day: true,
-        }),
-        "button" => InlineKind::Button(InlineButton {
-            text: dto.text.clone().unwrap_or_else(|| "Button".to_string()),
-            action: ButtonAction::OpenLink,
-            src: dto.href.clone().unwrap_or_default(),
-            color: dto
-                .color
+    match dto.kind.as_str() {
+        "equation" => {
+            let eq = match &dto.text {
+                Some(s) => s.clone(),
+                None => match parse_raw_inline(dto.raw_xml.as_deref()) {
+                    Some(inline) if matches!(inline.kind, InlineKind::Equation(_)) => {
+                        return inline;
+                    }
+                    _ => String::new(),
+                },
+            };
+            docxml::to_inline(InlineKind::Equation(eq))
+        }
+        "docLink" => {
+            let id = dto.target_id.clone().unwrap_or_default();
+            let title = dto.text.clone().unwrap_or_default();
+            if let Some(parsed) = parse_raw_inline(dto.raw_xml.as_deref())
+                && let InlineKind::DocLink(ref l) = parsed.kind
+                && l.id == id
+                && l.title == title
+            {
+                return parsed;
+            }
+            docxml::to_inline(InlineKind::DocLink(InlineDocLink { id, title }))
+        }
+        "reminder" => {
+            if let Some(expire) = dto.expire {
+                return docxml::to_inline(InlineKind::Reminder(InlineReminder {
+                    expire,
+                    notify: dto.notify.unwrap_or(expire),
+                    should_notify: dto.should_notify.unwrap_or(true),
+                    whole_day: dto.whole_day.unwrap_or(false),
+                }));
+            }
+            if let Some(parsed) = parse_raw_inline(dto.raw_xml.as_deref())
+                && matches!(parsed.kind, InlineKind::Reminder(_))
+            {
+                return parsed;
+            }
+            docxml::to_inline(InlineKind::Reminder(InlineReminder {
+                expire: 0,
+                notify: 0,
+                should_notify: false,
+                whole_day: true,
+            }))
+        }
+        "button" => {
+            let action = parse_raw_inline(dto.raw_xml.as_deref())
+                .and_then(|i| match i.kind {
+                    InlineKind::Button(b) => Some(b.action),
+                    _ => None,
+                })
+                .unwrap_or(ButtonAction::OpenLink);
+            docxml::to_inline(InlineKind::Button(InlineButton {
+                text: dto.text.clone().unwrap_or_else(|| "Button".to_string()),
+                action,
+                src: dto.href.clone().unwrap_or_default(),
+                color: dto
+                    .color
+                    .clone()
+                    .unwrap_or_else(|| fdl_core::model::BUTTON_DEFAULT_COLOR.to_string()),
+            }))
+        }
+        "file" => {
+            let src = dto.href.clone().unwrap_or_default();
+            let name = dto.text.clone().unwrap_or_default();
+            if let Some(parsed) = parse_raw_inline(dto.raw_xml.as_deref())
+                && let InlineKind::File(ref f) = parsed.kind
+                && f.src == src
+                && f.name == name
+            {
+                return parsed;
+            }
+            docxml::to_inline(InlineKind::File(FileBlock {
+                src_kind: "src".to_string(),
+                src,
+                name,
+                view: FileView::Card,
+            }))
+        }
+        "footnote" => {
+            let id = dto
+                .target_id
                 .clone()
-                .unwrap_or_else(|| fdl_core::model::BUTTON_DEFAULT_COLOR.to_string()),
-        }),
-        "file" => InlineKind::File(FileBlock {
-            src_kind: "src".to_string(),
-            src: dto.href.clone().unwrap_or_default(),
-            name: dto.text.clone().unwrap_or_default(),
-            view: FileView::Card,
-        }),
-        "footnote" => InlineKind::Footnote(dto.text.clone().unwrap_or_default()),
-        other => InlineKind::Other {
-            tag: other.to_string(),
-        },
-    };
-    let final_xml = if !xml.is_empty() {
-        xml
-    } else if let InlineKind::Equation(ref eq) = kind {
-        format!("<equation>{}</equation>", eq.replace('&', "&amp;").replace('<', "&lt;"))
-    } else {
-        String::new()
-    };
-    Inline {
-        kind,
-        xml: final_xml,
+                .or_else(|| dto.text.clone())
+                .unwrap_or_default();
+            docxml::to_inline(InlineKind::Footnote(id))
+        }
+        other => {
+            if let Some(raw) = dto.raw_xml.as_deref().filter(|s| !s.is_empty()) {
+                Inline {
+                    kind: InlineKind::Other {
+                        tag: other.to_string(),
+                    },
+                    xml: raw.to_string(),
+                }
+            } else {
+                docxml::to_inline(InlineKind::Other {
+                    tag: other.to_string(),
+                })
+            }
+        }
     }
 }
 
@@ -246,6 +334,7 @@ fn richtext_to_runs(rt: &RichText) -> Vec<RichRunDto> {
             annotation_kind: m.annotation.as_ref().map(|a| a.kind.as_str().to_string()),
             annotation_color: m.annotation.as_ref().and_then(|a| a.color.clone()),
             inline: m.inline.as_ref().map(inline_to_dto),
+            comments: m.comments.clone(),
         };
         out.push(RichRunDto {
             text: seg.to_string(),
@@ -286,7 +375,7 @@ fn runs_to_richtext(runs: &[RichRunDto]) -> RichText {
                 .map(ColorName),
             annotation,
             inline: inline.clone(),
-            comments: Vec::new(),
+            comments: run.marks.comments.clone(),
         };
         let text = if inline.is_some() && run.text.is_empty() {
             "\u{fffc}"
@@ -321,41 +410,18 @@ fn block_to_dto(
         bg: b.bg.as_ref().map(|c| c.0.clone()),
         folded: b.folded,
         children,
-        level: None,
-        seq: None,
-        done: None,
-        lang: None,
-        caption: None,
-        wrap: None,
-        lines: None,
-        emoji: None,
-        border: None,
-        text_color: None,
-        src: None,
-        src_kind: None,
-        resolved_url: None,
-        width: None,
-        height: None,
-        ratio: None,
-        table: None,
-        file_name: None,
-        board_svg: None,
-        board_scene_json: None,
-        countdown_date: None,
-        countdown_color: None,
-        countdown_duration: None,
-        countdown_start: None,
-        raw_tag: None,
-        raw_xml: None,
+        comments: b.comments.clone(),
+        ..Default::default()
     };
 
     match &b.kind {
         BlockKind::Text => {
             dto.kind = "text".to_string();
         }
-        BlockKind::Heading { level, .. } => {
+        BlockKind::Heading { level, seq_auto } => {
             dto.kind = "heading".to_string();
             dto.level = Some(*level);
+            dto.seq_auto = (*seq_auto).then_some(true);
             let plain = b.text.plain_text();
             if !plain.trim().is_empty() {
                 outline.push(RichOutlineItemDto {
@@ -504,8 +570,8 @@ fn dto_to_block(dto: &RichBlockDto) -> Block {
     let children: Vec<Block> = dto.children.iter().map(dto_to_block).collect();
     let kind = match dto.kind.as_str() {
         "heading" => BlockKind::Heading {
-            level: dto.level.unwrap_or(1).clamp(1, 6),
-            seq_auto: false,
+            level: dto.level.unwrap_or(1).clamp(1, 9),
+            seq_auto: dto.seq_auto.unwrap_or(false),
         },
         "bullet" => BlockKind::Bullet,
         "ordered" => BlockKind::Ordered { seq: dto.seq },
@@ -650,6 +716,7 @@ fn dto_to_block(dto: &RichBlockDto) -> Block {
         block.bg = dto.bg.clone().filter(|s| !s.is_empty()).map(ColorName);
     }
     block.folded = dto.folded;
+    block.comments = dto.comments.clone();
     block.children = if matches!(block.kind, BlockKind::Quote | BlockKind::Callout { .. })
         && children.is_empty()
     {
@@ -794,244 +861,152 @@ pub fn collect_backlinks(all: &[Entry], target_id: &str) -> Vec<BacklinkDto> {
     out
 }
 
-pub fn showcase_xml_document_localized(chinese: bool) -> Document {
-    if chinese {
-        let mut callout_rt = RichText::default();
-        callout_rt.push("欢迎来到你的 ", Marks::default());
-        callout_rt.push(
-            "本地优先 · 灵感工作室",
-            Marks {
-                bold: true,
-                ..Default::default()
-            },
-        );
-        callout_rt.push(
-            "。所有富文本文档、无限画板与多视图数据库均以与桌面端 Oh My Notes 完全一致的开放格式安全保存在本机。",
-            Marks::default(),
-        );
-
-        let mut intro_rt = RichText::default();
-        intro_rt.push("随心排版：", Marks::default());
-        intro_rt.push("粗体", Marks { bold: true, ..Default::default() });
-        intro_rt.push("、", Marks::default());
-        intro_rt.push("斜体", Marks { italic: true, ..Default::default() });
-        intro_rt.push("、", Marks::default());
-        intro_rt.push("下划线", Marks { underline: true, ..Default::default() });
-        intro_rt.push("、", Marks::default());
-        intro_rt.push("行内代码", Marks { code: true, ..Default::default() });
-        intro_rt.push("，以及 ", Marks::default());
-        intro_rt.push(
-            "彩色墨水",
-            Marks {
-                text_color: Some(ColorName("blue".to_string())),
-                ..Default::default()
-            },
-        );
-        intro_rt.push(" 与 ", Marks::default());
-        intro_rt.push(
-            "荧光高亮",
-            Marks {
-                bg_color: Some(ColorName("light-yellow".to_string())),
-                ..Default::default()
-            },
-        );
-        intro_rt.push("。轻触 ", Marks::default());
-        intro_rt.push("+", Marks { bold: true, ..Default::default() });
-        intro_rt.push(" 或输入 ", Marks::default());
-        intro_rt.push("/", Marks { code: true, ..Default::default() });
-        intro_rt.push(" 即可在触屏上流畅插入任意内容块。", Marks::default());
-
-        let cell = |txt: &str, bold: bool| TableCell {
-            blocks: vec![Block::new(
-                BlockKind::Text,
-                if bold {
-                    let mut rt = RichText::default();
-                    rt.push(txt, Marks { bold: true, ..Default::default() });
-                    rt
-                } else {
-                    RichText::plain(txt)
-                },
-            )],
-            bg: None,
-            valign: None,
-            colspan: 1,
-            rowspan: 1,
-        };
-
-        let mut table = Table {
-            col_widths: vec![170., 130., 180.],
-            header_rows: 1,
-            header_col: false,
-            caption: None,
-            rows: vec![
-                vec![cell("工作区", true), cell("文件格式", true), cell("移动端能力", true)],
-                vec![cell("富文本工作室", false), cell(".xml / .md", false), cell("无损所见即所得 · 封面与大纲", false)],
-                vec![cell("无限画板", false), cell(".excalidraw", false), cell("触控矢量绘制 · 自由缩放", false)],
-                vec![cell("多维数据库", false), cell(".sqlite", false), cell("表格 · 看板 · 卡片视图", false)],
-            ],
-            nowrap: Vec::new(),
-        };
-        table.repair();
-
-        let mermaid_src = "flowchart LR\n    A[触控工作室] --> B[Rust fdl_core]\n    B --> C[富文本 XML / MD]\n    B --> D[矢量画板]\n    B --> E[SQLite 数据库]";
-
-        let mut doc = Document {
-            title: RichText::plain("Oh My Notes 灵感工作室"),
-            icon: Some("✦".to_string()),
-            cover: Some(Cover {
-                src: "preset:landscape-3".to_string(),
-                x: 0.,
-                y: 0.05,
-            }),
-            blocks: vec![
-                Block::new(
-                    BlockKind::Callout {
-                        emoji: "🌿".to_string(),
-                        bg: Some(ColorName("light-green".to_string())),
-                        border: Some(ColorName("green".to_string())),
-                        text_color: None,
-                        md: None,
-                    },
-                    RichText::default(),
-                )
-                .with_children(vec![Block::new(BlockKind::Text, callout_rt)]),
-                Block::new(
-                    BlockKind::Heading { level: 1, seq_auto: false },
-                    RichText::plain("为深度思考而打造的移动纸墨"),
-                ),
-                Block::new(BlockKind::Text, intro_rt),
-                Block::new(
-                    BlockKind::Todo { done: true },
-                    RichText::plain("完整支持 .xml 与 .md 双格式无损所见即所得编辑"),
-                ),
-                Block::new(
-                    BlockKind::Todo { done: false },
-                    RichText::plain("试着更换顶部精选封面，或在右侧检视器切换五种画布氛围"),
-                ),
-                Block::new(
-                    BlockKind::Todo { done: false },
-                    RichText::plain("打开「灵感画板」自由绘草图，或在「项目看板」体验多维数据库"),
-                ),
-                Block::new(
-                    BlockKind::Heading { level: 2, seq_auto: false },
-                    RichText::plain("本地离线架构一览"),
-                ),
-                Block::new(BlockKind::code("Mermaid"), RichText::plain(mermaid_src)),
-                Block::new(
-                    BlockKind::Heading { level: 2, seq_auto: false },
-                    RichText::plain("核心能力矩阵"),
-                ),
-                Block::new(BlockKind::Table(table), RichText::default()),
-                Block::new(BlockKind::Quote, RichText::default()).with_children(vec![Block::text(
-                    "优秀的工具会在思考展开时隐入背景，只留下纸张、墨迹与清澈的秩序。",
-                )]),
-            ],
-            props: None,
-            comments: Vec::new(),
-        };
-        let serialized = docxml::serialize(&doc);
-        return docxml::parse(&serialized).unwrap_or_else(|_| {
-            doc.blocks.push(Block::text(""));
-            doc
-        });
-    }
-    showcase_xml_document()
+struct ShowcaseCopy {
+    title: &'static str,
+    callout_pre: &'static str,
+    callout_bold: &'static str,
+    callout_post: &'static str,
+    h1: &'static str,
+    intro: [&'static str; 15],
+    todos: [(bool, &'static str); 3],
+    h2_arch: &'static str,
+    mermaid: &'static str,
+    h2_caps: &'static str,
+    col_widths: [f32; 3],
+    table_rows: [[&'static str; 3]; 4],
+    quote: &'static str,
 }
 
-pub fn showcase_xml_document() -> Document {
+const SHOWCASE_ZH: ShowcaseCopy = ShowcaseCopy {
+    title: "Oh My Notes 灵感工作室",
+    callout_pre: "欢迎来到你的 ",
+    callout_bold: "本地优先 · 灵感工作室",
+    callout_post: "。所有富文本文档、无限画板与多视图数据库均以与桌面端 Oh My Notes 完全一致的开放格式安全保存在本机。",
+    h1: "为深度思考而打造的移动纸墨",
+    intro: [
+        "随心排版：",
+        "粗体",
+        "、",
+        "斜体",
+        "、",
+        "下划线",
+        "、",
+        "行内代码",
+        "，以及 ",
+        "彩色墨水",
+        " 与 ",
+        "荧光高亮",
+        "。轻触 ",
+        " 或输入 ",
+        " 即可在触屏上流畅插入任意内容块。",
+    ],
+    todos: [
+        (true, "完整支持 .xml 与 .md 双格式无损所见即所得编辑"),
+        (false, "试着更换顶部精选封面，或在右侧检视器切换五种画布氛围"),
+        (false, "打开「灵感画板」自由绘草图，或在「项目看板」体验多维数据库"),
+    ],
+    h2_arch: "本地离线架构一览",
+    mermaid: "flowchart LR\n    A[触控工作室] --> B[Rust fdl_core]\n    B --> C[富文本 XML / MD]\n    B --> D[矢量画板]\n    B --> E[SQLite 数据库]",
+    h2_caps: "核心能力矩阵",
+    col_widths: [170., 130., 180.],
+    table_rows: [
+        ["工作区", "文件格式", "移动端能力"],
+        ["富文本工作室", ".xml / .md", "无损所见即所得 · 封面与大纲"],
+        ["无限画板", ".excalidraw", "触控矢量绘制 · 自由缩放"],
+        ["多维数据库", ".sqlite", "表格 · 看板 · 卡片视图"],
+    ],
+    quote: "优秀的工具会在思考展开时隐入背景，只留下纸张、墨迹与清澈的秩序。",
+};
+
+const SHOWCASE_EN: ShowcaseCopy = ShowcaseCopy {
+    title: "Oh My Notes Studio",
+    callout_pre: "Welcome to your ",
+    callout_bold: "local-first tactile studio",
+    callout_post: " on Android. Every document, whiteboard, and multi-view database lives right on your device in the exact same format as desktop Oh My Notes.",
+    h1: "Crafted for Deep Thinking",
+    intro: [
+        "Write freely with rich ",
+        "bold",
+        ", ",
+        "italic",
+        ", ",
+        "underline",
+        ", ",
+        "inline code",
+        ", and ",
+        "expressive",
+        " ",
+        "highlights",
+        ". Tap ",
+        " or type ",
+        " anywhere to insert blocks effortlessly on touchscreens.",
+    ],
+    todos: [
+        (true, "Lossless WYSIWYG editing for both rich .xml and .md notes"),
+        (false, "Try changing the Cover banner or switching to Meadow Horizon canvas"),
+        (false, "Open Studio Canvas (Whiteboard) and Project Tracker (Database)"),
+    ],
+    h2_arch: "Architecture at a Glance",
+    mermaid: "flowchart LR\n    A[Touch Studio] --> B[Rust fdl_core]\n    B --> C[Rich XML & MD]\n    B --> D[Excalidraw Board]\n    B --> E[SQLite Database]",
+    h2_caps: "Studio Capabilities",
+    col_widths: [180., 140., 160.],
+    table_rows: [
+        ["Surface", "Format", "Capability"],
+        ["Rich Document Studio", ".xml / .md", "Full WYSIWYG + Covers"],
+        ["Infinite Whiteboard", ".excalidraw", "Touch Canvas + SVG"],
+        ["Multi-View Database", ".sqlite", "Grid, Kanban & Cards"],
+    ],
+    quote: "Good tools disappear beneath your thoughts, leaving only paper, ink, and clarity.",
+};
+
+pub fn showcase_xml_document_localized(chinese: bool) -> Document {
+    let c = if chinese { &SHOWCASE_ZH } else { &SHOWCASE_EN };
+    let bold_marks = Marks {
+        bold: true,
+        ..Default::default()
+    };
     let mut callout_rt = RichText::default();
-    callout_rt.push("Welcome to your ", Marks::default());
-    callout_rt.push(
-        "local-first tactile studio",
-        Marks {
-            bold: true,
-            ..Default::default()
-        },
-    );
-    callout_rt.push(
-        " on Android. Every document, whiteboard, and multi-view database lives right on your device in the exact same format as desktop Oh My Notes.",
-        Marks::default(),
-    );
+    callout_rt.push(c.callout_pre, Marks::default());
+    callout_rt.push(c.callout_bold, bold_marks.clone());
+    callout_rt.push(c.callout_post, Marks::default());
 
     let mut intro_rt = RichText::default();
-    intro_rt.push("Write freely with rich ", Marks::default());
+    intro_rt.push(c.intro[0], Marks::default());
+    intro_rt.push(c.intro[1], bold_marks.clone());
+    intro_rt.push(c.intro[2], Marks::default());
+    intro_rt.push(c.intro[3], Marks { italic: true, ..Default::default() });
+    intro_rt.push(c.intro[4], Marks::default());
+    intro_rt.push(c.intro[5], Marks { underline: true, ..Default::default() });
+    intro_rt.push(c.intro[6], Marks::default());
+    intro_rt.push(c.intro[7], Marks { code: true, ..Default::default() });
+    intro_rt.push(c.intro[8], Marks::default());
     intro_rt.push(
-        "bold",
-        Marks {
-            bold: true,
-            ..Default::default()
-        },
-    );
-    intro_rt.push(", ", Marks::default());
-    intro_rt.push(
-        "italic",
-        Marks {
-            italic: true,
-            ..Default::default()
-        },
-    );
-    intro_rt.push(", ", Marks::default());
-    intro_rt.push(
-        "underline",
-        Marks {
-            underline: true,
-            ..Default::default()
-        },
-    );
-    intro_rt.push(", ", Marks::default());
-    intro_rt.push(
-        "inline code",
-        Marks {
-            code: true,
-            ..Default::default()
-        },
-    );
-    intro_rt.push(", and ", Marks::default());
-    intro_rt.push(
-        "expressive",
+        c.intro[9],
         Marks {
             text_color: Some(ColorName("blue".to_string())),
             ..Default::default()
         },
     );
-    intro_rt.push(" ", Marks::default());
+    intro_rt.push(c.intro[10], Marks::default());
     intro_rt.push(
-        "highlights",
+        c.intro[11],
         Marks {
             bg_color: Some(ColorName("light-yellow".to_string())),
             ..Default::default()
         },
     );
-    intro_rt.push(". Tap ", Marks::default());
-    intro_rt.push(
-        "+",
-        Marks {
-            bold: true,
-            ..Default::default()
-        },
-    );
-    intro_rt.push(" or type ", Marks::default());
-    intro_rt.push(
-        "/",
-        Marks {
-            code: true,
-            ..Default::default()
-        },
-    );
-    intro_rt.push(" anywhere to insert blocks effortlessly on touchscreens.", Marks::default());
+    intro_rt.push(c.intro[12], Marks::default());
+    intro_rt.push("+", bold_marks);
+    intro_rt.push(c.intro[13], Marks::default());
+    intro_rt.push("/", Marks { code: true, ..Default::default() });
+    intro_rt.push(c.intro[14], Marks::default());
 
     let cell = |txt: &str, bold: bool| TableCell {
         blocks: vec![Block::new(
             BlockKind::Text,
             if bold {
                 let mut rt = RichText::default();
-                rt.push(
-                    txt,
-                    Marks {
-                        bold: true,
-                        ..Default::default()
-                    },
-                );
+                rt.push(txt, Marks { bold: true, ..Default::default() });
                 rt
             } else {
                 RichText::plain(txt)
@@ -1043,99 +1018,72 @@ pub fn showcase_xml_document() -> Document {
         rowspan: 1,
     };
 
+    let rows = c
+        .table_rows
+        .iter()
+        .enumerate()
+        .map(|(row_idx, cols)| {
+            cols.iter()
+                .map(|txt| cell(txt, row_idx == 0))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
     let mut table = Table {
-        col_widths: vec![180., 140., 160.],
+        col_widths: c.col_widths.to_vec(),
         header_rows: 1,
         header_col: false,
         caption: None,
-        rows: vec![
-            vec![
-                cell("Surface", true),
-                cell("Format", true),
-                cell("Capability", true),
-            ],
-            vec![
-                cell("Rich Document Studio", false),
-                cell(".xml / .md", false),
-                cell("Full WYSIWYG + Covers", false),
-            ],
-            vec![
-                cell("Infinite Whiteboard", false),
-                cell(".excalidraw", false),
-                cell("Touch Canvas + SVG", false),
-            ],
-            vec![
-                cell("Multi-View Database", false),
-                cell(".sqlite", false),
-                cell("Grid, Kanban & Cards", false),
-            ],
-        ],
+        rows,
         nowrap: Vec::new(),
     };
     table.repair();
 
-    let mermaid_src = "flowchart LR\n    A[Touch Studio] --> B[Rust fdl_core]\n    B --> C[Rich XML & MD]\n    B --> D[Excalidraw Board]\n    B --> E[SQLite Database]";
+    let mut blocks = vec![
+        Block::new(
+            BlockKind::Callout {
+                emoji: "🌿".to_string(),
+                bg: Some(ColorName("light-green".to_string())),
+                border: Some(ColorName("green".to_string())),
+                text_color: None,
+                md: None,
+            },
+            RichText::default(),
+        )
+        .with_children(vec![Block::new(BlockKind::Text, callout_rt)]),
+        Block::new(
+            BlockKind::Heading { level: 1, seq_auto: false },
+            RichText::plain(c.h1),
+        ),
+        Block::new(BlockKind::Text, intro_rt),
+    ];
+    for (done, label) in c.todos {
+        blocks.push(Block::new(BlockKind::Todo { done }, RichText::plain(label)));
+    }
+    blocks.extend([
+        Block::new(
+            BlockKind::Heading { level: 2, seq_auto: false },
+            RichText::plain(c.h2_arch),
+        ),
+        Block::new(BlockKind::code("Mermaid"), RichText::plain(c.mermaid)),
+        Block::new(
+            BlockKind::Heading { level: 2, seq_auto: false },
+            RichText::plain(c.h2_caps),
+        ),
+        Block::new(BlockKind::Table(table), RichText::default()),
+        Block::new(BlockKind::Quote, RichText::default())
+            .with_children(vec![Block::text(c.quote)]),
+    ]);
 
     let mut doc = Document {
-        title: RichText::plain("Oh My Notes Studio"),
+        title: RichText::plain(c.title),
         icon: Some("✦".to_string()),
         cover: Some(Cover {
             src: "preset:landscape-3".to_string(),
             x: 0.,
             y: 0.05,
         }),
-        blocks: vec![
-            Block::new(
-                BlockKind::Callout {
-                    emoji: "🌿".to_string(),
-                    bg: Some(ColorName("light-green".to_string())),
-                    border: Some(ColorName("green".to_string())),
-                    text_color: None,
-                    md: None,
-                },
-                RichText::default(),
-            )
-            .with_children(vec![Block::new(BlockKind::Text, callout_rt)]),
-            Block::new(
-                BlockKind::Heading {
-                    level: 1,
-                    seq_auto: false,
-                },
-                RichText::plain("Crafted for Deep Thinking"),
-            ),
-            Block::new(BlockKind::Text, intro_rt),
-            Block::new(
-                BlockKind::Todo { done: true },
-                RichText::plain("Lossless WYSIWYG editing for both rich .xml and .md notes"),
-            ),
-            Block::new(
-                BlockKind::Todo { done: false },
-                RichText::plain("Try changing the Cover banner or switching to Meadow Horizon canvas"),
-            ),
-            Block::new(
-                BlockKind::Todo { done: false },
-                RichText::plain("Open Studio Canvas (Whiteboard) and Project Tracker (Database)"),
-            ),
-            Block::new(
-                BlockKind::Heading {
-                    level: 2,
-                    seq_auto: false,
-                },
-                RichText::plain("Architecture at a Glance"),
-            ),
-            Block::new(BlockKind::code("Mermaid"), RichText::plain(mermaid_src)),
-            Block::new(
-                BlockKind::Heading {
-                    level: 2,
-                    seq_auto: false,
-                },
-                RichText::plain("Studio Capabilities"),
-            ),
-            Block::new(BlockKind::Table(table), RichText::default()),
-            Block::new(BlockKind::Quote, RichText::default()).with_children(vec![Block::text(
-                "Good tools disappear beneath your thoughts, leaving only paper, ink, and clarity.",
-            )]),
-        ],
+        blocks,
         props: None,
         comments: Vec::new(),
     };
@@ -1144,10 +1092,6 @@ pub fn showcase_xml_document() -> Document {
         doc.blocks.push(Block::text(""));
         doc
     })
-}
-
-pub fn starter_board_scene() -> Board {
-    starter_board_scene_localized(false)
 }
 
 pub fn starter_board_scene_localized(chinese: bool) -> Board {

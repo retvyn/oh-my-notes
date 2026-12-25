@@ -79,13 +79,32 @@ export class Library extends DurableObject<Env> {
     return owner === null || owner === user;
   }
 
+  private sameMove(expect: string | null, commit: string): Extract<Moved, { ok: true }> | null {
+    if (!commit) return null;
+    const r = this.sql.exec("SELECT seq, commit_sha, parent, time, device_name, message, bytes, files FROM log ORDER BY seq DESC LIMIT 1").toArray()[0];
+    if (!r || r.commit_sha !== commit || r.parent !== expect) return null;
+    const head: Head = { commit: r.commit_sha as string, seq: r.seq as number };
+    return {
+      ok: true,
+      head,
+      entry: { seq: head.seq, commit, parent: r.parent as string | null, time: r.time as number, device_name: r.device_name as string, message: r.message as string },
+      changes: [],
+      bytes: r.bytes as number,
+      files: r.files as number,
+    };
+  }
+
   async move(lib: string, user: string, expect: string | null, commit: string, device: string, enc = "none"): Promise<Moved> {
     if (this.gone) return { ok: false, code: "not_found", message: "no such library" };
     await this.ready(lib);
     if (!this.owns(user)) return { ok: false, code: "bad_object", message: "not this account's library" };
     if (this.get("user") === null) this.set("user", user);
     const head = this.head();
-    if (head.commit !== expect) return { ok: false, code: "head_moved", message: "another device synced first", head };
+    if (head.commit !== expect) {
+      const same = this.sameMove(expect, commit);
+      if (same) return same;
+      return { ok: false, code: "head_moved", message: "another device synced first", head };
+    }
     const since = Date.now() - P.commit_window_seconds * 1000;
     const recent = this.sql.exec("SELECT COUNT(*) AS n, MIN(at) AS first FROM log WHERE at > ?", since).one();
     if ((recent.n as number) >= P.commits_per_window) {
@@ -98,7 +117,11 @@ export class Library extends DurableObject<Env> {
     const x1 = enc === "x1" || this.get("enc") === "x1";
     if (!!v.sealed !== x1) return { ok: false, code: "bad_object", message: x1 ? "this library is end-to-end encrypted" : "this library isn't end-to-end encrypted" };
     const now = this.head();
-    if (now.commit !== expect) return { ok: false, code: "head_moved", message: "another device synced first", head: now };
+    if (now.commit !== expect) {
+      const same = this.sameMove(expect, commit);
+      if (same) return same;
+      return { ok: false, code: "head_moved", message: "another device synced first", head: now };
+    }
     const prev = this.sql.exec("SELECT bytes, files FROM log WHERE seq = ?", now.seq).toArray()[0];
     const bytes = Math.max(0, ((prev?.bytes as number) ?? 0) + v.bytes), files = Math.max(0, ((prev?.files as number) ?? 0) + v.files);
     const seq = now.seq + 1;
@@ -117,18 +140,34 @@ export class Library extends DurableObject<Env> {
     return { ok: true, head: moved, entry: { seq, commit, parent: v.parent, time: v.time, device_name: v.device_name, message: v.message }, changes: v.changes, bytes, files };
   }
 
-  async encrypt(lib: string, user: string, expect: string | null, commits: string[], device: string, times: number[] = []): Promise<Moved | { ok: true; head: Head; dropped: number }> {
+  async encrypt(lib: string, user: string, expect: string | null, commits: string[], device: string, times: number[] = []): Promise<Moved | { ok: true; head: Head; dropped: number; bytes: number }> {
     if (this.gone) return { ok: false, code: "not_found", message: "no such library" };
     await this.ready(lib);
     if (!this.owns(user)) return { ok: false, code: "bad_object", message: "not this account's library" };
-    if (this.get("enc") === "x1") return { ok: true, head: this.head(), dropped: 0 };
+    const want = commits.length ? commits[commits.length - 1] : null;
+    if (this.get("enc") === "x1") {
+      const head = this.head();
+      if (want === head.commit && (head.commit === null || expect !== head.commit)) {
+        const b = (this.sql.exec("SELECT bytes FROM log WHERE seq = ?", head.seq).toArray()[0]?.bytes as number | undefined) ?? 0;
+        return { ok: true, head, dropped: 0, bytes: b };
+      }
+      return { ok: false, code: "bad_object", message: "this library is encrypted already" };
+    }
     if (this.get("user") === null) this.set("user", user);
     const head = this.head();
     if (head.commit !== expect) return { ok: false, code: "head_moved", message: "another device synced first", head };
     const account = this.env.ACCOUNT.get(this.env.ACCOUNT.idFromName(user));
     const v = await account.verifySealedChain(commits, null, user);
     if (!v.ok) return { ok: false, code: v.code, message: v.message, missing: v.missing };
-    const checked = commits.map((commit, i) => ({ commit, time: v.times[i], parent: i ? commits[i - 1] : null }));
+    if (this.get("enc") === "x1") {
+      const cur = this.head();
+      if (want === cur.commit && (cur.commit === null || expect !== cur.commit)) {
+        const b = (this.sql.exec("SELECT bytes FROM log WHERE seq = ?", cur.seq).toArray()[0]?.bytes as number | undefined) ?? 0;
+        return { ok: true, head: cur, dropped: 0, bytes: b };
+      }
+      return { ok: false, code: "bad_object", message: "this library is encrypted already" };
+    }
+    const checked = commits.map((commit, i) => ({ commit, time: v.times[i], bytes: v.bytes[i], parent: i ? commits[i - 1] : null }));
     const prev: string | null = commits.length ? commits[commits.length - 1] : null;
     const now = this.head();
     if (now.commit !== expect) return { ok: false, code: "head_moved", message: "another device synced first", head: now };
@@ -136,14 +175,14 @@ export class Library extends DurableObject<Env> {
     let seq = now.seq;
     const t = Date.now();
     const at = (i: number) => { const x = times[i]; return Number.isFinite(x) && x > 0 && x <= t ? x : t; };
-    checked.forEach((c, i) => this.sql.exec("INSERT INTO log (seq, commit_sha, parent, time, device_name, message, device, at, bytes, files) VALUES (?, ?, ?, ?, '', '', ?, ?, 0, 0)", ++seq, c.commit, c.parent, c.time, device, at(i)));
-    for (let i = 0; i < old.length; i += 90) { const part = old.slice(i, i + 90); this.sql.exec(`DELETE FROM log WHERE seq IN (${part.map(() => "?").join(",")})`, ...part); }
+    checked.forEach((c, i) => this.sql.exec("INSERT INTO log (seq, commit_sha, parent, time, device_name, message, device, at, bytes, files) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, 0)", ++seq, c.commit, c.parent, c.time, device, at(i), c.bytes));
+    if (old.length) this.sql.exec("DELETE FROM log WHERE seq IN (SELECT value FROM json_each(?))", JSON.stringify(old));
     this.sql.exec("DELETE FROM file_versions");
     this.set("enc", "x1");
     const moved: Head = { commit: prev, seq };
     const msg = JSON.stringify({ type: "head", ...moved } satisfies Live);
     for (const ws of this.ctx.getWebSockets()) try { ws.send(msg); } catch { }
-    return { ok: true, head: moved, dropped: old.length };
+    return { ok: true, head: moved, dropped: old.length, bytes: checked.length ? checked[checked.length - 1].bytes : 0 };
   }
 
   private async feed(to: WebSocket[], account: DurableObjectStub<import("./account").Account>, user: string, moved: Head, from: string | null, plain: string) {
@@ -183,10 +222,7 @@ export class Library extends DurableObject<Env> {
     await this.ready(lib);
     const rows = this.sql.exec("SELECT seq, at FROM log ORDER BY seq DESC").toArray() as { seq: number; at: number }[];
     const { drop } = thin(rows, now);
-    for (let i = 0; i < drop.length; i += 90) {
-      const part = drop.slice(i, i + 90);
-      this.sql.exec(`DELETE FROM log WHERE seq IN (${part.map(() => "?").join(",")})`, ...part);
-    }
+    if (drop.length) this.sql.exec("DELETE FROM log WHERE seq IN (SELECT value FROM json_each(?))", JSON.stringify(drop));
     versions.dropSeqs(this.sql, drop);
     const left = this.sql.exec("SELECT seq, commit_sha, at FROM log ORDER BY seq DESC").toArray();
     const retained = left.map((r) => r.commit_sha as string);
@@ -269,7 +305,7 @@ export class Library extends DurableObject<Env> {
   }
 
   async fetch(req: Request): Promise<Response> {
-    if (req.headers.get("Upgrade") !== "websocket") return new Response("expected a WebSocket", { status: 426 });
+    if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response("expected a WebSocket", { status: 426 });
     const q = new URL(req.url).searchParams;
     const [client, server] = Object.values(new WebSocketPair());
     const caps = (q.get("caps") ?? "").split(",").filter((c) => c === CAPS_CHANGES || c === CAPS_PEERS).map((c) => `caps:${c}`);

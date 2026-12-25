@@ -31,6 +31,7 @@ export class Account extends DurableObject<Env> {
   gone = false;
   private running = false;
   private gcKnown = false;
+  private inflight = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -68,48 +69,68 @@ export class Account extends DurableObject<Env> {
   }
 
   private touch(shas: string[]) {
+    if (!shas.length) return;
     const t = Date.now();
-    for (let i = 0; i < shas.length; i += 90) {
-      const part = shas.slice(i, i + 90);
-      this.sql.exec(`UPDATE objects SET created = ? WHERE created < ? AND sha IN (${part.map(() => "?").join(",")})`, t, t - DAY, ...part);
-    }
+    this.sql.exec("UPDATE objects SET created = ? WHERE created < ? AND sha IN (SELECT value FROM json_each(?))", t, t - DAY, JSON.stringify(shas));
   }
 
   missing(shas: string[]): string[] {
+    if (!shas.length) return [];
     const have = new Set<string>();
-    for (let i = 0; i < shas.length; i += 90) {
-      const part = shas.slice(i, i + 90);
-      for (const r of this.sql.exec(`SELECT sha FROM objects WHERE state = 1 AND sha IN (${part.map(() => "?").join(",")})`, ...part)) have.add(r.sha as string);
-    }
+    for (const r of this.sql.exec("SELECT sha FROM objects WHERE state = 1 AND sha IN (SELECT value FROM json_each(?))", JSON.stringify(shas))) have.add(r.sha as string);
     this.touch([...have]);
     return shas.filter((s) => !have.has(s));
   }
 
-  reserve(sha: string, size: number, extra = 0): boolean {
+  reserve(sha: string, size: number, extra = 0): "have" | "reserved" | "full" {
     const row = this.sql.exec("SELECT state FROM objects WHERE sha = ?", sha).toArray()[0];
-    if (row) { this.touch([sha]); return true; }
-    if (this.used() + size > this.quota() + extra) return false;
+    if (row) {
+      this.touch([sha]);
+      if (row.state === 1) return "have";
+      this.inflight.set(sha, (this.inflight.get(sha) ?? 0) + 1);
+      return "reserved";
+    }
+    if (this.used() + size > this.quota() + extra) return "full";
     this.sql.exec("INSERT INTO objects (sha, kind, size, state, created) VALUES (?, 'blob', ?, 0, ?)", sha, size, Date.now());
-    return true;
+    this.inflight.set(sha, (this.inflight.get(sha) ?? 0) + 1);
+    return "reserved";
   }
 
-  stored(sha: string) { this.sql.exec("UPDATE objects SET state = 1 WHERE sha = ?", sha); }
-  release(sha: string) { this.sql.exec("DELETE FROM objects WHERE sha = ? AND state = 0", sha); }
+  stored(sha: string) {
+    this.inflight.delete(sha);
+    this.sql.exec("UPDATE objects SET state = 1 WHERE sha = ?", sha);
+  }
 
-  putSmall(sha: string, kind: Kind, bytes: ArrayBuffer, extra = 0): boolean {
-    if (this.sql.exec("SELECT 1 FROM objects WHERE sha = ? AND state = 1", sha).toArray().length) { this.touch([sha]); return true; }
-    if (this.used() + bytes.byteLength > this.quota() + extra) return false;
+  release(sha: string) {
+    const n = (this.inflight.get(sha) ?? 1) - 1;
+    if (n > 0) { this.inflight.set(sha, n); return; }
+    this.inflight.delete(sha);
+    this.sql.exec("DELETE FROM objects WHERE sha = ? AND state = 0", sha);
+  }
+
+  releaseMany(shas: string[]) { for (const s of shas) this.release(s); }
+
+  putSmall(sha: string, kind: Kind, bytes: ArrayBuffer, extra = 0, limit = false): "have" | "stored" | "full" | "rate_limited" {
+    if (this.sql.exec("SELECT 1 FROM objects WHERE sha = ? AND state = 1", sha).toArray().length) { this.touch([sha]); return "have"; }
+    if (this.used() + bytes.byteLength > this.quota() + extra) return "full";
+    if (limit && !this.take("upload", bytes.byteLength, P.upload_bytes_per_hour, 3_600_000)) return "rate_limited";
+    this.inflight.delete(sha);
     this.sql.exec("INSERT OR REPLACE INTO objects (sha, kind, size, state, bytes, created) VALUES (?, ?, ?, 1, ?, ?)", sha, kind, bytes.byteLength, bytes, Date.now());
-    return true;
+    return "stored";
   }
 
   accept(objs: { sha: string; kind: Kind; size: number; bytes?: ArrayBuffer }[], extra = 0): { ok: boolean; put: string[] } {
     const have = new Map<string, number>();
-    for (let i = 0; i < objs.length; i += 90) {
-      const part = objs.slice(i, i + 90).map((o) => o.sha);
-      for (const r of this.sql.exec(`SELECT sha, state FROM objects WHERE sha IN (${part.map(() => "?").join(",")})`, ...part)) have.set(r.sha as string, r.state as number);
+    if (objs.length) {
+      for (const r of this.sql.exec("SELECT sha, state FROM objects WHERE sha IN (SELECT value FROM json_each(?))", JSON.stringify(objs.map((o) => o.sha)))) have.set(r.sha as string, r.state as number);
     }
-    const fresh = objs.filter((o) => !have.has(o.sha));
+    const fresh: typeof objs = [];
+    const seen = new Set<string>();
+    for (const o of objs) {
+      if (have.has(o.sha) || seen.has(o.sha)) continue;
+      seen.add(o.sha);
+      fresh.push(o);
+    }
     const adding = fresh.reduce((n, o) => n + o.size, 0);
     if (adding && this.used() + adding > this.quota() + extra) return { ok: false, put: [] };
     const t = Date.now();
@@ -117,29 +138,30 @@ export class Account extends DurableObject<Env> {
       if (o.kind === "blob" && !o.bytes) this.sql.exec("INSERT INTO objects (sha, kind, size, state, created) VALUES (?, 'blob', ?, 0, ?)", o.sha, o.size, t);
       else this.sql.exec("INSERT INTO objects (sha, kind, size, state, bytes, created) VALUES (?, ?, ?, 1, ?, ?)", o.sha, o.kind, o.size, o.bytes!, t);
     }
-    for (const o of objs) if (o.kind === "blob" && o.bytes && have.get(o.sha) === 0) this.sql.exec("UPDATE objects SET state = 1, bytes = ? WHERE sha = ?", o.bytes, o.sha);
+    for (const o of objs) if (o.kind === "blob" && o.bytes && have.get(o.sha) === 0) {
+      this.inflight.delete(o.sha);
+      this.sql.exec("UPDATE objects SET state = 1, bytes = ? WHERE sha = ?", o.bytes, o.sha);
+    }
     this.touch([...have.keys()]);
-    return { ok: true, put: objs.filter((o) => o.kind === "blob" && !o.bytes && have.get(o.sha) !== 1).map((o) => o.sha) };
+    const put = [...new Set(objs.filter((o) => o.kind === "blob" && !o.bytes && have.get(o.sha) !== 1).map((o) => o.sha))];
+    for (const s of put) this.inflight.set(s, (this.inflight.get(s) ?? 0) + 1);
+    return { ok: true, put };
   }
 
   storedMany(shas: string[]) { for (const s of shas) this.stored(s); }
 
   getSmall(shas: string[]): Small[] {
+    if (!shas.length) return [];
     const out: Small[] = [];
-    for (let i = 0; i < shas.length; i += 90) {
-      const part = shas.slice(i, i + 90);
-      for (const r of this.sql.exec(`SELECT sha, kind, bytes FROM objects WHERE state = 1 AND bytes IS NOT NULL AND sha IN (${part.map(() => "?").join(",")})`, ...part))
-        out.push({ sha: r.sha as string, kind: r.kind as Kind, bytes: r.bytes as ArrayBuffer });
-    }
+    for (const r of this.sql.exec("SELECT sha, kind, bytes FROM objects WHERE state = 1 AND bytes IS NOT NULL AND sha IN (SELECT value FROM json_each(?))", JSON.stringify(shas)))
+      out.push({ sha: r.sha as string, kind: r.kind as Kind, bytes: r.bytes as ArrayBuffer });
     return out;
   }
 
   kinds(shas: string[]): Record<string, Kind> {
     const out: Record<string, Kind> = {};
-    for (let i = 0; i < shas.length; i += 90) {
-      const part = shas.slice(i, i + 90);
-      for (const r of this.sql.exec(`SELECT sha, kind FROM objects WHERE state = 1 AND sha IN (${part.map(() => "?").join(",")})`, ...part)) out[r.sha as string] = r.kind as Kind;
-    }
+    if (!shas.length) return out;
+    for (const r of this.sql.exec("SELECT sha, kind FROM objects WHERE state = 1 AND sha IN (SELECT value FROM json_each(?))", JSON.stringify(shas))) out[r.sha as string] = r.kind as Kind;
     return out;
   }
 
@@ -163,10 +185,8 @@ export class Account extends DurableObject<Env> {
 
   sizes(shas: string[]): Record<string, number> {
     const out: Record<string, number> = {};
-    for (let i = 0; i < shas.length; i += 90) {
-      const part = shas.slice(i, i + 90);
-      for (const r of this.sql.exec(`SELECT sha, size FROM objects WHERE state = 1 AND sha IN (${part.map(() => "?").join(",")})`, ...part)) out[r.sha as string] = r.size as number;
-    }
+    if (!shas.length) return out;
+    for (const r of this.sql.exec("SELECT sha, size FROM objects WHERE state = 1 AND sha IN (SELECT value FROM json_each(?))", JSON.stringify(shas))) out[r.sha as string] = r.size as number;
     return out;
   }
 
@@ -184,7 +204,12 @@ export class Account extends DurableObject<Env> {
 
   async verify(sha: string, expect: string | null, user?: string): Promise<Verified> {
     if (user) this.remember(user);
-    const fetchTree = async (t: string): Promise<Item[]> => this.tree(t);
+    const trees = new Map<string, Item[]>();
+    const fetchTree = async (t: string): Promise<Item[]> => {
+      let items = trees.get(t);
+      if (!items) { items = this.tree(t); trees.set(t, items); }
+      return items;
+    };
     try {
       const cb = this.small(sha, "commit");
       if (!cb) return { ok: false, code: "missing_objects", message: "the commit isn't stored", missing: [sha] };
@@ -201,10 +226,7 @@ export class Account extends DurableObject<Env> {
       const missing = this.missing([...new Set(need.map(([s]) => s))]);
       if (missing.length) return { ok: false, code: "missing_objects", message: `${missing.length} objects aren't stored`, missing: missing.slice(0, 100) };
       const all = [...new Set([sha, ...need.map(([s]) => s)])];
-      for (let i = 0; i < all.length; i += 90) {
-        const part = all.slice(i, i + 90);
-        this.sql.exec(`UPDATE objects SET epoch = 0 WHERE epoch IS NULL AND sha IN (${part.map(() => "?").join(",")})`, ...part);
-      }
+      if (all.length) this.sql.exec("UPDATE objects SET epoch = 0 WHERE epoch IS NULL AND sha IN (SELECT value FROM json_each(?))", JSON.stringify(all));
       const d = await diff(oldTree, c.tree, fetchTree);
       if (c.parent && user && this.get("history") === null) await this.scheduleGc(user, 10 * 60_000);
       const changes = d.map(([path, , after]) => ({ path, sha: after?.sha ?? null, size: after?.size ?? 0 }));
@@ -219,36 +241,33 @@ export class Account extends DurableObject<Env> {
     }
   }
 
-  async verifySealedChain(commits: string[], expect: string | null, user?: string): Promise<{ ok: true; times: number[] } | Extract<Verified, { ok: false }>> {
+  async verifySealedChain(commits: string[], expect: string | null, user?: string): Promise<{ ok: true; times: number[]; bytes: number[] } | Extract<Verified, { ok: false }>> {
     if (user) this.remember(user);
-    const times: number[] = [];
-    let prev = expect;
+    const times: number[] = [], bytes: number[] = [];
+    let prev = expect, curBytes = 0;
     for (const c of commits) {
       const cb = this.small(c, "commit");
       if (!cb) return { ok: false, code: "missing_objects", message: "the commit isn't stored", missing: [c] };
       if (!isSealed(cb)) return { ok: false, code: "bad_object", message: "an encrypted library's commits are encrypted" };
       const v = await this.verifySealed(c, prev, user);
       if (!v.ok) return v;
+      curBytes = Math.max(0, curBytes + v.bytes);
       times.push(v.time);
+      bytes.push(curBytes);
       prev = c;
     }
-    return { ok: true, times };
+    return { ok: true, times, bytes };
   }
 
   private async verifySealed(sha: string, expect: string | null, user?: string): Promise<Verified> {
-    const { added, missing } = await introducedRefs(sha, expect, async (s) => this.refsOf(s));
+    const { added, missing, removed } = await introducedRefs(sha, expect, async (s) => this.refsOf(s), true);
     if (missing.length) return { ok: false, code: "missing_objects", message: `${missing.length} objects aren't stored`, missing: missing.slice(0, 100) };
-    for (let i = 0; i < added.length; i += 90) {
-      const part = added.slice(i, i + 90);
-      this.sql.exec(`UPDATE objects SET epoch = 0 WHERE epoch IS NULL AND sha IN (${part.map(() => "?").join(",")})`, ...part);
-    }
-    let bytes = 0;
-    for (let i = 0; i < added.length; i += 90) {
-      const part = added.slice(i, i + 90);
-      for (const r of this.sql.exec(`SELECT size FROM objects WHERE sha IN (${part.map(() => "?").join(",")})`, ...part)) bytes += r.size as number;
-    }
+    if (added.length) this.sql.exec("UPDATE objects SET epoch = 0 WHERE epoch IS NULL AND sha IN (SELECT value FROM json_each(?))", JSON.stringify(added));
+    const sum = (shas: string[]) => shas.length ? (this.sql.exec("SELECT COALESCE(SUM(size), 0) AS n FROM objects WHERE sha IN (SELECT value FROM json_each(?))", JSON.stringify(shas)).one().n as number) : 0;
+    const bytes = sum(added) - sum(removed);
     if (expect && user && this.get("history") === null) await this.scheduleGc(user, 10 * 60_000);
     if (this.get("dirty") !== 1) this.set("dirty", 1);
+    if (user && bytes < -BIG_REMOVAL) await this.scheduleGc(user, 10 * 60_000);
     return { ok: true, time: Date.now(), device_name: "", message: "", parent: expect, changes: [], bytes, files: 0, sealed: true };
   }
 

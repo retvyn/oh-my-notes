@@ -161,12 +161,7 @@ impl SpaceBindings {
             std::fs::create_dir_all(parent).map_err(|e| format!("create space bindings dir: {e}"))?;
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("serialize space bindings: {e}"))?;
-        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("write space bindings: {e}"))?;
-        fdl_core::zip_io::replace_file(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("save space bindings: {e}")
-        })
+        fdl_core::remote::write_atomic(path, &bytes).map_err(|e| format!("save space bindings: {e}"))
     }
 
     fn reconcile_space(&mut self, cfg: &mut MultiSyncConfig, space_id: &str, dir: &Path) -> (String, bool, bool) {
@@ -413,15 +408,229 @@ impl FolderBrowserState {
     }
 }
 
-#[derive(Clone)]
-enum BackendFields {
-    S3 { ep: Entity<TextField>, bucket: Entity<TextField>, region: Entity<TextField>, prefix: Entity<TextField>, ak: Entity<TextField>, sk: Entity<TextField> },
-    WebDav { url: Entity<TextField>, path: Entity<TextField>, user: Entity<TextField>, pass: Entity<TextField> },
-    OAuth { cid: Entity<TextField>, cs: Option<Entity<TextField>>, path: Entity<TextField>, extra: Option<Entity<TextField>>, code: Entity<TextField>, token: Entity<TextField>, gd_link: Option<Entity<TextField>> },
+struct FieldSpec {
+    id: &'static str,
+    title: (&'static str, &'static str),
+    desc: Option<(&'static str, &'static str)>,
+    placeholder: (&'static str, &'static str),
+    width: f32,
+    mono: bool,
+    masked: bool,
+    trim: bool,
+    render_inline: bool,
+    get: fn(&EditorDraft) -> String,
+    set: fn(&mut EditorDraft, String),
+}
+
+const S3_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        id: "ed-s3-ep",
+        title: ("服务端点 URL", "Endpoint URL"),
+        desc: Some(("支持 AWS S3、Cloudflare R2、MinIO、阿里云 OSS、Backblaze B2 等。", "HTTP(S) endpoint URL for AWS S3, Cloudflare R2, MinIO, OSS, or B2.")),
+        placeholder: ("https://s3.amazonaws.com", "https://s3.amazonaws.com"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::S3(c) => c.endpoint.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::S3(c) = &mut ed.profile.backend { c.endpoint = v; },
+    },
+    FieldSpec {
+        id: "ed-s3-bucket",
+        title: ("存储桶", "Bucket"),
+        desc: None,
+        placeholder: ("my-notes-bucket", "my-notes-bucket"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::S3(c) => c.bucket.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::S3(c) = &mut ed.profile.backend { c.bucket = v; },
+    },
+    FieldSpec {
+        id: "ed-s3-region",
+        title: ("区域", "Region"),
+        desc: Some(("留空默认 us-east-1；R2 可填 auto。", "Defaults to us-east-1 when empty; use auto for Cloudflare R2.")),
+        placeholder: ("us-east-1", "us-east-1"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::S3(c) => c.region.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::S3(c) = &mut ed.profile.backend { c.region = v; },
+    },
+    FieldSpec {
+        id: "ed-s3-prefix",
+        title: ("路径前缀（可选）", "Prefix (optional)"),
+        desc: None,
+        placeholder: ("oh-my-notes/", "oh-my-notes/"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::S3(c) => c.prefix.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::S3(c) = &mut ed.profile.backend { c.prefix = v; },
+    },
+    FieldSpec {
+        id: "ed-s3-ak",
+        title: ("Access Key ID", "Access Key ID"),
+        desc: None,
+        placeholder: ("AKIA…", "AKIA…"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::S3(c) => c.access_key.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::S3(c) = &mut ed.profile.backend { c.access_key = v; },
+    },
+    FieldSpec {
+        id: "ed-s3-sk",
+        title: ("Secret Access Key", "Secret Access Key"),
+        desc: Some(("保存于系统钥匙串，不写入明文配置文件。", "Stored in the OS keychain, never written in plain text.")),
+        placeholder: ("••••••••", "••••••••"),
+        width: 260., mono: true, masked: true, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::S3(c) => c.secret_key.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::S3(c) = &mut ed.profile.backend { c.secret_key = v; },
+    },
+];
+
+const WEBDAV_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        id: "ed-dav-url",
+        title: ("服务器地址", "Server URL"),
+        desc: Some(("Nextcloud、坚果云或 NAS 提供的 WebDAV 地址。", "WebDAV endpoint URL from Nextcloud, Nutstore, or your NAS.")),
+        placeholder: ("https://dav.example.com/dav/", "https://dav.example.com/dav/"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::WebDav(c) => c.url.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::WebDav(c) = &mut ed.profile.backend { c.url = v; },
+    },
+    FieldSpec {
+        id: "ed-dav-path",
+        title: ("远端目录", "Remote path"),
+        desc: None,
+        placeholder: ("OhMyNotes", "OhMyNotes"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::WebDav(c) => c.remote_path.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::WebDav(c) = &mut ed.profile.backend { c.remote_path = v; },
+    },
+    FieldSpec {
+        id: "ed-dav-user",
+        title: ("用户名", "Username"),
+        desc: None,
+        placeholder: ("用户名", "用户名"),
+        width: 260., mono: false, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::WebDav(c) => c.username.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::WebDav(c) = &mut ed.profile.backend { c.username = v; },
+    },
+    FieldSpec {
+        id: "ed-dav-pass",
+        title: ("密码", "Password"),
+        desc: Some(("保存于系统钥匙串；建议使用应用专用密码。", "Stored in the OS keychain; an app-specific password is recommended.")),
+        placeholder: ("••••••••", "••••••••"),
+        width: 260., mono: false, masked: true, trim: false, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::WebDav(c) => c.password.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::WebDav(c) = &mut ed.profile.backend { c.password = v; },
+    },
+];
+
+const GDRIVE_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        id: "ed-oauth-cid",
+        title: ("Google OAuth Client ID", "Google OAuth Client ID"),
+        desc: Some(("使用你自己的 Google Cloud 桌面应用 Client ID（本地直连 OAuth2 + PKCE，无需中转服务器）。", "Your own Google Cloud Desktop OAuth Client ID (direct local OAuth2 + PKCE, no relay server).")),
+        placeholder: ("Client ID / App Key", "Client ID / App Key"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::GoogleDrive(c) => c.client_id.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::GoogleDrive(c) = &mut ed.profile.backend { c.client_id = v; },
+    },
+    FieldSpec {
+        id: "ed-oauth-cs",
+        title: ("Client Secret", "Client Secret"),
+        desc: Some(("Google 桌面应用 OAuth 客户端通常需要填写；保存于系统钥匙串。", "Usually required by Google Desktop OAuth clients; stored in keychain.")),
+        placeholder: ("可选（仅机密客户端需要）", "可选（仅机密客户端需要）"),
+        width: 260., mono: true, masked: true, trim: true, render_inline: true,
+        get: |ed| ed.oauth_client_secret.clone(),
+        set: |ed, v| ed.oauth_client_secret = v,
+    },
+    FieldSpec {
+        id: "ed-oauth-path",
+        title: ("远端目录", "Remote path"),
+        desc: None,
+        placeholder: ("例如 OhMyNotes（共享盘/已选目录可留空）", "e.g. OhMyNotes (optional for Shared Drive)"),
+        width: 220., mono: true, masked: false, trim: true, render_inline: false,
+        get: |ed| match &ed.profile.backend { BackendConfig::GoogleDrive(c) => c.remote_path.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::GoogleDrive(c) = &mut ed.profile.backend { c.remote_path = v; },
+    },
+];
+
+const ONEDRIVE_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        id: "ed-oauth-cid",
+        title: ("Microsoft Client ID", "Microsoft Client ID"),
+        desc: Some(("填写 Microsoft Entra ID 公共客户端应用 ID（启用 http://localhost 重定向 URI）。", "Microsoft Entra ID public client Application ID with http://localhost redirect URI.")),
+        placeholder: ("Client ID / App Key", "Client ID / App Key"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::OneDrive(c) => c.client_id.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::OneDrive(c) = &mut ed.profile.backend { c.client_id = v; },
+    },
+    FieldSpec {
+        id: "ed-od-tenant",
+        title: ("租户 (Tenant)", "Tenant"),
+        desc: Some(("个人与工作账号填 common，仅个人账号填 consumers。", "Use common for personal & work accounts, or consumers for personal only.")),
+        placeholder: ("common", "common"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::OneDrive(c) => c.tenant.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::OneDrive(c) = &mut ed.profile.backend { c.tenant = v; },
+    },
+    FieldSpec {
+        id: "ed-oauth-path",
+        title: ("远端目录", "Remote path"),
+        desc: None,
+        placeholder: ("OhMyNotes", "OhMyNotes"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::OneDrive(c) => c.remote_path.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::OneDrive(c) = &mut ed.profile.backend { c.remote_path = v; },
+    },
+];
+
+const DROPBOX_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        id: "ed-oauth-cid",
+        title: ("Dropbox App Key", "Dropbox App Key"),
+        desc: Some(("在 Dropbox App Console 注册的应用 Key（配置 http://127.0.0.1:53682/callback 或使用手动授权码）。", "Dropbox App Key (register http://127.0.0.1:53682/callback or use manual authorization code).")),
+        placeholder: ("Client ID / App Key", "Client ID / App Key"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::Dropbox(c) => c.client_id.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::Dropbox(c) = &mut ed.profile.backend { c.client_id = v; },
+    },
+    FieldSpec {
+        id: "ed-oauth-path",
+        title: ("远端目录（可选）", "Remote path (optional)"),
+        desc: None,
+        placeholder: ("OhMyNotes", "OhMyNotes"),
+        width: 260., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::Dropbox(c) => c.remote_path.clone(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::Dropbox(c) = &mut ed.profile.backend { c.remote_path = v; },
+    },
+    FieldSpec {
+        id: "ed-db-port",
+        title: ("回调端口", "Callback port"),
+        desc: Some(("默认 53682；填 0 时直接使用手动授权码流程。", "Defaults to 53682; set to 0 to always use manual code paste.")),
+        placeholder: ("53682", "53682"),
+        width: 120., mono: true, masked: false, trim: true, render_inline: true,
+        get: |ed| match &ed.profile.backend { BackendConfig::Dropbox(c) => c.redirect_port.to_string(), _ => String::new() },
+        set: |ed, v| if let BackendConfig::Dropbox(c) = &mut ed.profile.backend && let Ok(p) = v.parse::<u16>() { c.redirect_port = p; },
+    },
+];
+
+fn provider_field_specs(backend: &BackendConfig) -> &'static [FieldSpec] {
+    match backend {
+        BackendConfig::S3(_) => S3_FIELDS,
+        BackendConfig::WebDav(_) => WEBDAV_FIELDS,
+        BackendConfig::GoogleDrive(_) => GDRIVE_FIELDS,
+        BackendConfig::OneDrive(_) => ONEDRIVE_FIELDS,
+        BackendConfig::Dropbox(_) => DROPBOX_FIELDS,
+    }
 }
 
 #[derive(Clone)]
-struct EditorFields { name: Entity<TextField>, backend: BackendFields }
+struct OAuthAuxFields {
+    code: Entity<TextField>,
+    token: Entity<TextField>,
+    gd_link: Option<Entity<TextField>>,
+}
+
+#[derive(Clone)]
+struct EditorFields {
+    name: Entity<TextField>,
+    entries: Vec<Entity<TextField>>,
+    oauth: Option<OAuthAuxFields>,
+}
 
 #[derive(Clone, Default)]
 struct GDriveDraft {
@@ -493,11 +702,16 @@ impl EditorDraft {
             && !gdrive_needs_reauth(self.gd.space, true, &self.oauth_token_scope)
     }
 
+    fn field_by_id(&self, id: &str) -> Option<&Entity<TextField>> {
+        let fields = self.fields.as_ref()?;
+        let idx = provider_field_specs(&self.profile.backend).iter().position(|s| s.id == id)?;
+        fields.entries.get(idx)
+    }
+
     fn oauth_fields(&self) -> Option<(&Entity<TextField>, &Entity<TextField>, Option<&Entity<TextField>>, &Entity<TextField>)> {
-        match &self.fields.as_ref()?.backend {
-            BackendFields::OAuth { code, token, gd_link, path, .. } => Some((code, token, gd_link.as_ref(), path)),
-            _ => None,
-        }
+        let oauth = self.fields.as_ref()?.oauth.as_ref()?;
+        let path = self.field_by_id("ed-oauth-path")?;
+        Some((&oauth.code, &oauth.token, oauth.gd_link.as_ref(), path))
     }
 }
 
@@ -1110,79 +1324,58 @@ fn draft_field(ph: &'static str, init: &str, mono: bool, masked: bool, subs: &mu
 
 fn ensure_editor_fields(cx: &mut Context<Workspace>) {
     if !cx.global::<State>().editor.as_ref().is_some_and(|e| e.fields.is_none()) { return }
-    let (p, cs) = { let ed = cx.global::<State>().editor.as_ref().unwrap(); (ed.profile.clone(), ed.oauth_client_secret.clone()) };
-    let mut subs = Vec::new();
-    let name = draft_field("例如：主力 R2 / 公司盘", &p.name, false, false, &mut subs, cx);
-    let backend = match &p.backend {
-        BackendConfig::S3(c) => BackendFields::S3 {
-            ep: draft_field("https://s3.amazonaws.com", &c.endpoint, true, false, &mut subs, cx),
-            bucket: draft_field("my-notes-bucket", &c.bucket, true, false, &mut subs, cx),
-            region: draft_field("us-east-1", &c.region, true, false, &mut subs, cx),
-            prefix: draft_field("oh-my-notes/", &c.prefix, true, false, &mut subs, cx),
-            ak: draft_field("AKIA…", &c.access_key, true, false, &mut subs, cx),
-            sk: draft_field("••••••••", &c.secret_key, true, true, &mut subs, cx),
-        },
-        BackendConfig::WebDav(c) => BackendFields::WebDav {
-            url: draft_field("https://dav.example.com/dav/", &c.url, true, false, &mut subs, cx),
-            path: draft_field("OhMyNotes", &c.remote_path, true, false, &mut subs, cx),
-            user: draft_field("用户名", &c.username, false, false, &mut subs, cx),
-            pass: draft_field("••••••••", &c.password, false, true, &mut subs, cx),
-        },
-        BackendConfig::GoogleDrive(_) | BackendConfig::OneDrive(_) | BackendConfig::Dropbox(_) => {
-            let (cid_v, path_v, path_ph) = match &p.backend {
-                BackendConfig::GoogleDrive(c) => (c.client_id.as_str(), c.remote_path.as_str(), tr("例如 OhMyNotes（共享盘/已选目录可留空）", "e.g. OhMyNotes (optional for Shared Drive)")),
-                BackendConfig::OneDrive(c) => (c.client_id.as_str(), c.remote_path.as_str(), "OhMyNotes"),
-                BackendConfig::Dropbox(c) => (c.client_id.as_str(), c.remote_path.as_str(), "OhMyNotes"),
-                _ => unreachable!(),
-            };
-            let gd_link = matches!(p.backend, BackendConfig::GoogleDrive(_)).then(|| {
-                let link = make_field(tr("粘贴 Google Drive 共享盘或文件夹链接 / ID", "Paste Google Drive Shared Drive or folder URL / ID"), "", true, false, cx);
-                subs.push(App::subscribe(cx, &link, |_, ev: &TextFieldEvent, cx| match ev {
-                    TextFieldEvent::Changed => update_state(cx, |s| if let Some(ed) = &mut s.editor { ed.gd.link_status = None; }),
-                    TextFieldEvent::Submit => resolve_gdrive_target_link(cx),
-                    _ => {}
-                }));
-                link
-            });
-            BackendFields::OAuth {
-                cid: draft_field("Client ID / App Key", cid_v, true, false, &mut subs, cx),
-                cs: matches!(p.backend, BackendConfig::GoogleDrive(_)).then(|| draft_field("可选（仅机密客户端需要）", &cs, true, true, &mut subs, cx)),
-                path: draft_field(path_ph, path_v, true, false, &mut subs, cx),
-                extra: match &p.backend {
-                    BackendConfig::OneDrive(c) => Some(draft_field("common", &c.tenant, true, false, &mut subs, cx)),
-                    BackendConfig::Dropbox(c) => Some(draft_field("53682", &c.redirect_port.to_string(), true, false, &mut subs, cx)),
-                    _ => None,
-                },
-                code: draft_field(tr("粘贴浏览器返回的授权码", "Paste authorization code from browser"), "", true, false, &mut subs, cx),
-                token: draft_field(tr("粘贴 Refresh Token 或 Access Token", "Paste Refresh Token or Access Token"), "", true, true, &mut subs, cx),
-                gd_link,
-            }
-        }
+    let (name_init, specs, inits, is_oauth, is_gdrive) = {
+        let ed = cx.global::<State>().editor.as_ref().unwrap();
+        let specs = provider_field_specs(&ed.profile.backend);
+        let inits: Vec<String> = specs.iter().map(|s| (s.get)(ed)).collect();
+        let is_oauth = matches!(ed.profile.backend, BackendConfig::GoogleDrive(_) | BackendConfig::OneDrive(_) | BackendConfig::Dropbox(_));
+        let is_gdrive = matches!(ed.profile.backend, BackendConfig::GoogleDrive(_));
+        (ed.profile.name.clone(), specs, inits, is_oauth, is_gdrive)
     };
-    cx.update_global::<State, _>(|s, _| if let Some(ed) = &mut s.editor { ed.fields = Some(EditorFields { name, backend }); ed._subs = subs; });
+    let mut subs = Vec::new();
+    let name = draft_field("例如：主力 R2 / 公司盘", &name_init, false, false, &mut subs, cx);
+    let entries: Vec<Entity<TextField>> = specs
+        .iter()
+        .zip(inits)
+        .map(|(spec, val)| draft_field(tr(spec.placeholder.0, spec.placeholder.1), &val, spec.mono, spec.masked, &mut subs, cx))
+        .collect();
+    let oauth = is_oauth.then(|| {
+        let gd_link = is_gdrive.then(|| {
+            let link = make_field(tr("粘贴 Google Drive 共享盘或文件夹链接 / ID", "Paste Google Drive Shared Drive or folder URL / ID"), "", true, false, cx);
+            subs.push(App::subscribe(cx, &link, |_, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Changed => update_state(cx, |s| if let Some(ed) = &mut s.editor { ed.gd.link_status = None; }),
+                TextFieldEvent::Submit => resolve_gdrive_target_link(cx),
+                _ => {}
+            }));
+            link
+        });
+        OAuthAuxFields {
+            code: draft_field(tr("粘贴浏览器返回的授权码", "Paste authorization code from browser"), "", true, false, &mut subs, cx),
+            token: draft_field(tr("粘贴 Refresh Token 或 Access Token", "Paste Refresh Token or Access Token"), "", true, true, &mut subs, cx),
+            gd_link,
+        }
+    });
+    cx.update_global::<State, _>(|s, _| if let Some(ed) = &mut s.editor { ed.fields = Some(EditorFields { name, entries, oauth }); ed._subs = subs; });
 }
 
 fn read_trim(ent: &Entity<TextField>, cx: &App) -> String { ent.read(cx).text.trim().to_string() }
 
 fn sync_editor_fields_to_draft(cx: &mut App) {
-    let Some(f) = cx.try_global::<State>().and_then(|s| s.editor.as_ref()?.fields.clone()) else { return };
-    let name = read_trim(&f.name, cx);
-    let vals: Vec<String> = match &f.backend {
-        BackendFields::S3 { ep, bucket, region, prefix, ak, sk } => [ep, bucket, region, prefix, ak, sk].map(|e| read_trim(e, cx)).into(),
-        BackendFields::WebDav { url, path, user, pass } => vec![read_trim(url, cx), read_trim(path, cx), read_trim(user, cx), pass.read(cx).text.clone()],
-        BackendFields::OAuth { cid, cs, path, extra, .. } => vec![read_trim(cid, cx), cs.as_ref().map(|x| read_trim(x, cx)).unwrap_or_default(), read_trim(path, cx), extra.as_ref().map(|x| read_trim(x, cx)).unwrap_or_default()],
-    };
+    let Some((fields, specs)) = cx.try_global::<State>().and_then(|s| {
+        let ed = s.editor.as_ref()?;
+        Some((ed.fields.clone()?, provider_field_specs(&ed.profile.backend)))
+    }) else { return };
+    let name = read_trim(&fields.name, cx);
+    let vals: Vec<String> = specs
+        .iter()
+        .zip(&fields.entries)
+        .map(|(spec, ent)| if spec.trim { read_trim(ent, cx) } else { ent.read(cx).text.clone() })
+        .collect();
     cx.update_global::<State, _>(|s, _| {
         let Some(ed) = &mut s.editor else { return };
         ed.profile.name = name;
-        let mut it = vals.into_iter();
-        let mut next = || it.next().unwrap_or_default();
-        match &mut ed.profile.backend {
-            BackendConfig::S3(c) => { (c.endpoint, c.bucket, c.region, c.prefix, c.access_key, c.secret_key) = (next(), next(), next(), next(), next(), next()); }
-            BackendConfig::WebDav(c) => { (c.url, c.remote_path, c.username, c.password) = (next(), next(), next(), next()); }
-            BackendConfig::GoogleDrive(c) => { c.client_id = next(); ed.oauth_client_secret = next(); c.remote_path = next(); }
-            BackendConfig::OneDrive(c) => { c.client_id = next(); let _ = next(); c.remote_path = next(); c.tenant = next(); }
-            BackendConfig::Dropbox(c) => { c.client_id = next(); let _ = next(); c.remote_path = next(); if let Ok(p) = next().parse::<u16>() { c.redirect_port = p; } }
+        for (spec, val) in specs.iter().zip(vals) {
+            (spec.set)(ed, val);
         }
     });
 }
@@ -1859,39 +2052,33 @@ fn render_editor(cx: &mut Context<Workspace>) -> Option<Div> {
         text_row(tr("后端名称", "Backend name"), Some(tr("用于区分多个同时启用的同步目标。", "Label used to distinguish simultaneous sync backends.")), "ed-name", fields.name, 260.),
         switch_row(tr("启用此后端", "Enable backend"), None, "ed-enabled", profile.enabled, |cx| update_state(cx, |s| if let Some(ed) = &mut s.editor { ed.profile.enabled = !ed.profile.enabled; })),
     ];
-    match (&profile.backend, fields.backend) {
-        (BackendConfig::S3(c), BackendFields::S3 { ep, bucket, region, prefix, ak, sk }) => conn_rows.extend([
-            text_row(tr("服务端点 URL", "Endpoint URL"), Some(tr("支持 AWS S3、Cloudflare R2、MinIO、阿里云 OSS、Backblaze B2 等。", "HTTP(S) endpoint URL for AWS S3, Cloudflare R2, MinIO, OSS, or B2.")), "ed-s3-ep", ep, 260.),
-            text_row(tr("存储桶", "Bucket"), None, "ed-s3-bucket", bucket, 260.),
-            text_row(tr("区域", "Region"), Some(tr("留空默认 us-east-1；R2 可填 auto。", "Defaults to us-east-1 when empty; use auto for Cloudflare R2.")), "ed-s3-region", region, 260.),
-            text_row(tr("路径前缀（可选）", "Prefix (optional)"), None, "ed-s3-prefix", prefix, 260.),
-            text_row("Access Key ID", None, "ed-s3-ak", ak, 260.),
-            text_row("Secret Access Key", Some(tr("保存于系统钥匙串，不写入明文配置文件。", "Stored in the OS keychain, never written in plain text.")), "ed-s3-sk", sk, 260.),
-            switch_row(tr("路径风格 URL", "Path-style URLs"), None, "ed-s3-ps", c.path_style, |cx| update_state(cx, |s| if let Some(ed) = &mut s.editor && let BackendConfig::S3(c) = &mut ed.profile.backend { c.path_style = !c.path_style; })),
-        ]),
-        (BackendConfig::WebDav(_), BackendFields::WebDav { url, path, user, pass }) => conn_rows.extend([
-            text_row(tr("服务器地址", "Server URL"), Some(tr("Nextcloud、坚果云或 NAS 提供的 WebDAV 地址。", "WebDAV endpoint URL from Nextcloud, Nutstore, or your NAS.")), "ed-dav-url", url, 260.),
-            text_row(tr("远端目录", "Remote path"), None, "ed-dav-path", path, 260.),
-            text_row(tr("用户名", "Username"), None, "ed-dav-user", user, 260.),
-            text_row(tr("密码", "Password"), Some(tr("保存于系统钥匙串；建议使用应用专用密码。", "Stored in the OS keychain; an app-specific password is recommended.")), "ed-dav-pass", pass, 260.),
-        ]),
-        (BackendConfig::GoogleDrive(c), BackendFields::OAuth { cid, cs: Some(cs), path, code, token, gd_link: Some(gd_link), .. }) => {
-            conn_rows.extend(render_gdrive_editor_rows(c, &gd, connected, &scope, busy, show_manual, cid, cs, path, code, token, gd_link));
+    let specs = provider_field_specs(&profile.backend);
+    for (spec, ent) in specs.iter().zip(&fields.entries) {
+        if spec.render_inline {
+            conn_rows.push(text_row(tr(spec.title.0, spec.title.1), spec.desc.map(|(zh, en)| tr(zh, en)), spec.id, ent.clone(), spec.width));
         }
-        (BackendConfig::OneDrive(c), BackendFields::OAuth { cid, path, extra: Some(tenant), code, token, .. }) => conn_rows.extend([
-            text_row("Microsoft Client ID", Some(tr("填写 Microsoft Entra ID 公共客户端应用 ID（启用 http://localhost 重定向 URI）。", "Microsoft Entra ID public client Application ID with http://localhost redirect URI.")), "ed-oauth-cid", cid, 260.),
-            text_row(tr("租户 (Tenant)", "Tenant"), Some(tr("个人与工作账号填 common，仅个人账号填 consumers。", "Use common for personal & work accounts, or consumers for personal only.")), "ed-od-tenant", tenant, 260.),
-            text_row(tr("远端目录", "Remote path"), None, "ed-oauth-path", path, 260.),
-            switch_row(tr("使用应用专用目录 (AppFolder)", "Use AppFolder"), Some(tr("开启后仅申请应用专用目录权限，隔离性更强。", "Restricts access to the dedicated OneDrive AppFolder.")), "ed-od-appfolder", c.use_app_folder, |cx| update_state(cx, |s| if let Some(ed) = &mut s.editor && let BackendConfig::OneDrive(c) = &mut ed.profile.backend { c.use_app_folder = !c.use_app_folder; })),
-            render_oauth_controls(connected, busy, &c.account_email, show_manual, code, token),
-        ]),
-        (BackendConfig::Dropbox(c), BackendFields::OAuth { cid, path, extra: Some(port), code, token, .. }) => conn_rows.extend([
-            text_row("Dropbox App Key", Some(tr("在 Dropbox App Console 注册的应用 Key（配置 http://127.0.0.1:53682/callback 或使用手动授权码）。", "Dropbox App Key (register http://127.0.0.1:53682/callback or use manual authorization code).")), "ed-oauth-cid", cid, 260.),
-            text_row(tr("远端目录（可选）", "Remote path (optional)"), None, "ed-oauth-path", path, 260.),
-            text_row(tr("回调端口", "Callback port"), Some(tr("默认 53682；填 0 时直接使用手动授权码流程。", "Defaults to 53682; set to 0 to always use manual code paste.")), "ed-db-port", port, 120.),
-            render_oauth_controls(connected, busy, &c.account_email, show_manual, code, token),
-        ]),
-        _ => {}
+    }
+    match &profile.backend {
+        BackendConfig::S3(c) => conn_rows.push(switch_row(tr("路径风格 URL", "Path-style URLs"), None, "ed-s3-ps", c.path_style, |cx| update_state(cx, |s| if let Some(ed) = &mut s.editor && let BackendConfig::S3(c) = &mut ed.profile.backend { c.path_style = !c.path_style; }))),
+        BackendConfig::WebDav(_) => {}
+        BackendConfig::GoogleDrive(c) => {
+            if let (Some(oauth), Some(path_ent)) = (&fields.oauth, specs.iter().position(|s| s.id == "ed-oauth-path").and_then(|i| fields.entries.get(i)))
+                && let Some(gd_link) = &oauth.gd_link
+            {
+                conn_rows.extend(render_gdrive_editor_rows(c, &gd, connected, &scope, busy, show_manual, path_ent.clone(), oauth.code.clone(), oauth.token.clone(), gd_link.clone()));
+            }
+        }
+        BackendConfig::OneDrive(c) => {
+            conn_rows.push(switch_row(tr("使用应用专用目录 (AppFolder)", "Use AppFolder"), Some(tr("开启后仅申请应用专用目录权限，隔离性更强。", "Restricts access to the dedicated OneDrive AppFolder.")), "ed-od-appfolder", c.use_app_folder, |cx| update_state(cx, |s| if let Some(ed) = &mut s.editor && let BackendConfig::OneDrive(c) = &mut ed.profile.backend { c.use_app_folder = !c.use_app_folder; })));
+            if let Some(oauth) = &fields.oauth {
+                conn_rows.push(render_oauth_controls(connected, busy, &c.account_email, show_manual, oauth.code.clone(), oauth.token.clone()));
+            }
+        }
+        BackendConfig::Dropbox(c) => {
+            if let Some(oauth) = &fields.oauth {
+                conn_rows.push(render_oauth_controls(connected, busy, &c.account_email, show_manual, oauth.code.clone(), oauth.token.clone()));
+            }
+        }
     }
 
     conn_rows.push(
@@ -1983,15 +2170,11 @@ fn render_global_settings(cx: &mut Context<Workspace>) -> Div {
 #[allow(clippy::too_many_arguments)]
 fn render_gdrive_editor_rows(
     c: &GoogleDriveConfig, gd: &GDriveDraft, connected: bool, token_scope: &str, oauth_busy: bool, show_manual: bool,
-    f_cid: Entity<TextField>, f_cs: Entity<TextField>, f_path: Entity<TextField>, f_code: Entity<TextField>, f_token: Entity<TextField>, f_link: Entity<TextField>,
+    f_path: Entity<TextField>, f_code: Entity<TextField>, f_token: Entity<TextField>, f_link: Entity<TextField>,
 ) -> Vec<AnyElement> {
     let g = geo();
     let (space, needs_reauth) = (gd.space, gdrive_needs_reauth(gd.space, connected, token_scope));
-    let mut rows = vec![
-        text_row("Google OAuth Client ID", Some(tr("使用你自己的 Google Cloud 桌面应用 Client ID（本地直连 OAuth2 + PKCE，无需中转服务器）。", "Your own Google Cloud Desktop OAuth Client ID (direct local OAuth2 + PKCE, no relay server).")), "ed-oauth-cid", f_cid, 260.),
-        text_row("Client Secret", Some(tr("Google 桌面应用 OAuth 客户端通常需要填写；保存于系统钥匙串。", "Usually required by Google Desktop OAuth clients; stored in keychain.")), "ed-oauth-cs", f_cs, 260.),
-        render_oauth_controls(connected, oauth_busy, &c.account_email, show_manual, f_code, f_token),
-    ];
+    let mut rows = vec![render_oauth_controls(connected, oauth_busy, &c.account_email, show_manual, f_code, f_token)];
     if needs_reauth {
         let msg = if space == GoogleDriveSpace::AppData {
             tr("当前授权令牌未包含 appDataFolder 权限，请点击「重新授权」以访问隐藏应用区。", "Current OAuth token does not include appDataFolder scope. Click Reconnect to authorize App Data access.")

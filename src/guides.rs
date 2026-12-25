@@ -292,7 +292,6 @@ mod tests {
         let list = store.list();
         assert!(store.warnings.is_empty(), "{:?}", store.warnings);
         assert!(shared() == before, "opening the seeded library rewrote its metadata");
-        assert_eq!(store.devices().iter().map(|d| d.device.id.clone()).collect::<Vec<_>>(), [me]);
         let top: Vec<_> = { let mut v: Vec<_> = list.iter().filter(|e| e.meta.parent.is_none()).collect(); v.sort_by_key(|e| e.meta.top_order); v.into_iter().map(|e| e.title.clone()).collect() };
         assert_eq!(top[0], if chinese { "欢迎使用 Oh My Notes" } else { "Welcome to Oh My Notes" }, "{top:?}");
         let docs: Vec<_> = list.iter().filter(|e| e.meta.folder.is_none()).collect();

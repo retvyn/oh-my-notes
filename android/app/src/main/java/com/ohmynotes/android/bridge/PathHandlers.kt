@@ -80,6 +80,23 @@ object SafePathUtils {
             else -> "application/octet-stream"
         }
     }
+
+    fun inferLibraryMimeType(path: String): String {
+        val mime = inferMimeType(path)
+        return when (mime) {
+            "text/html", "application/javascript" -> "application/octet-stream"
+            else -> mime
+        }
+    }
+
+    fun isAllowedWebViewNavigation(scheme: String?, host: String?, path: String?): Boolean {
+        if (!scheme.equals("https", ignoreCase = true)) return false
+        if (!host.equals("appassets.androidplatform.net", ignoreCase = true)) return false
+        val p = path ?: return false
+        if (p != "/web" && !p.startsWith("/web/")) return false
+        val sub = p.removePrefix("/web").trimStart('/')
+        return sub.isEmpty() || sanitizeRelativePath(sub) != null
+    }
 }
 
 class AssetsSubdirHandler(
@@ -96,6 +113,7 @@ class AssetsSubdirHandler(
             val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime == "application/json" || mime == "image/svg+xml") "UTF-8" else null
             val headers = mapOf(
                 "Cache-Control" to "no-cache",
+                "X-Content-Type-Options" to "nosniff",
                 "Access-Control-Allow-Origin" to "https://appassets.androidplatform.net"
             )
             WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
@@ -127,11 +145,13 @@ class LibraryAssetsHandler(
                 mapOf("Cache-Control" to "no-store"),
                 ByteArrayInputStream(ByteArray(0))
             )
-        val mime = SafePathUtils.inferMimeType(file.name)
+        val mime = SafePathUtils.inferLibraryMimeType(file.name)
         val encoding = if (mime.startsWith("text/") || mime == "image/svg+xml") "UTF-8" else null
         return try {
             val headers = mapOf(
                 "Cache-Control" to "no-cache",
+                "X-Content-Type-Options" to "nosniff",
+                "Content-Security-Policy" to "default-src 'none'; style-src 'unsafe-inline'; sandbox",
                 "Access-Control-Allow-Origin" to "https://appassets.androidplatform.net"
             )
             WebResourceResponse(mime, encoding, 200, "OK", headers, FileInputStream(file))

@@ -40,14 +40,31 @@ pub fn sync_all(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-pub fn is_dataless(path: &Path) -> bool {
-    #[cfg(test)]
-    if DATALESS.with(|d| d.borrow().iter().any(|p| p == path)) { return true }
+pub fn metadata_is_dataless(md: &std::fs::Metadata) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::os::macos::fs::MetadataExt;
         const SF_DATALESS: u32 = 0x4000_0000;
-        std::fs::symlink_metadata(path).is_ok_and(|m| m.st_flags() & SF_DATALESS != 0)
+        md.st_flags() & SF_DATALESS != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = md;
+        false
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn is_test_dataless(path: &Path) -> bool {
+    DATALESS.with(|d| d.borrow().iter().any(|p| p == path))
+}
+
+pub fn is_dataless(path: &Path) -> bool {
+    #[cfg(test)]
+    if is_test_dataless(path) { return true }
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::symlink_metadata(path).is_ok_and(|m| metadata_is_dataless(&m))
     }
     #[cfg(not(target_os = "macos"))]
     { let _ = path; false }

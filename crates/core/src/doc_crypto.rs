@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -25,6 +25,7 @@ pub const DEFAULT_IDLE_LOCK_SECS: u64 = 15 * 60;
 
 const ALG_XCHACHA20POLY1305: &str = "xchacha20poly1305";
 const KDF_ARGON2ID: &str = "argon2id";
+const MAX_HEADER_BYTES: usize = 8 * 1024;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 pub(crate) const KEY_LEN: usize = 32;
@@ -324,7 +325,6 @@ pub enum KeyScope {
 
 struct CachedKey {
     key: Zeroizing<[u8; KEY_LEN]>,
-    unlocked_at: Instant,
     last_used: Instant,
     idle_timeout: Option<Duration>,
 }
@@ -348,29 +348,12 @@ impl SessionKeyCache {
         }
     }
 
-    pub fn set_default_idle_timeout(&mut self, timeout: Option<Duration>) {
-        self.default_idle_timeout = timeout;
-    }
-
-    pub fn default_idle_timeout(&self) -> Option<Duration> {
-        self.default_idle_timeout
-    }
-
     pub fn unlock_document(&mut self, doc_id: impl Into<String>, key: Zeroizing<[u8; KEY_LEN]>) {
         self.insert_at(KeyScope::Document(doc_id.into()), key, None, Instant::now());
     }
 
     pub fn unlock_folder(&mut self, folder_id: impl Into<String>, fmk: Zeroizing<[u8; KEY_LEN]>) {
         self.insert_at(KeyScope::Folder(folder_id.into()), fmk, None, Instant::now());
-    }
-
-    pub fn insert_with_timeout(
-        &mut self,
-        scope: KeyScope,
-        key: Zeroizing<[u8; KEY_LEN]>,
-        idle_timeout: Option<Duration>,
-    ) {
-        self.insert_at(scope, key, idle_timeout, Instant::now());
     }
 
     pub fn insert_at(
@@ -384,7 +367,6 @@ impl SessionKeyCache {
             scope,
             CachedKey {
                 key,
-                unlocked_at: now,
                 last_used: now,
                 idle_timeout,
             },
@@ -427,10 +409,6 @@ impl SessionKeyCache {
         self.keys.contains_key(scope)
     }
 
-    pub fn unlocked_since(&self, scope: &KeyScope) -> Option<Instant> {
-        self.keys.get(scope).map(|e| e.unlocked_at)
-    }
-
     pub fn lock(&mut self, scope: &KeyScope) -> bool {
         self.keys.remove(scope).is_some()
     }
@@ -468,10 +446,6 @@ impl SessionKeyCache {
 
     pub fn unlocked_count(&self) -> usize {
         self.keys.len()
-    }
-
-    pub fn unlocked_scopes(&self) -> Vec<KeyScope> {
-        self.keys.keys().cloned().collect()
     }
 }
 
@@ -575,28 +549,48 @@ pub fn safe_search_text(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
-pub fn safe_preview_text(bytes: &[u8]) -> Option<&str> {
-    safe_search_text(bytes)
-}
-
-pub fn inspect_envelope(bytes: &[u8]) -> Result<EnvelopeInfo, CryptoError> {
-    let (header, _, _) = parse_envelope(bytes)?;
-    Ok(EnvelopeInfo {
+fn header_to_info(header: EnvelopeHeader) -> EnvelopeInfo {
+    EnvelopeInfo {
         version: header.v,
         mode: header.mode,
         folder_id: header.folder_id,
         doc_id: header.doc_id,
         rel: header.rel,
         orig_ext: header.orig_ext,
-    })
+    }
+}
+
+pub fn inspect_envelope(bytes: &[u8]) -> Result<EnvelopeInfo, CryptoError> {
+    if bytes.len() > MAX_ENVELOPE_BYTES {
+        return Err(CryptoError::MalformedEnvelope("envelope exceeds maximum size".into()));
+    }
+    parse_envelope_header(bytes).map(header_to_info)
 }
 
 pub fn inspect_file(path: &Path) -> Result<Option<EnvelopeInfo>, CryptoError> {
-    if !is_encrypted_file(path) {
+    let Ok(file) = std::fs::File::open(path) else {
         return Ok(None);
+    };
+    let mut reader = BufReader::with_capacity(1024, file.take(MAX_HEADER_BYTES as u64));
+    let (fast, buf_len) = {
+        let buf = match reader.fill_buf() {
+            Ok(b) if is_encrypted_bytes(b) => b,
+            _ => return Ok(None),
+        };
+        let after_magic_idx = ENVELOPE_MAGIC_LINE.len()
+            + if buf[ENVELOPE_MAGIC_LINE.len()..].starts_with(b"\r\n") { 2 } else { 1 };
+        if buf.get(after_magic_idx..).is_some_and(|rest| rest.contains(&b'\n')) {
+            (Some(parse_envelope_header(buf).map(header_to_info)), 0)
+        } else {
+            (None, buf.len())
+        }
+    };
+    if let Some(res) = fast {
+        return res.map(Some);
     }
-    let bytes = read_bounded_envelope(path)?;
-    inspect_envelope(&bytes).map(Some)
+    let mut prefix = Vec::with_capacity(buf_len.saturating_mul(2));
+    reader.read_to_end(&mut prefix)?;
+    parse_envelope_header(&prefix).map(header_to_info).map(Some)
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -638,24 +632,44 @@ fn derive_argon2_master(password: &str, salt: &[u8; SALT_LEN], params: KdfParams
     Ok(master)
 }
 
+fn derive_key_and_check(
+    password: &str,
+    salt: &[u8; SALT_LEN],
+    params: KdfParams,
+    key_info: &[u8],
+    check_info: &[u8],
+    verify_parts: &[&[u8]],
+) -> Result<(Zeroizing<[u8; KEY_LEN]>, [u8; CHECK_LEN]), CryptoError> {
+    let master = derive_argon2_master(password, salt, params)?;
+    let hk = Hkdf::<Sha256>::new(Some(salt), &*master);
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    let mut check_key = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand(key_info, &mut *key)
+        .map_err(|_| CryptoError::CryptoFailure("HKDF key expand failed".into()))?;
+    hk.expand(check_info, &mut *check_key)
+        .map_err(|_| CryptoError::CryptoFailure("HKDF check expand failed".into()))?;
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(&*check_key)
+        .map_err(|_| CryptoError::CryptoFailure("HMAC init failed".into()))?;
+    for part in verify_parts {
+        mac.update(part);
+    }
+    let tag: [u8; CHECK_LEN] = mac.finalize().into_bytes().into();
+    Ok((key, tag))
+}
+
 fn derive_standalone_keys(
     password: &str,
     salt: &[u8; SALT_LEN],
     params: KdfParams,
 ) -> Result<(Zeroizing<[u8; KEY_LEN]>, [u8; CHECK_LEN]), CryptoError> {
-    let master = derive_argon2_master(password, salt, params)?;
-    let hk = Hkdf::<Sha256>::new(Some(salt), &*master);
-    let mut content_key = Zeroizing::new([0u8; KEY_LEN]);
-    let mut check_key = Zeroizing::new([0u8; KEY_LEN]);
-    hk.expand(b"ohmynotes/doc-crypto/v1/standalone/content", &mut *content_key)
-        .map_err(|_| CryptoError::CryptoFailure("HKDF content expand failed".into()))?;
-    hk.expand(b"ohmynotes/doc-crypto/v1/standalone/check", &mut *check_key)
-        .map_err(|_| CryptoError::CryptoFailure("HKDF check expand failed".into()))?;
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(&*check_key)
-        .map_err(|_| CryptoError::CryptoFailure("HMAC init failed".into()))?;
-    mac.update(b"ohmynotes/doc-crypto/v1/standalone/verify");
-    let tag: [u8; CHECK_LEN] = mac.finalize().into_bytes().into();
-    Ok((content_key, tag))
+    derive_key_and_check(
+        password,
+        salt,
+        params,
+        b"ohmynotes/doc-crypto/v1/standalone/content",
+        b"ohmynotes/doc-crypto/v1/standalone/check",
+        &[b"ohmynotes/doc-crypto/v1/standalone/verify"],
+    )
 }
 
 fn derive_folder_kek(
@@ -664,20 +678,14 @@ fn derive_folder_kek(
     params: KdfParams,
     folder_id: &str,
 ) -> Result<(Zeroizing<[u8; KEY_LEN]>, [u8; CHECK_LEN]), CryptoError> {
-    let master = derive_argon2_master(password, salt, params)?;
-    let hk = Hkdf::<Sha256>::new(Some(salt), &*master);
-    let mut kek = Zeroizing::new([0u8; KEY_LEN]);
-    let mut check_key = Zeroizing::new([0u8; KEY_LEN]);
-    hk.expand(b"ohmynotes/doc-crypto/v1/folder/kek", &mut *kek)
-        .map_err(|_| CryptoError::CryptoFailure("HKDF folder kek expand failed".into()))?;
-    hk.expand(b"ohmynotes/doc-crypto/v1/folder/check", &mut *check_key)
-        .map_err(|_| CryptoError::CryptoFailure("HKDF folder check expand failed".into()))?;
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(&*check_key)
-        .map_err(|_| CryptoError::CryptoFailure("HMAC init failed".into()))?;
-    mac.update(b"ohmynotes/doc-crypto/v1/folder/verify\0");
-    mac.update(folder_id.as_bytes());
-    let tag: [u8; CHECK_LEN] = mac.finalize().into_bytes().into();
-    Ok((kek, tag))
+    derive_key_and_check(
+        password,
+        salt,
+        params,
+        b"ohmynotes/doc-crypto/v1/folder/kek",
+        b"ohmynotes/doc-crypto/v1/folder/check",
+        &[b"ohmynotes/doc-crypto/v1/folder/verify\0", folder_id.as_bytes()],
+    )
 }
 
 fn derive_folder_file_key(
@@ -749,10 +757,7 @@ fn serialize_envelope(header: &EnvelopeHeader, key: &[u8; KEY_LEN], nonce: &[u8;
     Ok(out)
 }
 
-fn parse_envelope(bytes: &[u8]) -> Result<(EnvelopeHeader, Vec<u8>, Vec<u8>), CryptoError> {
-    if bytes.len() > MAX_ENVELOPE_BYTES {
-        return Err(CryptoError::MalformedEnvelope("envelope exceeds maximum size".into()));
-    }
+fn split_envelope_header(bytes: &[u8]) -> Result<(EnvelopeHeader, &[u8], &[u8]), CryptoError> {
     if !is_encrypted_bytes(bytes) {
         return Err(CryptoError::NotEncrypted);
     }
@@ -777,18 +782,36 @@ fn parse_envelope(bytes: &[u8]) -> Result<(EnvelopeHeader, Vec<u8>, Vec<u8>), Cr
     if header.alg != ALG_XCHACHA20POLY1305 {
         return Err(CryptoError::MalformedEnvelope(format!("unsupported cipher '{}'", header.alg)));
     }
-    let body_raw = &after_magic[nl + 1..];
-    let body_clean: Vec<u8> = body_raw
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if body_clean.is_empty() {
+    Ok((header, header_raw, &after_magic[nl + 1..]))
+}
+
+pub fn parse_envelope_header(prefix: &[u8]) -> Result<EnvelopeHeader, CryptoError> {
+    split_envelope_header(prefix).map(|(header, _, _)| header)
+}
+
+fn parse_envelope(bytes: &[u8]) -> Result<(EnvelopeHeader, Vec<u8>, Vec<u8>), CryptoError> {
+    if bytes.len() > MAX_ENVELOPE_BYTES {
+        return Err(CryptoError::MalformedEnvelope("envelope exceeds maximum size".into()));
+    }
+    let (header, header_raw, body_raw) = split_envelope_header(bytes)?;
+    let trimmed = body_raw.trim_ascii();
+    if trimmed.is_empty() {
         return Err(CryptoError::MalformedEnvelope("empty ciphertext body".into()));
     }
-    let ct = URL_SAFE_NO_PAD
-        .decode(&body_clean)
-        .map_err(|_| CryptoError::MalformedEnvelope("invalid base64 ciphertext".into()))?;
+    let ct = if !trimmed.iter().any(u8::is_ascii_whitespace) {
+        URL_SAFE_NO_PAD
+            .decode(trimmed)
+            .map_err(|_| CryptoError::MalformedEnvelope("invalid base64 ciphertext".into()))?
+    } else {
+        let body_clean: Vec<u8> = trimmed
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        URL_SAFE_NO_PAD
+            .decode(&body_clean)
+            .map_err(|_| CryptoError::MalformedEnvelope("invalid base64 ciphertext".into()))?
+    };
     if ct.len() < TAG_LEN {
         return Err(CryptoError::TamperedOrCorrupted("ciphertext shorter than AEAD tag".into()));
     }
@@ -967,6 +990,56 @@ pub fn change_envelope_password(
     encrypt_bytes(&plain, new_password, &ctx, params)
 }
 
+pub fn check_no_nested_vault(folder_dir: &Path, top_dir: Option<&Path>) -> Result<(), CryptoError> {
+    if top_dir.is_none_or(|root| folder_dir != root) {
+        let mut anc = folder_dir.parent();
+        while let Some(dir) = anc {
+            if is_folder_encrypted(dir) {
+                return Err(CryptoError::CryptoFailure(format!(
+                    "不能在已加密的文件夹内嵌套加密：{}",
+                    dir.display()
+                )));
+            }
+            if top_dir.is_some_and(|root| dir == root) {
+                break;
+            }
+            anc = dir.parent();
+        }
+    }
+    fn has_descendant_vault(dir: &Path) -> Result<Option<PathBuf>, CryptoError> {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let ft = entry.file_type()?;
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if is_folder_encrypted(&path) {
+                return Ok(Some(path));
+            }
+            if let Some(found) = has_descendant_vault(&path)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+    if let Some(sub) = has_descendant_vault(folder_dir)? {
+        return Err(CryptoError::CryptoFailure(format!(
+            "子文件夹已加密，不能嵌套加密：{}",
+            sub.display()
+        )));
+    }
+    Ok(())
+}
+
 pub fn create_folder_vault(
     folder_dir: &Path,
     folder_id: &str,
@@ -976,12 +1049,16 @@ pub fn create_folder_vault(
     if password.is_empty() {
         return Err(CryptoError::EmptyPassword);
     }
+    check_no_nested_vault(folder_dir, None)?;
+    if !folder_dir.exists() {
+        std::fs::create_dir_all(folder_dir)?;
+    }
     let fmk = Zeroizing::new(random_bytes::<KEY_LEN>()?);
     let manifest = wrap_folder_key(folder_id, &fmk, password, params)?;
     let manifest_path = folder_dir.join(FOLDER_MANIFEST_FILE);
     let bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| CryptoError::CryptoFailure(format!("manifest serialization failed: {e}")))?;
-    write_atomic_bytes(&manifest_path, &bytes)?;
+    crate::store::write_atomic(&manifest_path, &bytes).map_err(|e| CryptoError::Io(e.to_string()))?;
     Ok((manifest, fmk))
 }
 
@@ -1147,52 +1224,6 @@ fn read_bounded_envelope(path: &Path) -> Result<Vec<u8>, CryptoError> {
     Ok(buf)
 }
 
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    for wait in [5, 10, 20, 40, 80, 160, 320, 400] {
-        match std::fs::rename(from, to) {
-            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
-                std::thread::sleep(std::time::Duration::from_millis(wait));
-            }
-            r => return r,
-        }
-    }
-    std::fs::rename(from, to)
-}
-
-fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), CryptoError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut tmp_os = path.as_os_str().to_owned();
-    tmp_os.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let tmp = PathBuf::from(tmp_os);
-    let res = (|| -> Result<(), CryptoError> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        crate::vfs::sync_all(&f)?;
-        drop(f);
-        rename_with_retry(&tmp, path)?;
-        #[cfg(unix)]
-        if let Some(parent) = path.parent()
-            && let Ok(dir) = std::fs::File::open(parent)
-        {
-            let _ = crate::vfs::sync_all(&dir);
-        }
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
-
 pub fn encrypt_file_atomic(
     path: &Path,
     password: &str,
@@ -1204,7 +1235,7 @@ pub fn encrypt_file_atomic(
         return Err(CryptoError::AlreadyEncrypted);
     }
     let (sealed, key) = encrypt_bytes(&plain, password, ctx, params)?;
-    write_atomic_bytes(path, &sealed)?;
+    crate::store::write_atomic(path, &sealed).map_err(|e| CryptoError::Io(e.to_string()))?;
     Ok(key)
 }
 
@@ -1224,7 +1255,7 @@ pub fn decrypt_file_permanently_atomic(
 ) -> Result<(), CryptoError> {
     let sealed = read_bounded_envelope(path)?;
     let (plain, _) = unlock_standalone_bytes(&sealed, password, expected_ctx)?;
-    write_atomic_bytes(path, &plain)
+    crate::store::write_atomic(path, &plain).map_err(|e| CryptoError::Io(e.to_string()))
 }
 
 pub fn save_encrypted_file_atomic(
@@ -1235,7 +1266,7 @@ pub fn save_encrypted_file_atomic(
 ) -> Result<(), CryptoError> {
     let existing = read_bounded_envelope(path)?;
     let sealed = reencrypt_standalone_with_key(&existing, plaintext, cached_key, ctx)?;
-    write_atomic_bytes(path, &sealed)
+    crate::store::write_atomic(path, &sealed).map_err(|e| CryptoError::Io(e.to_string()))
 }
 
 pub fn change_file_password_atomic(
@@ -1247,7 +1278,7 @@ pub fn change_file_password_atomic(
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
     let existing = read_bounded_envelope(path)?;
     let (sealed, new_key) = change_envelope_password(&existing, old_password, new_password, expected_ctx, params)?;
-    write_atomic_bytes(path, &sealed)?;
+    crate::store::write_atomic(path, &sealed).map_err(|e| CryptoError::Io(e.to_string()))?;
     Ok(new_key)
 }
 
@@ -1260,7 +1291,7 @@ pub fn rebind_file_context_atomic(
     let existing = read_bounded_envelope(path)?;
     let plain = decrypt_bytes_with_key(&existing, cached_key, Some(old_ctx))?;
     let resealed = reencrypt_standalone_with_key(&existing, &plain, cached_key, new_ctx)?;
-    write_atomic_bytes(path, &resealed)
+    crate::store::write_atomic(path, &resealed).map_err(|e| CryptoError::Io(e.to_string()))
 }
 
 pub fn rebind_folder_file_context_atomic(
@@ -1273,7 +1304,7 @@ pub fn rebind_folder_file_context_atomic(
     let existing = read_bounded_envelope(path)?;
     let plain = decrypt_folder_doc_bytes(&existing, folder_id, fmk, Some(old_ctx))?;
     let resealed = encrypt_folder_doc_bytes(&plain, folder_id, fmk, new_ctx)?;
-    write_atomic_bytes(path, &resealed)
+    crate::store::write_atomic(path, &resealed).map_err(|e| CryptoError::Io(e.to_string()))
 }
 
 fn is_encryptable_note_file(path: &Path) -> bool {
@@ -1289,8 +1320,28 @@ fn is_encryptable_note_file(path: &Path) -> bool {
         || ext.eq_ignore_ascii_case(ENCRYPTED_EXT)
 }
 
-fn is_sync_conflict_rel(rel: &str) -> bool {
-    rel.contains(" (conflict ") || rel.contains("（冲突 ") || rel.contains(".conflict-")
+pub fn is_sync_conflict_rel(orig_rel: &str, current_rel: &str) -> bool {
+    let orig = normalize_rel(orig_rel);
+    let cur = normalize_rel(current_rel);
+    let has_marker = cur.contains(" (conflict ") || cur.contains("（冲突 ") || cur.contains(".conflict-");
+    if !has_marker {
+        return false;
+    }
+    let (orig_dir, orig_file) = orig.rsplit_once('/').unwrap_or(("", orig.as_str()));
+    let (cur_dir, cur_file) = cur.rsplit_once('/').unwrap_or(("", cur.as_str()));
+    if orig_dir != cur_dir {
+        return false;
+    }
+    let (orig_stem, orig_ext) = orig_file.rsplit_once('.').unwrap_or((orig_file, ""));
+    let (cur_stem, cur_ext) = cur_file.rsplit_once('.').unwrap_or((cur_file, ""));
+    if !orig_ext.eq_ignore_ascii_case(cur_ext) {
+        return false;
+    }
+    cur_stem.starts_with(orig_stem)
+        && matches!(
+            cur_stem.get(orig_stem.len()..),
+            Some(rest) if rest.starts_with(" (conflict ") || rest.starts_with("（冲突 ") || rest.starts_with(".conflict-")
+        )
 }
 
 fn collect_note_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), CryptoError> {
@@ -1344,6 +1395,7 @@ pub fn encrypt_folder_recursive(
     password: &str,
     params: KdfParams,
 ) -> Result<(FolderOpReport, Zeroizing<[u8; KEY_LEN]>), CryptoError> {
+    check_no_nested_vault(folder_dir, None)?;
     let mut files = Vec::new();
     collect_note_files(folder_dir, folder_dir, &mut files)?;
     for (path, _) in &files {
@@ -1365,7 +1417,7 @@ pub fn encrypt_folder_recursive(
         }
         let ctx = DocContext::for_path(&rel, &rel);
         let sealed = encrypt_folder_doc_bytes(&raw, &manifest.folder_id, &fmk, &ctx)?;
-        write_atomic_bytes(&path, &sealed)?;
+        crate::store::write_atomic(&path, &sealed).map_err(|e| CryptoError::Io(e.to_string()))?;
         report.processed_files.push(path);
     }
     Ok((report, fmk))
@@ -1388,25 +1440,14 @@ pub fn encrypt_new_file_in_unlocked_folder(
     let ctx = DocContext::for_path(doc_id, &rel_str);
     let sealed = encrypt_folder_doc_bytes(plaintext, folder_id, &fmk, &ctx)?;
     let target = folder_dir.join(&safe_rel);
-    write_atomic_bytes(&target, &sealed)?;
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::store::write_atomic(&target, &sealed).map_err(|e| CryptoError::Io(e.to_string()))?;
     Ok(target)
-}
-
-pub fn decrypt_file_in_unlocked_folder(
-    folder_dir: &Path,
-    folder_id: &str,
-    rel_in_folder: &str,
-    expected_ctx: Option<&DocContext>,
-    cache: &mut SessionKeyCache,
-) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let safe_rel = validate_safe_rel(rel_in_folder)?;
-    let fmk = *cache
-        .get(&KeyScope::Folder(folder_id.to_string()))
-        .ok_or_else(|| CryptoError::Locked(folder_id.to_string()))?;
-    let fmk = Zeroizing::new(fmk);
-    let target = folder_dir.join(&safe_rel);
-    let sealed = read_bounded_envelope(&target)?;
-    decrypt_folder_doc_bytes(&sealed, folder_id, &fmk, expected_ctx)
 }
 
 pub fn decrypt_folder_recursive_permanently(
@@ -1437,7 +1478,7 @@ pub fn decrypt_folder_recursive_permanently(
         let expected = DocContext::new(&info.doc_id, &rel, &info.orig_ext);
         let plain = match decrypt_folder_doc_bytes(&raw, &manifest.folder_id, &fmk, Some(&expected)) {
             Ok(plain) => plain,
-            Err(CryptoError::ContextMismatch { .. }) if is_sync_conflict_rel(&rel) => {
+            Err(CryptoError::ContextMismatch { .. }) if is_sync_conflict_rel(&info.rel, &rel) => {
                 let stored_ctx = DocContext::new(&info.doc_id, &info.rel, &info.orig_ext);
                 decrypt_folder_doc_bytes(&raw, &manifest.folder_id, &fmk, Some(&stored_ctx))?
             }
@@ -1446,7 +1487,7 @@ pub fn decrypt_folder_recursive_permanently(
         decrypted_plan.push((path, plain));
     }
     for (path, plain) in decrypted_plan {
-        write_atomic_bytes(&path, &plain)?;
+        crate::store::write_atomic(&path, &plain).map_err(|e| CryptoError::Io(e.to_string()))?;
         report.processed_files.push(path);
     }
     let manifest_path = folder_dir.join(FOLDER_MANIFEST_FILE);
@@ -1469,7 +1510,8 @@ pub fn change_folder_password(
     let next = wrap_folder_key(&manifest.folder_id, &fmk, new_password, params)?;
     let bytes = serde_json::to_vec_pretty(&next)
         .map_err(|e| CryptoError::CryptoFailure(format!("manifest serialization failed: {e}")))?;
-    write_atomic_bytes(&folder_dir.join(FOLDER_MANIFEST_FILE), &bytes)?;
+    crate::store::write_atomic(&folder_dir.join(FOLDER_MANIFEST_FILE), &bytes)
+        .map_err(|e| CryptoError::Io(e.to_string()))?;
     Ok(fmk)
 }
 
@@ -1511,27 +1553,17 @@ pub fn rotate_folder_master_key(
     }
 
     let rotating_path = folder_dir.join(".omn-vault.rotating.json");
-    write_atomic_bytes(&rotating_path, &next_manifest_bytes)?;
+    crate::store::write_atomic(&rotating_path, &next_manifest_bytes)
+        .map_err(|e| CryptoError::Io(e.to_string()))?;
     for (path, resealed) in staged {
-        write_atomic_bytes(&path, &resealed)?;
+        crate::store::write_atomic(&path, &resealed).map_err(|e| CryptoError::Io(e.to_string()))?;
         report.processed_files.push(path);
     }
-    write_atomic_bytes(&folder_dir.join(FOLDER_MANIFEST_FILE), &next_manifest_bytes)?;
+    crate::store::write_atomic(&folder_dir.join(FOLDER_MANIFEST_FILE), &next_manifest_bytes)
+        .map_err(|e| CryptoError::Io(e.to_string()))?;
     let _ = std::fs::remove_file(&rotating_path);
     Ok((report, new_fmk))
 }
-
-pub const INTEGRATION_HOOKS: &str = "\
-Wave 2 Integration Hooks for F10 (Document/Folder Password Encryption):
-1. crates/core/src/store.rs & crates/core/src/find.rs:
-   - Before indexing a file for search or generating card previews, gate raw bytes through `doc_crypto::safe_search_text` / `doc_crypto::safe_preview_text` (or `doc_crypto::is_encrypted_file`) so locked encrypted documents NEVER leak plaintext or ciphertext noise into search results or folder thumbnails.
-   - In `Store::load` / `Store::save`: check `doc_crypto::is_encrypted_bytes` and `doc_crypto::find_enclosing_vault`. If encrypted and key is absent from `SessionKeyCache`, return `CryptoError::Locked`; if unlocked, decrypt in memory on load and re-encrypt atomically on save using cached key (standalone) or cached FMK (folder).
-   - When creating a new document inside an unlocked encrypted folder, save via `doc_crypto::encrypt_new_file_in_unlocked_folder`.
-2. src/app.rs & src/docmenu.rs & src/sidebar.rs:
-   - Hold a `fdl_core::doc_crypto::SharedKeyCache` (or `SessionKeyCache`) on `Workspace` / app global with a periodic idle-lock sweep calling `evict_expired()`.
-   - When opening an encrypted locked document, show `crypto_ui::LockedDocScreen` in the editor pane instead of the editor.
-   - Add menu rows from `crypto_ui::build_encrypt_menu_items` in docmenu/sidebar and mount `crypto_ui::CryptoDialog` in `Workspace::render`.
-";
 
 #[cfg(test)]
 mod tests {
@@ -1551,7 +1583,6 @@ mod tests {
             let (sealed, cached_key) = encrypt_bytes(body.as_bytes(), "correct-horse-battery", &ctx, test_kdf()).unwrap();
             assert!(is_encrypted_bytes(&sealed));
             assert!(safe_search_text(&sealed).is_none());
-            assert!(safe_preview_text(&sealed).is_none());
             assert!(!String::from_utf8_lossy(&sealed).contains("alice@example.com"));
             assert!(!String::from_utf8_lossy(&sealed).contains("敏感内容"));
 
@@ -1716,12 +1747,12 @@ mod tests {
         ));
 
         let ctx_added = DocContext::for_path("2026/Added.md", "2026/Added.md");
-        let dec_added = decrypt_file_in_unlocked_folder(
-            &vault,
+        let cached_fmk = *cache.get(&KeyScope::Folder("vault-1".into())).unwrap();
+        let dec_added = decrypt_folder_doc_bytes(
+            &std::fs::read(&new_file).unwrap(),
             "vault-1",
-            "2026/Added.md",
+            &cached_fmk,
             Some(&ctx_added),
-            &mut cache,
         )
         .unwrap();
         assert_eq!(dec_added.as_slice(), b"# Added while unlocked");
@@ -1734,12 +1765,12 @@ mod tests {
             rotate_folder_master_key(&vault, "folder-pass-2", "folder-pass-3", test_kdf()).unwrap();
         assert_eq!(rot_report.processed_files.len(), 3);
         cache.unlock_folder("vault-1", rotated_fmk);
-        let dec_after_rot = decrypt_file_in_unlocked_folder(
-            &vault,
+        let cached_rot_fmk = *cache.get(&KeyScope::Folder("vault-1".into())).unwrap();
+        let dec_after_rot = decrypt_folder_doc_bytes(
+            &std::fs::read(&new_file).unwrap(),
             "vault-1",
-            "2026/Added.md",
+            &cached_rot_fmk,
             Some(&ctx_added),
-            &mut cache,
         )
         .unwrap();
         assert_eq!(dec_after_rot.as_slice(), b"# Added while unlocked");
@@ -1831,7 +1862,7 @@ mod tests {
         let f_old = DocContext::for_path("A.md", "A.md");
         let f_new = DocContext::for_path("B.md", "B.md");
         let sealed = encrypt_folder_doc_bytes(b"# Folder Note", "vf1", &fmk, &f_old).unwrap();
-        write_atomic_bytes(&fp1, &sealed).unwrap();
+        crate::store::write_atomic(&fp1, &sealed).unwrap();
         std::fs::rename(&fp1, &fp2).unwrap();
         rebind_folder_file_context_atomic(&fp2, "vf1", &fmk, &f_old, &f_new).unwrap();
         let dec = decrypt_folder_doc_bytes(&std::fs::read(&fp2).unwrap(), "vf1", &fmk, Some(&f_new)).unwrap();
@@ -1937,5 +1968,51 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&mdx).unwrap(), "# MDX secret");
         assert_eq!(std::fs::read_to_string(&markdown).unwrap(), "# Markdown secret");
         assert_eq!(std::fs::read_to_string(&conflict).unwrap(), "# MDX secret");
+    }
+
+    #[test]
+    fn nested_folder_vaults_are_rejected_in_both_directions() {
+        let dir = crate::vfs::TestDir::new("fdl-crypto-no-nest");
+        let outer = dir.join("Outer");
+        let inner = outer.join("Inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(outer.join("Top.md"), "# Top").unwrap();
+        std::fs::write(inner.join("Sub.md"), "# Sub").unwrap();
+
+        encrypt_folder_recursive(&outer, "v-outer", "outer-pass-1", test_kdf()).unwrap();
+        assert!(encrypt_folder_recursive(&inner, "v-inner", "inner-pass-1", test_kdf()).is_err());
+        assert!(create_folder_vault(&inner, "v-inner", "inner-pass-1", test_kdf()).is_err());
+        assert!(!is_folder_encrypted(&inner));
+
+        decrypt_folder_recursive_permanently(&outer, "outer-pass-1").unwrap();
+        encrypt_folder_recursive(&inner, "v-inner", "inner-pass-1", test_kdf()).unwrap();
+        assert!(encrypt_folder_recursive(&outer, "v-outer", "outer-pass-1", test_kdf()).is_err());
+        assert!(create_folder_vault(&outer, "v-outer", "outer-pass-1", test_kdf()).is_err());
+        assert!(!is_folder_encrypted(&outer));
+    }
+
+    #[test]
+    fn header_only_inspect_does_not_decode_ciphertext_body() {
+        let dir = crate::vfs::TestDir::new("fdl-crypto-hdr-only");
+        let ctx = DocContext::new("doc-hdr", "Big/Note.md", "md");
+        let (sealed, _) = encrypt_bytes(b"hello", "hdr-pass-123", &ctx, test_kdf()).unwrap();
+        let header_end = sealed
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'\n')
+            .nth(1)
+            .map(|(i, _)| i + 1)
+            .unwrap();
+        let mut fake_body = sealed[..header_end].to_vec();
+        fake_body.extend_from_slice(b"!!!NOT_BASE64_BODY!!!\n");
+
+        let info_mem = inspect_envelope(&fake_body).unwrap();
+        assert_eq!(info_mem.doc_id, "doc-hdr");
+        assert_eq!(info_mem.rel, "Big/Note.md");
+
+        let p = dir.join("Note.md");
+        std::fs::write(&p, &fake_body).unwrap();
+        let info_file = inspect_file(&p).unwrap().unwrap();
+        assert_eq!(info_file, info_mem);
     }
 }

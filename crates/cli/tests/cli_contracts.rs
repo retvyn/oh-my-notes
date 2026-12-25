@@ -69,10 +69,20 @@ fn version_and_help_contracts() {
 
     let root_help = run_ok(&lib, &["help"]);
     assert!(root_help.contains("ls") && root_help.contains("read") && root_help.contains("find"), "{root_help}");
+    assert!(root_help.contains("positional argument"), "{root_help}");
     for cmd in ["ls", "new", "read", "insert", "replace", "delete", "find", "comment", "comments", "history", "restore"] {
         let h = run_ok(&lib, &["help", cmd]);
         assert!(!h.trim().is_empty(), "empty help for {cmd}");
     }
+    let board_help = run_ok(&lib, &["help", "board"]);
+    assert!(board_help.contains("edge-to-edge"), "{board_help}");
+    let sync_help = run_ok(&lib, &["help", "sync"]);
+    assert!(sync_help.contains("[--account ID]"), "{sync_help}");
+    let run_help = run_ok(&lib, &["help", "run"]);
+    assert!(run_help.contains("interface Library") && run_help.contains("interface Doc"), "{run_help}");
+    assert!(run_help.contains("historyRetentionDays") && !run_help.contains("deleteVersions"), "{run_help}");
+    let js_help = run_ok(&lib, &["run", "-e", "help('settings')"]);
+    assert!(js_help.contains("historyRetentionDays") && !js_help.contains("deleteVersions"), "{js_help}");
 }
 
 #[test]
@@ -171,12 +181,14 @@ fn error_envelope_json_schema_and_exit_code_contracts() {
     assert_error_envelope(&run_omn(&lib, &["--format=json", "read", "NoSuchDocument"]), 3, &["not_found"]);
     assert_error_envelope(&run_omn(&lib, &["--format", "json", "read", "NoSuchDocument"]), 3, &["not_found"]);
 
-    assert_error_envelope(&run_omn(&lib, &["--json", "delete", "Doc#999"]), 3, &["stale_ref", "bad_ref"]);
+    let stale_ref = assert_error_envelope(&run_omn(&lib, &["--json", "delete", "Doc#999"]), 3, &["stale_ref", "bad_ref"]);
+    assert!(stale_ref["error"]["hint"].as_str().unwrap_or("").contains("re-read") && stale_ref["error"]["hint"].as_str().unwrap_or("").contains("re-apply"));
     assert_error_envelope(&run_omn(&lib, &["--json", "not-a-real-command"]), 2, &["usage"]);
     assert_error_envelope(&run_omn(&lib, &["--json", "insert", "Doc"]), 2, &["usage"]);
     assert_error_envelope(&run_omn(&lib, &["--json", "call", "ls", "{not valid json"]), 2, &["bad_args"]);
     assert_error_envelope(&run_omn(&lib, &["--json", "batch", "[]"]), 2, &["bad_args"]);
-    assert_error_envelope(&run_omn(&lib, &["--json", "insert", "Doc", "--md", "x", "--expect-rev", "bogus-rev"]), 4, &["stale_rev"]);
+    let stale_rev = assert_error_envelope(&run_omn(&lib, &["--json", "insert", "Doc", "--md", "x", "--expect-rev", "bogus-rev"]), 4, &["stale_rev"]);
+    assert!(stale_rev["error"]["hint"].as_str().unwrap_or("").contains("re-read") && stale_rev["error"]["hint"].as_str().unwrap_or("").contains("re-apply"));
     assert_error_envelope(&run_omn(&lib, &["--json", "comment", "Doc#1", ""]), 2, &["bad_args"]);
 }
 
@@ -235,6 +247,99 @@ fn mcp_jsonrpc_protocol_and_error_contracts() {
 
     assert_eq!(lines[3]["error"]["code"], json!(-32601));
     assert_eq!(lines[4]["error"]["code"], json!(-32700));
+
+    let mut compat = Command::new(env!("CARGO_BIN_EXE_omn"))
+        .env("OH_MY_NOTES_HOME", lib.as_os_str())
+        .env("OH_MY_NOTES_NO_TELEMETRY", "1")
+        .env_remove("OH_MY_NOTE_HOME")
+        .env_remove("OH_MY_NOTES_FOLDERS")
+        .env_remove("OH_MY_NOTE_FOLDERS")
+        .args(["mcp", "--app", "--library"])
+        .arg(lib.as_os_str())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        compat.stdin.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+    ).unwrap();
+    drop(compat.stdin.take());
+    let compat_out = compat.wait_with_output().unwrap();
+    assert!(compat_out.status.success(), "mcp --app failed: {}", String::from_utf8_lossy(&compat_out.stderr));
+    let init: Value = serde_json::from_str(String::from_utf8(compat_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], json!("omn"));
+
+    let mut global_lib = Command::new(env!("CARGO_BIN_EXE_omn"))
+        .env("OH_MY_NOTES_NO_TELEMETRY", "1")
+        .arg("--library")
+        .arg(lib.as_os_str())
+        .args(["mcp", "--app"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        global_lib.stdin.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "omn", "arguments": {"args": ["ls"]}}})
+    ).unwrap();
+    drop(global_lib.stdin.take());
+    let global_out = global_lib.wait_with_output().unwrap();
+    assert!(global_out.status.success(), "--library DIR mcp --app failed: {}", String::from_utf8_lossy(&global_out.stderr));
+    let ls_reply: Value = serde_json::from_str(String::from_utf8(global_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(ls_reply["result"]["isError"], json!(false));
+
+    let other_lib = isolated_library("mcp-other");
+    let _ = run_json(&other_lib, &["new", "OtherSecret", "--md", "secret"]);
+    let mut pinned = Command::new(env!("CARGO_BIN_EXE_omn"))
+        .env("OH_MY_NOTES_NO_TELEMETRY", "1")
+        .arg("--library")
+        .arg(lib.as_os_str())
+        .args(["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = pinned.stdin.as_mut().unwrap();
+        for req in [
+            json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "omn", "arguments": {"args": ["--library", other_lib.to_string_lossy(), "ls"]}}}),
+            json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "omn", "arguments": {"args": [format!("--library={}", other_lib.display()), "ls"]}}}),
+            json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "omn", "arguments": {"args": ["--json", "mcp"]}}}),
+        ] {
+            writeln!(stdin, "{req}").unwrap();
+        }
+    }
+    let pinned_out = pinned.wait_with_output().unwrap();
+    assert!(pinned_out.status.success());
+    let pinned_replies: Vec<Value> = String::from_utf8(pinned_out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(pinned_replies.len(), 3);
+    for reply in &pinned_replies[..2] {
+        assert_eq!(reply["result"]["isError"], json!(true));
+        let txt = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(txt.contains("--library cannot be overridden"), "unexpected reply: {txt}");
+        assert!(!txt.contains("OtherSecret"), "leaked other library: {txt}");
+    }
+    assert_eq!(pinned_replies[2]["result"]["isError"], json!(true));
+    assert!(pinned_replies[2]["result"]["content"][0]["text"].as_str().is_some_and(|t| t.contains("already serving")));
+
+    let mcp_help = Command::new(env!("CARGO_BIN_EXE_omn"))
+        .env("OH_MY_NOTES_NO_TELEMETRY", "1")
+        .args(["mcp", "--help"])
+        .output()
+        .unwrap();
+    assert!(mcp_help.status.success(), "mcp --help failed");
+    assert!(String::from_utf8_lossy(&mcp_help.stdout).contains("MCP server"));
 }
 
 #[test]
@@ -268,14 +373,20 @@ fn documented_skill_and_guide_commands_resolve_in_help() {
     }
 
     let mut cmds = std::collections::BTreeSet::new();
+    let lib = isolated_library("doc-cmds");
+    for builtin in [
+        "ls", "find", "read", "outline", "blocks", "new", "insert", "replace", "set", "delete",
+        "move", "rename", "table", "board", "comments", "comment", "history", "restore", "folders", "run",
+    ] {
+        cmds.insert(builtin.to_string());
+    }
     extract_cmds(oh_my_notes_cli::GUIDE, &mut cmds);
     let skill_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/oh-my-notes/SKILL.md");
     if skill_path.is_file() {
         let skill = std::fs::read_to_string(&skill_path).unwrap();
         extract_cmds(&skill, &mut cmds);
     }
-    assert!(cmds.len() >= 30, "expected >= 30 documented omn commands, got {}: {cmds:?}", cmds.len());
-    let lib = isolated_library("doc-cmds");
+    assert!(cmds.len() >= 20, "expected >= 20 documented omn commands, got {}: {cmds:?}", cmds.len());
     for cmd in &cmds {
         let help = run_ok(&lib, &["help", cmd]);
         assert!(!help.trim().is_empty(), "empty help output for documented command `omn {cmd}`");

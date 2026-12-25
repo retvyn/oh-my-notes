@@ -21,6 +21,8 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 class WebBridge(
     private val context: Context,
@@ -36,11 +38,14 @@ class WebBridge(
     private val syncExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "omn-sync-net").apply { isDaemon = true }
     }
+    private val destroyed = AtomicBoolean(false)
 
     @JavascriptInterface
     fun invoke(callId: String, method: String, argsJson: String) {
+        if (destroyed.get()) return
         if (method == "native.pickImage") {
             webView.post {
+                if (destroyed.get()) return@post
                 onRequestPickImage { savedJson ->
                     val payload = savedJson ?: errorEnvelope("cancelled", "Image selection cancelled")
                     deliverResult(callId, payload)
@@ -50,16 +55,20 @@ class WebBridge(
         }
 
         val targetExecutor = if (isNetworkOrBackupMethod(method)) syncExecutor else executor
-        targetExecutor.execute {
-            val resultJson = try {
-                when {
-                    method.startsWith("native.") -> handleNativeMethod(method, argsJson)
-                    else -> NativeCore.call(method, argsJson)
+        try {
+            targetExecutor.execute {
+                if (destroyed.get()) return@execute
+                val resultJson = try {
+                    when {
+                        method.startsWith("native.") -> handleNativeMethod(method, argsJson)
+                        else -> NativeCore.call(method, argsJson)
+                    }
+                } catch (t: Throwable) {
+                    errorEnvelope("bridge_error", t.message ?: "Unexpected native bridge error")
                 }
-            } catch (t: Throwable) {
-                errorEnvelope("bridge_error", t.message ?: "Unexpected native bridge error")
+                deliverResult(callId, resultJson)
             }
-            deliverResult(callId, resultJson)
+        } catch (_: RejectedExecutionException) {
         }
     }
 
@@ -101,7 +110,16 @@ class WebBridge(
                     put("heightDp", cfg.screenHeightDp)
                     put("libraryDir", app.libraryDir.absolutePath)
                     put("appDataDir", app.appDataDir.absolutePath)
-                    put("prefs", if (savedPrefs != null) JSONObject(savedPrefs) else JSONObject.NULL)
+                    val parsedPrefs: Any = if (savedPrefs != null) {
+                        try {
+                            JSONObject(savedPrefs)
+                        } catch (_: Exception) {
+                            JSONObject.NULL
+                        }
+                    } else {
+                        JSONObject.NULL
+                    }
+                    put("prefs", parsedPrefs)
                 }
                 okEnvelope(data)
             }
@@ -111,6 +129,7 @@ class WebBridge(
                 prefs.edit().putString(KEY_STUDIO_PREFS, prefsObj.toString()).commit()
                 val lang = prefsObj.optString("language", "system")
                 webView.post {
+                    if (destroyed.get()) return@post
                     val locales = when (lang) {
                         "zh" -> LocaleListCompat.forLanguageTags("zh-CN")
                         "en" -> LocaleListCompat.forLanguageTags("en")
@@ -125,13 +144,16 @@ class WebBridge(
 
             "native.setSystemBars" -> {
                 val lightIcons = args.optBoolean("lightIcons", false)
-                webView.post { onSystemBarStyle(lightIcons) }
+                webView.post {
+                    if (!destroyed.get()) onSystemBarStyle(lightIcons)
+                }
                 okEnvelope(JSONObject().put("lightIcons", lightIcons))
             }
 
             "native.haptic" -> {
                 val kind = args.optString("kind", "light")
                 webView.post {
+                    if (destroyed.get()) return@post
                     val flag = when (kind) {
                         "heavy", "confirm" -> HapticFeedbackConstants.LONG_PRESS
                         "tick" -> HapticFeedbackConstants.CLOCK_TICK
@@ -145,6 +167,7 @@ class WebBridge(
             "native.copyText" -> {
                 val text = args.optString("text", "")
                 webView.post {
+                    if (destroyed.get()) return@post
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     clipboard?.setPrimaryClip(ClipData.newPlainText("Oh My Notes", text))
                 }
@@ -156,9 +179,11 @@ class WebBridge(
                 val latch = java.util.concurrent.CountDownLatch(1)
                 webView.post {
                     try {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val item = clipboard?.primaryClip?.getItemAt(0)
-                        clipText = item?.coerceToText(context)?.toString().orEmpty()
+                        if (!destroyed.get()) {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val item = clipboard?.primaryClip?.getItemAt(0)
+                            clipText = item?.coerceToText(context)?.toString().orEmpty()
+                        }
                     } catch (_: Exception) {
                     } finally {
                         latch.countDown()
@@ -172,13 +197,17 @@ class WebBridge(
                 val title = args.optString("title", "Oh My Notes")
                 val text = args.optString("text", "")
                 webView.post {
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_SUBJECT, title)
-                        putExtra(Intent.EXTRA_TEXT, text)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (destroyed.get()) return@post
+                    try {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, title)
+                            putExtra(Intent.EXTRA_TEXT, text)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(Intent.createChooser(intent, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (_: Exception) {
                     }
-                    context.startActivity(Intent.createChooser(intent, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
                 okEnvelope(JSONObject().put("shared", true))
             }
@@ -201,14 +230,18 @@ class WebBridge(
                 }
                 val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", canonFile)
                 webView.post {
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = mimeType
-                        putExtra(Intent.EXTRA_SUBJECT, title)
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (destroyed.get()) return@post
+                    try {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = mimeType
+                            putExtra(Intent.EXTRA_SUBJECT, title)
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(Intent.createChooser(intent, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (_: Exception) {
                     }
-                    context.startActivity(Intent.createChooser(intent, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
                 okEnvelope(JSONObject().put("shared", true))
             }
@@ -220,6 +253,7 @@ class WebBridge(
                     return errorEnvelope("invalid_arg", "Only http, https, and mailto links are supported")
                 }
                 webView.post {
+                    if (destroyed.get()) return@post
                     try {
                         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         context.startActivity(intent)
@@ -265,13 +299,19 @@ class WebBridge(
     }
 
     private fun deliverResult(callId: String, resultJson: String) {
+        if (destroyed.get()) return
         val js = "window.__OMN_RESOLVE__ && window.__OMN_RESOLVE__(${JSONObject.quote(callId)}, ${JSONObject.quote(resultJson)});"
         webView.post {
-            webView.evaluateJavascript(js, null)
+            if (!destroyed.get()) {
+                webView.evaluateJavascript(js, null)
+            }
         }
     }
 
+    fun isDestroyed(): Boolean = destroyed.get()
+
     fun shutdown() {
+        destroyed.set(true)
         executor.shutdown()
         syncExecutor.shutdown()
     }

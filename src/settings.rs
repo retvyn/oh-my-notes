@@ -367,9 +367,18 @@ pub(crate) fn show_lang(lang: Lang) {
 
 pub fn load() {
     *STAMP.lock().unwrap() = stamp();
-    let p = fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice::<Preferences>(&b).ok()).unwrap_or_default();
     #[cfg(test)]
-    let p = { let mut p = p; p.set_lang(Lang::En); p };
+    let p = {
+        let mut p = if std::env::var_os("OH_MY_NOTES_HOME").is_some() || std::env::var_os("OH_MY_NOTE_HOME").is_some() {
+            fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice::<Preferences>(&b).ok()).unwrap_or_default()
+        } else {
+            Preferences::default()
+        };
+        p.set_lang(Lang::En);
+        p
+    };
+    #[cfg(not(test))]
+    let p = fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice::<Preferences>(&b).ok()).unwrap_or_default();
     apply(p);
 }
 

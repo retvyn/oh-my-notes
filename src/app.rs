@@ -731,7 +731,10 @@ impl Workspace {
                 saved
             }).unwrap_or(true)
         });
-        if !quick { crate::settings::watch_themes(cx); }
+        if !quick {
+            crate::local_files::main_window_registered();
+            crate::settings::watch_themes(cx);
+        }
         crate::disk_poll::start(cx);
         crate::reminders::start(cx);
         let settings = store.settings();
@@ -2305,8 +2308,14 @@ impl Workspace {
     }
 
     fn adopt_external(&mut self, id: &str, doc: crate::model::Document, cx: &mut Context<Self>) {
+        if self.markdown_rest.as_ref().is_some_and(|p| self.store.same_file(&p.id, id)) {
+            self.markdown_rest = None;
+        }
         let core = crate::editor::core::Core::new(doc);
         let install = |w: &mut Self, cx: &mut Context<Self>| {
+            if w.markdown_rest.as_ref().is_some_and(|p| w.store.same_file(&p.id, id)) {
+                w.markdown_rest = None;
+            }
             if let Some(p) = &mut w.preview { p.core = core.clone(); }
             else if let Some(ed) = &w.editor { ed.update(cx, |e, cx| e.receive_markdown(&core, cx)); }
             w.save_task = None;
@@ -2348,6 +2357,8 @@ impl Workspace {
         for peer in Self::other_workspaces(cx) {
             if peer.read(cx).current.as_deref().is_some_and(|c| self.store.same_file(c, id)) {
                 peer.update(cx, install);
+            } else if peer.read(cx).markdown_rest.as_ref().is_some_and(|p| self.store.same_file(&p.id, id)) {
+                peer.update(cx, |w, _| { w.markdown_rest = None; });
             }
         }
         let mut parked = self.parked_editors(id);
@@ -3875,36 +3886,48 @@ impl Workspace {
         if self.current.as_deref() != Some(pending.id.as_str()) || self.editor.as_ref() != Some(&pending.editor) {
             return;
         }
-        if whole_doc.blocks.len() >= pending.first_blocks {
-            let tail: Vec<_> = whole_doc.blocks.into_iter().skip(pending.first_blocks).collect();
-            let tail_gaps: Vec<usize> = whole_gaps.into_iter().skip(pending.first_blocks).collect();
-            pending.editor.update(cx, |e, cx| {
-                let prefix_len = e.core.doc.blocks.len();
-                e.append_loaded_blocks(tail);
-                if e.markdown {
-                    e.tight_blocks.extend(crate::editor::tight_markdown_tail_blocks(
-                        &e.core.doc.blocks,
-                        prefix_len,
-                        &tail_gaps,
-                    ));
-                }
-                e.refresh_find(false, cx);
-                cx.notify();
-            });
-        } else {
-            let mut core = crate::editor::core::Core::new(whole_doc);
-            core.markdown = true;
-            pending.editor.update(cx, |e, cx| {
-                e.tight_blocks = crate::editor::tight_markdown_blocks(&core.doc.blocks, &whole_gaps);
-                e.receive_markdown(&core, cx);
-            });
+        match plan_markdown_rest(whole_doc.blocks.len(), pending.first_blocks, self.unsaved) {
+            MarkdownRestPlan::AppendTail => {
+                let tail: Vec<_> = whole_doc.blocks.into_iter().skip(pending.first_blocks).collect();
+                let tail_gaps: Vec<usize> = whole_gaps.into_iter().skip(pending.first_blocks).collect();
+                pending.editor.update(cx, |e, cx| {
+                    let prefix_len = e.core.doc.blocks.len();
+                    e.append_loaded_blocks(tail);
+                    if e.markdown {
+                        e.tight_blocks.extend(crate::editor::tight_markdown_tail_blocks(
+                            &e.core.doc.blocks,
+                            prefix_len,
+                            &tail_gaps,
+                        ));
+                    }
+                    e.refresh_find(false, cx);
+                    cx.notify();
+                });
+            }
+            MarkdownRestPlan::ReplaceWhole => {
+                let mut core = crate::editor::core::Core::new(whole_doc);
+                core.markdown = true;
+                pending.editor.update(cx, |e, cx| {
+                    e.tight_blocks = crate::editor::tight_markdown_blocks(&core.doc.blocks, &whole_gaps);
+                    e.receive_markdown(&core, cx);
+                });
+            }
+            MarkdownRestPlan::KeepEdited => {
+                pending.editor.update(cx, |e, cx| {
+                    e.refresh_find(false, cx);
+                    cx.notify();
+                });
+            }
         }
         let core = pending.editor.read(cx).core.clone();
         for ed in self.parked_editors(&pending.id) {
             ed.update(cx, |e, cx| e.receive_markdown(&core, cx));
         }
         for pw in Self::other_workspaces(cx) {
-            let (cur_ed, parked) = pw.read_with(cx, |w, _| {
+            let (cur_ed, parked) = pw.update(cx, |w, _| {
+                if w.markdown_rest.as_ref().is_some_and(|p| w.store.same_file(&p.id, &pending.id)) {
+                    w.markdown_rest = None;
+                }
                 let cur = w.editor.clone().filter(|_| w.preview.is_none() && w.current.as_deref().is_some_and(|c| w.store.same_file(c, &pending.id)));
                 (cur, w.parked_editors(&pending.id))
             });
@@ -5261,6 +5284,23 @@ pub(crate) fn resolve_workspace_escape_bubble(s: WorkspaceEscapeBubble) -> Works
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkdownRestPlan {
+    AppendTail,
+    ReplaceWhole,
+    KeepEdited,
+}
+
+fn plan_markdown_rest(whole_blocks: usize, first_blocks: usize, unsaved: bool) -> MarkdownRestPlan {
+    if whole_blocks >= first_blocks {
+        MarkdownRestPlan::AppendTail
+    } else if unsaved {
+        MarkdownRestPlan::KeepEdited
+    } else {
+        MarkdownRestPlan::ReplaceWhole
+    }
+}
+
 #[cfg(test)]
 mod empty_pane_and_escape_tests {
     use super::{
@@ -5372,5 +5412,15 @@ mod empty_pane_and_escape_tests {
             }),
             A::LeaveFocus
         );
+    }
+
+    #[test]
+    fn markdown_rest_plan_preserves_unsaved_edits_when_whole_doc_shrinks() {
+        use super::{MarkdownRestPlan as P, plan_markdown_rest};
+        assert_eq!(plan_markdown_rest(120, 50, false), P::AppendTail);
+        assert_eq!(plan_markdown_rest(120, 50, true), P::AppendTail);
+        assert_eq!(plan_markdown_rest(50, 50, true), P::AppendTail);
+        assert_eq!(plan_markdown_rest(40, 50, false), P::ReplaceWhole);
+        assert_eq!(plan_markdown_rest(40, 50, true), P::KeepEdited);
     }
 }

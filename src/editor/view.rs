@@ -112,7 +112,7 @@ pub enum Menu {
 pub type BoundsMap = Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScrollIntent { RevealCaret, PreserveViewport }
+pub(crate) enum ScrollIntent { RevealCaret, PreserveViewport }
 
 thread_local! {
     static SHARED_COPIED_FORMAT: RefCell<Option<core::CopiedFormat>> = const { RefCell::new(None) };
@@ -198,7 +198,6 @@ pub struct Editor {
     pub hover_clipped: bool,
     pub typing: bool,
     pub handle_targets: Vec<BlockId>,
-    pub callout_zone: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     pub caret_visible: bool,
     blink: Option<Task<()>>,
     pub goal_x: Option<Pixels>,
@@ -206,7 +205,6 @@ pub struct Editor {
     pub(super) caret_row_end: Option<(BlockId, usize)>,
     pub slash: Option<Slash>,
     pub menu: Option<Menu>,
-    pub menu_hovered: bool,
     pub toolbar_hidden: bool,
     pub focus_mode: bool,
     pub pointer_hidden: bool,
@@ -587,7 +585,6 @@ impl Editor {
             hover_clipped: false,
             typing: false,
             handle_targets: vec![],
-            callout_zone: Rc::default(),
             caret_visible: true,
             blink: None,
             goal_x: None,
@@ -595,7 +592,6 @@ impl Editor {
             caret_row_end: None,
             slash: None,
             menu: None,
-            menu_hovered: false,
             toolbar_hidden: false,
             focus_mode: false,
             pointer_hidden: false,
@@ -745,7 +741,7 @@ impl Editor {
             Some((Pos::new(u.id, off), u.scope))
         };
         let (Some((anchor, a)), Some((head, h))) = (pos(at[0], at[1]), pos(at[2], at[3])) else { return };
-        self.core.sel = if a == h { Selection { anchor, head } } else { Selection::caret(head) };
+        self.core.set_single_sel(if a == h { Selection { anchor, head } } else { Selection::caret(head) });
     }
 
     pub fn restart_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -793,7 +789,7 @@ impl Editor {
         let head = remap(self.core.sel.head);
         let anchor = if self.core.sel.is_collapsed() { head } else { remap(self.core.sel.anchor) };
         let scope = |p: Pos| new_units.iter().find(|u| u.id == p.block).and_then(|u| u.scope);
-        self.core.sel = if scope(anchor) == scope(head) { Selection { anchor, head } } else { Selection::caret(head) };
+        self.core.set_single_sel(if scope(anchor) == scope(head) { Selection { anchor, head } } else { Selection::caret(head) });
         self.restore_top = self.scroll_top();
         self.receive_document(next, cx);
     }
@@ -1014,7 +1010,6 @@ impl Editor {
 
     pub fn close_menu_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        self.menu_hovered = false;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1303,7 +1298,7 @@ impl Editor {
         if self.markdown && !menus::markdown_ok(kind) { return; }
         if let Some(s) = self.slash.take() {
             let end = self.core.sel.head.offset.max(s.start);
-            self.core.sel = Selection { anchor: Pos::new(s.block, s.trigger), head: Pos::new(s.block, end) };
+            self.core.set_single_sel(Selection { anchor: Pos::new(s.block, s.trigger), head: Pos::new(s.block, end) });
             self.core.delete_selection();
         }
         if let Some(Menu::Block { block, sub: Some(BlockSub::Add(_)) }) = self.menu {
@@ -1316,7 +1311,7 @@ impl Editor {
         }
         if let Some(Menu::Add { block, .. }) = self.menu {
             self.core.clear_block_sel();
-            self.core.sel = Selection::caret(Pos::new(block, 0));
+            self.core.set_single_sel(Selection::caret(Pos::new(block, 0)));
         }
         self.menu = None;
         self.hover = None;
@@ -1337,7 +1332,7 @@ impl Editor {
             _ => None,
         };
         if let Some(k) = turn {
-            if empty || id == TITLE && false {
+            if empty {
                 self.core.turn_into(&[id], k);
             } else {
                 let container = matches!(k, BlockKind::Quote | BlockKind::Callout { .. });
@@ -1508,7 +1503,7 @@ impl Editor {
         });
         self.core.clear_block_sel();
         self.core.break_coalescing();
-        self.core.sel = Selection { anchor: p, head: Pos::new(p.block, p.offset + core::EQUATION.len()) };
+        self.core.set_single_sel(Selection { anchor: p, head: Pos::new(p.block, p.offset + core::EQUATION.len()) });
         self.dragging = false;
         self.menu = Some(Menu::Equation { block: p.block, offset: p.offset });
         self.focus_equation_field(8, window, cx);
@@ -1528,7 +1523,7 @@ impl Editor {
         let Some(Menu::Equation { block, offset }) = self.menu.take() else { return };
         self.core.break_coalescing();
         let o = if after { offset + core::EQUATION.len() } else { offset };
-        self.core.sel = Selection::caret(Pos::new(block, o));
+        self.core.set_single_sel(Selection::caret(Pos::new(block, o)));
         window.focus(&self.focus, cx);
         self.restart_blink(window, cx);
         cx.notify();
@@ -1589,7 +1584,6 @@ impl Editor {
         self.core.clear_block_sel();
         self.core.cell_sel = None;
         self.menu = None;
-        self.menu_hovered = false;
         self.slash = None;
         self.dismiss_mark_bar();
         self.hide_link_card(cx);
@@ -1608,7 +1602,6 @@ impl Editor {
 
     pub(super) fn keep_code_preview_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        self.menu_hovered = false;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1627,7 +1620,9 @@ impl Editor {
         self.md_preview_hold = hold_md.then_some(block);
         if hold_md {
             if !self.core.sel.is_collapsed() {
-                self.core.sel = Selection::caret(self.core.sel.head);
+                self.core.set_single_sel(Selection::caret(self.core.sel.head));
+            } else {
+                self.core.clear_extra_cursors();
             }
             self.vim_enter_normal_for_hold(cx);
         }
@@ -2541,6 +2536,7 @@ impl Editor {
             let n = if text[ls..].starts_with('\t') { 1 } else { text[ls..].chars().take(w).take_while(|c| *c == ' ').count() };
             if n > 0 {
                 self.core.checkpoint(core::EditKind::Other);
+                self.core.clear_extra_cursors();
                 self.core.text_mut(h.block).unwrap().replace(ls..ls + n, &RichText::default());
                 self.core.sel = Selection::caret(Pos::new(h.block, h.offset.saturating_sub(n).max(ls)));
             }
@@ -2735,7 +2731,8 @@ impl Editor {
             EditorEscapeStep::ClearExtraCursors => {
                 self.core.clear_extra_cursors();
                 self.toolbar_hidden = true;
-                self.changed(window, cx);
+                let intent = escape_step_scroll_intent(step, keep_md_preview, self.md_preview_held());
+                self.changed_with_scroll(intent, window, cx);
                 return;
             }
             EditorEscapeStep::Base(action) => action,
@@ -3653,10 +3650,14 @@ impl Editor {
     }
 
     fn pos_at(&self, p: Point<Pixels>) -> Option<(Pos, bool)> {
-        let us = self.core.units();
         let atomic = {
             let bb = self.block_bounds.borrow();
-            us.iter().filter(|u| !u.text).find(|u| bb.get(&u.id).is_some_and(|b| b.contains(&p))).map(|u| u.id)
+            bb.iter()
+                .filter(|(_, b)| b.contains(&p))
+                .find_map(|(&id, _)| {
+                    let b = self.core.block(id)?;
+                    (!b.kind.has_text() && !b.kind.is_container() && !matches!(b.kind, BlockKind::Table(_))).then_some(id)
+                })
         };
         if let Some(id) = atomic {
             return Some((Pos::new(id, 0), false));
@@ -3664,7 +3665,7 @@ impl Editor {
         let pinned = self.tables.stuck.borrow().iter().find(|(_, b)| b.contains(&p)).map(|(t, _)| *t);
         let ids: Vec<BlockId> = match pinned.and_then(|t| self.core.table(t)) {
             Some(t) => super::table::first_row_text(t),
-            None => us.iter().filter(|u| u.text).map(|u| u.id).collect(),
+            None => self.cache.borrow().keys().copied().filter(|&id| id == TITLE || self.core.text_of(id).is_some()).collect(),
         };
         let clips: HashMap<BlockId, Bounds<Pixels>> = self
             .code_hscroll
@@ -3686,11 +3687,37 @@ impl Editor {
             && let Some(t) = self.core.table(table)
         {
             let (r, c) = t.origin(if pinned == Some(table) { 0 } else { r }, c);
-            let cell_ids: Vec<_> = ids.iter().copied().filter(|id| self.core.cell_of(*id) == Some((table, r, c))).collect();
+            let mut cell_ids = Vec::new();
+            fn collect_cell_text(blocks: &[Block], out: &mut Vec<BlockId>) {
+                let mut hide_below: Option<u8> = None;
+                for b in blocks {
+                    if let Some(level) = hide_below {
+                        match b.kind {
+                            BlockKind::Heading { level: l, .. } if l <= level => hide_below = None,
+                            _ => continue,
+                        }
+                    }
+                    if b.kind.has_text() {
+                        out.push(b.id);
+                        if let BlockKind::Heading { level, .. } = b.kind && b.folded {
+                            hide_below = Some(level);
+                        }
+                        if !b.folded && !b.children.is_empty() {
+                            collect_cell_text(&b.children, out);
+                        }
+                    } else if b.kind.is_container() && !b.children.is_empty() {
+                        collect_cell_text(&b.children, out);
+                    }
+                }
+            }
+            if let Some(cell) = t.rows.get(r).and_then(|row| row.get(c)) {
+                collect_cell_text(&cell.blocks, &mut cell_ids);
+            }
             if let Some((cell_pos, cell_row_end)) = hit_test(&self.cache, p, &cell_ids) {
-                let last = cell_ids.iter().rev().find(|id| self.cache.borrow().contains_key(id)).copied();
+                let cache = self.cache.borrow();
+                let last = cell_ids.iter().rev().find(|id| cache.contains_key(id)).copied();
                 (pos, at_row_end) = if let Some(id) = last
-                    && self.cache.borrow().get(&id).is_some_and(|l| p.y > l.bounds.bottom())
+                    && cache.get(&id).is_some_and(|l| p.y > l.bounds.bottom())
                 {
                     (Pos::new(id, self.core.len_of(id)), false)
                 } else {
@@ -3721,7 +3748,6 @@ impl Editor {
         self.hide_peek(cx);
         self.reminder_blur(window, cx);
         self.menu = None;
-        self.menu_hovered = false;
         self.slash = None;
         if self.ai_rewrite.read(cx).is_open() {
             self.ai_rewrite.update(cx, |p, cx| p.close(cx));
@@ -3829,7 +3855,6 @@ impl Editor {
         window.focus(&self.focus, cx);
         self.menu = None;
         self.spell.menu = None;
-        self.menu_hovered = false;
         self.slash = None;
         self.finish_marked();
         self.hide_link_card(cx);
@@ -4232,10 +4257,9 @@ impl Editor {
     pub fn open_block_menu(&mut self, block: BlockId, add: bool, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.slash = None;
-        self.menu_hovered = false;
         if add {
             self.core.clear_block_sel();
-            self.core.sel = Selection::caret(Pos::new(block, 0));
+            self.core.set_single_sel(Selection::caret(Pos::new(block, 0)));
             self.menu = Some(Menu::Add { block, selected: usize::MAX });
             self.size_pick = (0, 0);
             self.slash_scroll.set_offset(Point::default());
@@ -4272,7 +4296,7 @@ impl Editor {
             }
             BlockAct::Json(f) => {
                 self.core.block_sel = None;
-                self.core.sel = Selection::caret(Pos::new(block, 0));
+                self.core.set_single_sel(Selection::caret(Pos::new(block, 0)));
                 return self.format_json(f, window, cx);
             }
             BlockAct::Comment => {
@@ -4324,7 +4348,7 @@ impl Editor {
                 let sel = self.core.sel;
                 if sel.anchor.block != block || sel.head.block != block {
                     let end = self.core.text_of(block).map_or(0, |t| t.len());
-                    self.core.sel = Selection::caret(Pos::new(block, end));
+                    self.core.set_single_sel(Selection::caret(Pos::new(block, end)));
                 }
             }
             BlockAct::HeaderRow => self.core.table_toggle_header_row(block),
@@ -4345,7 +4369,7 @@ impl Editor {
     pub fn scroll_to_block(&mut self, id: BlockId, cx: &mut Context<Self>) {
         self.reveal = Some((super::render::Reveal::Block(id), 0));
         if let Some(u) = self.core.units().iter().find(|u| u.id == id) {
-            self.core.sel = Selection::caret(Pos::new(u.id, 0));
+            self.core.set_single_sel(Selection::caret(Pos::new(u.id, 0)));
         }
         cx.notify();
     }
@@ -4546,7 +4570,7 @@ impl EntityInputHandler for Editor {
                 (r != rep).then_some(r)
             })
         {
-            self.core.sel = Selection { anchor: Pos::new(head, r.start), head: Pos::new(head, r.end) };
+            self.core.set_single_sel(Selection { anchor: Pos::new(head, r.start), head: Pos::new(head, r.end) });
         }
         self.type_text(text, window, cx);
     }
@@ -4707,7 +4731,7 @@ fn is_previewable_md_code_in(core: &Core, id: BlockId) -> bool {
     })
 }
 
-fn md_preview_escape_target_in(core: &Core, read_only: bool, md_preview_hold: Option<BlockId>) -> Option<BlockId> {
+pub(crate) fn md_preview_escape_target_in(core: &Core, read_only: bool, md_preview_hold: Option<BlockId>) -> Option<BlockId> {
     if read_only || core.in_block_mode() || core.cell_sel.is_some() {
         return None;
     }
@@ -4723,6 +4747,20 @@ fn escape_scroll_intent(action: EditorEscapeAction, keep_md_preview: bool, still
         ScrollIntent::PreserveViewport
     } else {
         ScrollIntent::RevealCaret
+    }
+}
+
+pub(crate) fn escape_step_scroll_intent(step: EditorEscapeStep, keep_md_preview: bool, still_held: bool) -> ScrollIntent {
+    match step {
+        EditorEscapeStep::CloseAiRewrite | EditorEscapeStep::CancelFormatPainter => ScrollIntent::PreserveViewport,
+        EditorEscapeStep::ClearExtraCursors => {
+            if keep_md_preview && still_held {
+                ScrollIntent::PreserveViewport
+            } else {
+                ScrollIntent::RevealCaret
+            }
+        }
+        EditorEscapeStep::Base(action) => escape_scroll_intent(action, keep_md_preview, still_held),
     }
 }
 
@@ -4779,12 +4817,15 @@ fn autodetect_code_lang_in(core: &mut Core, target: Option<BlockId>, hint: Optio
         .filter(|l| !l.trim().is_empty() && !l.eq_ignore_ascii_case(fdl_core::lang::PLAIN))
         .or_else(|| fdl_core::lang::detect(&text).map(str::to_string));
     let Some(detected) = detected else { return };
-    if let Some(b) = core.block_mut(id)
-        && let BlockKind::Code { lang, raw, .. } = &mut b.kind
-        && !lang.eq_ignore_ascii_case(&detected)
-    {
-        *raw = false;
-        *lang = detected;
+    let needs_change = matches!(core.kind_of(id), Some(BlockKind::Code { lang, .. }) if !lang.eq_ignore_ascii_case(&detected));
+    if needs_change {
+        core.checkpoint(crate::editor::core::EditKind::Other);
+        if let Some(b) = core.block_mut(id)
+            && let BlockKind::Code { lang, raw, .. } = &mut b.kind
+        {
+            *raw = false;
+            *lang = detected;
+        }
     }
 }
 
@@ -5730,14 +5771,14 @@ pub(crate) fn resolve_editor_escape(state: EditorEscapeState) -> EditorEscapeAct
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EditorEscapeStep {
+pub(crate) enum EditorEscapeStep {
     Base(EditorEscapeAction),
     CloseAiRewrite,
     CancelFormatPainter,
     ClearExtraCursors,
 }
 
-fn resolve_editor_escape_with_pro(
+pub(crate) fn resolve_editor_escape_with_pro(
     state: EditorEscapeState,
     ai_rewrite: bool,
     format_painter: bool,
@@ -5895,10 +5936,10 @@ mod code_hscroll_tests {
 #[cfg(test)]
 mod wave3_wiring_tests {
     use super::{
-        EditorEvent, embed_to_inline_in_core, inline_to_embed_in_core, resize_embed_height_in_core,
-        switch_embed_view_in_core,
+        EditorEscapeAction, EditorEscapeState, EditorEscapeStep, ScrollIntent, embed_to_inline_in_core,
+        escape_step_scroll_intent, inline_to_embed_in_core, md_preview_escape_target_in,
+        resize_embed_height_in_core, resolve_editor_escape_with_pro, switch_embed_view_in_core,
     };
-    use crate::ai_rewrite::AiRewriteEvent;
     use crate::editor::core::{Core, Pos, Selection};
     use crate::editor::embed::{EmbedUi, slash_embed_item};
     use crate::editor::menus::{SLASH_ITEMS, SlashKind, filter_slash};
@@ -6054,16 +6095,52 @@ mod wave3_wiring_tests {
     }
 
     #[test]
-    fn ai_rewrite_open_settings_event_routes_to_agents_page() {
-        let map_event = |ev: AiRewriteEvent| match ev {
-            AiRewriteEvent::OpenSettings => Some(EditorEvent::OpenAiSettings),
-            AiRewriteEvent::Accept { .. }
-            | AiRewriteEvent::InsertBelow { .. }
-            | AiRewriteEvent::Copied
-            | AiRewriteEvent::Closed => None,
-        };
-        assert!(matches!(map_event(AiRewriteEvent::OpenSettings), Some(EditorEvent::OpenAiSettings)));
-        assert!(map_event(AiRewriteEvent::Closed).is_none());
-        assert_eq!(crate::settings::Page::Agents, crate::settings::Page::Agents);
+    fn escape_with_pro_preserves_md_preview_across_extra_cursors_and_prioritizes_layers() {
+        let doc = crate::docxml::parse("<title>T</title>\n<pre lang=\"markdown\"><code># Heading\n\nBody</code></pre>\n<p>next</p>\n").unwrap();
+        let mut core = Core::new(doc);
+        let md_id = core.doc.blocks[0].id;
+        let next_id = core.doc.blocks[1].id;
+        core.sel = Selection::caret(Pos::new(md_id, 0));
+        core.extra_sels.push(Selection::caret(Pos::new(next_id, 0)));
+        assert!(core.has_extra_cursors());
+
+        let clean = EditorEscapeState::default();
+        assert_eq!(
+            resolve_editor_escape_with_pro(EditorEscapeState { lightbox: true, ..clean }, true, true, true),
+            EditorEscapeStep::Base(EditorEscapeAction::CloseLightbox)
+        );
+        assert_eq!(
+            resolve_editor_escape_with_pro(clean, true, true, true),
+            EditorEscapeStep::CloseAiRewrite
+        );
+        assert_eq!(
+            resolve_editor_escape_with_pro(EditorEscapeState { mention: true, ..clean }, false, true, true),
+            EditorEscapeStep::Base(EditorEscapeAction::CloseMention)
+        );
+        assert_eq!(
+            resolve_editor_escape_with_pro(clean, false, true, true),
+            EditorEscapeStep::CancelFormatPainter
+        );
+
+        let held = Some(md_id);
+        let step = resolve_editor_escape_with_pro(
+            EditorEscapeState {
+                md_code_previewable: md_preview_escape_target_in(&core, false, held).is_some(),
+                ..clean
+            },
+            false,
+            false,
+            core.has_extra_cursors(),
+        );
+        assert_eq!(step, EditorEscapeStep::ClearExtraCursors);
+        assert!(core.clear_extra_cursors());
+        assert!(!core.has_extra_cursors());
+        assert_eq!(escape_step_scroll_intent(step, true, held.is_some()), ScrollIntent::PreserveViewport);
+        assert_eq!(escape_step_scroll_intent(step, false, false), ScrollIntent::RevealCaret);
+        assert_eq!(escape_step_scroll_intent(step, true, false), ScrollIntent::RevealCaret);
+        assert_eq!(
+            escape_step_scroll_intent(EditorEscapeStep::CancelFormatPainter, false, false),
+            ScrollIntent::PreserveViewport
+        );
     }
 }

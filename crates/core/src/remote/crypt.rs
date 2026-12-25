@@ -6,9 +6,36 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
-use std::sync::Mutex;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use zeroize::Zeroizing;
+
+const MAX_KDF_CACHE: usize = 64;
+static KDF_CACHE: LazyLock<Mutex<HashMap<[u8; 32], DerivedKeys>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn kdf_cache_key(passphrase: &str, salt: &[u8], params: KdfParams) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"omn-e2ee-v1-kdf-cache\0");
+    h.update((passphrase.len() as u64).to_le_bytes());
+    h.update(passphrase.as_bytes());
+    h.update((salt.len() as u64).to_le_bytes());
+    h.update(salt);
+    h.update(params.m_kib.to_le_bytes());
+    h.update(params.t_cost.to_le_bytes());
+    h.update(params.p_cost.to_le_bytes());
+    h.finalize().into()
+}
+
+fn is_not_found_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("http 404")
+        || lower.contains("not_found")
+        || lower.contains("not found")
+        || lower.contains("nosuchkey")
+        || lower.contains("itemnotfound")
+        || lower.contains("missing ")
+}
 
 pub const CRYPT_HEADER_KEY: &str = ".omn-crypt.json";
 const CONTENT_MAGIC: &[u8; 6] = b"OMNE1\0";
@@ -80,6 +107,10 @@ impl DerivedKeys {
             return Err("encryption salt is too short".to_string());
         }
         params.validate()?;
+        let cache_key = kdf_cache_key(passphrase, salt, params);
+        if let Some(cached) = KDF_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned() {
+            return Ok(Self { encrypt_filenames, ..cached });
+        }
         let ap = argon2::Params::new(params.m_kib, params.t_cost, params.p_cost, Some(32))
             .map_err(|e| format!("invalid Argon2id params: {e}"))?;
         let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, ap);
@@ -99,7 +130,15 @@ impl DerivedKeys {
         let mut mac = <HmacSha256 as Mac>::new_from_slice(&*check_key).expect("HMAC key");
         mac.update(b"omn-e2ee-v1-check");
         let check_hex = hex_lower(&mac.finalize().into_bytes());
-        Ok(Self { content, name, check_hex, encrypt_filenames })
+        let derived = Self { content, name, check_hex, encrypt_filenames };
+        {
+            let mut cache = KDF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= MAX_KDF_CACHE {
+                cache.clear();
+            }
+            cache.insert(cache_key, derived.clone());
+        }
+        Ok(derived)
     }
 }
 
@@ -340,6 +379,15 @@ impl<B: RemoteBackend> EncryptedBackend<B> {
         if let Some(k) = self.keys.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             return Ok(k);
         }
+        match self.inner.get_object(CRYPT_HEADER_KEY) {
+            Ok(bytes) => {
+                let derived = self.verify_header(&bytes)?;
+                *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = Some(derived.clone());
+                return Ok(derived);
+            }
+            Err(e) if !is_not_found_error(&e) => return Err(e),
+            Err(_) => {}
+        }
         let objects = self.inner.list_objects()?;
         let has_header = objects.iter().any(|o| o.key.trim_start_matches('/') == CRYPT_HEADER_KEY);
         let derived = if has_header {
@@ -369,8 +417,11 @@ impl<B: RemoteBackend> EncryptedBackend<B> {
                 let bytes = serde_json::to_vec_pretty(&header)
                     .map_err(|e| format!("serialize encryption header: {e}"))?;
                 self.inner.put_object(CRYPT_HEADER_KEY, &bytes)?;
+                let canonical_bytes = self.inner.get_object(CRYPT_HEADER_KEY)?;
+                self.verify_header(&canonical_bytes)?
+            } else {
+                derived
             }
-            derived
         };
         if allow_init || has_header {
             *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = Some(derived.clone());
@@ -645,5 +696,66 @@ mod tests {
         assert!(!sealed.contains("ohmynote-sync-config\""));
         assert_eq!(open_bundle("bundle-pass-123", &sealed).unwrap(), payload);
         assert!(open_bundle("wrong-pass", &sealed).is_err());
+    }
+
+    #[test]
+    fn ensure_keys_fetches_header_directly_caches_kdf_and_adopts_canonical_manifest() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct CountingRaceBackend {
+            inner: MemBackend,
+            list_calls: Arc<AtomicUsize>,
+            override_header: Arc<Mutex<Option<Vec<u8>>>>,
+        }
+
+        impl RemoteBackend for CountingRaceBackend {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_objects()
+            }
+            fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel_path) }
+            fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                if rel_path == CRYPT_HEADER_KEY
+                    && let Some(winner) = self.override_header.lock().unwrap().take()
+                {
+                    return self.inner.put_object(rel_path, &winner);
+                }
+                self.inner.put_object(rel_path, bytes)
+            }
+            fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                if rel_path == CRYPT_HEADER_KEY
+                    && let Some(winner) = self.override_header.lock().unwrap().take()
+                {
+                    return self.inner.put_object_with_mtime(rel_path, &winner, mtime_ms);
+                }
+                self.inner.put_object_with_mtime(rel_path, bytes, mtime_ms)
+            }
+            fn delete_object(&self, rel_path: &str) -> Result<(), String> { self.inner.delete_object(rel_path) }
+            fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { self.inner.head_mtime(rel_path) }
+        }
+
+        let winner_raw = MemBackend::default();
+        let winner_enc = EncryptedBackend::with_params(winner_raw.clone(), "race-pass", true, KdfParams::fast_for_test()).unwrap();
+        winner_enc.put_object("seed.md", b"winner").unwrap();
+        let winner_header = winner_raw.get_object(CRYPT_HEADER_KEY).unwrap();
+
+        let shared = CountingRaceBackend {
+            inner: MemBackend::default(),
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            override_header: Arc::new(Mutex::new(Some(winner_header.clone()))),
+        };
+        let dev_a = EncryptedBackend::with_params(shared.clone(), "race-pass", true, KdfParams::fast_for_test()).unwrap();
+        dev_a.put_object("a.md", b"from a").unwrap();
+        assert_eq!(shared.inner.get_object(CRYPT_HEADER_KEY).unwrap(), winner_header);
+
+        let dev_b = EncryptedBackend::with_params(shared.clone(), "race-pass", true, KdfParams::fast_for_test()).unwrap();
+        shared.list_calls.store(0, Ordering::SeqCst);
+        let listed = dev_b.list_objects().unwrap();
+        assert_eq!(shared.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, "a.md");
+        assert_eq!(dev_b.get_object("a.md").unwrap(), b"from a");
     }
 }

@@ -84,52 +84,6 @@ pub struct EntryDto {
     pub word_count: usize,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocumentDto {
-    pub id: String,
-    pub title: String,
-    pub icon: Option<String>,
-    pub kind: String,
-    pub markdown: bool,
-    pub read_only: bool,
-    pub lossless_editable: bool,
-    pub read_only_reason: Option<String>,
-    pub locked: bool,
-    pub pinned: bool,
-    pub parent_id: Option<String>,
-    pub rel: String,
-    pub modified: u64,
-    pub markdown_body: String,
-    pub blocks: Vec<BlockDto>,
-    pub outline: Vec<OutlineItemDto>,
-    pub word_count: usize,
-    pub char_count: usize,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BlockDto {
-    pub index: usize,
-    pub kind: String,
-    pub level: Option<u8>,
-    pub text: String,
-    pub done: Option<bool>,
-    pub lang: Option<String>,
-    pub src: Option<String>,
-    pub resolved_path: Option<String>,
-    pub depth: usize,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OutlineItemDto {
-    pub block_index: usize,
-    pub level: u8,
-    pub text: String,
-    pub line_index: usize,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoverDto {
@@ -167,9 +121,11 @@ pub struct RichMarksDto {
     pub annotation_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline: Option<RichInlineDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RichInlineDto {
     pub kind: String,
@@ -181,6 +137,14 @@ pub struct RichInlineDto {
     pub href: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub should_notify: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole_day: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_xml: Option<String>,
 }
@@ -231,7 +195,7 @@ fn default_header_rows() -> usize {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RichBlockDto {
     pub id: String,
@@ -250,6 +214,8 @@ pub struct RichBlockDto {
     pub level: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_auto: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,6 +264,8 @@ pub struct RichBlockDto {
     pub raw_tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_xml: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -597,18 +565,6 @@ pub struct SearchHitDto {
     pub rel: String,
     pub snippet: String,
     pub match_count: usize,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocStatsDto {
-    pub id: String,
-    pub word_count: usize,
-    pub char_count: usize,
-    pub block_count: usize,
-    pub created: u64,
-    pub modified: u64,
-    pub format: String,
 }
 
 #[derive(Debug, Serialize)]

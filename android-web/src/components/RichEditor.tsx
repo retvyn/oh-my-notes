@@ -22,7 +22,17 @@ import {
   IconUndo,
 } from '../icons';
 import type { CoverDto, RichBlockDto, RichDocumentDto, RichRunDto } from '../types';
-import { cloneBlocks, createBlock, domToRuns, runsPlainText, runsToHtml } from './RichTextUtils';
+import {
+  cloneBlocks,
+  createBlock,
+  domToRuns,
+  runsPlainText,
+  runsToHtml,
+  sanitizeColorToken,
+  sanitizeLinkHref,
+  sanitizeSvg,
+} from './RichTextUtils';
+import { ModalShell } from './StudioModals';
 
 const CODE_LANGS = [
   'Plain Text',
@@ -42,6 +52,7 @@ const CODE_LANGS = [
 
 interface EditableSpanProps {
   runs: RichRunDto[];
+  syncVersion?: number;
   placeholder?: string;
   className?: string;
   readOnly?: boolean;
@@ -56,6 +67,7 @@ interface EditableSpanProps {
 
 const EditableSpan: React.FC<EditableSpanProps> = ({
   runs,
+  syncVersion = 0,
   placeholder,
   className,
   readOnly,
@@ -69,11 +81,19 @@ const EditableSpan: React.FC<EditableSpanProps> = ({
 }) => {
   const localRef = useRef<HTMLDivElement | null>(null);
   const lastHtmlRef = useRef<string>('');
+  const lastSyncRef = useRef<number>(syncVersion);
   const desiredHtml = useMemo(() => runsToHtml(runs), [runs]);
 
   useEffect(() => {
     const el = localRef.current;
     if (!el) return;
+    const forced = syncVersion !== lastSyncRef.current;
+    if (forced) {
+      lastSyncRef.current = syncVersion;
+      el.innerHTML = desiredHtml;
+      lastHtmlRef.current = desiredHtml;
+      return;
+    }
     if (desiredHtml !== lastHtmlRef.current && document.activeElement !== el) {
       el.innerHTML = desiredHtml;
       lastHtmlRef.current = desiredHtml;
@@ -81,7 +101,7 @@ const EditableSpan: React.FC<EditableSpanProps> = ({
       el.innerHTML = desiredHtml;
       lastHtmlRef.current = desiredHtml;
     }
-  }, [desiredHtml]);
+  }, [desiredHtml, syncVersion]);
 
   useEffect(() => {
     const el = localRef.current;
@@ -165,25 +185,32 @@ const MermaidBlockView: React.FC<MermaidBlockViewProps> = ({
   const [mode, setMode] = useState<'diagram' | 'code'>('diagram');
   const [svg, setSvg] = useState<string>('');
   const [err, setErr] = useState<string | null>(null);
+  const [loading, setLoading] = useState<boolean>(false);
 
   useEffect(() => {
     let alive = true;
     if (!source.trim()) {
       setSvg('');
       setErr(null);
+      setLoading(false);
       return;
     }
+    setLoading(true);
     const timer = window.setTimeout(() => {
       api
         .renderMermaid(source, isDark, 680)
         .then((res) => {
           if (!alive) return;
-          setSvg(res.svg);
-          setErr(null);
+          const clean = sanitizeSvg(res.svg);
+          setSvg(clean);
+          setErr(clean ? null : 'Unable to render diagram');
+          setLoading(false);
         })
         .catch((e) => {
           if (!alive) return;
+          setSvg('');
           setErr(e instanceof Error ? e.message : String(e));
+          setLoading(false);
         });
     }, 180);
     return () => {
@@ -221,8 +248,10 @@ const MermaidBlockView: React.FC<MermaidBlockViewProps> = ({
             <div dangerouslySetInnerHTML={{ __html: svg }} style={{ width: '100%', textAlign: 'center' }} />
           ) : err ? (
             <div style={{ color: 'var(--danger)', fontSize: 13, padding: 8 }}>{err}</div>
-          ) : (
+          ) : loading ? (
             <div style={{ color: 'var(--ink-muted)', fontSize: 13 }}>Rendering diagram…</div>
+          ) : (
+            <div style={{ color: 'var(--ink-muted)', fontSize: 13 }}>Empty diagram</div>
           )}
         </div>
       ) : (
@@ -241,6 +270,7 @@ const MermaidBlockView: React.FC<MermaidBlockViewProps> = ({
 
 export interface RichEditorProps {
   doc: RichDocumentDto;
+  docSyncNonce: number;
   dict: Dict;
   isDark: boolean;
   haptics: boolean;
@@ -248,14 +278,17 @@ export interface RichEditorProps {
   railCollapsed: boolean;
   inspectorOpen: boolean;
   onDocUpdated: (next: RichDocumentDto) => void;
+  onOpenDoc?: (id: string) => void;
   onSaveStatus: (status: 'saved' | 'saving' | 'unsaved') => void;
   onToast: (msg: string) => void;
   onRequestPrompt: (title: string, initial: string, onSubmit: (val: string) => void) => void;
-  registerFlush: (fn: () => void) => void;
+  registerFlush: (fn: () => Promise<void> | void) => void;
+  registerCancelPending: (fn: () => void) => void;
 }
 
 export const RichEditor: React.FC<RichEditorProps> = ({
   doc,
+  docSyncNonce,
   dict,
   isDark,
   haptics,
@@ -263,10 +296,12 @@ export const RichEditor: React.FC<RichEditorProps> = ({
   railCollapsed,
   inspectorOpen,
   onDocUpdated,
+  onOpenDoc,
   onSaveStatus,
   onToast,
   onRequestPrompt,
   registerFlush,
+  registerCancelPending,
 }) => {
   const [title, setTitle] = useState(doc.title);
   const [icon, setIcon] = useState<string | null>(doc.icon);
@@ -289,8 +324,10 @@ export const RichEditor: React.FC<RichEditorProps> = ({
   const [undoStack, setUndoStack] = useState<RichBlockDto[][]>([]);
   const [redoStack, setRedoStack] = useState<RichBlockDto[][]>([]);
   const [justAddedId, setJustAddedId] = useState<string | null>(null);
+  const [domSyncVersion, setDomSyncVersion] = useState(0);
 
   const dirtyRef = useRef(false);
+  const mountedRef = useRef(true);
   const saveTimerRef = useRef<number | null>(null);
   const latestRef = useRef({ id: doc.id, title, icon, cover, blocks, sourceMode, sourceText, markdown: doc.markdown });
   const editableRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -299,6 +336,17 @@ export const RichEditor: React.FC<RichEditorProps> = ({
   latestRef.current = { id: doc.id, title, icon, cover, blocks, sourceMode, sourceText, markdown: doc.markdown };
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     setTitle(doc.title);
     setIcon(doc.icon);
     setCover(doc.cover);
@@ -308,9 +356,10 @@ export const RichEditor: React.FC<RichEditorProps> = ({
     setUndoStack([]);
     setRedoStack([]);
     setFocusedBlockId(null);
+    setDomSyncVersion((v) => v + 1);
     dirtyRef.current = false;
     onSaveStatus('saved');
-  }, [doc.id]);
+  }, [doc.id, docSyncNonce]);
 
   useEffect(() => {
     const el = titleRef.current;
@@ -327,12 +376,22 @@ export const RichEditor: React.FC<RichEditorProps> = ({
     }
     const snap = latestRef.current;
     dirtyRef.current = false;
-    onSaveStatus('saving');
+    if (mountedRef.current && latestRef.current.id === snap.id) {
+      onSaveStatus('saving');
+    }
     try {
       if (snap.sourceMode && snap.markdown) {
-        await api.saveDocumentMarkdown(snap.id, snap.title || dict.untitled, snap.sourceText);
-        const reloaded = await api.loadRichDocument(snap.id);
-        onDocUpdated(reloaded);
+        const saved = await api.saveDocumentMarkdown(snap.id, snap.title || dict.untitled, snap.sourceText);
+        const nextDoc =
+          saved && Array.isArray(saved.backlinks) && Array.isArray(saved.tags)
+            ? saved
+            : await api.loadRichDocument(snap.id);
+        if (mountedRef.current && latestRef.current.id === snap.id) {
+          setTitle(nextDoc.title);
+          setBlocks(nextDoc.blocks.length ? nextDoc.blocks : [createBlock('text')]);
+          onDocUpdated(nextDoc);
+          onSaveStatus('saved');
+        }
       } else {
         const saved = await api.saveRichDocument({
           id: snap.id,
@@ -341,21 +400,32 @@ export const RichEditor: React.FC<RichEditorProps> = ({
           cover: snap.cover,
           blocks: snap.blocks,
         });
-        onDocUpdated(saved);
+        if (mountedRef.current && latestRef.current.id === snap.id) {
+          onDocUpdated(saved);
+          onSaveStatus('saved');
+        }
       }
-      onSaveStatus('saved');
     } catch (e) {
-      dirtyRef.current = true;
-      onSaveStatus('unsaved');
+      if (mountedRef.current && latestRef.current.id === snap.id) {
+        dirtyRef.current = true;
+        onSaveStatus('unsaved');
+      }
       onToast(e instanceof Error ? e.message : String(e));
     }
   }, [doc.readOnly, dict.untitled, onDocUpdated, onSaveStatus, onToast]);
 
+  const cancelPendingSave = useCallback(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    dirtyRef.current = false;
+  }, []);
+
   useEffect(() => {
-    registerFlush(() => {
-      void flushSave();
-    });
-  }, [registerFlush, flushSave]);
+    registerFlush(() => flushSave());
+    registerCancelPending(cancelPendingSave);
+  }, [registerFlush, registerCancelPending, flushSave, cancelPendingSave]);
 
   const scheduleSave = useCallback(() => {
     if (doc.readOnly) return;
@@ -397,6 +467,7 @@ export const RichEditor: React.FC<RichEditorProps> = ({
     setRedoStack((r) => [...r, cloneBlocks(blocks)]);
     setUndoStack((u) => u.slice(0, -1));
     setBlocks(prev);
+    setDomSyncVersion((v) => v + 1);
     scheduleSave();
     if (haptics) void api.haptic('tick');
   };
@@ -407,6 +478,7 @@ export const RichEditor: React.FC<RichEditorProps> = ({
     setUndoStack((u) => [...u, cloneBlocks(blocks)]);
     setRedoStack((r) => r.slice(0, -1));
     setBlocks(next);
+    setDomSyncVersion((v) => v + 1);
     scheduleSave();
     if (haptics) void api.haptic('tick');
   };
@@ -485,18 +557,21 @@ export const RichEditor: React.FC<RichEditorProps> = ({
         if (newKind === 'callout') {
           return createBlock('callout', {
             id: b.id,
+            comments: b.comments,
             children: [createBlock('text', { runs: plainRuns })],
           });
         }
         if (newKind === 'quote') {
           return createBlock('quote', {
             id: b.id,
+            comments: b.comments,
             children: [createBlock('text', { runs: plainRuns })],
           });
         }
         if (newKind === 'code') {
           return createBlock('code', {
             id: b.id,
+            comments: b.comments,
             runs: [{ text: runsPlainText(plainRuns), marks: {} }],
             lang: 'Plain Text',
           });
@@ -511,6 +586,7 @@ export const RichEditor: React.FC<RichEditorProps> = ({
         };
       })
     );
+    setDomSyncVersion((v) => v + 1);
     setShowTurnInto(false);
     if (haptics) void api.haptic('light');
   };
@@ -529,10 +605,49 @@ export const RichEditor: React.FC<RichEditorProps> = ({
       return;
     }
     if (cmd === 'link') {
+      const targetBlockId = focusedBlockId;
+      const sel = window.getSelection();
+      let savedRange: Range | null = null;
+      if (sel && sel.rangeCount > 0) {
+        const currentRange = sel.getRangeAt(0);
+        const hostEl = targetBlockId ? editableRefs.current.get(targetBlockId) : null;
+        if (!hostEl || hostEl.contains(currentRange.commonAncestorContainer)) {
+          savedRange = currentRange.cloneRange();
+        }
+      }
       onRequestPrompt(dict.linkPrompt, 'https://', (url) => {
-        const clean = url.trim();
-        if (!clean) return;
-        document.execCommand('createLink', false, clean);
+        const safe = sanitizeLinkHref(url);
+        if (!safe) {
+          if (url.trim()) onToast(dict.invalidLinkToast);
+          return;
+        }
+        const hostEl = targetBlockId ? editableRefs.current.get(targetBlockId) : null;
+        if (hostEl && savedRange && hostEl.contains(savedRange.commonAncestorContainer)) {
+          hostEl.focus();
+          const aEl = document.createElement('a');
+          aEl.setAttribute('href', safe);
+          aEl.setAttribute('data-href', safe);
+          if (savedRange.collapsed) {
+            aEl.textContent = safe;
+            savedRange.insertNode(aEl);
+          } else {
+            const frag = savedRange.extractContents();
+            aEl.appendChild(frag);
+            savedRange.insertNode(aEl);
+          }
+          const nextSel = window.getSelection();
+          if (nextSel) {
+            const after = document.createRange();
+            after.setStartAfter(aEl);
+            after.collapse(true);
+            nextSel.removeAllRanges();
+            nextSel.addRange(after);
+          }
+          const nextRuns = domToRuns(hostEl);
+          updateBlock(targetBlockId!, { runs: nextRuns }, true);
+          return;
+        }
+        document.execCommand('createLink', false, safe);
         syncActiveEditable();
       });
       return;
@@ -586,7 +701,8 @@ export const RichEditor: React.FC<RichEditorProps> = ({
         resolvedUrl: imported.url,
       };
       setCover(nextCover);
-      await api.updateDocumentMeta({ id: doc.id, coverSrc: imported.relPath, coverX: 0, coverY: 0 });
+      const saved = await api.updateDocumentMeta({ id: doc.id, coverSrc: imported.relPath, coverX: 0, coverY: 0 });
+      onDocUpdated(saved);
       if (haptics) void api.haptic('light');
     } catch {
       const nextCover: CoverDto = {
@@ -606,7 +722,8 @@ export const RichEditor: React.FC<RichEditorProps> = ({
       const saved = await api.pickImage();
       const nextCover: CoverDto = { src: saved.relPath, x: 0, y: 0, resolvedUrl: saved.url };
       setCover(nextCover);
-      await api.updateDocumentMeta({ id: doc.id, coverSrc: saved.relPath, coverX: 0, coverY: 0 });
+      const savedMeta = await api.updateDocumentMeta({ id: doc.id, coverSrc: saved.relPath, coverX: 0, coverY: 0 });
+      onDocUpdated(savedMeta);
       if (haptics) void api.haptic('confirm');
     } catch (e) {
       if (e instanceof Error && !e.message.includes('cancelled')) {
@@ -637,11 +754,10 @@ export const RichEditor: React.FC<RichEditorProps> = ({
     setIcon(emoji);
     setShowIconPicker(false);
     try {
-      if (emoji) {
-        await api.updateDocumentMeta({ id: doc.id, icon: emoji });
-      } else {
-        await api.updateDocumentMeta({ id: doc.id, clearIcon: true });
-      }
+      const saved = emoji
+        ? await api.updateDocumentMeta({ id: doc.id, icon: emoji })
+        : await api.updateDocumentMeta({ id: doc.id, clearIcon: true });
+      onDocUpdated(saved);
       if (haptics) void api.haptic('tick');
     } catch {
       scheduleSave();
@@ -703,6 +819,7 @@ export const RichEditor: React.FC<RichEditorProps> = ({
 
     const commonProps = {
       readOnly: doc.readOnly,
+      syncVersion: domSyncVersion,
       autoFocus: justAddedId === b.id,
       onFocus: () => setFocusedBlockId(b.id),
       onEnter: () => {
@@ -815,6 +932,7 @@ export const RichEditor: React.FC<RichEditorProps> = ({
                 <EditableSpan
                   key={child.id}
                   runs={child.runs}
+                  syncVersion={domSyncVersion}
                   readOnly={doc.readOnly}
                   placeholder="Quote"
                   onFocus={() => setFocusedBlockId(b.id)}
@@ -831,8 +949,8 @@ export const RichEditor: React.FC<RichEditorProps> = ({
         )}
 
         {b.kind === 'callout' && (() => {
-          const bgKey = b.bg || 'light-blue';
-          const borderKey = b.border || 'blue';
+          const bgKey = sanitizeColorToken(b.bg) || 'light-blue';
+          const borderKey = sanitizeColorToken(b.border) || 'blue';
           const bgVar = `var(--callout-${bgKey.startsWith('light-') ? bgKey : `light-${bgKey}`}, var(--callout-light-blue))`;
           const bdVar = `var(--border-${borderKey}, var(--border-blue))`;
           const childList = b.children.length > 0 ? b.children : [createBlock('text', { runs: b.runs })];
@@ -856,6 +974,7 @@ export const RichEditor: React.FC<RichEditorProps> = ({
                   <EditableSpan
                     key={child.id}
                     runs={child.runs}
+                    syncVersion={domSyncVersion}
                     readOnly={doc.readOnly}
                     placeholder="Callout note…"
                     onFocus={() => setFocusedBlockId(b.id)}
@@ -977,6 +1096,7 @@ export const RichEditor: React.FC<RichEditorProps> = ({
                         <CellTag key={ci} colSpan={cell.colspan || 1} rowSpan={cell.rowspan || 1}>
                           <EditableSpan
                             runs={firstBlock.runs}
+                            syncVersion={domSyncVersion}
                             readOnly={doc.readOnly}
                             onFocus={() => setFocusedBlockId(b.id)}
                             onChange={(runs) => {
@@ -1097,7 +1217,7 @@ export const RichEditor: React.FC<RichEditorProps> = ({
           <div
             className="block-code-card"
             style={{ padding: 12, background: 'var(--bg-surface)', textAlign: 'center' }}
-            dangerouslySetInnerHTML={{ __html: b.boardSvg }}
+            dangerouslySetInnerHTML={{ __html: sanitizeSvg(b.boardSvg) }}
           />
         )}
 
@@ -1206,7 +1326,12 @@ export const RichEditor: React.FC<RichEditorProps> = ({
                     onClick={async () => {
                       setCover(null);
                       setRepositioningCover(false);
-                      await api.updateDocumentMeta({ id: doc.id, clearCover: true }).catch(() => scheduleSave());
+                      try {
+                        const saved = await api.updateDocumentMeta({ id: doc.id, clearCover: true });
+                        onDocUpdated(saved);
+                      } catch {
+                        scheduleSave();
+                      }
                     }}
                   >
                     {dict.removeCover}
@@ -1338,7 +1463,52 @@ export const RichEditor: React.FC<RichEditorProps> = ({
                 spellCheck={false}
               />
             ) : (
-              <div className="blocks-canvas">
+              <div
+                className="blocks-canvas"
+                onClick={(e) => {
+                  const sel = window.getSelection();
+                  if (sel && !sel.isCollapsed) return;
+                  const target = e.target as HTMLElement | null;
+                  if (!target) return;
+                  const inlineEl = target.closest('[data-inline]') as HTMLElement | null;
+                  if (inlineEl) {
+                    const raw = inlineEl.getAttribute('data-inline');
+                    if (raw) {
+                      try {
+                        const parsed = JSON.parse(raw) as { kind?: string; targetId?: string; href?: string };
+                        if (parsed.kind === 'docLink' && parsed.targetId && onOpenDoc) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onOpenDoc(parsed.targetId);
+                          return;
+                        }
+                        if (parsed.href) {
+                          const safe = sanitizeLinkHref(parsed.href);
+                          if (safe && /^(https?:|mailto:)/i.test(safe)) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void api.openExternalUrl(safe).catch(() => {});
+                            return;
+                          }
+                        }
+                      } catch {
+                        // ignore invalid inline payload
+                      }
+                    }
+                  }
+                  const linkEl = target.closest('a[data-href], a[href]') as HTMLAnchorElement | null;
+                  if (linkEl) {
+                    const rawHref = linkEl.getAttribute('data-href') || linkEl.getAttribute('href');
+                    const safe = sanitizeLinkHref(rawHref);
+                    if (safe && /^(https?:|mailto:)/i.test(safe)) {
+                      e.preventDefault();
+                      void api.openExternalUrl(safe).catch((err) => {
+                        onToast(err instanceof Error ? err.message : String(err));
+                      });
+                    }
+                  }
+                }}
+              >
                 {blocks.map((b, i) => renderBlock(b, i))}
                 {!doc.readOnly && (
                   <button
@@ -1381,29 +1551,30 @@ export const RichEditor: React.FC<RichEditorProps> = ({
             className="dock-btn"
             onClick={() => setShowTurnInto(true)}
             style={{ fontSize: 12.5 }}
+            aria-label={dict.turnInto}
           >
             Aa
           </button>
           <span className="dock-sep" />
-          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('bold')}>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('bold')} aria-label="Bold">
             <strong>B</strong>
           </button>
-          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('italic')}>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('italic')} aria-label="Italic">
             <em>I</em>
           </button>
-          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('underline')}>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('underline')} aria-label="Underline">
             <u>U</u>
           </button>
-          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('strikeThrough')}>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('strikeThrough')} aria-label="Strikethrough">
             <s>S</s>
           </button>
-          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('code')}>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('code')} aria-label="Inline code">
             <IconCode size={16} />
           </button>
-          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => setShowColorSheet(true)}>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => setShowColorSheet(true)} aria-label="Text color">
             <IconPalette size={16} />
           </button>
-          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('link')}>
+          <button type="button" className="dock-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => applyInlineCommand('link')} aria-label="Insert link">
             <IconLink size={16} />
           </button>
           <span className="dock-sep" />
@@ -1464,250 +1635,227 @@ export const RichEditor: React.FC<RichEditorProps> = ({
       )}
 
       {/* PORTALED OVERLAYS (COVER, ICON, INSERT, TURN INTO, COLOR, LIGHTBOX) */}
-      {(showCoverPicker || showIconPicker || showInsertSheet || showTurnInto || showColorSheet || lightboxUrl) &&
-        createPortal(
-          <>
-            {showCoverPicker && (
-              <div className="modal-overlay" onClick={() => setShowCoverPicker(false)}>
-                <div className="modal-panel wide" onClick={(e) => e.stopPropagation()}>
-                  <div className="modal-head">
-                    <h3 className="modal-title">{dict.coverPickerTitle}</h3>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <button type="button" className="pill-btn primary" onClick={() => void handlePickCoverPhoto()}>
-                        <IconImage size={15} /> {dict.uploadPhoto}
-                      </button>
-                      <button type="button" className="icon-btn" onClick={() => setShowCoverPicker(false)}>
-                        <IconClose size={18} />
-                      </button>
-                    </div>
-                  </div>
-                  <div className="modal-body">
-                    {COVER_SERIES.map((series) => (
-                      <div key={series.id}>
-                        <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink-muted)', letterSpacing: '0.04em' }}>
-                          {dict[series.labelKey]}
-                        </div>
-                        <div className="cover-thumb-grid">
-                          {series.items.map((name) => (
-                            <button
-                              key={name}
-                              type="button"
-                              className={`cover-thumb-btn ${cover?.src?.includes(name) ? 'active' : ''}`}
-                              onClick={() => void handleApplyPresetCover(name)}
-                            >
-                              <img
-                                src={name.startsWith('studio-') ? `/canvases/${name}.webp` : `/covers/thumb/${name}.jpg`}
-                                alt={name}
-                                loading="lazy"
-                              />
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+      {showCoverPicker && (
+        <ModalShell
+          portal
+          wide
+          title={dict.coverPickerTitle}
+          onClose={() => setShowCoverPicker(false)}
+          headerActions={
+            <button type="button" className="pill-btn primary" onClick={() => void handlePickCoverPhoto()}>
+              <IconImage size={15} /> {dict.uploadPhoto}
+            </button>
+          }
+        >
+          {COVER_SERIES.map((series) => (
+            <div key={series.id}>
+              <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink-muted)', letterSpacing: '0.04em' }}>
+                {dict[series.labelKey]}
               </div>
-            )}
-
-            {showIconPicker && (
-              <div className="sheet-overlay" onClick={() => setShowIconPicker(false)}>
-                <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
-                  <div className="sheet-handle" />
-                  <div className="modal-head">
-                    <h3 className="modal-title">{dict.addIcon}</h3>
-                    {icon && (
-                      <button type="button" className="pill-btn danger" onClick={() => void handleSelectDocIcon(null)}>
-                        {dict.removeIcon}
-                      </button>
-                    )}
-                  </div>
-                  <div className="modal-body">
-                    <div className="emoji-grid">
-                      {DOC_ICONS.map((em) => (
-                        <button
-                          key={em}
-                          type="button"
-                          className="emoji-cell"
-                          onClick={() => void handleSelectDocIcon(em)}
-                        >
-                          {em}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
+              <div className="cover-thumb-grid">
+                {series.items.map((name) => (
+                  <button
+                    key={name}
+                    type="button"
+                    className={`cover-thumb-btn ${cover?.src?.includes(name) ? 'active' : ''}`}
+                    onClick={() => void handleApplyPresetCover(name)}
+                  >
+                    <img
+                      src={name.startsWith('studio-') ? `/canvases/${name}.webp` : `/covers/thumb/${name}.jpg`}
+                      alt={name}
+                      loading="lazy"
+                    />
+                  </button>
+                ))}
               </div>
-            )}
+            </div>
+          ))}
+        </ModalShell>
+      )}
 
-            {showInsertSheet && (
-              <div className="sheet-overlay" onClick={() => setShowInsertSheet(false)}>
-                <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
-                  <div className="sheet-handle" />
-                  <div className="modal-head">
-                    <h3 className="modal-title">{dict.addBlock}</h3>
-                    <button type="button" className="icon-btn" onClick={() => setShowInsertSheet(false)}>
-                      <IconClose size={18} />
-                    </button>
-                  </div>
-                  <div className="modal-body">
-                    <div className="tile-grid">
-                      {[
-                        { label: dict.blockParagraph, badge: '¶', action: () => insertBlockAfter(focusedBlockId, 'text') },
-                        { label: dict.blockH1, badge: 'H1', action: () => insertBlockAfter(focusedBlockId, 'heading', { level: 1 }) },
-                        { label: dict.blockH2, badge: 'H2', action: () => insertBlockAfter(focusedBlockId, 'heading', { level: 2 }) },
-                        { label: dict.blockH3, badge: 'H3', action: () => insertBlockAfter(focusedBlockId, 'heading', { level: 3 }) },
-                        { label: dict.blockTodo, badge: '☑', action: () => insertBlockAfter(focusedBlockId, 'todo', { done: false }) },
-                        { label: dict.blockBullet, badge: '•', action: () => insertBlockAfter(focusedBlockId, 'bullet') },
-                        { label: dict.blockOrdered, badge: '1.', action: () => insertBlockAfter(focusedBlockId, 'ordered') },
-                        { label: dict.blockCallout, badge: '💡', action: () => insertBlockAfter(focusedBlockId, 'callout') },
-                        { label: dict.blockQuote, badge: '❝', action: () => insertBlockAfter(focusedBlockId, 'quote') },
-                        { label: dict.blockCode, badge: '</>', action: () => insertBlockAfter(focusedBlockId, 'code', { lang: 'TypeScript' }) },
-                        {
-                          label: dict.blockMermaid,
-                          badge: '✦',
-                          action: () =>
-                            insertBlockAfter(focusedBlockId, 'code', {
-                              lang: 'Mermaid',
-                              runs: [{ text: 'flowchart LR\n  A[Idea] --> B[Draft]\n  B --> C[Ship]', marks: {} }],
-                            }),
-                        },
-                        { label: dict.blockTable, badge: '⊞', action: () => insertBlockAfter(focusedBlockId, 'table') },
-                        { label: dict.blockImage, badge: '🖼', action: () => void handleInsertPhotoBlock() },
-                        { label: dict.blockDivider, badge: '—', action: () => insertBlockAfter(focusedBlockId, 'divider') },
-                      ].map((tile) => (
-                        <button
-                          key={tile.label}
-                          type="button"
-                          className="tile-btn"
-                          onClick={() => {
-                            tile.action();
-                            setShowInsertSheet(false);
-                          }}
-                        >
-                          <span style={{ width: 24, textAlign: 'center', fontWeight: 700, color: 'var(--accent)' }}>
-                            {tile.badge}
-                          </span>
-                          <span>{tile.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
+      {showIconPicker && (
+        <ModalShell
+          variant="sheet"
+          portal
+          title={dict.addIcon}
+          hideClose
+          onClose={() => setShowIconPicker(false)}
+          headerActions={
+            icon ? (
+              <button type="button" className="pill-btn danger" onClick={() => void handleSelectDocIcon(null)}>
+                {dict.removeIcon}
+              </button>
+            ) : undefined
+          }
+        >
+          <div className="emoji-grid">
+            {DOC_ICONS.map((em) => (
+              <button
+                key={em}
+                type="button"
+                className="emoji-cell"
+                onClick={() => void handleSelectDocIcon(em)}
+              >
+                {em}
+              </button>
+            ))}
+          </div>
+        </ModalShell>
+      )}
 
-            {showTurnInto && (
-              <div className="sheet-overlay" onClick={() => setShowTurnInto(false)}>
-                <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
-                  <div className="sheet-handle" />
-                  <div className="modal-head">
-                    <h3 className="modal-title">{dict.turnInto}</h3>
-                    <button type="button" className="icon-btn" onClick={() => setShowTurnInto(false)}>
-                      <IconClose size={18} />
-                    </button>
-                  </div>
-                  <div className="modal-body">
-                    <div className="tile-grid">
-                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('text')}>¶ {dict.blockParagraph}</button>
-                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('heading', 1)}>H1 {dict.blockH1}</button>
-                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('heading', 2)}>H2 {dict.blockH2}</button>
-                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('heading', 3)}>H3 {dict.blockH3}</button>
-                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('todo')}>☑ {dict.blockTodo}</button>
-                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('bullet')}>• {dict.blockBullet}</button>
-                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('ordered')}>1. {dict.blockOrdered}</button>
-                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('quote')}>❝ {dict.blockQuote}</button>
-                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('callout')}>💡 {dict.blockCallout}</button>
-                      <button type="button" className="tile-btn" onClick={() => turnFocusedBlockInto('code')}>{'</>'} {dict.blockCode}</button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
+      {showInsertSheet && (
+        <ModalShell variant="sheet" portal title={dict.addBlock} onClose={() => setShowInsertSheet(false)}>
+          <div className="tile-grid">
+            {[
+              { label: dict.blockParagraph, badge: '¶', action: () => insertBlockAfter(focusedBlockId, 'text') },
+              { label: dict.blockH1, badge: 'H1', action: () => insertBlockAfter(focusedBlockId, 'heading', { level: 1 }) },
+              { label: dict.blockH2, badge: 'H2', action: () => insertBlockAfter(focusedBlockId, 'heading', { level: 2 }) },
+              { label: dict.blockH3, badge: 'H3', action: () => insertBlockAfter(focusedBlockId, 'heading', { level: 3 }) },
+              { label: dict.blockTodo, badge: '☑', action: () => insertBlockAfter(focusedBlockId, 'todo', { done: false }) },
+              { label: dict.blockBullet, badge: '•', action: () => insertBlockAfter(focusedBlockId, 'bullet') },
+              { label: dict.blockOrdered, badge: '1.', action: () => insertBlockAfter(focusedBlockId, 'ordered') },
+              { label: dict.blockCallout, badge: '💡', action: () => insertBlockAfter(focusedBlockId, 'callout') },
+              { label: dict.blockQuote, badge: '❝', action: () => insertBlockAfter(focusedBlockId, 'quote') },
+              { label: dict.blockCode, badge: '</>', action: () => insertBlockAfter(focusedBlockId, 'code', { lang: 'TypeScript' }) },
+              {
+                label: dict.blockMermaid,
+                badge: '✦',
+                action: () =>
+                  insertBlockAfter(focusedBlockId, 'code', {
+                    lang: 'Mermaid',
+                    runs: [{ text: 'flowchart LR\n  A[Idea] --> B[Draft]\n  B --> C[Ship]', marks: {} }],
+                  }),
+              },
+              { label: dict.blockTable, badge: '⊞', action: () => insertBlockAfter(focusedBlockId, 'table') },
+              { label: dict.blockImage, badge: '🖼', action: () => void handleInsertPhotoBlock() },
+              { label: dict.blockDivider, badge: '—', action: () => insertBlockAfter(focusedBlockId, 'divider') },
+            ].map((tile) => (
+              <button
+                key={tile.label}
+                type="button"
+                className="tile-btn"
+                onClick={() => {
+                  tile.action();
+                  setShowInsertSheet(false);
+                }}
+              >
+                <span style={{ width: 24, textAlign: 'center', fontWeight: 700, color: 'var(--accent)' }}>
+                  {tile.badge}
+                </span>
+                <span>{tile.label}</span>
+              </button>
+            ))}
+          </div>
+        </ModalShell>
+      )}
 
-            {showColorSheet && (
-              <div className="sheet-overlay" onClick={() => setShowColorSheet(false)}>
-                <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
-                  <div className="sheet-handle" />
-                  <div className="modal-head">
-                    <h3 className="modal-title">{dict.textColorLabel} &amp; {dict.highlightLabel}</h3>
-                    <button type="button" className="icon-btn" onClick={() => setShowColorSheet(false)}>
-                      <IconClose size={18} />
-                    </button>
-                  </div>
-                  <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                    <div>
-                      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 8 }}>
-                        {dict.textColorLabel}
-                      </div>
-                      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                        {INK_COLORS.map((c) => (
-                          <button
-                            key={c.key || 'def'}
-                            type="button"
-                            className="pill-btn"
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => applySpanColor('tc', c.key)}
-                          >
-                            <span
-                              style={{
-                                width: 14,
-                                height: 14,
-                                borderRadius: '50%',
-                                background: c.key ? `var(--c-${c.key})` : 'var(--ink-primary)',
-                              }}
-                            />
-                            {c.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 8 }}>
-                        {dict.highlightLabel}
-                      </div>
-                      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                        {HIGHLIGHT_COLORS.map((c) => (
-                          <button
-                            key={c.key || 'none'}
-                            type="button"
-                            className="pill-btn"
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => applySpanColor('bg', c.key)}
-                          >
-                            <span
-                              style={{
-                                width: 14,
-                                height: 14,
-                                borderRadius: 4,
-                                background: c.key ? `var(--hl-${c.key})` : 'transparent',
-                                border: '1px solid var(--line-strong)',
-                              }}
-                            />
-                            {c.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
+      {showTurnInto && (
+        <ModalShell variant="sheet" portal title={dict.turnInto} onClose={() => setShowTurnInto(false)}>
+          <div className="tile-grid">
+            {(
+              [
+                ['text', '¶', dict.blockParagraph],
+                ['heading', 'H1', dict.blockH1, 1],
+                ['heading', 'H2', dict.blockH2, 2],
+                ['heading', 'H3', dict.blockH3, 3],
+                ['todo', '☑', dict.blockTodo],
+                ['bullet', '•', dict.blockBullet],
+                ['ordered', '1.', dict.blockOrdered],
+                ['quote', '❝', dict.blockQuote],
+                ['callout', '💡', dict.blockCallout],
+                ['code', '</>', dict.blockCode],
+              ] as [string, string, string, number?][]
+            ).map(([kind, badge, label, level]) => (
+              <button
+                key={label}
+                type="button"
+                className="tile-btn"
+                onClick={() => turnFocusedBlockInto(kind, level)}
+              >
+                {badge} {label}
+              </button>
+            ))}
+          </div>
+        </ModalShell>
+      )}
 
-            {lightboxUrl && (
-              <div className="lightbox-overlay" onClick={() => setLightboxUrl(null)}>
-                <img src={lightboxUrl} alt="Full preview" onClick={(e) => e.stopPropagation()} />
+      {showColorSheet && (
+        <ModalShell
+          variant="sheet"
+          portal
+          title={`${dict.textColorLabel} & ${dict.highlightLabel}`}
+          bodyStyle={{ display: 'flex', flexDirection: 'column', gap: 16 }}
+          onClose={() => setShowColorSheet(false)}
+        >
+          <div>
+            <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 8 }}>
+              {dict.textColorLabel}
+            </div>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+              {INK_COLORS.map((c) => (
                 <button
+                  key={c.key || 'def'}
                   type="button"
                   className="pill-btn"
-                  style={{ marginTop: 18, background: 'rgba(255,255,255,0.16)', color: '#fff', borderColor: 'rgba(255,255,255,0.28)' }}
-                  onClick={() => setLightboxUrl(null)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applySpanColor('tc', c.key)}
                 >
-                  <IconClose size={15} /> {dict.done}
+                  <span
+                    style={{
+                      width: 14,
+                      height: 14,
+                      borderRadius: '50%',
+                      background: c.key ? `var(--c-${c.key})` : 'var(--ink-primary)',
+                    }}
+                  />
+                  {c.label}
                 </button>
-              </div>
-            )}
-          </>,
+              ))}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 8 }}>
+              {dict.highlightLabel}
+            </div>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+              {HIGHLIGHT_COLORS.map((c) => (
+                <button
+                  key={c.key || 'none'}
+                  type="button"
+                  className="pill-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applySpanColor('bg', c.key)}
+                >
+                  <span
+                    style={{
+                      width: 14,
+                      height: 14,
+                      borderRadius: 4,
+                      background: c.key ? `var(--hl-${c.key})` : 'transparent',
+                      border: '1px solid var(--line-strong)',
+                    }}
+                  />
+                  {c.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </ModalShell>
+      )}
+
+      {lightboxUrl &&
+        createPortal(
+          <div className="lightbox-overlay" onClick={() => setLightboxUrl(null)}>
+            <img src={lightboxUrl} alt="Full preview" onClick={(e) => e.stopPropagation()} />
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ marginTop: 18, background: 'rgba(255,255,255,0.16)', color: '#fff', borderColor: 'rgba(255,255,255,0.28)' }}
+              onClick={() => setLightboxUrl(null)}
+            >
+              <IconClose size={15} /> {dict.done}
+            </button>
+          </div>,
           document.body
         )}
     </>

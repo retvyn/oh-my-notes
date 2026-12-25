@@ -2,7 +2,7 @@ use crate::editor::view::Editor;
 use crate::model::Document;
 use crate::shared_store::SharedStore;
 use crate::store::{Meta, SaveJob, SavedRow, Written};
-use fdl_core::editor::perf_trail::{Copying, DocCopy, EditTrail, SlowCopy};
+use fdl_core::editor::perf_trail::{Copying, SlowCopy};
 use gpui::{App, AppContext, Entity, Task};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -42,8 +42,14 @@ pub(crate) struct Autosave {
     slow: Option<(Entity<Editor>, SlowCopy)>,
 }
 
+pub(crate) struct ReadyDoc(Document);
+
+impl ReadyDoc {
+    pub(crate) fn make(self) -> Option<Document> { Some(self.0) }
+}
+
 pub(crate) enum Copied {
-    Copy(DocCopy, u64),
+    Copy(ReadyDoc, u64),
     Later(Duration),
 }
 
@@ -88,7 +94,7 @@ impl Autosave {
             if g == generation {
                 off_thread(stale, cx);
                 off_thread(self.slow.take().map(|(_, s)| s.into_doc()), cx);
-                return Copied::Copy(DocCopy::from_owned(d, vec![]), generation);
+                return Copied::Copy(ReadyDoc(d), generation);
             }
             off_thread(Some(d), cx);
         }
@@ -96,7 +102,7 @@ impl Autosave {
         let committed = core.committed_doc();
         if committed.blocks.len() <= SMALL_COPY_BLOCKS {
             off_thread(self.slow.take().map(|(_, s)| s.into_doc()), cx);
-            return Copied::Copy(DocCopy::from_owned(committed.into_owned(), vec![]), generation);
+            return Copied::Copy(ReadyDoc(committed.into_owned()), generation);
         }
         if !slowly { return Copied::Later(SLOW_COPY_AFTER); }
         let slow = match self.slow.take() {
@@ -106,9 +112,8 @@ impl Autosave {
                 SlowCopy::start(committed.as_ref(), generation)
             }
         };
-        let trail = EditTrail::default();
-        match slow.copy_some(committed.as_ref(), generation, &trail, |id| core.path(id), SLICE) {
-            Copying::Done(copy) => Copied::Copy(copy, generation),
+        match slow.copy_some(committed.as_ref(), generation, SLICE) {
+            Copying::Done(doc) => Copied::Copy(ReadyDoc(doc), generation),
             Copying::More(s) => {
                 self.slow = Some((ed.clone(), s));
                 Copied::Later(Duration::ZERO)
@@ -195,7 +200,8 @@ impl Autosave {
     }
 
     #[cfg(test)]
-    pub(crate) fn run_sync_hops(store: &SharedStore, id: &str, copy: DocCopy) -> Option<(SavedRow, anyhow::Result<(Meta, bool)>)> {
+    pub(crate) fn run_sync_hops(store: &SharedStore, id: &str, doc: Document) -> Option<(SavedRow, anyhow::Result<(Meta, bool)>)> {
+        let copy = ReadyDoc(doc);
         let mut job = store.with(Some(id), |s| Ok(s.save_job(id, move || copy.make()))).ok().flatten()?;
         job.prepare();
         if !store.with(Some(id), |s| Ok(s.save_job_ready(&mut job))).unwrap_or(false) {
@@ -232,8 +238,7 @@ mod tests {
         let mut loaded = store.load_for_edit(&id, false).unwrap();
         loaded.blocks.push(Block::text("typed off thread"));
 
-        let copy = DocCopy::from_owned(loaded.clone(), vec![]);
-        let (row, res) = Autosave::run_sync_hops(&store, &id, copy).expect("job should complete");
+        let (row, res) = Autosave::run_sync_hops(&store, &id, loaded.clone()).expect("job should complete");
         let (_meta, _due) = res.unwrap();
         assert_eq!(row.title, "Async Note");
         assert!(row.body.contains("typed off thread"));
@@ -245,15 +250,13 @@ mod tests {
         md_doc.blocks.push(Block::text("first sync write"));
         store.with(Some(&md_id), |s| s.save_editor_naming_later(&md_id, &md_doc)).unwrap();
         md_doc.blocks.push(Block::text("second off thread write"));
-        let md_copy = DocCopy::from_owned(md_doc.clone(), vec![]);
-        let (md_row, md_res) = Autosave::run_sync_hops(&store, &md_id, md_copy).expect("markdown job should complete");
+        let (md_row, md_res) = Autosave::run_sync_hops(&store, &md_id, md_doc).expect("markdown job should complete");
         md_res.unwrap();
         assert!(md_row.body.contains("second off thread write"));
         assert!(store.load(&md_id).unwrap().plain_text().contains("second off thread write"));
 
         let path = store.file_path(&id).unwrap();
         fdl_core::vfs::write(&path, fdl_core::docxml::serialize(&doc)).unwrap();
-        let conflict_copy = DocCopy::from_owned(loaded, vec![]);
-        assert!(Autosave::run_sync_hops(&store, &id, conflict_copy).is_none());
+        assert!(Autosave::run_sync_hops(&store, &id, loaded).is_none());
     }
 }

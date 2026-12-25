@@ -64,8 +64,7 @@ pub const HELP: &str = "omn — read, search, edit and script an Oh My Notes lib
   omn call OP [JSON]                   any operation by name (what run's lib calls)
   omn batch [JSON|-]                   several operations as one commit
   omn mcp                              serve these as MCP tools on stdio
-  omn mcp --app [--web DIR]            the same, and Oh My Notes itself in an agent's side panel
-  omn guide                            the full guide for agents (script API included)
+  omn guide                            the full guide for agents
   omn guide import [--in FOLDER] [--lang zh|en]   the 开始指南 as a new folder
   omn help COMMAND                     one command in detail
 
@@ -74,8 +73,9 @@ Paths start with a top-level folder: the first part is one of the folders Oh My 
 has open on this computer (`omn ls` lists them), e.g. Oh My Notes/工作/周报.
 DOC is such a path (extension optional), a path or title only one document
 has, or an id. REF is what outline/blocks print (#3~k7f2: position and
-fingerprint), a position (#2.1) or a heading's text. New things go to the
---in folder, else the first folder. Global: --library DIR (that folder on its
+fingerprint), a position (#2.1) or a heading's text; commands taking DOC#REF
+also accept REF as the next positional argument (e.g. `omn delete DOC REF`).
+New things go to the --in folder, else the first folder. Global: --library DIR (that folder on its
 own, paths starting in it), --json (or --format json): output and errors as
 JSON. Exit codes: 0 done; 2 usage, bad_args; 3 not_found, ambiguous, stale_ref;
 4 stale_rev, conflict; 1 the rest (io, confirm, exists, bad_kind…).
@@ -356,7 +356,9 @@ A 画板 file, or the board block REF in a document. `board` lists elements
 element skeletons, as convertToExcalidrawElements does: type (rectangle,
 ellipse, diamond, text, arrow, line, frame), x, y, optional width, height,
 label: {text}, text (for text), strokeColor, backgroundColor, id (to point
-arrows at), start/end: {id} for arrows. New elements go on top; --replace
+arrows at), start/end: {id} for arrows. An arrow with both start and end ids
+and no x/y is drawn edge-to-edge and bound to both shapes (ids may name
+elements already on the board). New elements go on top; --replace
 clears the board first. The rest are the selection's menu: set moves
 elements (their labels with them) and colors them; duplicate (the copy
 offset, as ⌘D), the layer order, 组合 (an element in a group brings its
@@ -538,9 +540,10 @@ under results, and what was written under changes.
   echo '[{\"op\":\"mkdir\",\"args\":{\"name\":\"归档\"}},{\"op\":\"mv\",\"args\":{\"doc\":\"周报\",\"folder\":\"归档\"}}]' | omn batch"),
     (&["run"], "omn run [FILE|-] [-e CODE] [--timeout SECS] [--dry-run]
 
-A JavaScript script against `lib` (see `omn guide`, \"Script API\"). The
-whole script is one transaction: if it throws or times out (60 s), nothing
-is written. Top-level await and return work; a returned value is printed.
+A JavaScript script against `lib` (call `help()` or `help(\"name\")` inside a
+script to print the TypeScript API below). The whole script is one transaction:
+if it throws or times out (60 s), nothing is written. Top-level await and
+return work; a returned value is printed.
 
   omn run -e 'return lib.find(\"预算\").results.map(r => r.path)'"),
     (&["call"], "omn call OP [JSON|-]
@@ -569,20 +572,7 @@ app; that is `omn open`).
 An MCP server on stdin/stdout with two tools: `omn` (a command line) and
 `omn_run` (a script). For agents that speak MCP but have no shell. E.g. in
 an MCP client's settings: {\"command\": \"omn\", \"args\": [\"mcp\"]}
-
-  omn mcp --app [--web DIR] [--library DIR]
-
-Also Oh My Notes itself in the agent's side panel (Codex's MCP Apps): the tools
-`open_oh_my_notes`, `open_in_oh_my_notes` and `search_notes` (the composer's @-mentions),
-the page `ui://ohmynotes/panel` and each document as `ohmynotes://doc/PATH`. The page
-edits the real files through a server on 127.0.0.1 (a random port, a token of
-its own), which takes the same write lock as the app. DIR: the web build
-(else OH_MY_NOTES_WEB_DIR, else ../Resources/web beside this program, else the copy
-fetched from OH_MY_NOTES_WEB_URL when configured).
-
-  omn mcp --fetch-web
-
-Fetches that copy now, if it isn't here yet, and prints its folder."),
+Accepts --app as a compatibility no-op flag."),
     (&["folders"], "omn folders [ls] | omn folders add PATH [--force] | omn folders remove NAME|PATH|KEY
 omn folders rename NAME|PATH|KEY NEW | omn folders order NAME|KEY…
 
@@ -601,8 +591,8 @@ Oh My Notes shows the change within a few seconds. --dry-run checks, writes noth
 
   omn folders add ~/Documents/Notes
   omn folders remove Notes"),
-    (&["sync"], "omn sync deploy [--wrangler | --token-stdin] [--name N] [--domain HOST] [--storage auto|do|r2] [--region R] [--quota-gb N]
-omn sync connect LINK | connect ADDR KEY | connect - | recover ADDR [--wrangler | --token-stdin] | server [ADDR] | pair | rotate-key | upgrade-server [--name N] [--wrangler | --token-stdin]
+    (&["sync"], "omn sync deploy [--wrangler | --token-stdin] [--account ID] [--name N] [--domain HOST] [--storage auto|do|r2] [--region R] [--quota-gb N]
+omn sync connect LINK | connect ADDR KEY | connect - | recover ADDR [--wrangler | --token-stdin] | server [ADDR] | pair | rotate-key | upgrade-server [--account ID] [--name N] [--wrangler | --token-stdin]
 omn sync logout [--everywhere] | status [--json] | check [--json]
 omn sync devices [--json] | devices sign-out ID
 omn sync on FOLDER [--join LIBRARY [--merge]] | off FOLDER | now [FOLDER] [--merge]
@@ -624,7 +614,8 @@ one set of synced folders.
 computer to it. It needs a Cloudflare API token, piped in with
 --token-stdin or in CLOUDFLARE_API_TOKEN; with neither it prints the page that makes one
 with the right permissions. --wrangler takes wrangler's sign-in instead (`npx wrangler
-login`, one Allow in the browser; needs Node.js). --domain HOST serves it on a custom
+login`, one Allow in the browser; needs Node.js). --account ID picks a Cloudflare
+account when your login has several. --domain HOST serves it on a custom
 domain in the account (useful where workers.dev is blocked); --region picks where the
 data lives (enam, wnam, sam, weur, eeur, apac, oc, afr, me; default: near this computer).
 It prints a link that connects any device: `connect LINK` on another computer (`connect -`
@@ -707,8 +698,123 @@ the guide's language (default: Oh My Notes', Chinese for 简体中文, else Engl
   omn guide import --in \"Oh My Notes\" --lang en"),
 ];
 
+pub const SCRIPT_API: &str = r#"type Anchor = string | { id?: string; ref?: string };
+type Where = "start" | "end" | { after?: Anchor; before?: Anchor; into?: Anchor; endOf?: Anchor; to?: "start" | "end" };
+type TableTarget = { at?: Anchor; table?: string };
+type RowRef = string | { _id: string };
+type Cond = string | { field: string; op?: string; value?: unknown };
+type RefHit = { ref: string; id: string };
+type Block = { ref: string; id: string; kind: string; depth: number; text: string; level?: number; seq_auto?: boolean; done?: boolean; lang?: string; src?: string; nowrap?: number[]; children?: number; table?: string; row?: number; col?: number };
+type CommentThread = { id: string; status: "open" | "solved"; anchor: "text" | "block" | "page" | "deleted"; quote: string; refs: string[]; author: string; at: string; replies: { id: string; author: string; at: string; edited?: string; text: string; reactions?: { emoji: string; by: string[] }[] }[]; solved_by?: string; solved_at?: string };
+
+interface Library {
+  ls(folder?: string | { folder?: string; recursive?: boolean; kind?: string }, opts?: { recursive?: boolean; kind?: string }): { path: string; id?: string; title?: string; kind: string; modified?: string; created?: string; pinned?: boolean; locked?: boolean; locked_by?: "own" | "folder" | "top"; icon?: string; top?: boolean; dir?: string; key?: string; available?: boolean; documents?: number; default?: boolean; error?: string }[];
+  find(query: string, opts?: { folder?: string; in?: string; limit?: number }): { total: number; results: { path: string; title: string; rev: string; hits: { ref: string; kind: string; text: string }[]; more_hits?: number }[] };
+  doc(path: string, opts?: { rev?: string }): Doc;
+  create(title: string, opts?: { folder?: string; in?: string; md?: string; markdown?: boolean; kind?: "doc" | "md" | "board" | "table"; csv?: string; fields?: string[] | string }): Doc | { path: string; kind: "table"; new: true };
+  mkdir(name: string, opts?: { folder?: string; in?: string }): { path: string; mkdir: true };
+  check(): { documents: number; issues: { path: string; code: string; message: string }[] };
+  trash(): { id: string; title: string; folder: string; deleted: string }[];
+  untrash(name: string): { title: string; id: string; folder: string; untrash: true };
+  purge(name: string | true, opts?: { force?: boolean }): { id: string; title: string; folder: string }[];
+  rename(path: string, title: string): { path: string; id: string; kind: string; rename: string };
+  move(path: string, folder?: string, opts?: { before?: string; after?: string; to?: "start" | "end" }): { path: string; id: string; kind: string; to: string; across?: boolean };
+  remove(path: string): { path: string; id: string; kind: string; trash: true };
+  pin(path: string, on?: boolean): { path: string; id: string; kind: string; pinned: boolean };
+  duplicate(path: string, title?: string): { path: string; id: string; kind: string; duplicate: string };
+  info(path: string): Record<string, unknown>;
+  comments(folder?: string | { folder?: string; status?: "open" | "solved" | "all" }, opts?: { status?: "open" | "solved" | "all" }): { path: string; rev: string; comments: CommentThread[] }[];
+  settings(opts?: { folder?: string; in?: string; trashDays?: number; historyRetentionDays?: number }): { folders: { folder: string; key: string; trash_days: number; history_retention_days: number }[]; quick_note_folder?: string; editing: Record<string, unknown> };
+  unusedAssets(): { path: string; name: string; size: number }[];
+  call<T = unknown>(op: string, args?: Record<string, unknown>): T;
+}
+
+interface Doc {
+  readonly key: string;
+  readonly path: string;
+  readonly title: string;
+  readonly kind: "doc" | "md" | "board" | "table";
+  readonly rev: string;
+  readonly block_count: number;
+  readonly new: boolean;
+  outline(): { path: string; title: string; kind: string; rev: string; block_count: number; chars: number; headings: { ref: string; level: number; seq_auto: boolean; text: string; chars: number }[]; top?: { ref: string; kind: string; text: string }[] };
+  markdown(at?: Anchor, opts?: { section?: boolean; heading?: boolean }): string;
+  text(at?: Anchor, opts?: { section?: boolean; heading?: boolean }): string;
+  blocks(filter?: { kind?: string; grep?: string; done?: boolean; within?: Anchor }): Block[];
+  block(at: Anchor): Block;
+  section(at: Anchor): Block[];
+  insert(md: string, where?: Where): RefHit[];
+  append(md: string): RefHit[];
+  prepend(md: string): RefHit[];
+  replace(at: Anchor, md: string, opts?: { section?: boolean }): RefHit[];
+  remove(at: Anchor, opts?: { section?: boolean }): number;
+  move(at: Anchor, where: Where, opts?: { section?: boolean }): RefHit[];
+  setText(at: Anchor, text: string): void;
+  setDone(at: Anchor, done?: boolean): void;
+  setKind(at: Anchor, kind: string): void;
+  style(at: Anchor, s?: { align?: "left" | "center" | "right"; bg?: string; color?: string; highlight?: string }): void;
+  replaceText(find: string, withText?: string, opts?: { regex?: boolean }): number;
+  tidySpacing(): number;
+  rename(title: string): void;
+  moveTo(folder?: string, opts?: { before?: string; after?: string; to?: "start" | "end" }): void;
+  trash(): void;
+  pin(on?: boolean): void;
+  duplicate(title?: string): void;
+  links(): { path: string; out: { to: string | null; broken: boolean; text: string }[]; back: { from: string; title: string; text: string[] }[] };
+  info(): Record<string, unknown>;
+  props(p?: { icon?: string; cover?: string; coverX?: number; coverY?: number; width?: "standard" | "wide" | "full"; reading?: boolean | string; refs?: boolean | string; outline?: boolean | string; infoRow?: string | string[] }): Record<string, unknown>;
+  convert(to: "md" | "doc", opts?: { force?: boolean }): Record<string, unknown>;
+  history(version?: string | number): Record<string, unknown>;
+  restore(version: string | number): void;
+  saveVersion(label?: string): void;
+  labelVersion(version: string | number, label?: string): void;
+  copyVersion(version: string | number, title?: string): void;
+  comments(opts?: { status?: "open" | "solved" | "all" }): CommentThread[];
+  comment(at: Anchor | null, text: string, opts?: { quote?: string; occurrence?: number; page?: boolean; author?: string }): CommentThread;
+  reply(id: string, text: string, opts?: { author?: string }): CommentThread;
+  editReply(id: string, replyId: string, text: string): CommentThread;
+  react(id: string, emoji: string, opts?: { reply?: string; author?: string }): CommentThread;
+  solve(id: string, opts?: { author?: string }): CommentThread;
+  reopen(id: string): CommentThread;
+  deleteComment(id: string, replyId?: string): void;
+  table(opts?: TableTarget & { view?: string; where?: Cond | Cond[]; any?: boolean; sort?: string | string[]; group?: string | string[]; fields?: string | string[]; stats?: boolean | string | string[]; as?: "json" | "csv" | "md"; limit?: number; offset?: number }): Record<string, unknown>;
+  addRows(rows: Record<string, unknown> | Record<string, unknown>[], opts?: TableTarget): string[];
+  updateRows(rows: (Record<string, unknown> & { _id: string })[], opts?: TableTarget): string[];
+  updateRow(row: RowRef, set: Record<string, unknown>, opts?: TableTarget): string[];
+  deleteRows(rows: RowRef | RowRef[], opts?: TableTarget): number;
+  updateWhere(where: Cond | Cond[], set: Record<string, unknown>, opts?: TableTarget & { any?: boolean; view?: string }): string[];
+  deleteWhere(where: Cond | Cond[], opts?: TableTarget & { any?: boolean; view?: string }): string[];
+  duplicateRows(rows: RowRef | RowRef[], opts?: TableTarget): string[];
+  moveRows(rows: RowRef | RowRef[], where?: { before?: string; after?: string; to?: number | "start" | "end" }, opts?: TableTarget): string[];
+  importRows(rows: string | Record<string, unknown>[], opts?: TableTarget & { createFields?: boolean }): Record<string, unknown>;
+  addField(name: string, type?: string, opts?: TableTarget & { options?: string[]; formula?: string; link?: string; lookup?: string; rollup?: string; format?: string; after?: string; description?: string; twoWay?: boolean; single?: boolean }): Record<string, unknown>;
+  changeField(name: string, changes?: TableTarget & { name?: string; type?: string; options?: string[]; addOptions?: string[]; removeOptions?: string[]; renameOptions?: Record<string, string> | string[]; formula?: string; link?: string; lookup?: string; rollup?: string; format?: string; description?: string; single?: boolean }): Record<string, unknown>;
+  duplicateField(name: string, opts?: TableTarget): string;
+  deleteFields(names: string | string[], opts?: TableTarget): Record<string, unknown>;
+  views(opts?: TableTarget): Record<string, unknown>[];
+  addView(name: string, opts?: TableTarget & { kind?: "grid" | "kanban" | "calendar" | "gantt" | "form" }): Record<string, unknown>;
+  setView(name: string, set?: TableTarget & { where?: Cond | Cond[]; any?: boolean; sort?: string | string[]; group?: string | string[]; hide?: string[]; show?: string[]; nowrap?: string[]; wrap?: string[]; order?: string[]; stack?: string; date?: string; end?: string; scale?: "day" | "week" | "month"; required?: string[]; desc?: string; stats?: Record<string, string>; clear?: string | string[] }): Record<string, unknown>;
+  renameView(name: string, to: string, opts?: TableTarget): void;
+  deleteView(name: string, opts?: TableTarget): void;
+  addTable(name: string, opts?: { at?: Anchor; fields?: string[]; csv?: string }): Record<string, unknown>;
+  renameTable(name: string, to: string, opts?: { at?: Anchor }): void;
+  removeTable(name: string, opts?: { at?: Anchor; force?: boolean }): void;
+  board(opts?: { at?: Anchor; full?: boolean }): { path: string; rev: string; elements: Record<string, unknown>[]; bounds?: { x: number; y: number; w: number; h: number }; scene?: unknown };
+  addToBoard(elements: Record<string, unknown>[], opts?: { at?: Anchor; replace?: boolean }): string[];
+  removeFromBoard(ids: string | string[], opts?: { at?: Anchor }): number;
+  boardAction(action: string, ids: string | string[], opts?: { at?: Anchor }): Record<string, unknown>;
+  setOnBoard(ids: string | string[], set?: { x?: number; y?: number; stroke?: string; fill?: string; opacity?: number; link?: string }, opts?: { at?: Anchor }): Record<string, unknown>;
+}
+
+declare const lib: Library;
+declare function help(name?: string): void;
+declare function print(...args: unknown[]): void;
+declare const console: { log(...a: unknown[]): void; info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void };"#;
+
 pub fn of(cmd: Option<&str>) -> R<String> {
     let Some(c) = cmd else { return Ok(format!("{HELP}\n")) };
-    COMMANDS.iter().find(|(names, _)| names.contains(&c)).map(|(_, t)| format!("{t}\n"))
+    COMMANDS.iter().find(|(names, _)| names.contains(&c)).map(|(_, t)| {
+        if c == "run" { format!("{t}\n\n{SCRIPT_API}\n") } else { format!("{t}\n") }
+    })
         .ok_or_else(|| fail("usage", format!("no command {c:?}")).hint("`omn help` lists them"))
 }

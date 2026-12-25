@@ -1,9 +1,9 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { P, decodeBatch, decodeFramed, encodeBatch, encodeFramed, type ChangesFrom, type DeleteAccount, type Head, type HistoryOf, type LinkSignIn, type MoveHead, type NewExport, type EncryptLibrary, type NewLibrary, type Push, type RenameLibrary, type Restore, type Shas, type ClearHistory } from "../../shared/api";
+import { P, decodeBatch, decodeFramed, encodeBatch, type ChangesFrom, type DeleteAccount, type Head, type HistoryOf, type LinkSignIn, type MoveHead, type NewExport, type EncryptLibrary, type NewLibrary, type Push, type RenameLibrary, type Restore, type Shas, type ClearHistory } from "../../shared/api";
 import { acceptable, isKind, isSha, type Kind } from "../../shared/objects";
 import { authenticate, emailStart, link, signIn, signInApple, signInEmail, unlink, type Who } from "./auth";
 import type { Env } from "./env";
-import { ApiError, body, errorResponse, fail, json, newId, now } from "./http";
+import { ApiError, body, deterministicId, errorResponse, fail, json, newId, now } from "./http";
 import { INLINE_BLOB } from "./account";
 import { blobKey } from "./jobs";
 import { pull } from "./pull";
@@ -150,19 +150,31 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     const name = sealed ? "" : typeof b.name === "string" ? b.name.trim().slice(0, 255) : "";
     if ((!name && !sealed) || !Number.isSafeInteger(b.format)) fail("bad_request", "name and format");
     if (sealed && b.meta !== undefined && !(typeof b.meta === "string" && b.meta.length > 0 && b.meta.length <= 8192)) fail("bad_request", "meta");
+    if (b.id !== undefined && !(typeof b.id === "string" && /^l_[a-z2-7]{26}$/.test(b.id))) fail("bad_request", "id");
+    const idem = b.id === undefined ? req.headers.get("Idempotency-Key")?.trim() : undefined;
+    if (idem !== undefined && idem.length > 256) fail("bad_request", "Idempotency-Key");
     const libKeys = sealed && b.keys !== undefined ? keys.checkLibraryKeys(b.keys) : [];
     if (b.format > P.format) fail("upgrade_required", "the folder's format is newer than the service's");
-    const id = newId("l_"), t = now();
+    const id = b.id ?? (idem ? await deterministicId("l_", `${who.user}:${idem}`) : newId("l_")), t = now();
     const enc = sealed ? "x1" : "none", meta = sealed ? b.meta ?? null : null;
-    await env.DB.prepare("INSERT INTO libraries (id, user_id, name, format, enc, meta, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind(id, who.user, name, b.format, enc, meta, t, t).run();
-    if (libKeys.length) await keys.putLibraryKeys(env, id, libKeys);
+    const res = await env.DB.batch([
+      env.DB.prepare("INSERT INTO libraries (id, user_id, name, format, enc, meta, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING")
+        .bind(id, who.user, name, b.format, enc, meta, t, t),
+      ...libKeys.map((k) => env.DB.prepare("INSERT OR IGNORE INTO library_keys (library_id, epoch, box, created_at) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM libraries WHERE id = ? AND user_id = ?)")
+        .bind(id, k.epoch, k.box, t, id, who.user)),
+    ]);
+    if (res[0].meta.changes === 0) {
+      const existing = await env.DB.prepare("SELECT * FROM libraries WHERE id = ? AND user_id = ? AND deleted_at IS NULL").bind(id, who.user).first<any>();
+      if (!existing) fail("forbidden", "that library id isn't available");
+      return json(ops.library(existing), 200);
+    }
     return json(ops.library({ id, name, format: b.format, enc, meta, head: null, created_at: t, updated_at: t, bytes: 0, files: 0 }), 201);
   }
   if (is("POST", "v1", "libraries", "*", "undelete")) return json(await ops.undeleteLibrary(env, who.user, parts[2]));
   if (is("POST", "v1", "libraries", "*", "purge")) return json(await ops.purgeLibrary(env, who.user, parts[2]));
   if (is("GET", "v1", "me", "space")) return json(await ops.space(env, who.user));
   if (is("POST", "v1", "me", "space", "pending", "clear")) return json(await ops.clearPending(env, who.user));
-  if (parts[0] === "v1" && parts[1] === "libraries" && parts[2]) return inLibrary(req, env, ctx, who, parts[2], parts.slice(3), url, protocol, seals);
+  if (parts[0] === "v1" && parts[1] === "libraries" && parts[2]) return inLibrary(req, env, ctx, who, parts[2], parts.slice(3), url, seals);
 
   if (parts[0] === "v1" && parts[1] === "keys") {
     if (!e2ee(env)) fail("not_found", "end-to-end encryption isn't available here");
@@ -185,7 +197,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if (is("POST", "v1", "objects", "upload")) return upload(req, env, who, account);
   if (is("POST", "v1", "objects", "batch")) return batch(env, who, account, checkShas((await body<Shas>(req)).shas));
   if (is("PUT", "v1", "objects", "*")) return putObject(req, env, who, account, parts[2]);
-  if (is("GET", "v1", "objects", "*")) return getObject(req, env, who, account, parts[2]);
+  if (is("GET", "v1", "objects", "*")) return getObject(env, who, account, parts[2]);
 
   return fail("not_found", `no route ${m} ${url.pathname}`);
 }
@@ -203,14 +215,14 @@ function checkShas(shas: unknown): string[] {
 
 type AccountStub = DurableObjectStub<import("./account").Account>;
 
-async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who, id: string, rest: string[], url: URL, protocol: number, seals: boolean): Promise<Response> {
+async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who, id: string, rest: string[], url: URL, seals: boolean): Promise<Response> {
   const account = env.ACCOUNT.get(env.ACCOUNT.idFromName(who.user));
-  const row = await env.DB.prepare("SELECT * FROM libraries WHERE id = ? AND user_id = ? AND deleted_at IS NULL").bind(id, who.user).first<any>();
+  const m = req.method, r = rest.join("/");
+  const row = await env.DB.prepare(m === "DELETE" && r === "" ? "SELECT * FROM libraries WHERE id = ? AND user_id = ?" : "SELECT * FROM libraries WHERE id = ? AND user_id = ? AND deleted_at IS NULL").bind(id, who.user).first<any>();
   if (!row) fail("not_found", "no such library");
   const sealed = row.enc === "x1";
-  if (sealed && !seals && !(req.method === "GET" && rest.length === 0)) fail("upgrade_required", "update Oh My Notes to keep syncing this folder");
+  if (sealed && !seals && !(m === "GET" && rest.length === 0)) fail("upgrade_required", "update Oh My Notes to keep syncing this folder");
   const lib = env.LIBRARY.get(env.LIBRARY.idFromName(id));
-  const m = req.method, r = rest.join("/");
   if (m === "GET" && r === "") return json(ops.library(row));
   if (m === "PATCH" && r === "" && sealed) {
     const b = await body<RenameLibrary>(req);
@@ -222,7 +234,6 @@ async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who
   if (m === "PUT" && r === "keys") return json(await keys.putLibraryKeys(env, id, keys.checkLibraryKeys((await body<{ keys: unknown }>(req))?.keys)));
   if (m === "POST" && r === "encrypt") {
     if (!e2ee(env) || !seals) fail("upgrade_required", "end-to-end encryption isn't available here");
-    if (sealed) fail("bad_request", "this library is encrypted already");
     const b = await body<EncryptLibrary>(req);
     const commits = Array.isArray(b.commits) ? b.commits : b.commit ? [b.commit] : [];
     if (!(b.expect === null || isSha(b.expect)) || (!commits.length && b.expect !== null) || commits.length > 5000 || !commits.every(isSha)) fail("bad_request", "expect and commits");
@@ -230,13 +241,25 @@ async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who
     if (!(typeof b.meta === "string" && b.meta.length > 0 && b.meta.length <= 8192)) fail("bad_request", "meta");
     const libKeys = keys.checkLibraryKeys(b.keys);
     if (!libKeys.length) fail("bad_request", "keys");
-    await keys.putLibraryKeys(env, id, libKeys);
+    const want = commits.length ? commits[commits.length - 1] : null;
+    if (sealed) {
+      const head = await lib.head();
+      if (want === head.commit && (head.commit === null || b.expect !== head.commit)) {
+        await keys.putLibraryKeys(env, id, libKeys);
+        return json(head);
+      }
+      fail("bad_request", "this library is encrypted already");
+    }
     const res = await lib.encrypt(id, who.user, b.expect, commits, who.device, times);
     if (!res.ok) fail(res.code, res.message, { ...(res.missing ? { missing: res.missing } : {}), ...(res.code === "head_moved" && res.head ? { head: res.head } : {}) });
-    const ok = res as { ok: true; head: Head };
-    await env.DB.prepare("UPDATE libraries SET enc = 'x1', meta = ?, name = '', head = ?, seq = ?, updated_at = ? WHERE id = ?").bind(b.meta, ok.head.commit, ok.head.seq, now(), id).run();
+    const ok = res as { ok: true; head: Head; bytes: number };
+    const t = now();
+    await env.DB.batch([
+      ...keys.putLibraryKeysStmts(env, id, libKeys, t, true),
+      env.DB.prepare("UPDATE libraries SET enc = 'x1', meta = ?, name = '', head = ?, seq = ?, bytes = ?, files = 0, plaintext_purged_at = ?, updated_at = ? WHERE id = ?")
+        .bind(b.meta, ok.head.commit, ok.head.seq, ok.bytes, t, t, id),
+    ]);
     await account.scheduleGc(who.user, 0, true, true);
-    ctx.waitUntil(purgeVersions(env, id));
     return json(ok.head);
   }
   if (m === "PATCH" && r === "") {
@@ -288,7 +311,7 @@ async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who
     return json({ versions: await lib.history(id, who.user, path) });
   }
   if (m === "GET" && r === "live") {
-    if (req.headers.get("Upgrade") !== "websocket") fail("bad_request", "expected a WebSocket");
+    if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") fail("bad_request", "expected a WebSocket");
     const u = new URL(req.url);
     u.searchParams.set("device", who.device);
     u.searchParams.set("session", ops.sessionId(who.session));
@@ -331,21 +354,30 @@ async function putObject(req: Request, env: Env, who: Who, account: AccountStub,
   const bytes = new Uint8Array(await req.arrayBuffer());
   if (bytes.length > P.max_request_bytes) fail("too_large", "an object is at most 32 MB");
   if (!(await acceptable(kind as Kind, sha, bytes, e2ee(env)))) fail("bad_object", "the object doesn't match its id");
-  if (!(await account.take("upload", bytes.length, P.upload_bytes_per_hour, 3_600_000))) fail("rate_limited", "uploading too much at once", { retry_after: 60 });
   if (kind === "blob" && bytes.length > INLINE_BLOB) {
-    if (!(await account.reserve(sha, bytes.length)) && !(await account.reserve(sha, bytes.length, await migratingRoom(env, who.user)))) await full(account, who);
+    let r = await account.reserve(sha, bytes.length);
+    if (r === "full") r = await account.reserve(sha, bytes.length, await migratingRoom(env, who.user));
+    if (r === "have") return json({});
+    if (r === "full") await full(account, who);
+    if (!(await account.take("upload", bytes.length, P.upload_bytes_per_hour, 3_600_000))) {
+      await account.release(sha);
+      fail("rate_limited", "uploading too much at once", { retry_after: 60 });
+    }
     try { await env.OBJECTS.put(blobKey(who.user, sha), bytes); }
     catch (e) { await account.release(sha); throw e; }
     await account.stored(sha);
   } else if (bytes.length > 4 * 1024 * 1024) {
     fail("too_large", "a tree, commit or chunk list is at most 4 MB");
-  } else if (!(await account.putSmall(sha, kind as Kind, bytes.buffer as ArrayBuffer)) && !(await account.putSmall(sha, kind as Kind, bytes.buffer as ArrayBuffer, await migratingRoom(env, who.user)))) {
-    await full(account, who);
+  } else {
+    let r = await account.putSmall(sha, kind as Kind, bytes.buffer as ArrayBuffer, 0, true);
+    if (r === "full") r = await account.putSmall(sha, kind as Kind, bytes.buffer as ArrayBuffer, await migratingRoom(env, who.user), true);
+    if (r === "rate_limited") fail("rate_limited", "uploading too much at once", { retry_after: 60 });
+    if (r === "full") await full(account, who);
   }
   return json({});
 }
 
-async function getObject(req: Request, env: Env, who: Who, account: AccountStub, sha: string): Promise<Response> {
+async function getObject(env: Env, who: Who, account: AccountStub, sha: string): Promise<Response> {
   if (!isSha(sha)) fail("bad_request", "an object id");
   const [hit] = await account.getSmall([sha]);
   if (hit) return new Response(hit.bytes, { headers: { [P.headers.object]: hit.kind, "Content-Type": "application/octet-stream", "Cache-Control": "private, max-age=31536000, immutable" } });
@@ -412,23 +444,23 @@ async function store(env: Env, who: Who, account: AccountStub, objs: [string, Ki
   let r = await account.accept(list);
   if (!r.ok) r = await account.accept(list, await migratingRoom(env, who.user));
   if (!r.ok) await full(account, who);
-  const blobs = new Map(objs.map(([s, , b]) => [s, b]));
-  await Promise.all(r.put.map((s) => env.OBJECTS.put(blobKey(who.user, s), blobs.get(s)!)));
-  if (r.put.length) await account.storedMany(r.put);
+  if (r.put.length) {
+    const blobs = new Map(objs.map(([s, , b]) => [s, b]));
+    const settled = await Promise.allSettled(r.put.map((s) => env.OBJECTS.put(blobKey(who.user, s), blobs.get(s)!)));
+    const ok: string[] = [], bad: string[] = [];
+    let err: unknown;
+    settled.forEach((res, i) => {
+      if (res.status === "fulfilled") ok.push(r.put[i]);
+      else { bad.push(r.put[i]); err ??= res.reason; }
+    });
+    if (ok.length) await account.storedMany(ok);
+    if (bad.length) await account.releaseMany(bad);
+    if (err !== undefined) throw err;
+  }
 }
 
 async function changes(env: Env, who: Who, account: AccountStub, head: Head, from: string | null, to: string | null | undefined, budget: number): Promise<Response> {
   return new Response(await pull(env, who.user, account, head, from, to, budget), { headers: { "Content-Type": "application/octet-stream" } });
-}
-
-async function purgeVersions(env: Env, id: string) {
-  for (let i = 0; i < 400; i++) {
-    const r = await env.DB.prepare("DELETE FROM file_versions WHERE rowid IN (SELECT rowid FROM file_versions WHERE library_id = ? LIMIT 5000)").bind(id).run();
-    if (!r.meta.changes) {
-      await env.DB.prepare("UPDATE libraries SET plaintext_purged_at = ? WHERE id = ? AND enc = 'x1'").bind(now(), id).run();
-      return;
-    }
-  }
 }
 
 export function appAtLeast(app: string | null, min: number[]): boolean {

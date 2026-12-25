@@ -28,6 +28,7 @@ import com.ohmynotes.android.BuildConfig
 import com.ohmynotes.android.OhMyNotesApp
 import com.ohmynotes.android.bridge.AssetsSubdirHandler
 import com.ohmynotes.android.bridge.LibraryAssetsHandler
+import com.ohmynotes.android.bridge.SafePathUtils
 import com.ohmynotes.android.bridge.WebBridge
 import java.util.UUID
 
@@ -48,6 +49,7 @@ class MainActivity : AppCompatActivity() {
                 return@registerForActivityResult
             }
             Thread {
+                if (isDestroyed || (::bridge.isInitialized && bridge.isDestroyed())) return@Thread
                 val res = try {
                     val mime = contentResolver.getType(uri).orEmpty()
                     val ext = when {
@@ -60,6 +62,8 @@ class MainActivity : AppCompatActivity() {
                     val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     if (bytes == null || bytes.isEmpty()) {
                         WebBridge.errorEnvelope("io_error", "Unable to read selected image")
+                    } else if (isDestroyed || bridge.isDestroyed()) {
+                        return@Thread
                     } else {
                         bridge.savePickedImageBytes(displayName, bytes)
                     }
@@ -140,11 +144,8 @@ class MainActivity : AppCompatActivity() {
                     view: WebView,
                     request: WebResourceRequest
                 ): Boolean {
-                    val host = request.url.host
-                    if (host == "appassets.androidplatform.net") {
-                        return false
-                    }
-                    return true
+                    val uri = request.url
+                    return !SafePathUtils.isAllowedWebViewNavigation(uri.scheme, uri.host, uri.path)
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
@@ -168,7 +169,9 @@ class MainActivity : AppCompatActivity() {
             webView = webView,
             onSystemBarStyle = { lightIcons -> applySystemBarAppearance(lightIcons) },
             onRequestPickImage = { callback ->
+                val previous = pendingImageCallback
                 pendingImageCallback = callback
+                previous?.invoke(null)
                 pickImageLauncher.launch("image/*")
             }
         )
@@ -254,9 +257,15 @@ class MainActivity : AppCompatActivity() {
     private fun installBackHandler() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (isFinishing || isDestroyed || !::webView.isInitialized) {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    return
+                }
                 webView.evaluateJavascript(
                     "(window.__OMN_ON_BACK__ && window.__OMN_ON_BACK__()) ? 'handled' : 'exit'"
                 ) { result ->
+                    if (isFinishing || isDestroyed) return@evaluateJavascript
                     val handled = result?.contains("handled") == true
                     if (!handled) {
                         isEnabled = false
@@ -306,6 +315,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pendingImageCallback = null
         if (::bridge.isInitialized) {
             bridge.shutdown()
         }

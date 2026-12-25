@@ -238,7 +238,8 @@ impl Incoming {
             if waiting {
                 cx.update(|cx| {
                     let target = front_window(cx);
-                    let Some(target) = target else { cold.set(true); crate::open_main_window(crate::devtools::scripted(), None, cx); return };
+                    let Some(target) = target else { cold.set(true); request_main_window(cx); return };
+                    main_window_registered();
                     let _ = target.update(cx, |w, window, cx| {
                         if w.starting() { cold.set(true); return }
                         bring_forward(window, cx);
@@ -262,8 +263,37 @@ pub(crate) fn front_window(cx: &mut App) -> Option<WindowHandle<Workspace>> {
     order.iter().copied().find(|h| h.read_with(cx, |w, _| w.frame != crate::quick_note::Frame::Quick).unwrap_or(false)).or_else(|| order.first().copied())
 }
 
+static OPENING_MAIN_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn main_window_registered() {
+    OPENING_MAIN_WINDOW.store(false, std::sync::atomic::Ordering::Release);
+}
+
+fn try_begin_main_window_open() -> bool {
+    OPENING_MAIN_WINDOW
+        .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+        .is_ok()
+}
+
+fn request_main_window(cx: &mut App) {
+    if !try_begin_main_window_open() {
+        return;
+    }
+    crate::open_main_window(crate::devtools::scripted(), None, cx);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+        cx.update(|cx| {
+            if front_window(cx).is_none() {
+                main_window_registered();
+            }
+        });
+    })
+    .detach();
+}
+
 pub(crate) fn show_app(cx: &mut App) {
-    let Some(w) = front_window(cx) else { return crate::open_main_window(crate::devtools::scripted(), None, cx) };
+    let Some(w) = front_window(cx) else { return request_main_window(cx) };
+    main_window_registered();
     let _ = w.update(cx, |_, window, cx| bring_forward(window, cx));
 }
 
@@ -356,5 +386,15 @@ mod tests {
         assert!(super::is_link("OhMyNotes://open?doc=1"));
         assert!(!super::is_link("https://example.com"));
         assert!(!super::is_link("file:///tmp/a.md"));
+    }
+
+    #[test]
+    fn opening_main_window_guard_blocks_duplicate_cold_start_spawns() {
+        super::main_window_registered();
+        assert!(super::try_begin_main_window_open());
+        assert!(!super::try_begin_main_window_open());
+        super::main_window_registered();
+        assert!(super::try_begin_main_window_open());
+        super::main_window_registered();
     }
 }

@@ -1,32 +1,35 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use fdl_core::block_ref;
 use fdl_core::doc_stats;
 use fdl_core::find;
 use fdl_core::guides;
 use fdl_core::markdown;
-use fdl_core::model::{Block, BlockKind, Cover, Document, Marks, RichText};
+use fdl_core::model::{Block, Cover, Document, RichText};
 use fdl_core::natural;
 use fdl_core::paste::{self, Off};
 use fdl_core::store::{
-    DocKind, Entry, Store, TrashEntry, image_path_in, set_device_name, set_device_platform,
+    DocKind, Entry, Store, TrashEntry, set_device_name, set_device_platform,
 };
 use fdl_core::table::{field, sample};
 use serde::Serialize;
 
 use crate::board_db;
 use crate::rich;
-use crate::sync_settings::{self, SaveSyncProfileInput, UpdateCoreSettingsInput, UpdateGlobalSyncInput};
 use crate::schema::{
-    BacklinkDto, BlockDto, BoardDto, BreadcrumbDto, DatabaseDto, DbMutationInput, DiffLineDto,
-    DocStatsDto, DocumentDto, EmptyTrashResult, EntriesResult, EntryDto, Envelope,
-    ImportGuidesResult, InitResult, LibraryInfoDto, MermaidResultDto, OutlineItemDto,
-    PurgeOpResult, RestoreOpResult, RichDocumentDto, SaveRichDocumentInput, SavedAssetDto,
-    SearchHitDto, TrashEntryDto, TrashOpResult, UpdateMetaInput, VersionDto,
+    BoardDto, BreadcrumbDto, DatabaseDto, DbMutationInput, DiffLineDto, EmptyTrashResult,
+    EntriesResult, EntryDto, Envelope, ImportGuidesResult, InitResult, LibraryInfoDto,
+    MermaidResultDto, PurgeOpResult, RestoreOpResult, RichDocumentDto, SaveRichDocumentInput,
+    SavedAssetDto, SearchHitDto, TrashEntryDto, TrashOpResult, UpdateMetaInput, VersionDto,
 };
+use crate::sync_settings::{
+    self, SaveSyncProfileInput, UpdateCoreSettingsInput, UpdateGlobalSyncInput,
+};
+
+const REQ_CACHE_CAP: usize = 128;
 
 #[derive(Debug)]
 pub struct BridgeError {
@@ -72,10 +75,70 @@ impl BridgeError {
 pub type BridgeResult<T> = std::result::Result<T, BridgeError>;
 
 #[derive(Default)]
+struct ReqIdCache {
+    entries: VecDeque<((String, String), String)>,
+}
+
+impl ReqIdCache {
+    fn get(&mut self, method: &str, req_id: &str) -> Option<String> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|((m, id), _)| m == method && id == req_id)?;
+        let entry = self.entries.remove(pos)?;
+        let val = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(val)
+    }
+
+    fn put(&mut self, method: &str, req_id: &str, response: String) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|((m, id), _)| m == method && id == req_id)
+        {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= REQ_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries
+            .push_back(((method.to_string(), req_id.to_string()), response));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+#[derive(Default)]
 pub struct BridgeState {
     store: Option<Store>,
     library_dir: Option<PathBuf>,
     app_data_dir: Option<PathBuf>,
+    req_cache: ReqIdCache,
+}
+
+static ASYNC_OP_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct AsyncOpGuard;
+
+impl AsyncOpGuard {
+    fn try_acquire() -> Option<Self> {
+        ASYNC_OP_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for AsyncOpGuard {
+    fn drop(&mut self) {
+        ASYNC_OP_BUSY.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn is_crypto_locked(store: &Store, id: &str) -> bool {
+    (store.is_encrypted(id) || store.enclosing_vault(id).is_some()) && !store.is_unlocked(id)
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -161,67 +224,42 @@ fn collapse_snippet(raw: &str, max_chars: usize) -> String {
     out.trim().to_string()
 }
 
-fn is_lossless_marks(m: &Marks) -> bool {
-    m.inline.is_none()
-        && m.annotation.is_none()
-        && m.comments.is_empty()
-        && m.text_color.is_none()
-        && m.bg_color.is_none()
-}
-
-fn is_lossless_block(b: &Block) -> bool {
-    if !b.comments.is_empty() || b.bg.is_some() {
-        return false;
-    }
-    let kind_ok = matches!(
-        b.kind,
-        BlockKind::Text
-            | BlockKind::Heading { .. }
-            | BlockKind::Bullet
-            | BlockKind::Ordered { .. }
-            | BlockKind::Todo { .. }
-            | BlockKind::Code { .. }
-            | BlockKind::Quote
-            | BlockKind::Divider
-    );
-    if !kind_ok {
-        return false;
-    }
-    if !b.text.runs.iter().all(|r| is_lossless_marks(&r.marks)) {
-        return false;
-    }
-    b.children.iter().all(is_lossless_block)
-}
-
 pub fn is_lossless_editable(doc: &Document) -> bool {
-    doc.comments.is_empty()
-        && doc.cover.is_none()
-        && doc.title.runs.iter().all(|r| is_lossless_marks(&r.marks))
-        && doc.blocks.iter().all(is_lossless_block)
+    markdown::losses(doc).is_empty()
 }
 
 fn entry_dto(store: &Store, e: &Entry, child_counts: &HashMap<&str, usize>) -> EntryDto {
     let is_folder = e.meta.folder.is_some();
     let kind = kind_label(is_folder, e.meta.kind).to_string();
     let read_only = !is_folder && e.meta.read_only_file();
-    let locked = store.is_locked(&e.id);
-    let cover_url = rich::quick_extract_cover_url(store, e);
+    let crypto_locked = is_crypto_locked(store, &e.id);
+    let locked = store.is_locked(&e.id) || crypto_locked;
+    let cover_url = if crypto_locked {
+        None
+    } else {
+        rich::quick_extract_cover_url(store, e)
+    };
     let child_count = if is_folder {
         child_counts.get(e.id.as_str()).copied().unwrap_or(0)
     } else {
         0
     };
-    let word_count = if is_folder || e.meta.kind != DocKind::Doc {
+    let word_count = if is_folder || e.meta.kind != DocKind::Doc || crypto_locked {
         0
     } else {
         doc_stats::word_count(&e.body)
     };
-    let raw_body = e.body.trim_start();
-    let trimmed_body = raw_body
-        .strip_prefix(e.title.as_str())
-        .map(str::trim_start)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(raw_body);
+    let snippet = if crypto_locked {
+        String::new()
+    } else {
+        let raw_body = e.body.trim_start();
+        let trimmed_body = raw_body
+            .strip_prefix(e.title.as_str())
+            .map(str::trim_start)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_body);
+        collapse_snippet(trimmed_body, 140)
+    };
     EntryDto {
         id: e.id.clone(),
         title: e.title.clone(),
@@ -235,10 +273,10 @@ fn entry_dto(store: &Store, e: &Entry, child_counts: &HashMap<&str, usize>) -> E
         pinned: e.meta.pinned,
         parent_id: e.meta.parent.clone(),
         rel: e.meta.rel.clone(),
-        snippet: collapse_snippet(trimmed_body, 140),
+        snippet,
         created: e.meta.created,
         modified: e.meta.modified,
-        tags: e.tags.clone(),
+        tags: if crypto_locked { Vec::new() } else { e.tags.clone() },
         child_count,
         word_count,
     }
@@ -254,105 +292,6 @@ fn trash_dto(t: &TrashEntry) -> TrashEntryDto {
         deleted: t.deleted,
         parent_id: t.meta.parent.clone(),
     }
-}
-
-fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
-    let trimmed = line.trim_start();
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let rest = &trimmed[hashes..];
-    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
-        return None;
-    }
-    let title = rest.trim().trim_end_matches('#').trim().to_string();
-    Some((hashes as u8, title))
-}
-
-fn build_outline(markdown_body: &str, headings: &[(usize, u8, String)]) -> Vec<OutlineItemDto> {
-    let mut md_headings: Vec<(usize, u8, String)> = Vec::new();
-    let mut fence: Option<char> = None;
-    for (idx, line) in markdown_body.lines().enumerate() {
-        let t = line.trim_start();
-        if let Some(f) = fence {
-            if t.starts_with(&f.to_string().repeat(3)) && t.trim_matches(f).trim().is_empty() {
-                fence = None;
-            }
-            continue;
-        }
-        if t.starts_with("```") {
-            fence = Some('`');
-            continue;
-        }
-        if t.starts_with("~~~") {
-            fence = Some('~');
-            continue;
-        }
-        if let Some((lvl, text)) = parse_atx_heading(line) {
-            md_headings.push((idx, lvl, text));
-        }
-    }
-    let mut cursor = 0usize;
-    let mut out = Vec::with_capacity(headings.len());
-    for (block_index, level, text) in headings {
-        let norm = text.trim();
-        let found = md_headings[cursor..]
-            .iter()
-            .position(|(_, l, t)| *l == *level && t.trim() == norm)
-            .or_else(|| md_headings[cursor..].iter().position(|(_, l, _)| *l == *level))
-            .map(|rel| cursor + rel);
-        let line_index = match found {
-            Some(pos) => {
-                cursor = pos + 1;
-                md_headings[pos].0
-            }
-            None => 0,
-        };
-        out.push(OutlineItemDto {
-            block_index: *block_index,
-            level: *level,
-            text: text.clone(),
-            line_index,
-        });
-    }
-    out
-}
-
-fn toggle_todo_recursive(
-    blocks: &mut [Block],
-    cur: &mut usize,
-    target: usize,
-    done: bool,
-) -> BridgeResult<bool> {
-    for b in blocks {
-        if *cur == target {
-            if let BlockKind::Todo { done: ref mut d } = b.kind {
-                *d = done;
-                return Ok(true);
-            }
-            return Err(BridgeError::new(
-                "invalid_arg",
-                format!("Block {target} is not a todo item"),
-            ));
-        }
-        *cur += 1;
-        if toggle_todo_recursive(&mut b.children, cur, target, done)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn escape_regex_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for ch in s.chars() {
-        if "\\.+*?()|[]{}^$".contains(ch) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn extract_search_snippet(text: &str, range: std::ops::Range<usize>) -> String {
@@ -432,12 +371,22 @@ impl BridgeState {
                 "libraryDir and appDataDir must not be empty",
             ));
         }
-        let library_path = PathBuf::from(lib_str);
-        let app_data_path = PathBuf::from(app_str);
+        let raw_library_path = PathBuf::from(lib_str);
+        let raw_app_data_path = PathBuf::from(app_str);
+        for dir in [&raw_library_path, &raw_app_data_path] {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| BridgeError::new("io_error", format!("{}: {e}", dir.display())))?;
+        }
+        let library_path = std::fs::canonicalize(&raw_library_path).map_err(|e| {
+            BridgeError::new("io_error", format!("{}: {e}", raw_library_path.display()))
+        })?;
+        let app_data_path = std::fs::canonicalize(&raw_app_data_path).map_err(|e| {
+            BridgeError::new("io_error", format!("{}: {e}", raw_app_data_path.display()))
+        })?;
         let config_dir = app_data_path.join("config");
         let local_dir = app_data_path.join("local");
         let cache_dir = app_data_path.join("cache");
-        for dir in [&library_path, &config_dir, &local_dir, &cache_dir] {
+        for dir in [&config_dir, &local_dir, &cache_dir] {
             std::fs::create_dir_all(dir)
                 .map_err(|e| BridgeError::new("io_error", format!("{}: {e}", dir.display())))?;
         }
@@ -481,6 +430,7 @@ impl BridgeState {
         }
         let entry_count = entries.len();
         sync_settings::apply_saved_proxy(&app_data_path);
+        self.req_cache.clear();
         self.store = Some(store);
         self.library_dir = Some(library_path.clone());
         self.app_data_dir = Some(app_data_path);
@@ -587,17 +537,22 @@ impl BridgeState {
             });
         }
 
-        let mut filtered: Vec<&Entry> = all
-            .iter()
-            .filter(|e| !e.meta.local() && !e.meta.attachment())
-            .filter(|e| {
-                if let Some(q) = query_str {
-                    let ql = q.to_lowercase();
-                    return e.title.to_lowercase().contains(&ql)
-                        || e.body.to_lowercase().contains(&ql)
-                        || e.meta.rel.to_lowercase().contains(&ql)
-                        || e.tags.iter().any(|t| t.to_lowercase().contains(&ql));
+        let mut query_matcher = query_str.map(find::PlainMatcher::new);
+        let mut filtered: Vec<&Entry> = Vec::new();
+        for e in &all {
+            if e.meta.local() || e.meta.attachment() {
+                continue;
+            }
+            let keep = if let Some(m) = query_matcher.as_mut() {
+                if is_crypto_locked(store, &e.id) {
+                    false
+                } else {
+                    m.contains_str(&e.title)
+                        || m.contains_str(&e.body)
+                        || m.contains_str(&e.meta.rel)
+                        || e.tags.iter().any(|t| m.contains_str(t))
                 }
+            } else {
                 match filter_mode {
                     "pinned" => e.meta.pinned && e.meta.folder.is_none(),
                     "recent" => e.meta.folder.is_none(),
@@ -607,8 +562,11 @@ impl BridgeState {
                     "all" => true,
                     _ => e.meta.parent.as_deref() == folder_id,
                 }
-            })
-            .collect();
+            };
+            if keep {
+                filtered.push(e);
+            }
+        }
 
         if filter_mode == "recent" {
             filtered.sort_by(|a, b| {
@@ -640,14 +598,6 @@ impl BridgeState {
         })
     }
 
-    pub fn list_entries(
-        &mut self,
-        folder_id: Option<&str>,
-        query: Option<&str>,
-    ) -> BridgeResult<EntriesResult> {
-        self.list_entries_filtered(folder_id, query, None)
-    }
-
     pub fn list_trash(&mut self) -> BridgeResult<Vec<TrashEntryDto>> {
         let store = self.store_mut()?;
         Ok(store.list_trash().iter().map(trash_dto).collect())
@@ -657,130 +607,6 @@ impl BridgeState {
         all.iter()
             .find(|e| e.id == id)
             .ok_or_else(|| BridgeError::new("not_found", format!("Entry {id} not found")))
-    }
-
-    fn build_document_dto(store: &Store, entry: &Entry, doc: &Document) -> DocumentDto {
-        let locked = store.is_locked(&entry.id);
-        let unsupported = entry.meta.kind != DocKind::Doc || entry.meta.read_only_file();
-        let read_only = unsupported || locked;
-        let (lossless_editable, read_only_reason) = if unsupported {
-            (false, Some("unsupported_format".to_string()))
-        } else if locked {
-            (false, Some("locked".to_string()))
-        } else if entry.meta.markdown || is_lossless_editable(doc) {
-            (true, None)
-        } else {
-            (false, Some("rich_xml".to_string()))
-        };
-
-        let opts = markdown::Options {
-            library_dir: Some(store.top_dir()),
-            ..Default::default()
-        };
-        let markdown_body = if entry.meta.kind == DocKind::Doc && !entry.meta.read_only_file() {
-            markdown::write_file_with(doc, "", &opts).text
-        } else {
-            doc.plain_text()
-        };
-
-        let items = block_ref::items(doc);
-        let mut blocks = Vec::with_capacity(items.len());
-        let mut headings = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            let b = item.block;
-            let kind = block_ref::kind_name(&b.kind);
-            let text = block_ref::text_of(b);
-            let level = match b.kind {
-                BlockKind::Heading { level, .. } => {
-                    headings.push((index, level, text.clone()));
-                    Some(level)
-                }
-                _ => None,
-            };
-            let done = match b.kind {
-                BlockKind::Todo { done } => Some(done),
-                _ => None,
-            };
-            let lang = match &b.kind {
-                BlockKind::Code { lang, .. } if !lang.is_empty() => Some(lang.clone()),
-                _ => None,
-            };
-            let (src, resolved_path) = match &b.kind {
-                BlockKind::Image { src, .. } => {
-                    let resolved = image_path_in(store.top_dir(), src)
-                        .filter(|p| p.is_file())
-                        .map(|p| p.to_string_lossy().into_owned());
-                    (Some(src.clone()), resolved)
-                }
-                BlockKind::DataTable(t) => (Some(t.src.clone()), None),
-                _ => (None, None),
-            };
-            blocks.push(BlockDto {
-                index,
-                kind,
-                level,
-                text,
-                done,
-                lang,
-                src,
-                resolved_path,
-                depth: item.path.len().saturating_sub(1),
-            });
-        }
-
-        let outline = build_outline(&markdown_body, &headings);
-        let stats_text = doc_stats::doc_text(doc);
-        let word_count = doc_stats::word_count(&stats_text);
-        let char_count = doc_stats::char_count(&stats_text);
-
-        let title = if doc.title.text.trim().is_empty() {
-            entry.title.clone()
-        } else {
-            doc.title.text.clone()
-        };
-
-        DocumentDto {
-            id: entry.id.clone(),
-            title,
-            icon: doc.icon.clone().or_else(|| entry.icon.clone()),
-            kind: kind_label(false, entry.meta.kind).to_string(),
-            markdown: entry.meta.markdown,
-            read_only,
-            lossless_editable,
-            read_only_reason,
-            locked,
-            pinned: entry.meta.pinned,
-            parent_id: entry.meta.parent.clone(),
-            rel: entry.meta.rel.clone(),
-            modified: entry.meta.modified,
-            markdown_body,
-            blocks,
-            outline,
-            word_count,
-            char_count,
-        }
-    }
-
-    pub fn load_document(&mut self, id: &str) -> BridgeResult<DocumentDto> {
-        let store = self.store_mut()?;
-        if !store.has(id) {
-            return Err(BridgeError::new(
-                "not_found",
-                format!("Document {id} not found"),
-            ));
-        }
-        let all = store.list();
-        let entry = Self::find_entry(&all, id)?.clone();
-        if entry.meta.folder.is_some() {
-            return Err(BridgeError::new("invalid_arg", format!("{id} is a folder")));
-        }
-        if store.is_encrypted(id) && !store.is_unlocked(id) {
-            return Err(BridgeError::new("locked", "Encrypted document is locked"));
-        }
-        let doc = store
-            .load_for_edit(id, false)
-            .map_err(BridgeError::from_anyhow)?;
-        Ok(Self::build_document_dto(store, &entry, &doc))
     }
 
     pub fn load_rich_document(&mut self, id: &str) -> BridgeResult<RichDocumentDto> {
@@ -796,7 +622,7 @@ impl BridgeState {
         if entry.meta.folder.is_some() {
             return Err(BridgeError::new("invalid_arg", format!("{id} is a folder")));
         }
-        if store.is_encrypted(id) && !store.is_unlocked(id) {
+        if is_crypto_locked(store, id) {
             return Err(BridgeError::new("locked", "Encrypted document is locked"));
         }
         let doc = store
@@ -826,12 +652,10 @@ impl BridgeState {
                 "Document format is read-only",
             ));
         }
-        if store.is_encrypted(&id) && !store.is_unlocked(&id) {
+        if is_crypto_locked(store, &id) {
             return Err(BridgeError::new("locked", "Encrypted document is locked"));
         }
-        let existing = store
-            .load_for_edit(&id, false)
-            .map_err(BridgeError::from_anyhow)?;
+        let existing = store.load(&id).map_err(BridgeError::from_anyhow)?;
         let updated = rich::apply_rich_input(&existing, &input);
         store
             .save_editor(&id, &updated)
@@ -854,15 +678,16 @@ impl BridgeState {
         if store.is_locked(&id) {
             return Err(BridgeError::new("locked", "Document is locked"));
         }
+        if is_crypto_locked(store, &id) {
+            return Err(BridgeError::new("locked", "Encrypted document is locked"));
+        }
         if store.kind(&id) != DocKind::Doc || store.is_read_only_file(&id) {
             return Err(BridgeError::new(
                 "invalid_arg",
                 "Document format does not support cover metadata",
             ));
         }
-        let mut doc = store
-            .load_for_edit(&id, false)
-            .map_err(BridgeError::from_anyhow)?;
+        let mut doc = store.load(&id).map_err(BridgeError::from_anyhow)?;
         if let Some(t) = input.title {
             let trimmed = t.trim();
             if !trimmed.is_empty() {
@@ -907,7 +732,7 @@ impl BridgeState {
         id: &str,
         title: &str,
         markdown_body: &str,
-    ) -> BridgeResult<DocumentDto> {
+    ) -> BridgeResult<RichDocumentDto> {
         let store = self.store_mut()?;
         if !store.has(id) {
             return Err(BridgeError::new(
@@ -924,13 +749,11 @@ impl BridgeState {
                 "Document format is read-only",
             ));
         }
-        if store.is_encrypted(id) && !store.is_unlocked(id) {
+        if is_crypto_locked(store, id) {
             return Err(BridgeError::new("locked", "Encrypted document is locked"));
         }
 
-        let current_doc = store
-            .load_for_edit(id, false)
-            .map_err(BridgeError::from_anyhow)?;
+        let current_doc = store.load(id).map_err(BridgeError::from_anyhow)?;
         let is_md = store.is_markdown(id);
         if !is_md && !is_lossless_editable(&current_doc) {
             return Err(BridgeError::new(
@@ -979,64 +802,7 @@ impl BridgeState {
         store
             .save_editor(id, &new_doc)
             .map_err(BridgeError::from_anyhow)?;
-        self.load_document(id)
-    }
-
-    pub fn toggle_todo(
-        &mut self,
-        id: &str,
-        block_index: usize,
-        done: bool,
-    ) -> BridgeResult<DocumentDto> {
-        let store = self.store_mut()?;
-        if !store.has(id) {
-            return Err(BridgeError::new(
-                "not_found",
-                format!("Document {id} not found"),
-            ));
-        }
-        if store.is_locked(id) {
-            return Err(BridgeError::new("locked", "Document is locked"));
-        }
-        if store.kind(id) != DocKind::Doc || store.is_read_only_file(id) {
-            return Err(BridgeError::new(
-                "invalid_arg",
-                "Document format is read-only",
-            ));
-        }
-        let mut doc = store
-            .load_for_edit(id, false)
-            .map_err(BridgeError::from_anyhow)?;
-        let mut cur = 0usize;
-        let found = toggle_todo_recursive(&mut doc.blocks, &mut cur, block_index, done)?;
-        if !found {
-            return Err(BridgeError::new(
-                "invalid_arg",
-                format!("Block index {block_index} out of range"),
-            ));
-        }
-        store
-            .save_editor(id, &doc)
-            .map_err(BridgeError::from_anyhow)?;
-        self.load_document(id)
-    }
-
-    pub fn create_document(
-        &mut self,
-        title: &str,
-        parent_id: Option<&str>,
-        is_markdown: bool,
-        initial_markdown: Option<&str>,
-    ) -> BridgeResult<DocumentDto> {
-        let id = self.create_doc_internal(
-            title,
-            parent_id,
-            is_markdown,
-            initial_markdown,
-            None,
-            None,
-        )?;
-        self.load_document(&id)
+        self.load_rich_document(id)
     }
 
     pub fn create_rich_document(
@@ -1143,22 +909,10 @@ impl BridgeState {
         if !store.has(id) {
             return Err(BridgeError::new("not_found", format!("Entry {id} not found")));
         }
-        store.rename(id, clean).map_err(BridgeError::from_anyhow)?;
-        let all = store.list();
-        let entry = Self::find_entry(&all, id)?;
-        let empty = HashMap::new();
-        Ok(entry_dto(store, entry, &empty))
-    }
-
-    pub fn move_entry(&mut self, id: &str, parent_id: Option<&str>) -> BridgeResult<EntryDto> {
-        let store = self.store_mut()?;
-        if !store.has(id) {
-            return Err(BridgeError::new("not_found", format!("Entry {id} not found")));
+        if is_crypto_locked(store, id) {
+            return Err(BridgeError::new("locked", "Encrypted entry is locked"));
         }
-        let parent = parent_id.map(str::trim).filter(|s| !s.is_empty());
-        store
-            .set_parent(id, parent)
-            .map_err(BridgeError::from_anyhow)?;
+        store.rename(id, clean).map_err(BridgeError::from_anyhow)?;
         let all = store.list();
         let entry = Self::find_entry(&all, id)?;
         let empty = HashMap::new();
@@ -1184,6 +938,9 @@ impl BridgeState {
         if !store.has(id) {
             return Err(BridgeError::new("not_found", format!("Entry {id} not found")));
         }
+        if is_crypto_locked(store, id) {
+            return Err(BridgeError::new("locked", "Encrypted entry is locked"));
+        }
         let all = store.list();
         let old = Self::find_entry(&all, id)?;
         let title = new_title
@@ -1200,51 +957,13 @@ impl BridgeState {
         Ok(entry_dto(store, entry, &empty))
     }
 
-    pub fn duplicate_as_markdown(
-        &mut self,
-        id: &str,
-        new_title: Option<&str>,
-    ) -> BridgeResult<DocumentDto> {
-        let store = self.store_mut()?;
-        if !store.has(id) {
-            return Err(BridgeError::new(
-                "not_found",
-                format!("Document {id} not found"),
-            ));
-        }
-        let all = store.list();
-        let entry = Self::find_entry(&all, id)?.clone();
-        if entry.meta.folder.is_some() {
-            return Err(BridgeError::new(
-                "invalid_arg",
-                "Folders cannot be duplicated as Markdown",
-            ));
-        }
-        let doc = store.load(id).map_err(BridgeError::from_anyhow)?;
-        let title = new_title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{} (Markdown)", entry.title));
-        let opts = markdown::Options {
-            library_dir: Some(store.top_dir()),
-            ..Default::default()
-        };
-        let exported = markdown::write_file_with(&doc, "", &opts).text;
-        let mut md_doc = markdown::parse_file(&exported, &title, None);
-        if md_doc.props.as_deref().is_none_or(|s| s.is_empty()) {
-            md_doc.props = doc.props.clone();
-        }
-        let new_id = store
-            .create_markdown_in(&md_doc, "", entry.meta.parent.as_deref())
-            .map_err(BridgeError::from_anyhow)?;
-        self.load_document(&new_id)
-    }
-
     pub fn trash_entry(&mut self, id: &str) -> BridgeResult<TrashOpResult> {
         let store = self.store_mut()?;
         if !store.has(id) {
             return Err(BridgeError::new("not_found", format!("Entry {id} not found")));
+        }
+        if is_crypto_locked(store, id) {
+            return Err(BridgeError::new("locked", "Encrypted entry is locked"));
         }
         store.delete(id, None).map_err(BridgeError::from_anyhow)?;
         Ok(TrashOpResult {
@@ -1289,54 +1008,32 @@ impl BridgeState {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let escaped = escape_regex_literal(q);
-        let Some(re) =
-            find::compile(&escaped).map_err(|e| BridgeError::new("invalid_arg", e.to_string()))?
-        else {
-            return Ok(Vec::new());
-        };
+        let mut matcher = find::PlainMatcher::new(q);
         let store = self.store_mut()?;
         let all = store.list();
         let mut hits = Vec::new();
+        let mut title_matches = Vec::new();
+        let mut body_matches = Vec::new();
         for e in all {
-            if e.meta.local() || e.meta.attachment() {
+            if e.meta.local() || e.meta.attachment() || is_crypto_locked(store, &e.id) {
                 continue;
             }
             let is_folder = e.meta.folder.is_some();
-            let mut title_matches = Vec::new();
-            find::find_re_into(
-                &RichText::plain(&e.title),
-                &re,
-                find::MAX_HITS,
-                &mut title_matches,
-            );
+            title_matches.clear();
+            matcher.find_str_into(&e.title, find::MAX_HITS, &mut title_matches);
 
-            let mut body_text = e.body.to_string();
-            if !is_folder
-                && e.meta.kind == DocKind::Doc
-                && let Ok(doc) = store.load(&e.id)
-            {
-                let plain = doc.plain_text();
-                if !plain.is_empty() {
-                    body_text = plain;
-                }
-            }
-            let mut body_matches = Vec::new();
-            find::find_re_into(
-                &RichText::plain(&body_text),
-                &re,
-                find::MAX_HITS,
-                &mut body_matches,
-            );
+            let body_text: &str = &e.body;
+            body_matches.clear();
+            matcher.find_str_into(body_text, find::MAX_HITS, &mut body_matches);
 
             let total = title_matches.len() + body_matches.len();
             if total == 0 {
                 continue;
             }
             let snippet = if let Some(first) = body_matches.first() {
-                extract_search_snippet(&body_text, first.clone())
+                extract_search_snippet(body_text, first.clone())
             } else {
-                collapse_snippet(&body_text, 120)
+                collapse_snippet(body_text, 120)
             };
             hits.push(SearchHitDto {
                 id: e.id,
@@ -1358,38 +1055,6 @@ impl BridgeState {
         Ok(hits)
     }
 
-    pub fn get_document_stats(&mut self, id: &str) -> BridgeResult<DocStatsDto> {
-        let store = self.store_mut()?;
-        if !store.has(id) {
-            return Err(BridgeError::new(
-                "not_found",
-                format!("Document {id} not found"),
-            ));
-        }
-        let all = store.list();
-        let entry = Self::find_entry(&all, id)?.clone();
-        if entry.meta.folder.is_some() {
-            return Err(BridgeError::new("invalid_arg", format!("{id} is a folder")));
-        }
-        let doc = store.load(id).map_err(BridgeError::from_anyhow)?;
-        let text = doc_stats::doc_text(&doc);
-        Ok(DocStatsDto {
-            id: entry.id,
-            word_count: doc_stats::word_count(&text),
-            char_count: doc_stats::char_count(&text),
-            block_count: block_ref::items(&doc).len(),
-            created: doc_stats::created(entry.meta.created, doc.props.as_deref()),
-            modified: entry.meta.modified,
-            format: entry.meta.kind.ext(entry.meta.markdown).to_string(),
-        })
-    }
-
-    pub fn get_backlinks(&mut self, id: &str) -> BridgeResult<Vec<BacklinkDto>> {
-        let store = self.store_mut()?;
-        let all = store.list();
-        Ok(rich::collect_backlinks(&all, id))
-    }
-
     pub fn export_markdown(&mut self, id: &str) -> BridgeResult<String> {
         let store = self.store_mut()?;
         if !store.has(id) {
@@ -1397,6 +1062,9 @@ impl BridgeState {
                 "not_found",
                 format!("Document {id} not found"),
             ));
+        }
+        if is_crypto_locked(store, id) {
+            return Err(BridgeError::new("locked", "Encrypted document is locked"));
         }
         let doc = store.load(id).map_err(BridgeError::from_anyhow)?;
         let opts = markdown::Options {
@@ -1424,6 +1092,18 @@ impl BridgeState {
 
     pub fn restore_version(&mut self, id: &str, name: &str) -> BridgeResult<RichDocumentDto> {
         let store = self.store_mut()?;
+        if !store.has(id) {
+            return Err(BridgeError::new(
+                "not_found",
+                format!("Document {id} not found"),
+            ));
+        }
+        if store.is_locked(id) {
+            return Err(BridgeError::new("locked", "Document is locked"));
+        }
+        if is_crypto_locked(store, id) {
+            return Err(BridgeError::new("locked", "Encrypted document is locked"));
+        }
         store
             .restore_version(id, name)
             .map_err(BridgeError::from_anyhow)?;
@@ -1441,6 +1121,9 @@ impl BridgeState {
                 "not_found",
                 format!("Document {id} not found"),
             ));
+        }
+        if is_crypto_locked(store, id) {
+            return Err(BridgeError::new("locked", "Encrypted document is locked"));
         }
         store
             .save_version_now(id)
@@ -1569,6 +1252,26 @@ impl BridgeState {
     }
 
     pub fn dispatch(&mut self, method: &str, args: &serde_json::Value) -> String {
+        let req_id = args
+            .get("_reqId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(rid) = req_id
+            && let Some(cached) = self.req_cache.get(method, rid)
+        {
+            return cached;
+        }
+        let res = self.dispatch_inner(method, args);
+        if let Some(rid) = req_id
+            && res.starts_with("{\"ok\":true")
+        {
+            self.req_cache.put(method, rid, res.clone());
+        }
+        res
+    }
+
+    fn dispatch_inner(&mut self, method: &str, args: &serde_json::Value) -> String {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str());
         let b = |k: &str, default: bool| args.get(k).and_then(|v| v.as_bool()).unwrap_or(default);
         match method {
@@ -1586,7 +1289,6 @@ impl BridgeState {
                 s("filter"),
             )),
             "listTrash" => to_json(self.list_trash()),
-            "loadDocument" => to_json(self.load_document(s("id").unwrap_or_default())),
             "loadRichDocument" => to_json(self.load_rich_document(s("id").unwrap_or_default())),
             "saveDocument" => to_json(self.save_document(
                 s("id").unwrap_or_default(),
@@ -1605,19 +1307,6 @@ impl BridgeState {
                     Err(e) => error_json("invalid_arg", &e.to_string()),
                 }
             }
-            "toggleTodo" => {
-                let idx = args
-                    .get("blockIndex")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(usize::MAX as u64) as usize;
-                to_json(self.toggle_todo(s("id").unwrap_or_default(), idx, b("done", false)))
-            }
-            "createDocument" => to_json(self.create_document(
-                s("title").unwrap_or_default(),
-                s("parentId"),
-                b("markdown", false),
-                s("initialMarkdown"),
-            )),
             "createRichDocument" => to_json(self.create_rich_document(
                 s("title").unwrap_or_default(),
                 s("parentId"),
@@ -1633,23 +1322,17 @@ impl BridgeState {
                 s("id").unwrap_or_default(),
                 s("newTitle").unwrap_or_default(),
             )),
-            "moveEntry" => to_json(self.move_entry(s("id").unwrap_or_default(), s("parentId"))),
             "setPinned" => {
                 to_json(self.set_pinned(s("id").unwrap_or_default(), b("pinned", false)))
             }
             "duplicateEntry" => {
                 to_json(self.duplicate_entry(s("id").unwrap_or_default(), s("newTitle")))
             }
-            "duplicateAsMarkdown" => {
-                to_json(self.duplicate_as_markdown(s("id").unwrap_or_default(), s("newTitle")))
-            }
             "trashEntry" => to_json(self.trash_entry(s("id").unwrap_or_default())),
             "restoreTrash" => to_json(self.restore_trash(s("id").unwrap_or_default())),
             "purgeTrash" => to_json(self.purge_trash(s("id").unwrap_or_default())),
             "emptyTrash" => to_json(self.empty_trash()),
             "searchDocuments" => to_json(self.search_documents(s("query").unwrap_or_default())),
-            "getDocumentStats" => to_json(self.get_document_stats(s("id").unwrap_or_default())),
-            "getBacklinks" => to_json(self.get_backlinks(s("id").unwrap_or_default())),
             "exportMarkdown" => to_json(self.export_markdown(s("id").unwrap_or_default())),
             "listVersions" => to_json(self.list_versions(s("id").unwrap_or_default())),
             "getVersionDiff" => to_json(self.get_version_diff(
@@ -1822,6 +1505,12 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
             Some(to_json(res))
         }
         "syncRunNow" => {
+            let Some(_op_guard) = AsyncOpGuard::try_acquire() else {
+                return Some(error_json(
+                    "already_running",
+                    "Another sync or backup operation is already in progress",
+                ));
+            };
             let only = args.get("onlyBackends").and_then(|v| v.as_array()).map(|a| {
                 a.iter()
                     .filter_map(|x| x.as_str().map(str::to_string))
@@ -1839,6 +1528,12 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
             Some(to_json(res))
         }
         "cloudConnect" => {
+            let Some(_op_guard) = AsyncOpGuard::try_acquire() else {
+                return Some(error_json(
+                    "already_running",
+                    "Another sync or backup operation is already in progress",
+                ));
+            };
             let pairing = s("pairingInput").unwrap_or_default().to_string();
             let res = get_paths()
                 .and_then(|(lib, app)| sync_settings::cloud_connect(&lib, &app, &pairing));
@@ -1851,6 +1546,12 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
             Some(to_json(res))
         }
         "cloudSyncNow" => {
+            let Some(_op_guard) = AsyncOpGuard::try_acquire() else {
+                return Some(error_json(
+                    "already_running",
+                    "Another sync or backup operation is already in progress",
+                ));
+            };
             let res = get_paths().and_then(|(lib, app)| {
                 let r = sync_settings::cloud_sync_now(&lib, &app)?;
                 if r.local_mutated {
@@ -1866,11 +1567,23 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
             Some(to_json(res))
         }
         "backupCreate" => {
+            let Some(_op_guard) = AsyncOpGuard::try_acquire() else {
+                return Some(error_json(
+                    "already_running",
+                    "Another sync or backup operation is already in progress",
+                ));
+            };
             let res =
                 get_paths().and_then(|(lib, app)| sync_settings::backup_create(&lib, &app));
             Some(to_json(res))
         }
         "backupRestore" => {
+            let Some(_op_guard) = AsyncOpGuard::try_acquire() else {
+                return Some(error_json(
+                    "already_running",
+                    "Another sync or backup operation is already in progress",
+                ));
+            };
             let file_name = s("fileName").unwrap_or_default().to_string();
             let res = get_paths().and_then(|(lib, app)| {
                 let r = sync_settings::backup_restore(&lib, &app, &file_name)?;
@@ -1910,109 +1623,14 @@ pub fn init_library(
     to_json(state.init_library(library_dir, app_data_dir, device_name, seed_if_empty, true))
 }
 
-pub fn list_entries(folder_id: Option<&str>, query: Option<&str>) -> String {
-    let mut state = lock_state();
-    to_json(state.list_entries(folder_id, query))
-}
-
-pub fn list_trash() -> String {
-    let mut state = lock_state();
-    to_json(state.list_trash())
-}
-
-pub fn load_document(id: &str) -> String {
-    let mut state = lock_state();
-    to_json(state.load_document(id))
-}
-
-pub fn save_document(id: &str, title: &str, markdown_body: &str) -> String {
-    let mut state = lock_state();
-    to_json(state.save_document(id, title, markdown_body))
-}
-
-pub fn toggle_todo(id: &str, block_index: i32, done: bool) -> String {
-    if block_index < 0 {
-        return error_json("invalid_arg", "blockIndex must be non-negative");
-    }
-    let mut state = lock_state();
-    to_json(state.toggle_todo(id, block_index as usize, done))
-}
-
-pub fn create_document(
-    title: &str,
-    parent_id: Option<&str>,
-    is_markdown: bool,
-    initial_markdown: Option<&str>,
-) -> String {
-    let mut state = lock_state();
-    to_json(state.create_document(title, parent_id, is_markdown, initial_markdown))
-}
-
-pub fn create_folder(title: &str, parent_id: Option<&str>) -> String {
-    let mut state = lock_state();
-    to_json(state.create_folder(title, parent_id))
-}
-
-pub fn rename_entry(id: &str, new_title: &str) -> String {
-    let mut state = lock_state();
-    to_json(state.rename_entry(id, new_title))
-}
-
-pub fn set_pinned(id: &str, pinned: bool) -> String {
-    let mut state = lock_state();
-    to_json(state.set_pinned(id, pinned))
-}
-
-pub fn duplicate_entry(id: &str, new_title: Option<&str>) -> String {
-    let mut state = lock_state();
-    to_json(state.duplicate_entry(id, new_title))
-}
-
-pub fn duplicate_as_markdown(id: &str, new_title: Option<&str>) -> String {
-    let mut state = lock_state();
-    to_json(state.duplicate_as_markdown(id, new_title))
-}
-
-pub fn trash_entry(id: &str) -> String {
-    let mut state = lock_state();
-    to_json(state.trash_entry(id))
-}
-
-pub fn restore_trash(id: &str) -> String {
-    let mut state = lock_state();
-    to_json(state.restore_trash(id))
-}
-
-pub fn purge_trash(id: &str) -> String {
-    let mut state = lock_state();
-    to_json(state.purge_trash(id))
-}
-
-pub fn search_documents(query: &str) -> String {
-    let mut state = lock_state();
-    to_json(state.search_documents(query))
-}
-
-pub fn get_document_stats(id: &str) -> String {
-    let mut state = lock_state();
-    to_json(state.get_document_stats(id))
-}
-
-pub fn import_guides(chinese: bool) -> String {
-    let mut state = lock_state();
-    to_json(state.import_guides(chinese))
-}
-
-pub fn get_library_info() -> String {
-    let mut state = lock_state();
-    to_json(state.get_library_info())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{RichBlockDto, RichMarksDto, RichRunDto};
+    use crate::schema::{RichBlockDto, RichInlineDto, RichMarksDto, RichRunDto};
+    use base64::Engine;
+    use fdl_core::comments::Thread;
     use fdl_core::docxml;
+    use fdl_core::model::{BlockKind, InlineKind, InlineReminder, Marks};
 
     struct TempEnv {
         root: PathBuf,
@@ -2053,7 +1671,7 @@ mod tests {
         assert!(res.seeded);
         assert!(res.entry_count >= 7);
 
-        let root = b.list_entries(None, None).unwrap();
+        let root = b.list_entries_filtered(None, None, None).unwrap();
         assert!(root.entries.iter().any(|e| e.title == "Oh My Notes Studio" && !e.markdown));
         assert!(root.entries.iter().any(|e| e.title == "Markdown Scratchpad" && e.markdown));
         assert!(root.entries.iter().any(|e| e.title == "Studio Canvas" && e.kind == "board"));
@@ -2075,7 +1693,7 @@ mod tests {
         b.init_library(&env.lib_dir(), &env.app_dir(), "Tablet", true, false)
             .unwrap();
 
-        let root = b.list_entries(None, None).unwrap();
+        let root = b.list_entries_filtered(None, None, None).unwrap();
         let studio = root
             .entries
             .iter()
@@ -2115,36 +1733,7 @@ mod tests {
                     },
                 },
             ],
-            align: None,
-            bg: None,
-            folded: false,
-            children: Vec::new(),
-            level: None,
-            seq: None,
-            done: None,
-            lang: None,
-            caption: None,
-            wrap: None,
-            lines: None,
-            emoji: None,
-            border: None,
-            text_color: None,
-            src: None,
-            src_kind: None,
-            resolved_url: None,
-            width: None,
-            height: None,
-            ratio: None,
-            table: None,
-            file_name: None,
-            board_svg: None,
-            board_scene_json: None,
-            countdown_date: None,
-            countdown_color: None,
-            countdown_duration: None,
-            countdown_start: None,
-            raw_tag: None,
-            raw_xml: None,
+            ..Default::default()
         });
 
         let saved = b
@@ -2177,9 +1766,11 @@ mod tests {
         let reloaded = reopened.load_rich_document(&studio.id).unwrap();
         assert_eq!(reloaded.title, "Oh My Notes Studio v2");
         assert!(reloaded.blocks.iter().any(|blk| {
-            blk.runs
-                .iter()
-                .any(|r| r.text == "Fresh " && r.marks.bold && r.marks.text_color.as_deref() == Some("blue"))
+            blk.runs.iter().any(|r| {
+                r.text == "Fresh "
+                    && r.marks.bold
+                    && r.marks.text_color.as_deref() == Some("blue")
+            })
         }));
     }
 
@@ -2194,11 +1785,11 @@ mod tests {
             .create_board("Architecture Board", None, None)
             .unwrap();
         assert!(!board.id.is_empty());
-        let scene = rich::starter_board_scene().scene_json();
+        let scene = rich::starter_board_scene_localized(false).scene_json();
         let saved_board = b
             .save_board(&board.id, "Architecture Board", &scene)
             .unwrap();
-        assert!(saved_board.svg.contains("<svg"));
+        assert!(saved_board.svg.is_empty());
         assert!(saved_board.scene_json.contains("Capture Ideas"));
 
         let db = b
@@ -2276,18 +1867,46 @@ mod tests {
             Some(&[target_opt][..])
         );
 
+        let after_field = b
+            .mutate_database(
+                &db.id,
+                DbMutationInput::AddField {
+                    table_id: t0.id.clone(),
+                    name: "Budget".to_string(),
+                    field_type: "currency".to_string(),
+                    options: Vec::new(),
+                },
+            )
+            .unwrap();
+        let budget = after_field.tables[0]
+            .fields
+            .iter()
+            .find(|f| f.name == "Budget")
+            .unwrap();
+        assert_eq!(budget.currency, "¥");
+        assert_eq!(budget.precision, Some(2));
+
         let note = b
-            .create_rich_document("History Doc", None, false, Some("# V1\n\nInitial body"), None, None)
+            .create_rich_document(
+                "History Doc",
+                None,
+                false,
+                Some("# V1\n\nInitial body"),
+                None,
+                None,
+            )
             .unwrap();
         let _ = b.save_version_now(&note.id, Some("Baseline")).unwrap();
-        let _ = b
+        let revised = b
             .save_document(&note.id, "History Doc", "# V2\n\nRevised body")
             .unwrap();
+        assert_eq!(revised.id, note.id);
         let _ = b.save_version_now(&note.id, Some("Revision 2")).unwrap();
         let versions = b.list_versions(&note.id).unwrap();
         assert!(!versions.is_empty());
 
-        let mermaid = board_db::render_mermaid("flowchart LR\nA[Start] --> B[End]", false, 640.).unwrap();
+        let mermaid =
+            board_db::render_mermaid("flowchart LR\nA[Start] --> B[End]", false, 640.).unwrap();
         assert!(mermaid.svg.contains("<svg"));
         assert!(mermaid.width > 0.);
     }
@@ -2303,27 +1922,36 @@ mod tests {
             "<title>Rich Note</title><callout emoji=\"💡\" bg=\"blue\"><p>Callout body</p></callout><checkbox done=\"false\">Check me</checkbox>",
         )
         .unwrap();
-        let rich_id = b.store_mut().unwrap().create_from_in(&rich_doc, None).unwrap();
-
-        let loaded = b.load_document(&rich_id).unwrap();
-        assert!(!loaded.lossless_editable);
-        assert_eq!(loaded.read_only_reason.as_deref(), Some("rich_xml"));
+        assert!(!is_lossless_editable(&rich_doc));
+        let rich_id = b
+            .store_mut()
+            .unwrap()
+            .create_from_in(&rich_doc, None)
+            .unwrap();
 
         let err = b
             .save_document(&rich_id, "Rich Note", "# Overwritten")
             .unwrap_err();
         assert_eq!(err.code, "invalid_arg");
 
-        let todo_idx = loaded
-            .blocks
-            .iter()
-            .find(|blk| blk.kind == "todo")
-            .unwrap()
-            .index;
-        let toggled = b.toggle_todo(&rich_id, todo_idx, true).unwrap();
-        assert_eq!(toggled.blocks[todo_idx].done, Some(true));
-        let disk_after_toggle = b.store().unwrap().load(&rich_id).unwrap();
-        assert!(matches!(disk_after_toggle.blocks[0].kind, BlockKind::Callout { .. }));
+        let mut loaded = b.load_rich_document(&rich_id).unwrap();
+        for blk in &mut loaded.blocks {
+            if blk.kind == "todo" {
+                blk.done = Some(true);
+            }
+        }
+        let saved = b
+            .save_rich_document(SaveRichDocumentInput {
+                id: rich_id.clone(),
+                title: loaded.title.clone(),
+                icon: loaded.icon.clone(),
+                cover: loaded.cover.clone(),
+                blocks: loaded.blocks.clone(),
+            })
+            .unwrap();
+        assert!(saved.blocks.iter().any(|blk| blk.kind == "todo" && blk.done == Some(true)));
+        let disk_after_save = b.store().unwrap().load(&rich_id).unwrap();
+        assert!(matches!(disk_after_save.blocks[0].kind, BlockKind::Callout { .. }));
 
         let info = b.get_library_info().unwrap();
         assert!(info.note_count >= 2);
@@ -2331,8 +1959,458 @@ mod tests {
         assert!(info.database_count >= 1);
         assert!(info.folder_count >= 1);
 
-        let rpc_res: serde_json::Value = serde_json::from_str(&b.dispatch("getLibraryInfo", &serde_json::json!({}))).unwrap();
+        let rpc_res: serde_json::Value = serde_json::from_str(
+            &b.dispatch("getLibraryInfo", &serde_json::json!({})),
+        )
+        .unwrap();
         assert_eq!(rpc_res["ok"], true);
         assert!(rpc_res["data"]["boardCount"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn dispatch_req_id_idempotency_and_lru_eviction() {
+        let env = TempEnv::new("req-id");
+        let mut b = BridgeState::default();
+        b.init_library(&env.lib_dir(), &env.app_dir(), "Tablet", false, false)
+            .unwrap();
+
+        let args = serde_json::json!({
+            "_reqId": "req-folder-1",
+            "title": "Projects",
+            "parentId": null
+        });
+        let first = b.dispatch("createFolder", &args);
+        let second = b.dispatch("createFolder", &args);
+        assert_eq!(first, second);
+
+        let root = b.list_entries_filtered(None, None, None).unwrap();
+        assert_eq!(
+            root.entries
+                .iter()
+                .filter(|e| e.is_folder && e.title == "Projects")
+                .count(),
+            1
+        );
+
+        let note_args = serde_json::json!({
+            "_reqId": "req-note-1",
+            "title": "Idempotent Note",
+            "markdown": false
+        });
+        let n1 = b.dispatch("createRichDocument", &note_args);
+        let n2 = b.dispatch("createRichDocument", &note_args);
+        assert_eq!(n1, n2);
+        let root_after = b.list_entries_filtered(None, None, None).unwrap();
+        assert_eq!(
+            root_after
+                .entries
+                .iter()
+                .filter(|e| !e.is_folder && e.title == "Idempotent Note")
+                .count(),
+            1
+        );
+
+        for i in 0..(REQ_CACHE_CAP + 8) {
+            let _ = b.dispatch(
+                "getLibraryInfo",
+                &serde_json::json!({ "_reqId": format!("fill-{i}") }),
+            );
+        }
+        assert!(b.req_cache.entries.len() <= REQ_CACHE_CAP);
+    }
+
+    #[test]
+    fn save_asset_unicode_cjk_non_collision_and_content_dedup() {
+        let env = TempEnv::new("cjk-asset");
+        let mut b = BridgeState::default();
+        b.init_library(&env.lib_dir(), &env.app_dir(), "Tablet", false, false)
+            .unwrap();
+
+        let png_a = base64::engine::general_purpose::STANDARD.encode(b"PNG-CONTENT-PHOTO-A");
+        let png_b = base64::engine::general_purpose::STANDARD.encode(b"PNG-CONTENT-SCREENSHOT-B");
+
+        let saved_photo = b.save_asset("照片.png", &png_a).unwrap();
+        let saved_shot = b.save_asset("截图.png", &png_b).unwrap();
+        assert_ne!(saved_photo.rel_path, saved_shot.rel_path);
+        assert!(saved_photo.rel_path.starts_with(".assets/"));
+        assert!(saved_photo.rel_path.ends_with(".png"));
+        assert!(saved_shot.rel_path.ends_with(".png"));
+
+        let top = b.store().unwrap().top_dir().to_path_buf();
+        assert_eq!(
+            std::fs::read(top.join(&saved_photo.rel_path)).unwrap(),
+            b"PNG-CONTENT-PHOTO-A"
+        );
+        assert_eq!(
+            std::fs::read(top.join(&saved_shot.rel_path)).unwrap(),
+            b"PNG-CONTENT-SCREENSHOT-B"
+        );
+
+        let dedup = b.save_asset("截图.png", &png_a).unwrap();
+        assert_eq!(dedup.rel_path, saved_photo.rel_path);
+        assert_eq!(dedup.url, saved_photo.url);
+
+        let traversal = b.save_asset("../../etc/passwd", &png_a).unwrap();
+        assert!(traversal.rel_path.starts_with(".assets/"));
+        assert!(!traversal.rel_path.contains(".."));
+        assert!(traversal.rel_path.ends_with(".bin"));
+    }
+
+    #[test]
+    fn resolve_media_url_rejects_symlink_and_traversal_escapes() {
+        let env = TempEnv::new("media-sandbox");
+        let lib = env.root.join("library");
+        let assets = lib.join(".assets");
+        let outside = env.root.join("outside");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ok_file = assets.join("safe.png");
+        std::fs::write(&ok_file, b"ok").unwrap();
+        let secret_file = outside.join("secret.png");
+        std::fs::write(&secret_file, b"top-secret").unwrap();
+
+        assert_eq!(
+            rich::resolve_media_url(&lib, ".assets/safe.png").as_deref(),
+            Some("/library/.assets/safe.png")
+        );
+        assert_eq!(rich::resolve_media_url(&lib, "../outside/secret.png"), None);
+
+        #[cfg(unix)]
+        {
+            let evil_link = assets.join("evil.png");
+            std::os::unix::fs::symlink(&secret_file, &evil_link).unwrap();
+            assert_eq!(rich::resolve_media_url(&lib, ".assets/evil.png"), None);
+        }
+    }
+
+    #[test]
+    fn rich_roundtrip_preserves_inline_reminder_comments_and_latex() {
+        let env = TempEnv::new("rich-inlines");
+        let mut b = BridgeState::default();
+        b.init_library(&env.lib_dir(), &env.app_dir(), "Tablet", false, false)
+            .unwrap();
+
+        let thread = Thread::new(
+            "commented".to_string(),
+            false,
+            "Alice",
+            RichText::plain("Please verify"),
+        );
+        let thread_id = thread.id.clone();
+
+        let reminder = InlineReminder {
+            expire: 1_760_000_000_000,
+            notify: 1_759_996_400_000,
+            should_notify: true,
+            whole_day: false,
+        };
+        let mut rt = RichText::default();
+        rt.push(
+            "commented",
+            Marks {
+                comments: vec![thread_id.clone()],
+                ..Default::default()
+            },
+        );
+        rt.push(" ", Marks::default());
+        rt.push(
+            "\u{fffc}",
+            Marks {
+                inline: Some(docxml::to_inline(InlineKind::Reminder(reminder))),
+                ..Default::default()
+            },
+        );
+        rt.push(" ", Marks::default());
+        rt.push(
+            "\u{fffc}",
+            Marks {
+                inline: Some(docxml::to_inline(InlineKind::Equation("E = mc^2".to_string()))),
+                ..Default::default()
+            },
+        );
+
+        let doc = Document {
+            title: RichText::plain("Rich Inlines"),
+            blocks: vec![Block::new(BlockKind::Text, rt)],
+            comments: vec![thread],
+            ..Default::default()
+        };
+        let id = b.store_mut().unwrap().create_from_in(&doc, None).unwrap();
+
+        let loaded = b.load_rich_document(&id).unwrap();
+        let mut blocks = loaded.blocks.clone();
+        blocks.push(RichBlockDto {
+            id: "fresh-eq".to_string(),
+            kind: "text".to_string(),
+            runs: vec![RichRunDto {
+                text: String::new(),
+                marks: RichMarksDto {
+                    inline: Some(RichInlineDto {
+                        kind: "equation".to_string(),
+                        text: Some("a^2 + b^2 = c^2".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        });
+
+        let saved = b
+            .save_rich_document(SaveRichDocumentInput {
+                id: id.clone(),
+                title: loaded.title.clone(),
+                icon: loaded.icon.clone(),
+                cover: loaded.cover.clone(),
+                blocks,
+            })
+            .unwrap();
+
+        let first_runs = &saved.blocks[0].runs;
+        assert!(
+            first_runs
+                .iter()
+                .any(|r| r.text == "commented" && r.marks.comments == vec![thread_id.clone()])
+        );
+        let rem_dto = first_runs
+            .iter()
+            .find_map(|r| r.marks.inline.as_ref().filter(|i| i.kind == "reminder"))
+            .unwrap();
+        assert_eq!(rem_dto.expire, Some(1_760_000_000_000));
+        assert_eq!(rem_dto.notify, Some(1_759_996_400_000));
+        assert_eq!(rem_dto.should_notify, Some(true));
+        assert_eq!(rem_dto.whole_day, Some(false));
+
+        let file_path = b.store().unwrap().file_path(&id).unwrap();
+        let xml_on_disk = std::fs::read_to_string(&file_path).unwrap();
+        assert!(xml_on_disk.contains("<latex>E = mc^2</latex>"));
+        assert!(xml_on_disk.contains("<latex>a^2 + b^2 = c^2</latex>"));
+        assert!(!xml_on_disk.contains("<equation>"));
+        assert!(xml_on_disk.contains("expire-time=\"1760000000000\""));
+        assert!(xml_on_disk.contains("notify-time=\"1759996400000\""));
+        assert!(xml_on_disk.contains(&format!("comment-ids=\"{thread_id}\"")));
+
+        let reloaded = b.store().unwrap().load(&id).unwrap();
+        assert!(
+            reloaded.blocks[0]
+                .text
+                .runs
+                .iter()
+                .any(|r| r.marks.comments == vec![thread_id.clone()])
+        );
+        let reloaded_rem = reloaded.blocks[0]
+            .text
+            .runs
+            .iter()
+            .find_map(|r| r.marks.inline.as_ref().and_then(|i| i.reminder()).copied())
+            .unwrap();
+        assert_eq!(reloaded_rem, reminder);
+    }
+
+    #[test]
+    fn save_rich_document_preserves_three_way_merge_with_external_sync() {
+        let env = TempEnv::new("three-way-merge");
+        let mut b = BridgeState::default();
+        b.init_library(&env.lib_dir(), &env.app_dir(), "Tablet", false, false)
+            .unwrap();
+
+        let base_doc = Document {
+            title: RichText::plain("Merge Note"),
+            blocks: vec![Block::text("Alpha base"), Block::text("Beta base")],
+            ..Default::default()
+        };
+        let id = b
+            .store_mut()
+            .unwrap()
+            .create_from_in(&base_doc, None)
+            .unwrap();
+
+        let opened = b.load_rich_document(&id).unwrap();
+
+        let path = b.store().unwrap().file_path(&id).unwrap();
+        let synced_doc = Document {
+            title: RichText::plain("Merge Note"),
+            blocks: vec![Block::text("Alpha base"), Block::text("Beta synced")],
+            ..Default::default()
+        };
+        std::fs::write(&path, docxml::serialize(&synced_doc)).unwrap();
+
+        let mut edited_blocks = opened.blocks.clone();
+        edited_blocks[0].runs = vec![RichRunDto {
+            text: "Alpha local".to_string(),
+            marks: RichMarksDto::default(),
+        }];
+
+        let merged = b
+            .save_rich_document(SaveRichDocumentInput {
+                id: id.clone(),
+                title: opened.title.clone(),
+                icon: opened.icon.clone(),
+                cover: opened.cover.clone(),
+                blocks: edited_blocks,
+            })
+            .unwrap();
+
+        let plain_lines: Vec<String> = merged
+            .blocks
+            .iter()
+            .map(|blk| blk.runs.iter().map(|r| r.text.as_str()).collect())
+            .collect();
+        assert!(plain_lines.iter().any(|l| l == "Alpha local"));
+        assert!(plain_lines.iter().any(|l| l == "Beta synced"));
+    }
+
+    #[test]
+    fn async_op_lock_rejects_concurrent_sync_and_backup() {
+        let guard = AsyncOpGuard::try_acquire().unwrap();
+        assert!(AsyncOpGuard::try_acquire().is_none());
+
+        for method in [
+            "syncRunNow",
+            "cloudSyncNow",
+            "cloudConnect",
+            "backupCreate",
+            "backupRestore",
+        ] {
+            let raw = dispatch_unlocked(method, &serde_json::json!({})).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error"]["code"], "already_running");
+        }
+
+        drop(guard);
+        assert!(AsyncOpGuard::try_acquire().is_some());
+    }
+
+    #[test]
+    fn search_documents_finds_title_and_cached_body_without_disk_reload() {
+        let env = TempEnv::new("search-mem");
+        let mut b = BridgeState::default();
+        b.init_library(&env.lib_dir(), &env.app_dir(), "Tablet", false, false)
+            .unwrap();
+
+        let created = b
+            .create_rich_document(
+                "Architecture Plan",
+                None,
+                false,
+                Some("Memory cache token zx9182 appears in body."),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let body_hits = b.search_documents("zx9182").unwrap();
+        assert_eq!(body_hits.len(), 1);
+        assert_eq!(body_hits[0].id, created.id);
+        assert!(body_hits[0].snippet.contains("zx9182"));
+
+        let title_hits = b.search_documents("Architecture").unwrap();
+        assert_eq!(title_hits.len(), 1);
+        assert_eq!(title_hits[0].id, created.id);
+    }
+
+    #[test]
+    fn heading_h7_h9_seq_auto_and_media_url_security() {
+        let env = TempEnv::new("h7-media");
+        let mut b = BridgeState::default();
+        b.init_library(&env.lib_dir(), &env.app_dir(), "Tablet", false, false)
+            .unwrap();
+
+        let doc = Document {
+            title: RichText::plain("Deep Headings"),
+            blocks: vec![
+                Block::new(BlockKind::Heading { level: 8, seq_auto: true }, RichText::plain("Eighth Level")),
+            ],
+            ..Default::default()
+        };
+        let id = b.store_mut().unwrap().create_from_in(&doc, None).unwrap();
+        let loaded = b.load_rich_document(&id).unwrap();
+        assert_eq!(loaded.blocks[0].level, Some(8));
+        assert_eq!(loaded.blocks[0].seq_auto, Some(true));
+
+        let saved = b
+            .save_rich_document(SaveRichDocumentInput {
+                id: id.clone(),
+                title: loaded.title.clone(),
+                icon: None,
+                cover: Some(crate::schema::CoverDto {
+                    src: "preset:studio-meadow".to_string(),
+                    x: 0.,
+                    y: 0.,
+                    resolved_url: None,
+                }),
+                blocks: loaded.blocks.clone(),
+            })
+            .unwrap();
+        assert_eq!(saved.blocks[0].level, Some(8));
+        assert_eq!(saved.blocks[0].seq_auto, Some(true));
+        assert_eq!(
+            saved.cover.as_ref().and_then(|c| c.resolved_url.as_deref()),
+            Some("/canvases/studio-meadow.webp")
+        );
+
+        let lib = PathBuf::from(env.lib_dir());
+        assert_eq!(rich::resolve_media_url(&lib, "preset:studio-nocturne").as_deref(), Some("/canvases/studio-nocturne.webp"));
+        assert_eq!(rich::resolve_media_url(&lib, "data:image/svg+xml;base64,PHN2Zz4="), None);
+        assert_eq!(rich::resolve_media_url(&lib, "data:text/html,<script>alert(1)</script>"), None);
+        assert!(rich::resolve_media_url(&lib, "data:image/png;base64,AAAA").is_some());
+        assert_eq!(rich::resolve_media_url(&lib, "/covers/../etc/passwd"), None);
+    }
+
+    #[test]
+    fn crypto_locked_doc_is_excluded_from_search_preview_and_versions() {
+        let env = TempEnv::new("crypto-locked");
+        let mut b = BridgeState::default();
+        b.init_library(&env.lib_dir(), &env.app_dir(), "Tablet", false, false)
+            .unwrap();
+
+        let created = b
+            .create_rich_document(
+                "Vault Secret Note",
+                None,
+                false,
+                Some("TopSecretPhrase9981 inside body"),
+                None,
+                Some("preset:landscape-1"),
+            )
+            .unwrap();
+        let _ = b.save_version_now(&created.id, Some("v1")).unwrap();
+        let params = fdl_core::doc_crypto::KdfParams {
+            m_kib: 16 * 1024,
+            t_cost: 2,
+            p_cost: 1,
+        };
+        b.store_mut()
+            .unwrap()
+            .encrypt_doc(&created.id, "strong-pass-123", params)
+            .unwrap();
+        b.store().unwrap().lock_doc(&created.id);
+
+        let entries = b.list_entries_filtered(None, None, None).unwrap();
+        let row = entries
+            .entries
+            .iter()
+            .find(|e| e.id == created.id)
+            .unwrap();
+        assert!(row.locked);
+        assert!(row.snippet.is_empty());
+        assert!(row.cover_url.is_none());
+        assert_eq!(row.word_count, 0);
+
+        assert!(b.search_documents("TopSecretPhrase9981").unwrap().is_empty());
+        assert!(b.search_documents("Vault Secret").unwrap().is_empty());
+        assert!(
+            b.list_entries_filtered(None, Some("Vault"), None)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert_eq!(b.list_versions(&created.id).unwrap_err().code, "locked");
+        assert_eq!(
+            b.get_version_diff(&created.id, "v1").unwrap_err().code,
+            "locked"
+        );
     }
 }

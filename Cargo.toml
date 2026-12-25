@@ -1,7 +1,8 @@
 [package]
 name = "oh_my_notes"
-version = "0.0.8"
+version = "0.0.9"
 edition = "2024"
+rust-version = "1.91"
 description = "A fast, local-first rich text notes app for macOS and Windows, drawn with GPUI and compatible with Feishu DocxXML"
 license = "MIT"
 readme = "README.md"

@@ -48,6 +48,7 @@ fn eval(shared: &Rc<RefCell<Session>>, printed: &Rc<RefCell<String>>, code: &str
             if o.len() < CAP { o.push_str(&s); o.push('\n'); if o.len() >= CAP { o.push_str("…[output cut at 2 MB: print less]\n"); } }
         }).map_err(engine)?).map_err(engine)?;
         g.set("__guide", Function::new(ctx.clone(), || crate::GUIDE.to_string()).map_err(engine)?).map_err(engine)?;
+        g.set("__script_api", Function::new(ctx.clone(), || crate::help::SCRIPT_API.to_string()).map_err(engine)?).map_err(engine)?;
         let named = |f: &str| { let mut o = EvalOptions::default(); o.strict = false; o.filename = Some(f.to_string()); o };
         ctx.eval_with_options::<(), _>(PRELUDE, named("prelude.js")).catch(&ctx).map_err(|e| fail("script_engine", format!("prelude: {e}")))?;
         let wrapped = format!("(async () => {{\n{code}\n}})()");

@@ -18,18 +18,35 @@ pub fn absorb(blocks: &mut [Block], root: &Path) -> usize {
         }
         let BlockKind::Image { src_kind, src, .. } = &mut b.kind else { continue };
         let Some((bytes, ext)) = inline_image(src) else { continue };
-        let name = format!("b64-{:016x}.{ext}", hash(&bytes));
+        let stem = format!("b64-{}", hash_hex(&bytes));
         let dir = crate::store::Store::assets_in(root);
-        let path = dir.join(&name);
         if crate::vfs::create_dir_all(&dir).is_err() || !dir.fs_symlink_metadata().is_ok_and(|m| m.is_dir()) { continue; }
-        let ready = match path.fs_symlink_metadata() {
-            Ok(m) => m.is_file(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::store::write_atomic(&path, &bytes).is_ok(),
-            _ => false,
-        };
-        if !ready {
-            continue;
+        let mut chosen = None;
+        for seq in 1u32..=9_999 {
+            let candidate_name = if seq == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{seq}.{ext}") };
+            let path = dir.join(&candidate_name);
+            match path.fs_symlink_metadata() {
+                Ok(m) => {
+                    if !m.is_file() {
+                        break;
+                    }
+                    if m.len() == bytes.len() as u64 && crate::vfs::read(&path).is_ok_and(|existing| existing == bytes) {
+                        chosen = Some(candidate_name);
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if crate::store::write_atomic(&path, &bytes).is_ok() {
+                        chosen = Some(candidate_name);
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
         }
+        let Some(name) = chosen else {
+            continue;
+        };
         *src = format!("{}/{name}", dir.file_name().unwrap_or_default().to_string_lossy());
         *src_kind = "src".into();
         n += 1;
@@ -78,13 +95,15 @@ pub fn image_mime(b: &[u8]) -> Option<&'static str> {
     Some(match sniff(b)? { "png" => "image/png", "jpg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", _ => "image/bmp" })
 }
 
-fn hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+fn hash_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        let _ = write!(&mut out, "{b:02x}");
     }
-    h ^ (bytes.len() as u64)
+    out
 }
 
 #[cfg(test)]
@@ -162,11 +181,36 @@ mod tests {
         assert_eq!(crate::vfs::read_dir(&outside).unwrap().count(), 0, "nothing written elsewhere");
         crate::vfs::remove_file(root.join(".assets")).unwrap();
         crate::vfs::create_dir_all(root.join(".assets")).unwrap();
-        let name = format!("b64-{:016x}.png", hash(bytes));
+        let name = format!("b64-{}.png", hash_hex(bytes));
         std::os::unix::fs::symlink(outside.join("planted.png"), root.join(".assets").join(&name)).unwrap();
         assert_eq!(absorb(&mut blocks, &root), 0);
         assert!(!outside.join("planted.png").fs_exists(), "not written through the link");
         crate::vfs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn mismatched_existing_file_gets_collision_suffix_instead_of_discarding_bytes() {
+        let root = crate::vfs::TestDir::new("omn-b64-collision");
+        let bytes = b"\x89PNG\r\n\x1a\nreal-image-bytes";
+        let stem = format!("b64-{}", hash_hex(bytes));
+        assert_eq!(stem.len(), 4 + 32);
+        let assets = root.join(".assets");
+        crate::vfs::create_dir_all(&assets).unwrap();
+        let occupied = assets.join(format!("{stem}.png"));
+        crate::vfs::write(&occupied, b"\x89PNG\r\n\x1a\ndifferent-bytes").unwrap();
+
+        let mut blocks = vec![image_block(&png(bytes))];
+        assert_eq!(absorb(&mut blocks, &root), 1);
+        let expected_src = format!(".assets/{stem}-2.png");
+        assert_eq!(src_of(&blocks[0]), expected_src);
+        assert_eq!(crate::vfs::read(&occupied).unwrap(), b"\x89PNG\r\n\x1a\ndifferent-bytes");
+        assert_eq!(crate::vfs::read(root.join(&expected_src)).unwrap(), bytes);
+
+        let mut again = vec![image_block(&png(bytes))];
+        assert_eq!(absorb(&mut again, &root), 1);
+        assert_eq!(src_of(&again[0]), expected_src);
+        assert_eq!(crate::vfs::read_dir(&assets).unwrap().count(), 2);
+        crate::vfs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

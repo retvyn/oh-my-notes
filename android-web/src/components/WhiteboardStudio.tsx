@@ -100,8 +100,10 @@ export interface WhiteboardStudioProps {
   haptics: boolean;
   onSaveStatus: (status: 'saved' | 'saving' | 'unsaved') => void;
   onBoardUpdated: (next: BoardDto) => void;
+  onToast: (msg: string) => void;
   onRequestPrompt: (title: string, initial: string, onSubmit: (val: string) => void) => void;
-  registerFlush: (fn: () => void) => void;
+  registerFlush: (fn: () => Promise<void> | void) => void;
+  registerCancelPending: (fn: () => void) => void;
 }
 
 export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
@@ -111,8 +113,10 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
   haptics,
   onSaveStatus,
   onBoardUpdated,
+  onToast,
   onRequestPrompt,
   registerFlush,
+  registerCancelPending,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -130,9 +134,20 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
   const [draftEl, setDraftEl] = useState<ExcalidrawElement | null>(null);
 
   const dirtyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const latestBoardIdRef = useRef(board.id);
   const saveTimerRef = useRef<number | null>(null);
   const elementsRef = useRef(elements);
   elementsRef.current = elements;
+  latestBoardIdRef.current = board.id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    };
+  }, []);
 
   const dragStateRef = useRef<{
     active: boolean;
@@ -145,17 +160,54 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
     movingId: string | null;
     origElX: number;
     origElY: number;
+    movedSnapshot: ExcalidrawElement[] | null;
+    didMove: boolean;
   } | null>(null);
 
+  const fitElements = useCallback((list: ExcalidrawElement[]) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect || list.length === 0) {
+      setCamera({ x: 32, y: 32, zoom: 1 });
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const el of list) {
+      minX = Math.min(minX, el.x, el.x + el.width);
+      minY = Math.min(minY, el.y, el.y + el.height);
+      maxX = Math.max(maxX, el.x, el.x + el.width);
+      maxY = Math.max(maxY, el.y, el.y + el.height);
+    }
+    const contentW = Math.max(120, maxX - minX + 120);
+    const contentH = Math.max(120, maxY - minY + 120);
+    const zoom = Math.min(1.35, Math.max(0.35, Math.min(rect.width / contentW, rect.height / contentH)));
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    setCamera({
+      x: rect.width / 2 - cx * zoom,
+      y: rect.height / 2 - cy * zoom,
+      zoom,
+    });
+  }, []);
+
   useEffect(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     const p = parseElements(board.sceneJson);
     setElements(p.elements);
+    elementsRef.current = p.elements;
     setUndoStack([]);
     setRedoStack([]);
     setSelectedId(null);
     dirtyRef.current = false;
     onSaveStatus('saved');
-  }, [board.id]);
+    const timer = window.setTimeout(() => fitElements(p.elements), 60);
+    return () => window.clearTimeout(timer);
+  }, [board.id, fitElements]);
 
   const flushSave = useCallback(async () => {
     if (!dirtyRef.current || board.locked) return;
@@ -163,37 +215,53 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    const saveId = board.id;
     dirtyRef.current = false;
-    onSaveStatus('saving');
+    if (mountedRef.current && latestBoardIdRef.current === saveId) {
+      onSaveStatus('saving');
+    }
     try {
       const sceneJson = JSON.stringify({
         elements: elementsRef.current,
         appState: { viewBackgroundColor: isDark ? '#191c23' : '#faf9f5' },
         files: {},
       });
-      const saved = await api.saveBoard(board.id, board.title, sceneJson);
-      onBoardUpdated(saved);
-      onSaveStatus('saved');
-    } catch {
-      dirtyRef.current = true;
-      onSaveStatus('unsaved');
+      const saved = await api.saveBoard(saveId, board.title, sceneJson);
+      if (mountedRef.current && latestBoardIdRef.current === saveId) {
+        onBoardUpdated(saved);
+        onSaveStatus('saved');
+      }
+    } catch (e) {
+      if (mountedRef.current && latestBoardIdRef.current === saveId) {
+        dirtyRef.current = true;
+        onSaveStatus('unsaved');
+      }
+      onToast(e instanceof Error ? e.message : String(e));
     }
-  }, [board.id, board.title, board.locked, isDark, onBoardUpdated, onSaveStatus]);
+  }, [board.id, board.title, board.locked, isDark, onBoardUpdated, onSaveStatus, onToast]);
+
+  const cancelPendingSave = useCallback(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    dirtyRef.current = false;
+  }, []);
 
   useEffect(() => {
-    registerFlush(() => {
-      void flushSave();
-    });
-  }, [registerFlush, flushSave]);
+    registerFlush(() => flushSave());
+    registerCancelPending(cancelPendingSave);
+  }, [registerFlush, registerCancelPending, flushSave, cancelPendingSave]);
 
   const scheduleSave = useCallback(() => {
+    if (board.locked) return;
     dirtyRef.current = true;
     onSaveStatus('unsaved');
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       void flushSave();
     }, 600);
-  }, [flushSave, onSaveStatus]);
+  }, [board.locked, flushSave, onSaveStatus]);
 
   const commitElements = useCallback(
     (next: ExcalidrawElement[]) => {
@@ -239,37 +307,8 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
   };
 
   const fitView = useCallback(() => {
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect || elements.length === 0) {
-      setCamera({ x: 32, y: 32, zoom: 1 });
-      return;
-    }
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const el of elements) {
-      minX = Math.min(minX, el.x, el.x + el.width);
-      minY = Math.min(minY, el.y, el.y + el.height);
-      maxX = Math.max(maxX, el.x, el.x + el.width);
-      maxY = Math.max(maxY, el.y, el.y + el.height);
-    }
-    const contentW = Math.max(120, maxX - minX + 120);
-    const contentH = Math.max(120, maxY - minY + 120);
-    const zoom = Math.min(1.35, Math.max(0.35, Math.min(rect.width / contentW, rect.height / contentH)));
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-    setCamera({
-      x: rect.width / 2 - cx * zoom,
-      y: rect.height / 2 - cy * zoom,
-      zoom,
-    });
-  }, [elements]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(fitView, 60);
-    return () => window.clearTimeout(timer);
-  }, [board.id]);
+    fitElements(elementsRef.current);
+  }, [fitElements]);
 
   // Render canvas loop
   useEffect(() => {
@@ -393,6 +432,24 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
     e.currentTarget.setPointerCapture(e.pointerId);
     const world = screenToWorld(e.clientX, e.clientY);
 
+    if (board.locked && tool !== 'pan') {
+      dragStateRef.current = {
+        active: true,
+        startScreenX: e.clientX,
+        startScreenY: e.clientY,
+        startWorldX: world.x,
+        startWorldY: world.y,
+        origCamX: camera.x,
+        origCamY: camera.y,
+        movingId: null,
+        origElX: 0,
+        origElY: 0,
+        movedSnapshot: null,
+        didMove: false,
+      };
+      return;
+    }
+
     if (tool === 'text' || tool === 'sticky') {
       const promptLabel = tool === 'sticky' ? dict.stickyPrompt : dict.textPrompt;
       onRequestPrompt(promptLabel, '', (val) => {
@@ -503,6 +560,8 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
         movingId: null,
         origElX: 0,
         origElY: 0,
+        movedSnapshot: null,
+        didMove: false,
       };
       return;
     }
@@ -521,6 +580,8 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
         movingId: hit ? hit.id : null,
         origElX: hit ? hit.x : 0,
         origElY: hit ? hit.y : 0,
+        movedSnapshot: hit ? elementsRef.current : null,
+        didMove: false,
       };
       return;
     }
@@ -570,6 +631,8 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
       movingId: null,
       origElX: world.x,
       origElY: world.y,
+      movedSnapshot: null,
+      didMove: false,
     };
   };
 
@@ -577,7 +640,7 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
     const drag = dragStateRef.current;
     if (!drag || !drag.active) return;
 
-    if (tool === 'pan' || (tool === 'select' && !drag.movingId)) {
+    if (board.locked || tool === 'pan' || (tool === 'select' && !drag.movingId)) {
       setCamera((c) => ({
         ...c,
         x: drag.origCamX + (e.clientX - drag.startScreenX),
@@ -590,6 +653,9 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
     if (tool === 'select' && drag.movingId) {
       const dx = world.x - drag.startWorldX;
       const dy = world.y - drag.startWorldY;
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+        drag.didMove = true;
+      }
       setElements((prev) =>
         prev.map((el) =>
           el.id === drag.movingId
@@ -617,7 +683,11 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
   const handlePointerUp = () => {
     const drag = dragStateRef.current;
     dragStateRef.current = null;
-    if (drag?.movingId) {
+    if (drag?.movingId && drag.didMove) {
+      if (drag.movedSnapshot) {
+        setUndoStack((u) => [...u.slice(-28), drag.movedSnapshot!]);
+        setRedoStack([]);
+      }
       scheduleSave();
     }
     if (draftEl) {

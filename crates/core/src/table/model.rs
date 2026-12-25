@@ -1,3 +1,4 @@
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -232,7 +233,19 @@ impl Value {
             Value::Number(_) | Value::Date(_) | Value::Error(_) => false,
         }
     }
-    pub fn normal(self) -> Value { if self.is_empty() { Value::Empty } else { self } }
+    pub fn normal(self) -> Value {
+        match self {
+            Value::Select(mut v) => {
+                dedup_preserve_order(&mut v);
+                if v.is_empty() { Value::Empty } else { Value::Select(v) }
+            }
+            Value::Links(mut v) => {
+                dedup_preserve_order(&mut v);
+                if v.is_empty() { Value::Empty } else { Value::Links(v) }
+            }
+            other => if other.is_empty() { Value::Empty } else { other },
+        }
+    }
     pub fn as_number(&self) -> Option<f64> {
         match self { Value::Number(n) => Some(*n), Value::Bool(b) => Some(*b as u8 as f64), _ => None }
     }
@@ -273,13 +286,257 @@ pub fn doc_body_is_empty(doc: &crate::model::Document) -> bool {
         && blocks_are_empty(&doc.blocks)
 }
 
+fn dedup_preserve_order(v: &mut Vec<u64>) {
+    if v.len() <= 1 { return; }
+    if v.len() <= 16 {
+        let mut write = 0;
+        for read in 0..v.len() {
+            let x = v[read];
+            if !v[..write].contains(&x) {
+                v[write] = x;
+                write += 1;
+            }
+        }
+        v.truncate(write);
+    } else {
+        let mut seen = FxHashSet::with_capacity_and_hasher(v.len(), Default::default());
+        v.retain(|&x| seen.insert(x));
+    }
+}
+
+fn sorted_set<T: Ord + Serialize, S: serde::Serializer>(set: &HashSet<T>, s: S) -> Result<S::Ok, S::Error> {
+    let mut items: Vec<&T> = set.iter().collect();
+    items.sort_unstable();
+    items.serialize(s)
+}
+
+#[inline]
+fn is_xml_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn parse_xml_entity(bytes: &[u8]) -> Option<(char, usize)> {
+    let semi = bytes.iter().take(16).position(|&b| b == b';')?;
+    let body = &bytes[1..semi];
+    let ch = match body {
+        b"lt" => '<',
+        b"gt" => '>',
+        b"amp" => '&',
+        b"apos" => '\'',
+        b"quot" => '"',
+        _ if body.starts_with(b"#x") => {
+            let hex = std::str::from_utf8(&body[2..]).ok()?;
+            if hex.is_empty() { return None; }
+            char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
+        }
+        _ if body.starts_with(b"#") => {
+            let dec = std::str::from_utf8(&body[1..]).ok()?;
+            if dec.is_empty() { return None; }
+            char::from_u32(dec.parse::<u32>().ok()?)?
+        }
+        _ => return None,
+    };
+    Some((ch, semi + 1))
+}
+
+enum AttrScan { Ok, NonBlank, Fallback, Invalid }
+
+fn scan_attrs(attrs: &[u8], tag_name: &[u8]) -> AttrScan {
+    let mut i = 0;
+    while i < attrs.len() {
+        while i < attrs.len() && is_xml_ws(attrs[i]) { i += 1; }
+        if i >= attrs.len() { break; }
+        let name_start = i;
+        while i < attrs.len() && !is_xml_ws(attrs[i]) && !matches!(attrs[i], b'=' | b'<' | b'>' | b'"' | b'\'' | b'/') {
+            i += 1;
+        }
+        if i == name_start { return AttrScan::Invalid; }
+        let attr_name = &attrs[name_start..i];
+        while i < attrs.len() && is_xml_ws(attrs[i]) { i += 1; }
+        if i >= attrs.len() || attrs[i] != b'=' { return AttrScan::Invalid; }
+        i += 1;
+        while i < attrs.len() && is_xml_ws(attrs[i]) { i += 1; }
+        if i >= attrs.len() { return AttrScan::Invalid; }
+        let q = attrs[i];
+        if q != b'"' && q != b'\'' { return AttrScan::Invalid; }
+        i += 1;
+        let val_start = i;
+        let mut has_amp = false;
+        while i < attrs.len() && attrs[i] != q {
+            if attrs[i] == b'<' { return AttrScan::Invalid; }
+            if attrs[i] == b'&' {
+                has_amp = true;
+                let Some((_, len)) = parse_xml_entity(&attrs[i..]) else { return AttrScan::Invalid };
+                i += len;
+            } else {
+                i += 1;
+            }
+        }
+        if i >= attrs.len() { return AttrScan::Invalid; }
+        let val = &attrs[val_start..i];
+        i += 1;
+        if i < attrs.len() && !is_xml_ws(attrs[i]) { return AttrScan::Fallback; }
+        if tag_name == b"title" && (attr_name == b"icon" || attr_name == b"cover") && !val.is_empty() {
+            return if has_amp { AttrScan::Fallback } else { AttrScan::NonBlank };
+        }
+        if tag_name == b"a" && attr_name == b"type" {
+            if has_amp { return AttrScan::Fallback; }
+            if val == b"url-preview" { return AttrScan::NonBlank; }
+        }
+    }
+    AttrScan::Ok
+}
+
+fn scan_blank_xml(trimmed: &str) -> Option<bool> {
+    const MODE_WRAP: u8 = 0;
+    const MODE_TITLE: u8 = 1;
+    const MODE_P: u8 = 2;
+    const MODE_INLINE: u8 = 3;
+    let bytes = trimmed.as_bytes();
+    let mut stack: [(&[u8], u8); 16] = [(&[], 0); 16];
+    let mut saw_child = [false; 17];
+    let mut closed_wrap = [false; 17];
+    let mut depth = 0usize;
+    let mut wrap_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            while i < bytes.len() && bytes[i] != b'<' {
+                let b = bytes[i];
+                if is_xml_ws(b) {
+                    i += 1;
+                } else if b == b'&' {
+                    let Some((ch, len)) = parse_xml_entity(&bytes[i..]) else { return Some(false) };
+                    if !ch.is_whitespace() { return Some(false); }
+                    i += len;
+                } else if b < 0x80 {
+                    return Some(false);
+                } else {
+                    let ch = trimmed[i..].chars().next()?;
+                    if !ch.is_whitespace() { return Some(false); }
+                    i += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+        let Some(&next) = bytes.get(i + 1) else { return Some(false) };
+        if next == b'!' || next == b'?' {
+            return None;
+        }
+        if next == b'/' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b'>' {
+                if bytes[j] == b'<' { return Some(false); }
+                j += 1;
+            }
+            if j >= bytes.len() { return Some(false); }
+            let mut end = j;
+            while end > i + 2 && is_xml_ws(bytes[end - 1]) { end -= 1; }
+            let name = &bytes[i + 2..end];
+            if depth == 0 || stack[depth - 1].0 != name { return Some(false); }
+            let mode = stack[depth - 1].1;
+            depth -= 1;
+            if mode == MODE_WRAP {
+                wrap_depth = depth;
+                closed_wrap[depth] = true;
+            }
+            i = j + 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'<' => return Some(false),
+                None if b == b'>' => break,
+                None => {}
+            }
+            j += 1;
+        }
+        if j >= bytes.len() { return Some(false); }
+        let raw_tag = &bytes[i + 1..j];
+        let (inner, self_closing) = match raw_tag.strip_suffix(b"/") {
+            Some(r) => (r, true),
+            None => (raw_tag, false),
+        };
+        let mut name_end = 0;
+        while name_end < inner.len() && !is_xml_ws(inner[name_end]) {
+            if matches!(inner[name_end], b'/' | b'=' | b'"' | b'\'') { return Some(false); }
+            name_end += 1;
+        }
+        if name_end == 0 { return Some(false); }
+        let tag_name = &inner[..name_end];
+        let attrs = &inner[name_end..];
+        match scan_attrs(attrs, tag_name) {
+            AttrScan::Ok => {}
+            AttrScan::NonBlank | AttrScan::Invalid => return Some(false),
+            AttrScan::Fallback => return None,
+        }
+        if depth == wrap_depth {
+            if closed_wrap[depth] { return Some(false); }
+            match tag_name {
+                b"document" | b"doc" | b"fragment" => {
+                    if saw_child[depth] { return Some(false); }
+                    if self_closing {
+                        closed_wrap[depth] = true;
+                    } else {
+                        if depth >= stack.len() { return None; }
+                        stack[depth] = (tag_name, MODE_WRAP);
+                        depth += 1;
+                        wrap_depth = depth;
+                        saw_child[depth] = false;
+                        closed_wrap[depth] = false;
+                    }
+                }
+                b"title" => {
+                    saw_child[depth] = true;
+                    if !self_closing {
+                        if depth >= stack.len() { return None; }
+                        stack[depth] = (tag_name, MODE_TITLE);
+                        depth += 1;
+                    }
+                }
+                b"p" => {
+                    saw_child[depth] = true;
+                    if !self_closing {
+                        if depth >= stack.len() { return None; }
+                        stack[depth] = (tag_name, MODE_P);
+                        depth += 1;
+                    }
+                }
+                b"properties" | b"comments" | b"ul" | b"ol" | b"image-row" => return None,
+                _ => return Some(false),
+            }
+        } else {
+            match tag_name {
+                b"br" => {
+                    if !self_closing { return None; }
+                }
+                b"b" | b"strong" | b"em" | b"i" | b"u" | b"del" | b"s" | b"code" | b"span" | b"a" => {
+                    if !self_closing {
+                        if depth >= stack.len() { return None; }
+                        stack[depth] = (tag_name, MODE_INLINE);
+                        depth += 1;
+                    }
+                }
+                _ => return Some(false),
+            }
+        }
+        i = j + 1;
+    }
+    Some(depth == 0)
+}
+
 pub fn is_blank_body(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() { return true; }
-    if trimmed.starts_with('<') && let Ok(doc) = crate::docxml::parse(trimmed) {
-        return doc_body_is_empty(&doc);
-    }
-    false
+    if !trimmed.starts_with('<') { return false; }
+    if let Some(blank) = scan_blank_xml(trimmed) { return blank; }
+    crate::docxml::parse(trimmed).is_ok_and(|doc| doc_body_is_empty(&doc))
 }
 
 pub fn normalize_body(raw: &str) -> Option<String> {
@@ -466,9 +723,10 @@ pub struct ColorRule {
 #[serde(default)]
 pub struct ViewOpts {
     pub order: Vec<FieldId>,
+    #[serde(serialize_with = "sorted_set")]
     pub hidden: HashSet<FieldId>,
     pub widths: BTreeMap<FieldId, f32>,
-    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    #[serde(skip_serializing_if = "HashSet::is_empty", serialize_with = "sorted_set")]
     pub nowrap: HashSet<FieldId>,
     pub frozen: usize,
     pub row_height: RowHeight,
@@ -481,10 +739,11 @@ pub struct ViewOpts {
     pub cover: Option<FieldId>,
     pub date: Option<FieldId>,
     pub end: Option<FieldId>,
+    #[serde(serialize_with = "sorted_set")]
     pub folded: HashSet<String>,
     #[serde(skip_serializing_if = "is_default")]
     pub scale: GanttScale,
-    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    #[serde(skip_serializing_if = "HashSet::is_empty", serialize_with = "sorted_set")]
     pub required: HashSet<FieldId>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub form_desc: String,
@@ -848,5 +1107,71 @@ mod tests {
         let encoded = serde_json::to_string(&ViewOpts::default()).unwrap();
         assert!(!encoded.contains("scale") && !encoded.contains("required") && !encoded.contains("form_desc"));
         assert_eq!(GanttScale::ALL.iter().map(|s| s.label()).collect::<Vec<_>>(), ["日", "周", "月"]);
+    }
+
+    #[test]
+    fn value_normal_dedups_links_and_select_preserving_order() {
+        assert_eq!(Value::Links(vec![3, 1, 3, 2, 1]).normal(), Value::Links(vec![3, 1, 2]));
+        assert_eq!(Value::Select(vec![9, 4, 9, 4, 7]).normal(), Value::Select(vec![9, 4, 7]));
+        let many: Vec<u64> = (0..30).chain(0..30).collect();
+        assert_eq!(Value::Links(many).normal(), Value::Links((0..30).collect()));
+        assert_eq!(Value::Links(vec![]).normal(), Value::Empty);
+        assert_eq!(Value::Select(vec![]).normal(), Value::Empty);
+    }
+
+    #[test]
+    fn is_blank_body_matches_docxml_semantics() {
+        let cases = [
+            "",
+            "   \n\t ",
+            "plain text",
+            "<title></title><p></p>",
+            "<title></title>\n<p>  \t\n </p>\n",
+            "<title/><p/>",
+            "<doc><title></title><p></p></doc>",
+            "<document><title></title><p><b><i> </i></b><br/></p></document>",
+            "<doc><doc><title></title><p>&#x20;&#10;&#160;</p></doc></doc>",
+            "<doc/>",
+            "<doc/><p></p>",
+            "<doc><p></p></doc><p></p>",
+            "<doc><doc></doc><p></p></doc>",
+            "<title icon=\"x\"></title><p></p>",
+            "<title icon=\"\"></title><p></p>",
+            "<title cover=\"c.png\"></title><p></p>",
+            "<title>Hi</title><p></p>",
+            "<title></title><p>Book body one</p>",
+            "<title></title><p>&#65;</p>",
+            "<title></title><p>&lt;</p>",
+            "<title></title><p>&nbsp;</p>",
+            "<title></title><p><a href=\"https://a.b\"></a></p>",
+            "<title></title><p><a type=\"url-preview\" href=\"https://a.b\"></a></p>",
+            "<title></title><p><latex></latex></p>",
+            "<title></title><p><p></p></p>",
+            "<title><p></p></title>",
+            "<title></title><h1></h1>",
+            "<title></title><hr/>",
+            "<title></title><img src=\"a.png\"/>",
+            "<title></title><ul></ul>",
+            "<title></title><ul><li></li></ul>",
+            "<title></title><p>unclosed",
+            "<p> </p",
+            "</p>",
+            "<p></title>",
+            "<p attr=\"a&bad;b\"></p>",
+            "<title></title><p><!-- comment --> </p>",
+            "<title></title><p>\u{3000}</p>",
+            "<title></title><p>中</p>",
+        ];
+        for raw in cases {
+            let trimmed = raw.trim();
+            let expected = if trimmed.is_empty() {
+                true
+            } else if trimmed.starts_with('<') {
+                crate::docxml::parse(trimmed).is_ok_and(|doc| doc_body_is_empty(&doc))
+            } else {
+                false
+            };
+            assert_eq!(is_blank_body(raw), expected, "mismatch for {raw:?}");
+        }
     }
 }

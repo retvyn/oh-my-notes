@@ -11,7 +11,6 @@ pub mod ud {
     pub const N600: u32 = 0x646a73;
     pub const N800: u32 = 0x2b2f36;
     pub const N900: u32 = 0x1f2329;
-    pub const B50: u32 = 0xf0f4ff;
     pub const B100: u32 = 0xe0e9ff;
     pub const B200: u32 = 0xc2d4ff;
     pub const B300: u32 = 0x94b4ff;
@@ -64,7 +63,6 @@ impl Theme {
     pub fn link_hover() -> Hsla { crate::theme::lift(c(ud::old::B600), 4.5) }
     pub fn primary() -> Hsla { c(ud::B600) }
     pub fn primary_500() -> Hsla { c(ud::B500) }
-    pub fn primary_fill_1() -> Hsla { c(ud::B50) }
     pub fn bg_overlay() -> Hsla { crate::theme::glass_surface_fill(c(ud::N50)) }
     pub fn line_divider() -> Hsla { ta(31, 35, 41, 0.15 + crate::theme::note_glass_clarity() * if crate::theme::dark() { 0.10 } else { 0.07 }) }
     pub fn line_border() -> Hsla { crate::theme::glass_border(c(ud::N300), 0.18, 0.15) }
@@ -103,7 +101,6 @@ impl Theme {
         base
     }
     pub fn caret() -> Hsla { c(ud::N900) }
-    pub fn pinned() -> Hsla { c(0x10a893) }
     pub fn table_header() -> Hsla { crate::theme::glass_surface_fill(c(ud::N100)) }
     pub fn table_line() -> Hsla { ca(craft::N1000, 0.09 + crate::theme::note_glass_clarity() * if crate::theme::dark() { 0.09 } else { 0.07 }) }
     pub fn table_bar_hover() -> Hsla { c(ud::N300) }

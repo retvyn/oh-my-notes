@@ -62,7 +62,7 @@ pub fn prefers_local_html_preview(name: &str, bytes: &[u8]) -> bool {
             if !bytes.starts_with(ZIP_MAGIC) {
                 return true;
             }
-            let Some(zip) = ZipIndex::parse(bytes) else { return true };
+            let Some(mut zip) = ZipReader::open(bytes) else { return true };
             if !zip.contains("[Content_Types].xml") {
                 return true;
             }
@@ -96,17 +96,17 @@ pub fn parse_bytes_with_decode(
     }
     let ext = ext_lower(name);
     if bytes.starts_with(ZIP_MAGIC)
-        && let Some(zip) = ZipIndex::parse(bytes)
+        && let Some(mut zip) = ZipReader::open(bytes)
     {
         if zip.contains("content.xml") && (ext == "ods" || !zip.contains("xl/workbook.xml"))
-            && let Some(wb) = parse_ods(&zip)
+            && let Some(wb) = parse_ods(&mut zip)
         {
             return Some(wb);
         }
-        if let Some(wb) = parse_ooxml(&zip) {
+        if let Some(wb) = parse_ooxml(&mut zip) {
             return Some(wb);
         }
-        if let Some(wb) = parse_ods(&zip) {
+        if let Some(wb) = parse_ods(&mut zip) {
             return Some(wb);
         }
     }
@@ -189,17 +189,8 @@ fn decode_text(bytes: &[u8], legacy_decode: &impl Fn(&[u8]) -> Option<String>) -
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
-struct ZipEntry {
-    name: String,
-    method: u16,
-    comp_size: usize,
-    uncomp_size: usize,
-    local_offset: usize,
-}
-
-struct ZipIndex<'a> {
-    data: &'a [u8],
-    entries: Vec<ZipEntry>,
+struct ZipReader<'a> {
+    archive: crate::zip_io::ZipArchive<std::io::Cursor<&'a [u8]>>,
 }
 
 fn u16_le(b: &[u8], at: usize) -> Option<u16> {
@@ -212,111 +203,41 @@ fn u64_le(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
-impl<'a> ZipIndex<'a> {
-    fn parse(data: &'a [u8]) -> Option<Self> {
-        let low = data.len().saturating_sub(22 + 65_535);
-        let eocd = (low..data.len().saturating_sub(21))
-            .rev()
-            .find(|&i| data[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])?;
-        let mut count = u16_le(data, eocd + 10)? as usize;
-        let mut cd_off = u32_le(data, eocd + 16)? as usize;
+impl<'a> ZipReader<'a> {
+    fn open(data: &'a [u8]) -> Option<Self> {
+        let archive = crate::zip_io::ZipArchive::open(std::io::Cursor::new(data), data.len() as u64).ok()?;
+        Some(Self { archive })
+    }
 
-        if (count == 0xffff || cd_off == 0xffff_ffff)
-            && eocd >= 20
-            && data[eocd - 20..eocd - 16] == [0x50, 0x4b, 0x06, 0x07]
-        {
-            let z64_off = u64_le(data, eocd - 12)? as usize;
-            if data.get(z64_off..z64_off + 4) == Some(&[0x50, 0x4b, 0x06, 0x06]) {
-                count = usize::try_from(u64_le(data, z64_off + 32)?).ok()?;
-                cd_off = usize::try_from(u64_le(data, z64_off + 48)?).ok()?;
-            }
-        }
+    fn norm_name(raw: &str) -> String {
+        raw.replace('\\', "/").trim_start_matches('/').to_string()
+    }
 
-        let mut entries = Vec::with_capacity(count.min(4096));
-        let mut at = cd_off;
-        for _ in 0..count {
-            let head = data.get(at..at + 46)?;
-            if head[..4] != [0x50, 0x4b, 0x01, 0x02] {
-                break;
-            }
-            let method = u16_le(head, 10)?;
-            let mut comp_size = u32_le(head, 20)? as usize;
-            let mut uncomp_size = u32_le(head, 24)? as usize;
-            let name_len = u16_le(head, 28)? as usize;
-            let extra_len = u16_le(head, 30)? as usize;
-            let comment_len = u16_le(head, 32)? as usize;
-            let mut local_offset = u32_le(head, 42)? as usize;
-
-            let name_bytes = data.get(at + 46..at + 46 + name_len)?;
-            let extra = data.get(at + 46 + name_len..at + 46 + name_len + extra_len)?;
-            at += 46 + name_len + extra_len + comment_len;
-
-            if comp_size == 0xffff_ffff || uncomp_size == 0xffff_ffff || local_offset == 0xffff_ffff {
-                let mut ep = 0;
-                while ep + 4 <= extra.len() {
-                    let tag = u16_le(extra, ep).unwrap_or(0);
-                    let len = u16_le(extra, ep + 2).unwrap_or(0) as usize;
-                    let body = extra.get(ep + 4..ep + 4 + len).unwrap_or(&[]);
-                    if tag == 0x0001 {
-                        let mut bp = 0;
-                        if uncomp_size == 0xffff_ffff && let Some(v) = u64_le(body, bp) {
-                            uncomp_size = usize::try_from(v).unwrap_or(usize::MAX);
-                            bp += 8;
-                        }
-                        if comp_size == 0xffff_ffff && let Some(v) = u64_le(body, bp) {
-                            comp_size = usize::try_from(v).unwrap_or(usize::MAX);
-                            bp += 8;
-                        }
-                        if local_offset == 0xffff_ffff && let Some(v) = u64_le(body, bp) {
-                            local_offset = usize::try_from(v).unwrap_or(usize::MAX);
-                        }
-                        break;
-                    }
-                    ep += 4 + len;
-                }
-            }
-
-            let name = String::from_utf8_lossy(name_bytes)
-                .replace('\\', "/")
-                .trim_start_matches('/')
-                .to_string();
-            if name.ends_with('/') {
-                continue;
-            }
-            entries.push(ZipEntry { name, method, comp_size, uncomp_size, local_offset });
-        }
-        Some(ZipIndex { data, entries })
+    fn find_entry(&self, path: &str) -> Option<crate::zip_io::ZipEntry> {
+        let want = path.trim_start_matches('/');
+        self.archive
+            .entries
+            .iter()
+            .find(|e| !e.is_dir && !e.is_symlink && Self::norm_name(&e.name).eq_ignore_ascii_case(want))
+            .cloned()
     }
 
     fn contains(&self, path: &str) -> bool {
-        let want = path.trim_start_matches('/');
-        self.entries.iter().any(|e| e.name.eq_ignore_ascii_case(want))
+        self.find_entry(path).is_some()
     }
 
-    fn read(&self, path: &str) -> Option<Vec<u8>> {
-        let want = path.trim_start_matches('/');
-        let e = self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(want))?;
-        self.inflate(e)
+    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        let entry = self.find_entry(path)?;
+        self.archive.read_entry_bytes_allow_zero_crc(&entry, MAX_ZIP_ENTRY as u64).ok()
     }
 
-    fn inflate(&self, e: &ZipEntry) -> Option<Vec<u8>> {
-        if e.uncomp_size > MAX_ZIP_ENTRY {
-            return None;
-        }
-        let lh = self.data.get(e.local_offset..e.local_offset + 30)?;
-        if lh[..4] != [0x50, 0x4b, 0x03, 0x04] {
-            return None;
-        }
-        let start = e.local_offset + 30 + u16_le(lh, 26)? as usize + u16_le(lh, 28)? as usize;
-        let payload = self.data.get(start..start.checked_add(e.comp_size)?)?;
-        match e.method {
-            0 => Some(payload.to_vec()),
-            8 => {
-                let limit = if e.uncomp_size == 0 { MAX_ZIP_ENTRY } else { e.uncomp_size.min(MAX_ZIP_ENTRY) };
-                miniz_oxide::inflate::decompress_to_vec_with_limit(payload, limit).ok()
-            }
-            _ => None,
-        }
+    fn file_names(&self) -> Vec<String> {
+        self.archive
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && !e.is_symlink)
+            .map(|e| Self::norm_name(&e.name))
+            .collect()
     }
 }
 
@@ -336,7 +257,7 @@ fn attr_str(e: &quick_xml::events::BytesStart<'_>, want: &[u8]) -> Option<String
     None
 }
 
-fn parse_ooxml(zip: &ZipIndex<'_>) -> Option<Workbook> {
+fn parse_ooxml(zip: &mut ZipReader<'_>) -> Option<Workbook> {
     let shared_strings = zip
         .read("xl/sharedStrings.xml")
         .map(|b| parse_shared_strings(&b))
@@ -365,17 +286,17 @@ fn parse_ooxml(zip: &ZipIndex<'_>) -> Option<Workbook> {
     }
     if targets.is_empty() {
         let mut fallback: Vec<(usize, String)> = zip
-            .entries
-            .iter()
-            .filter_map(|e| {
-                let lower = e.name.to_ascii_lowercase();
+            .file_names()
+            .into_iter()
+            .filter_map(|name| {
+                let lower = name.to_ascii_lowercase();
                 if lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml") {
                     let num = lower
                         .strip_prefix("xl/worksheets/sheet")?
                         .strip_suffix(".xml")?
                         .parse::<usize>()
                         .unwrap_or(usize::MAX);
-                    Some((num, e.name.clone()))
+                    Some((num, name))
                 } else {
                     None
                 }
@@ -654,11 +575,10 @@ fn format_excel_serial_date(serial: f64, date_1904: bool) -> String {
     let unix_days = if date_1904 {
         days - 24_107
     } else {
-
         let adj = if days > 60 { days - 1 } else { days };
         adj - 25_568
     };
-    let (y, m, d) = civil_from_days(unix_days);
+    let (y, m, d, _, _) = crate::table::field::date_parts(unix_days * 86_400_000);
     if secs == 0 {
         format!("{y:04}-{m:02}-{d:02}")
     } else {
@@ -673,18 +593,74 @@ fn format_excel_serial_date(serial: f64, date_1904: bool) -> String {
     }
 }
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = y + i64::from(m <= 2);
-    (y, m as u32, d as u32)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellType {
+    Num,
+    Shared,
+    Inline,
+    Bool,
+}
+
+fn rfind_sheet_data_end(tail: &[u8]) -> Option<usize> {
+    let mut end = tail.len();
+    while let Some(gt) = tail[..end].iter().rposition(|&b| b == b'>') {
+        let mut p = gt;
+        while p > 0 && tail[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        if p >= 11 && &tail[p - 9..p] == b"sheetData" {
+            let mut s = p - 9;
+            if s >= 2 && &tail[s - 2..s] == b"</" {
+                return Some(gt + 1);
+            }
+            if s >= 1 && tail[s - 1] == b':' {
+                s -= 1;
+                while s > 0 && !matches!(tail[s - 1], b'<' | b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+                    s -= 1;
+                }
+                if s >= 2 && &tail[s - 2..s] == b"</" {
+                    return Some(gt + 1);
+                }
+            }
+        }
+        end = gt;
+    }
+    None
+}
+
+fn attr_usize(e: &quick_xml::events::BytesStart<'_>, want: &[u8]) -> Option<usize> {
+    for a in e.attributes().flatten() {
+        if local_name(a.key.as_ref()) == want {
+            return std::str::from_utf8(a.value.as_ref()).ok()?.parse().ok();
+        }
+    }
+    None
+}
+
+fn skip_past_sheet_data<'a>(
+    xml: &'a [u8],
+    pos: usize,
+    truncated_rows: &mut bool,
+    skipped: &mut bool,
+) -> Option<Option<Reader<&'a [u8]>>> {
+    if *skipped {
+        return None;
+    }
+    let pos = pos.min(xml.len());
+    let rel_end = rfind_sheet_data_end(&xml[pos..])?;
+    let next_off = pos + rel_end;
+    if !*truncated_rows && xml[pos..next_off].windows(2).any(|w| w == b"<c" || w == b":c") {
+        *truncated_rows = true;
+    }
+    *skipped = true;
+    if xml[next_off..].windows(10).any(|w| w == b"mergeCells") {
+        let mut next = Reader::from_reader(&xml[next_off..]);
+        next.config_mut().trim_text(false);
+        next.config_mut().check_end_names = false;
+        Some(Some(next))
+    } else {
+        Some(None)
+    }
 }
 
 fn parse_ooxml_sheet(
@@ -696,15 +672,18 @@ fn parse_ooxml_sheet(
 ) -> Sheet {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
-    let mut cells: HashMap<(usize, usize), Cell> = HashMap::new();
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    let mut max_c = 0usize;
+    let mut any = false;
     let mut merges: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut truncated_rows = false;
     let mut truncated_cols = false;
+    let mut skipped_sheet_data = false;
     let mut cur_row: usize = 0;
     let mut next_col: usize = 0;
     let mut in_cell = false;
     let mut cell_rc = (0usize, 0usize);
-    let mut cell_type = String::new();
+    let mut cell_type = CellType::Num;
     let mut cell_style: usize = 0;
     let mut in_v = false;
     let mut in_is = false;
@@ -716,27 +695,67 @@ fn parse_ooxml_sheet(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
                 b"row" => {
-                    if let Some(r) = attr_str(&e, b"r").and_then(|s| s.parse::<usize>().ok()).filter(|&r| r > 0) {
+                    if let Some(r) = attr_usize(&e, b"r").filter(|&r| r > 0) {
                         cur_row = r - 1;
                     }
                     next_col = 0;
+                    if cur_row >= MAX_ROWS + 32
+                        && let Some(next) = skip_past_sheet_data(xml, reader.buffer_position() as usize, &mut truncated_rows, &mut skipped_sheet_data)
+                    {
+                        match next {
+                            Some(r) => {
+                                reader = r;
+                                (in_cell, in_v, in_is, in_t) = (false, false, false, false);
+                                buf.clear();
+                                continue;
+                            }
+                            None => break,
+                        }
+                    }
                 }
                 b"c" => {
-                    let (r, c) = attr_str(&e, b"r")
-                        .and_then(|s| parse_cell_ref(&s))
-                        .unwrap_or((cur_row, next_col));
+                    let mut rc: Option<(usize, usize)> = None;
+                    let mut ty = CellType::Num;
+                    let mut style = 0usize;
+                    for a in e.attributes().flatten() {
+                        match local_name(a.key.as_ref()) {
+                            b"r" => rc = std::str::from_utf8(a.value.as_ref()).ok().and_then(parse_cell_ref),
+                            b"t" => {
+                                ty = match a.value.as_ref() {
+                                    b"s" => CellType::Shared,
+                                    b"inlineStr" | b"str" | b"e" => CellType::Inline,
+                                    b"b" => CellType::Bool,
+                                    _ => CellType::Num,
+                                };
+                            }
+                            b"s" => style = std::str::from_utf8(a.value.as_ref()).ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                    let (r, c) = rc.unwrap_or((cur_row, next_col));
                     next_col = c + 1;
                     if r >= MAX_ROWS {
                         truncated_rows = true;
                         in_cell = false;
+                        if let Some(next) = skip_past_sheet_data(xml, reader.buffer_position() as usize, &mut truncated_rows, &mut skipped_sheet_data) {
+                            match next {
+                                Some(r) => {
+                                    reader = r;
+                                    (in_v, in_is, in_t) = (false, false, false);
+                                    buf.clear();
+                                    continue;
+                                }
+                                None => break,
+                            }
+                        }
                     } else if c >= MAX_COLS {
                         truncated_cols = true;
                         in_cell = false;
                     } else {
                         in_cell = true;
                         cell_rc = (r, c);
-                        cell_type = attr_str(&e, b"t").unwrap_or_default();
-                        cell_style = attr_str(&e, b"s").and_then(|s| s.parse().ok()).unwrap_or(0);
+                        cell_type = ty;
+                        cell_style = style;
                         val_buf.clear();
                     }
                 }
@@ -758,10 +777,23 @@ fn parse_ooxml_sheet(
             },
             Ok(Event::Empty(e)) => match local_name(e.name().as_ref()) {
                 b"row" => {
-                    if let Some(r) = attr_str(&e, b"r").and_then(|s| s.parse::<usize>().ok()).filter(|&r| r > 0) {
+                    if let Some(r) = attr_usize(&e, b"r").filter(|&r| r > 0) {
                         cur_row = r;
                     } else {
                         cur_row += 1;
+                    }
+                    if cur_row >= MAX_ROWS + 32
+                        && let Some(next) = skip_past_sheet_data(xml, reader.buffer_position() as usize, &mut truncated_rows, &mut skipped_sheet_data)
+                    {
+                        match next {
+                            Some(r) => {
+                                reader = r;
+                                (in_cell, in_v, in_is, in_t) = (false, false, false, false);
+                                buf.clear();
+                                continue;
+                            }
+                            None => break,
+                        }
                     }
                 }
                 b"c" => {
@@ -787,15 +819,15 @@ fn parse_ooxml_sheet(
                 b"t" => in_t = false,
                 b"c" => {
                     if in_cell {
-                        let (text, numeric) = match cell_type.as_str() {
-                            "s" => {
+                        let (text, numeric) = match cell_type {
+                            CellType::Shared => {
                                 let idx = val_buf.trim().parse::<usize>().ok();
                                 let s = idx.and_then(|i| shared_strings.get(i)).cloned().unwrap_or_default();
                                 (s, false)
                             }
-                            "inlineStr" | "str" | "e" => (val_buf.clone(), false),
-                            "b" => (if val_buf.trim() == "1" { "TRUE" } else { "FALSE" }.to_string(), false),
-                            _ => {
+                            CellType::Inline => (std::mem::take(&mut val_buf), false),
+                            CellType::Bool => (if val_buf.trim() == "1" { "TRUE" } else { "FALSE" }.to_string(), false),
+                            CellType::Num => {
                                 let trimmed = val_buf.trim();
                                 if let Ok(v) = trimmed.parse::<f64>() {
                                     let is_date = date_styles.get(cell_style).copied().unwrap_or(false);
@@ -806,7 +838,16 @@ fn parse_ooxml_sheet(
                             }
                         };
                         if !text.is_empty() {
-                            cells.insert(cell_rc, Cell::value(text, numeric));
+                            let (r, c) = cell_rc;
+                            if rows.len() <= r {
+                                rows.resize_with(r + 1, Vec::new);
+                            }
+                            if rows[r].len() <= c {
+                                rows[r].resize_with(c + 1, Cell::empty);
+                            }
+                            rows[r][c] = Cell::value(text, numeric);
+                            max_c = max_c.max(c + 1);
+                            any = true;
                         }
                     }
                     in_cell = false;
@@ -830,28 +871,24 @@ fn parse_ooxml_sheet(
         buf.clear();
     }
 
-    build_sheet(name, cells, &merges, truncated_rows, truncated_cols)
+    finalize_sheet(name, rows, max_c, any, &merges, truncated_rows, truncated_cols)
 }
 
-fn build_sheet(
+fn finalize_sheet(
     name: &str,
-    cells: HashMap<(usize, usize), Cell>,
+    mut rows: Vec<Vec<Cell>>,
+    mut max_c: usize,
+    any: bool,
     merges: &[(usize, usize, usize, usize)],
     truncated_rows: bool,
     truncated_cols: bool,
 ) -> Sheet {
-    let mut max_r = 0usize;
-    let mut max_c = 0usize;
-    let mut any = false;
-    for &(r, c) in cells.keys() {
-        if r < MAX_ROWS && c < MAX_COLS {
-            any = true;
-            max_r = max_r.max(r + 1);
-            max_c = max_c.max(c + 1);
-        }
-    }
+    let mut max_r = rows.len().min(MAX_ROWS);
     for &(r1, c1, r2, c2) in merges {
-        if r1 < MAX_ROWS && c1 < MAX_COLS && cells.contains_key(&(r1, c1)) {
+        if r1 < MAX_ROWS
+            && c1 < MAX_COLS
+            && rows.get(r1).and_then(|row| row.get(c1)).is_some_and(|cell| !cell.text.is_empty())
+        {
             max_r = max_r.max((r2 + 1).min(MAX_ROWS));
             max_c = max_c.max((c2 + 1).min(MAX_COLS));
         }
@@ -860,11 +897,9 @@ fn build_sheet(
         return Sheet { name: name.to_string(), rows: vec![], ncols: 0, truncated_rows, truncated_cols };
     }
 
-    let mut rows = vec![vec![Cell::empty(); max_c]; max_r];
-    for ((r, c), cell) in cells {
-        if r < max_r && c < max_c {
-            rows[r][c] = cell;
-        }
+    rows.resize_with(max_r, Vec::new);
+    for row in &mut rows {
+        row.resize_with(max_c, Cell::empty);
     }
     for &(r1, c1, r2, c2) in merges {
         if r1 >= max_r || c1 >= max_c {
@@ -889,7 +924,37 @@ fn build_sheet(
     Sheet { name: name.to_string(), rows, ncols: max_c, truncated_rows, truncated_cols }
 }
 
-fn parse_ods(zip: &ZipIndex<'_>) -> Option<Workbook> {
+fn build_sheet(
+    name: &str,
+    cells: HashMap<(usize, usize), Cell>,
+    merges: &[(usize, usize, usize, usize)],
+    truncated_rows: bool,
+    truncated_cols: bool,
+) -> Sheet {
+    let mut max_r = 0usize;
+    let mut max_c = 0usize;
+    let mut any = false;
+    for &(r, c) in cells.keys() {
+        if r < MAX_ROWS && c < MAX_COLS {
+            any = true;
+            max_r = max_r.max(r + 1);
+            max_c = max_c.max(c + 1);
+        }
+    }
+    if !any {
+        return Sheet { name: name.to_string(), rows: vec![], ncols: 0, truncated_rows, truncated_cols };
+    }
+
+    let mut rows = vec![vec![Cell::empty(); max_c]; max_r];
+    for ((r, c), cell) in cells {
+        if r < max_r && c < max_c {
+            rows[r][c] = cell;
+        }
+    }
+    finalize_sheet(name, rows, max_c, any, merges, truncated_rows, truncated_cols)
+}
+
+fn parse_ods(zip: &mut ZipReader<'_>) -> Option<Workbook> {
     let xml = zip.read("content.xml")?;
     let mut reader = Reader::from_reader(xml.as_slice());
     reader.config_mut().trim_text(false);
@@ -2197,5 +2262,42 @@ mod tests {
         assert_eq!(wb.sheets[0].name, "S1");
         assert_eq!(wb.sheets[0].rows[0][0].text, "Hello");
         assert_eq!(wb.sheets[0].rows[0][1].text, "42");
+    }
+
+    #[test]
+    fn fast_skips_20k_ooxml_rows_while_preserving_merges() {
+        let mut sheet_xml = String::from(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
+        );
+        for r in 1..=20_000usize {
+            let _ = write!(sheet_xml, "<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c><c r=\"B{r}\"><v>{}</v></c></row>", r * 10);
+        }
+        sheet_xml.push_str("</sheetData><mergeCells count=\"2\"><mergeCell ref=\"A1:B2\"/><mergeCell ref=\"A1000:B1001\"/></mergeCells></worksheet>");
+        let zip = pack_zip(&[
+            (
+                "[Content_Types].xml",
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Big" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ]);
+        let wb = parse_bytes("big.xlsx", &zip).unwrap();
+        assert_eq!(wb.sheets.len(), 1);
+        let sheet = &wb.sheets[0];
+        assert!(sheet.truncated_rows);
+        assert_eq!(sheet.rows.len(), MAX_ROWS);
+        assert_eq!(sheet.rows[0][0].text, "1");
+        assert_eq!(sheet.rows[0][0].colspan, 2);
+        assert_eq!(sheet.rows[0][0].rowspan, 2);
+        assert!(sheet.rows[0][1].covered && sheet.rows[1][0].covered && sheet.rows[1][1].covered);
+        assert_eq!(sheet.rows[MAX_ROWS - 1][0].text, MAX_ROWS.to_string());
+        assert_eq!(sheet.rows[MAX_ROWS - 1][1].text, (MAX_ROWS * 10).to_string());
     }
 }

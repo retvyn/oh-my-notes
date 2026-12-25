@@ -156,7 +156,7 @@ impl Editor {
         }
         let s = CellSel { table, anchor: (ar, ac), head, kind: CellSelKind::Range };
         if self.core.cell_sel != Some(s) {
-            self.core.sel = Selection::caret(self.core.sel.anchor);
+            self.core.set_single_sel(Selection::caret(self.core.sel.anchor));
             self.core.block_sel = None;
             self.core.cell_sel = Some(s);
             self.menu = None;

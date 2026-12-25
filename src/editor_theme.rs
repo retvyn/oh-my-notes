@@ -23,16 +23,7 @@ pub fn body_font() -> &'static str { crate::themes::doc_font("page.font") }
 pub fn title_font() -> &'static str { crate::themes::doc_font("title.font") }
 macro_rules! token_feishu {
     ($n:ident, same) => { crate::theme::Theme::$n };
-    ($n:ident, css) => { crate::feishu_theme::Theme::$n };
-    ($n:ident, css_same) => { crate::theme::Theme::$n };
     ($n:ident,) => { crate::feishu_theme::Theme::$n };
-}
-macro_rules! token_fn {
-    ($n:ident, css) => {};
-    ($n:ident, css_same) => {};
-    ($n:ident $(, $tag:ident)?) => {
-        pub fn $n() -> gpui::Hsla { crate::themes::color(Tok::$n as usize).unwrap_or_else(|| base_color(Tok::$n as usize, crate::settings::feishu())) }
-    };
 }
 macro_rules! tokens {
     ($($n:ident $($tag:ident)?),* $(,)?) => {
@@ -46,21 +37,21 @@ macro_rules! tokens {
         }
         pub struct Theme;
         impl Theme {
-            $(token_fn!($n $(, $tag)?);)*
+            $(pub fn $n() -> gpui::Hsla { crate::themes::color(Tok::$n as usize).unwrap_or_else(|| base_color(Tok::$n as usize, crate::settings::feishu())) })*
         }
     };
 }
 tokens!(
     text, text_caption, text_placeholder, block_placeholder, text_disabled, text_code,
-    link, link_hover, primary, primary_500, primary_fill_1 css, bg_body same,
+    link, link_hover, primary, primary_500, bg_body same,
     bg_overlay, line_divider, line_border, fill_hover, fill_hover_strong, fill_pressed,
     fill_turninto_active, selection, block_hover, block_selected, handle_active, size_cell,
     size_cell_border, size_cell_active, size_cell_disabled, swatch_border, block_bg_area, todo_done,
-    shadow, code_hover_ring, quote_bar, caret, pinned css,
+    shadow, code_hover_ring, quote_bar, caret,
     table_header, table_line, table_bar_hover, table_bar_selected, danger_bar, danger_cell,
-    danger, window css_same, sidebar_text css_same, sidebar_hover css_same, sidebar_selected css_same, sidebar_section css_same,
+    danger,
     button_border same, code_chip same, code_chip_border same, code_bg same, code_gutter same, code_gutter_line same,
-    code_border same, code_line_number same, caption same, menu_highlight css_same, popover_bg css_same, separator_dots same,
+    code_border same, code_line_number same, caption same, separator_dots same,
     todo_box same, code_text same, spelling, grammar, comment_bg same, comment_bg_active same, comment_line same,
 );
 fn hue(name: &str) -> &str { name.strip_prefix("light-").or_else(|| name.strip_prefix("medium-")).unwrap_or(name) }

@@ -1,9 +1,18 @@
 use fdl_core::clipper::extract::extract_document;
 use fdl_core::clipper::url::{is_forbidden_ip, resolve_url, validate_fetch_url};
 use fdl_core::clipper::{ClipMode, ClipOptions};
+use fdl_core::doc_crypto::{
+    CryptoError, DocContext, FOLDER_MANIFEST_FILE, KdfParams, check_no_nested_vault,
+    create_folder_vault, decrypt_bytes, decrypt_bytes_with_key,
+    decrypt_folder_recursive_permanently, encrypt_bytes, encrypt_folder_recursive,
+    find_enclosing_vault, inspect_envelope, is_encrypted_bytes, is_folder_encrypted,
+    safe_search_text,
+};
 use fdl_core::docxml;
-use fdl_core::editor::core::{Core, Pos, Selection};
-use fdl_core::find::{PlainMatcher, find_in, find_re_into, compile};
+use fdl_core::docx_export::{DocxOptions, export_docx_bytes};
+use fdl_core::editor::core::{Core, Pos, Selection, TITLE};
+use fdl_core::epub_export::{EpubOptions, export_epub_bytes};
+use fdl_core::find::{PlainMatcher, compile, find_in, find_re_into};
 use fdl_core::lang;
 use fdl_core::local_backup::{
     BACKUP_PREFIX, BACKUP_SUFFIX, BackupSpaceInput, BackupSpaceMeta, BackupTrigger,
@@ -11,19 +20,30 @@ use fdl_core::local_backup::{
     backup_filename_for, create_backup_from, is_backup_filename, list_backups, prune_backups,
     restore_backup_into,
 };
-use fdl_core::model::{Block, BlockKind, Marks};
+use fdl_core::mdz::{
+    MDZ_FORMAT, MDZ_VERSION, MdzExportOptions, MdzManifest, export_mdz_bytes,
+};
+use fdl_core::model::{
+    Block, BlockId, BlockKind, Document, Marks, RichText, Table as DocTable,
+    TableCell as DocTableCell,
+};
 use fdl_core::paste::{self, Off};
 use fdl_core::remote::gdrive::{GoogleDriveClient, parse_drive_id_or_url};
 use fdl_core::remote::storage_sync::{GoogleDriveConfig, OAuthTokenSet, SecretStore};
+use fdl_core::store::Store;
+use fdl_core::table::ops::Dirty;
+use fdl_core::table::sqlite as table_sqlite;
 use fdl_core::table::{
-    Base, Doc as TableDoc, FieldOpts, FieldType, SelectOption, Value, ViewKind,
+    Base, Doc as TableDoc, FieldId, FieldOpts, FieldType, RecId, SelectOption, TableId, Value,
+    ViewKind,
 };
+use fdl_core::zip_io::{ZipArchive, validate_safe_rel_path};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -702,39 +722,48 @@ fn prop_clipper_ssrf_dom_depth_and_file_url_security() {
         }
     }
 
-    for trial in 0..25 {
-        let depth = 180 + rng.gen_range(350);
-        let mut html = String::with_capacity(depth * 12 + 512);
-        html.push_str("<!doctype html><html><head><title>Deep</title></head><body><article>");
-        html.push_str("<img src=\"file:///etc/passwd\"><img src=\"javascript:alert(1)\"><img src=\"data:image/svg+xml;base64,PHN2Zz4=\">");
-        html.push_str("<img src=\"https://example.com/ok.png\">");
-        for _ in 0..depth {
-            html.push_str("<div>");
-        }
-        html.push_str("<p>Deep leaf paragraph content for clipper extraction test.</p>");
-        for _ in 0..depth {
-            html.push_str("</div>");
-        }
-        html.push_str("</article></body></html>");
+    let dom_seed = rng.next_u64();
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let mut rng = Rng::new(dom_seed);
+            for trial in 0..25 {
+                let depth = 180 + rng.gen_range(350);
+                let mut html = String::with_capacity(depth * 12 + 512);
+                html.push_str("<!doctype html><html><head><title>Deep</title></head><body><article>");
+                html.push_str("<img src=\"file:///etc/passwd\"><img src=\"javascript:alert(1)\"><img src=\"data:image/svg+xml;base64,PHN2Zz4=\">");
+                html.push_str("<img src=\"https://example.com/ok.png\">");
+                for _ in 0..depth {
+                    html.push_str("<div>");
+                }
+                html.push_str("<p>Deep leaf paragraph content for clipper extraction test.</p>");
+                for _ in 0..depth {
+                    html.push_str("</div>");
+                }
+                html.push_str("</article></body></html>");
 
-        let mode = match trial % 3 {
-            0 => ClipMode::Article,
-            1 => ClipMode::FullPage,
-            _ => ClipMode::Bookmark,
-        };
-        let opts = ClipOptions { mode, ..Default::default() };
-        let (doc, _meta) = extract_document(&html, base, &opts, 1_700_000_000);
-        assert!(!doc.blocks.is_empty(), "trial {trial}: extract_document returned empty blocks");
-        let mut srcs = Vec::new();
-        collect_img_srcs(&doc.blocks, &mut srcs);
-        for src in srcs {
-            let l = src.trim().to_ascii_lowercase();
-            assert!(
-                !l.starts_with("file:") && !l.starts_with("javascript:") && !l.starts_with("data:image/svg"),
-                "trial {trial}: unsafe image src survived sanitization: {src}"
-            );
-        }
-    }
+                let mode = match trial % 3 {
+                    0 => ClipMode::Article,
+                    1 => ClipMode::FullPage,
+                    _ => ClipMode::Bookmark,
+                };
+                let opts = ClipOptions { mode, ..Default::default() };
+                let (doc, _meta) = extract_document(&html, base, &opts, 1_700_000_000);
+                assert!(!doc.blocks.is_empty(), "trial {trial}: extract_document returned empty blocks");
+                let mut srcs = Vec::new();
+                collect_img_srcs(&doc.blocks, &mut srcs);
+                for src in srcs {
+                    let l = src.trim().to_ascii_lowercase();
+                    assert!(
+                        !l.starts_with("file:") && !l.starts_with("javascript:") && !l.starts_with("data:image/svg"),
+                        "trial {trial}: unsafe image src survived sanitization: {src}"
+                    );
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 struct MockReq {
@@ -753,58 +782,67 @@ impl MockReq {
     }
 }
 
+type MockHandler = Box<dyn Fn(MockReq) -> (u16, Vec<u8>) + Send + Sync>;
+
 struct MiniHttpServer {
     base_url: String,
     stop: Arc<AtomicBool>,
+    handler: Arc<Mutex<MockHandler>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl MiniHttpServer {
-    fn start<F>(handler: F) -> Self
-    where
-        F: Fn(MockReq) -> (u16, Vec<u8>) + Send + Sync + 'static,
-    {
+    fn start() -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
-        let handler = Arc::new(handler);
+        let handler: Arc<Mutex<MockHandler>> = Arc::new(Mutex::new(Box::new(|_| {
+            (404, br#"{"error":{"message":"unconfigured"}}"#.to_vec())
+        })));
+        let handler_bg = handler.clone();
         let handle = std::thread::spawn(move || {
-            while !stop_bg.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        if let Some(req) = read_req(&mut stream) {
-                            let (status, body) = handler(req);
-                            let reason = match status {
-                                200 => "OK",
-                                204 => "No Content",
-                                403 => "Forbidden",
-                                _ => "Not Found",
-                            };
-                            let head = format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(head.as_bytes());
-                            let _ = stream.write_all(&body);
-                            let _ = stream.flush();
-                        }
+            for incoming in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(mut stream) = incoming {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    if let Some(req) = read_req(&mut stream) {
+                        let (status, body) = {
+                            let guard = handler_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            guard(req)
+                        };
+                        let reason = match status {
+                            200 => "OK",
+                            204 => "No Content",
+                            403 => "Forbidden",
+                            _ => "Not Found",
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
                 }
             }
         });
         Self {
             base_url: format!("http://127.0.0.1:{port}"),
             stop,
+            handler,
             handle: Some(handle),
         }
+    }
+
+    fn set_handler<F>(&self, f: F)
+    where
+        F: Fn(MockReq) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    {
+        *self.handler.lock().unwrap_or_else(|e| e.into_inner()) = Box::new(f);
     }
 }
 
@@ -930,6 +968,8 @@ fn prop_gdrive_url_parsing_config_and_cyclic_bfs() {
         assert!(bad_cfg.validate().is_err(), "expected invalid config: {bad_cfg:?}");
     }
 
+    let server = MiniHttpServer::start();
+
     for trial in 0..16 {
         let shared = rng.gen_bool();
         let folder_n = 2 + rng.gen_range(8);
@@ -989,7 +1029,7 @@ fn prop_gdrive_url_parsing_config_and_cyclic_bfs() {
         let d403 = delete_403s.clone();
         let pt = patch_trashed.clone();
 
-        let server = MiniHttpServer::start(move |req| {
+        server.set_handler(move |req| {
             let q = req.query();
             let decoded = paste::percent_decode_str(&q.replace('+', " "));
             if req.method == "GET" && req.path() == "/drive/v3/files" {
@@ -1446,5 +1486,1103 @@ fn prop_find_plain_and_regex_match_char_boundaries_and_order() {
                 assert!(s.is_char_boundary(r.start) && s.is_char_boundary(r.end));
             }
         }
+    }
+}
+
+fn min_valid_kdf() -> KdfParams {
+    KdfParams { m_kib: 16 * 1024, t_cost: 2, p_cost: 1 }
+}
+
+fn forge_envelope_header(envelope: &[u8], mutate: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+    let text = std::str::from_utf8(envelope).unwrap();
+    let mut lines = text.splitn(3, '\n');
+    let magic = lines.next().unwrap();
+    let hdr_raw = lines.next().unwrap();
+    let body = lines.next().unwrap();
+    let mut hdr: serde_json::Value = serde_json::from_str(hdr_raw).unwrap();
+    mutate(&mut hdr);
+    format!("{magic}\n{}\n{body}", serde_json::to_string(&hdr).unwrap()).into_bytes()
+}
+
+#[test]
+fn prop_doc_crypto_standalone_aad_binding_and_cross_note_swap_guard() {
+    let mut rng = Rng::new(0xCE01_AAD0_0000_0009);
+    let params = min_valid_kdf();
+    let dirs = ["", "Private/", "Work/2026/", "中文目录/嵌套/"];
+    let exts = ["md", "xml"];
+    let payloads = [
+        "",
+        "plain ascii note body",
+        "# 机密文档\n\n账户：alice@example.com 🚀\n",
+        "<title>T</title><p>&lt;xml&gt; &amp; \"quotes\"</p>",
+        "line1\nline2\twith\ttabs\nand emoji 👨‍👩‍👧‍👦",
+    ];
+    let passwords = [
+        "correct-horse-1",
+        "P@ssw0rd!中文",
+        "x",
+        "very-long-passphrase-with-symbols-#$%^&*()",
+    ];
+
+    for trial in 0..8 {
+        let ext = *rng.pick(&exts);
+        let dir_a = *rng.pick(&dirs);
+        let dir_b = *rng.pick(&dirs);
+        let doc_id_a = format!("doc-a-{trial}-{}", rng.next_u64() & 0xFFFF);
+        let doc_id_b = format!("doc-b-{trial}-{}", (rng.next_u64() & 0xFFFF) + 1);
+        assert_ne!(doc_id_a, doc_id_b);
+        let rel_a = format!("{dir_a}note_a_{trial}.{ext}");
+        let rel_b = format!("{dir_b}note_b_{trial}.{ext}");
+        assert_ne!(rel_a, rel_b);
+        let mut plaintext = (*rng.pick(&payloads)).as_bytes().to_vec();
+        if rng.gen_bool() {
+            plaintext.extend_from_slice(format!("\ntrial={trial}:{}", rng.next_u64()).as_bytes());
+        }
+        let pw = *rng.pick(&passwords);
+        let ctx_a = DocContext::new(&doc_id_a, &rel_a, ext);
+        let ctx_wrong_id = DocContext::new(&doc_id_b, &rel_a, ext);
+        let ctx_wrong_rel = DocContext::new(&doc_id_a, &rel_b, ext);
+        let ctx_both_wrong = DocContext::new(&doc_id_b, &rel_b, ext);
+        let ctx_conflict_rel = DocContext::new(
+            &doc_id_a,
+            format!("{dir_a}note_a_{trial} (conflict 2026-12-25).{ext}"),
+            ext,
+        );
+
+        let (sealed, key) = encrypt_bytes(&plaintext, pw, &ctx_a, params).unwrap();
+        assert!(is_encrypted_bytes(&sealed));
+        assert!(safe_search_text(&sealed).is_none());
+        let info = inspect_envelope(&sealed).unwrap();
+        assert_eq!((info.doc_id.as_str(), info.rel.as_str(), info.orig_ext.as_str()), (doc_id_a.as_str(), rel_a.as_str(), ext));
+
+        let dec_pw = decrypt_bytes(&sealed, pw, Some(&ctx_a)).unwrap();
+        assert_eq!(dec_pw.as_slice(), plaintext.as_slice(), "trial {trial}: password decrypt mismatch");
+        let dec_key = decrypt_bytes_with_key(&sealed, &key, Some(&ctx_a)).unwrap();
+        assert_eq!(dec_key.as_slice(), plaintext.as_slice(), "trial {trial}: cached-key decrypt mismatch");
+
+        for (label, bad_ctx) in [
+            ("wrong doc_id", &ctx_wrong_id),
+            ("wrong rel", &ctx_wrong_rel),
+            ("wrong doc_id & rel", &ctx_both_wrong),
+            ("conflict rel without rebind", &ctx_conflict_rel),
+        ] {
+            assert!(
+                matches!(
+                    decrypt_bytes(&sealed, pw, Some(bad_ctx)),
+                    Err(CryptoError::ContextMismatch { .. })
+                ),
+                "trial {trial}: decrypt_bytes accepted {label}"
+            );
+            assert!(
+                matches!(
+                    decrypt_bytes_with_key(&sealed, &key, Some(bad_ctx)),
+                    Err(CryptoError::ContextMismatch { .. })
+                ),
+                "trial {trial}: decrypt_bytes_with_key accepted {label}"
+            );
+        }
+
+        if trial < 2 {
+            assert_eq!(
+                decrypt_bytes(&sealed, &format!("{pw}-wrong"), Some(&ctx_a)),
+                Err(CryptoError::WrongPassword)
+            );
+        }
+
+        let forged_id = forge_envelope_header(&sealed, |h| {
+            h["doc_id"] = serde_json::json!(doc_id_b);
+        });
+        assert!(
+            matches!(
+                decrypt_bytes_with_key(&forged_id, &key, Some(&ctx_wrong_id)),
+                Err(CryptoError::TamperedOrCorrupted(_))
+            ),
+            "trial {trial}: forged header doc_id bypassed AEAD AAD"
+        );
+
+        let forged_rel = forge_envelope_header(&sealed, |h| {
+            h["rel"] = serde_json::json!(rel_b);
+        });
+        assert!(
+            matches!(
+                decrypt_bytes_with_key(&forged_rel, &key, Some(&ctx_wrong_rel)),
+                Err(CryptoError::TamperedOrCorrupted(_))
+            ),
+            "trial {trial}: forged header rel bypassed AEAD AAD"
+        );
+
+        let other_ext = if ext == "md" { "xml" } else { "md" };
+        let forged_ext = forge_envelope_header(&sealed, |h| {
+            h["orig_ext"] = serde_json::json!(other_ext);
+        });
+        assert!(
+            matches!(
+                decrypt_bytes_with_key(&forged_ext, &key, Some(&ctx_a)),
+                Err(CryptoError::TamperedOrCorrupted(_))
+            ),
+            "trial {trial}: forged header orig_ext bypassed AEAD AAD"
+        );
+
+        let mut flipped = sealed.clone();
+        let last_ct = flipped.len().saturating_sub(2);
+        flipped[last_ct] = if flipped[last_ct] == b'A' { b'B' } else { b'A' };
+        assert!(
+            decrypt_bytes_with_key(&flipped, &key, Some(&ctx_a)).is_err(),
+            "trial {trial}: tampered ciphertext decrypted"
+        );
+    }
+
+    let dir = TempDir::new("ce1-store-swap");
+    let mut store = Store::open_at(dir.0.clone()).unwrap();
+    let doc_a = Document {
+        title: RichText::plain("Alpha"),
+        blocks: vec![Block::text("TOP_SECRET_ALPHA_PAYLOAD")],
+        ..Default::default()
+    };
+    let doc_b = Document {
+        title: RichText::plain("Beta"),
+        blocks: vec![Block::text("ORDINARY_BETA_PAYLOAD")],
+        ..Default::default()
+    };
+    let doc_c = Document {
+        title: RichText::plain("Beta (conflict 2026-12-25)"),
+        blocks: vec![Block::text("CONFLICT_NAMED_TARGET")],
+        ..Default::default()
+    };
+    let id_a = store.create_from(&doc_a).unwrap();
+    let id_b = store.create_from(&doc_b).unwrap();
+    let id_c = store.create_from(&doc_c).unwrap();
+    store.list();
+
+    let pw = "store-swap-pass-42";
+    store.encrypt_doc(&id_a, pw, params).unwrap();
+    let path_a = store.file_path(&id_a).unwrap();
+    let path_b = store.file_path(&id_b).unwrap();
+    let path_c = store.file_path(&id_c).unwrap();
+    let cipher_a = std::fs::read(&path_a).unwrap();
+    std::fs::write(&path_b, &cipher_a).unwrap();
+    std::fs::write(&path_c, &cipher_a).unwrap();
+    store.lock_doc(&id_a);
+
+    assert!(store.unlock_doc(&id_b, pw).is_err(), "cross-note swap onto normal doc must fail");
+    assert!(store.load(&id_b).is_err(), "loading swapped doc B must fail");
+    assert!(store.unlock_doc(&id_c, pw).is_err(), "cross-note swap onto conflict-named doc must fail");
+    assert!(store.load(&id_c).is_err(), "loading swapped conflict-named doc C must fail");
+
+    store.unlock_doc(&id_a, pw).unwrap();
+    let loaded_a = store.load(&id_a).unwrap();
+    assert!(loaded_a.plain_text().contains("TOP_SECRET_ALPHA_PAYLOAD"));
+}
+
+fn snapshot_tree_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(rd) = std::fs::read_dir(cur) else { return };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if p.is_file() {
+                let rel = p.strip_prefix(base).unwrap().to_path_buf();
+                out.insert(rel, std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn prop_folder_vault_non_nesting_and_preservation() {
+    let mut rng = Rng::new(0xCE02_FA17_0000_000A);
+    let params = min_valid_kdf();
+
+    for trial in 0..4 {
+        let dir = TempDir::new(&format!("ce2-tree-{trial}"));
+        let root = dir.join("space");
+        let depth = 3 + rng.gen_range(2);
+        let mut chain = vec![root.clone()];
+        let mut cur = root.clone();
+        for lvl in 0..depth {
+            cur = cur.join(format!("lvl_{lvl}_{}", rng.gen_range(100)));
+            std::fs::create_dir_all(&cur).unwrap();
+            chain.push(cur.clone());
+        }
+        let sibling = root.join(format!("sibling_{trial}"));
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let vault_idx = 1 + rng.gen_range(depth - 1);
+        let vault_dir = chain[vault_idx].clone();
+        let mut orig_plaintexts: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+        for (i, d) in chain.iter().enumerate() {
+            let note = d.join(format!("note_{i}.md"));
+            let body = format!("# Level {i} trial {trial} val={}\n", rng.next_u64()).into_bytes();
+            std::fs::write(&note, &body).unwrap();
+            if i >= vault_idx {
+                orig_plaintexts.insert(note, body);
+            }
+        }
+        let sib_note = sibling.join("sib.md");
+        std::fs::write(&sib_note, format!("sibling-{trial}")).unwrap();
+
+        let pw = format!("vault-pass-{trial}");
+        let (rep, _fmk) =
+            encrypt_folder_recursive(&vault_dir, &format!("vf-{trial}"), &pw, params).unwrap();
+        assert_eq!(rep.processed_files.len(), orig_plaintexts.len());
+        assert!(is_folder_encrypted(&vault_dir));
+        for path in orig_plaintexts.keys() {
+            assert!(is_encrypted_bytes(&std::fs::read(path).unwrap()));
+        }
+
+        let snap_before = snapshot_tree_files(&root);
+
+        for anc in &chain[..vault_idx] {
+            assert!(
+                check_no_nested_vault(anc, Some(&root)).is_err(),
+                "trial {trial}: ancestor {} passed check_no_nested_vault",
+                anc.display()
+            );
+            assert!(
+                create_folder_vault(anc, "anc-id", "other-pw", params).is_err(),
+                "trial {trial}: ancestor {} allowed create_folder_vault",
+                anc.display()
+            );
+            assert!(
+                encrypt_folder_recursive(anc, "anc-id", "other-pw", params).is_err(),
+                "trial {trial}: ancestor {} allowed encrypt_folder_recursive",
+                anc.display()
+            );
+            assert!(!is_folder_encrypted(anc));
+        }
+
+        for desc in &chain[vault_idx + 1..] {
+            assert!(
+                check_no_nested_vault(desc, Some(&root)).is_err(),
+                "trial {trial}: descendant {} passed check_no_nested_vault",
+                desc.display()
+            );
+            assert!(
+                create_folder_vault(desc, "desc-id", "other-pw", params).is_err(),
+                "trial {trial}: descendant {} allowed create_folder_vault",
+                desc.display()
+            );
+            assert!(
+                encrypt_folder_recursive(desc, "desc-id", "other-pw", params).is_err(),
+                "trial {trial}: descendant {} allowed encrypt_folder_recursive",
+                desc.display()
+            );
+            assert!(!is_folder_encrypted(desc));
+        }
+
+        let snap_after = snapshot_tree_files(&root);
+        assert_eq!(
+            snap_after, snap_before,
+            "trial {trial}: failed nested vault attempts modified existing vault or tree files"
+        );
+
+        let deepest_note = orig_plaintexts.keys().last().unwrap();
+        assert_eq!(find_enclosing_vault(&root, deepest_note), Some(vault_dir.clone()));
+
+        encrypt_folder_recursive(&sibling, &format!("sib-{trial}"), "sib-pass-1", params).unwrap();
+        assert!(is_folder_encrypted(&sibling));
+        assert_eq!(find_enclosing_vault(&root, &sib_note), Some(sibling.clone()));
+        assert_eq!(find_enclosing_vault(&root, deepest_note), Some(vault_dir.clone()));
+
+        decrypt_folder_recursive_permanently(&vault_dir, &pw).unwrap();
+        assert!(!is_folder_encrypted(&vault_dir));
+        for (path, expected) in &orig_plaintexts {
+            assert_eq!(&std::fs::read(path).unwrap(), expected);
+        }
+    }
+
+    let dir = TempDir::new("ce2-store-non-nesting");
+    let mut store = Store::open_at(dir.0.clone()).unwrap();
+    let outer = store.create_folder("Outer", None).unwrap();
+    let mid = store.create_folder("Mid", Some(&outer)).unwrap();
+    let inner = store.create_folder("Inner", Some(&mid)).unwrap();
+    let mid_doc = store
+        .create_from_in(
+            &Document {
+                title: RichText::plain("SecretMid"),
+                blocks: vec![Block::text("PRESERVED_VAULT_CONTENT")],
+                ..Default::default()
+            },
+            Some(&inner),
+        )
+        .unwrap();
+    store.list();
+
+    store.encrypt_folder(Some(&mid), "mid-vault-pw", params).unwrap();
+    assert!(store.is_folder_encrypted(Some(&mid)));
+    let mid_dir = store.folder_dir(Some(&mid)).unwrap();
+    let mid_manifest_before = std::fs::read(mid_dir.join(FOLDER_MANIFEST_FILE)).unwrap();
+    let mid_doc_before = std::fs::read(store.file_path(&mid_doc).unwrap()).unwrap();
+
+    assert!(store.encrypt_folder(Some(&outer), "outer-pw", params).is_err());
+    assert!(store.encrypt_folder(None, "root-pw", params).is_err());
+    assert!(store.encrypt_folder(Some(&inner), "inner-pw", params).is_err());
+
+    assert!(store.is_folder_encrypted(Some(&mid)));
+    assert!(!store.is_folder_encrypted(Some(&outer)));
+    assert!(!store.is_folder_encrypted(Some(&inner)));
+    assert_eq!(std::fs::read(mid_dir.join(FOLDER_MANIFEST_FILE)).unwrap(), mid_manifest_before);
+    assert_eq!(std::fs::read(store.file_path(&mid_doc).unwrap()).unwrap(), mid_doc_before);
+    assert!(store.load(&mid_doc).unwrap().plain_text().contains("PRESERVED_VAULT_CONTENT"));
+}
+
+fn collect_all_block_ids(blocks: &[Block], out: &mut Vec<BlockId>) {
+    for b in blocks {
+        out.push(b.id);
+        collect_all_block_ids(&b.children, out);
+        if let BlockKind::Table(t) = &b.kind {
+            for cell in t.rows.iter().flatten() {
+                collect_all_block_ids(&cell.blocks, out);
+            }
+        }
+    }
+}
+
+fn assert_core_selection_and_id_invariants(c: &Core, ctx: &str) {
+    let mut all_ids = Vec::new();
+    collect_all_block_ids(&c.doc.blocks, &mut all_ids);
+    let uniq: HashSet<BlockId> = all_ids.iter().copied().collect();
+    assert_eq!(uniq.len(), all_ids.len(), "{ctx}: duplicate BlockId detected");
+    assert!(!all_ids.is_empty(), "{ctx}: document lost all blocks");
+
+    let check_pos = |p: Pos, label: &str| {
+        if p.block == TITLE {
+            let t = &c.doc.title.text;
+            assert!(p.offset <= t.len(), "{ctx}: {label} title offset {} > {}", p.offset, t.len());
+            assert!(t.is_char_boundary(p.offset), "{ctx}: {label} non-UTF8 title offset {}", p.offset);
+        } else {
+            let rt = c
+                .text_of(p.block)
+                .unwrap_or_else(|| panic!("{ctx}: {label} points to missing block {:?}", p.block));
+            assert!(
+                p.offset <= rt.text.len(),
+                "{ctx}: {label} offset {} > len {} in {:?}",
+                p.offset,
+                rt.text.len(),
+                p.block
+            );
+            assert!(
+                rt.text.is_char_boundary(p.offset),
+                "{ctx}: {label} offset {} is not a UTF-8 char boundary in {:?}",
+                p.offset,
+                rt.text
+            );
+        }
+    };
+
+    check_pos(c.sel.anchor, "sel.anchor");
+    check_pos(c.sel.head, "sel.head");
+    for (i, &es) in c.extra_sels.iter().enumerate() {
+        check_pos(es.anchor, &format!("extra_sels[{i}].anchor"));
+        check_pos(es.head, &format!("extra_sels[{i}].head"));
+        assert_eq!(es.anchor.block, es.head.block, "{ctx}: extra_sels[{i}] spans blocks");
+    }
+    for (i, s) in c.all_selections().into_iter().enumerate() {
+        check_pos(s.anchor, &format!("all_selections[{i}].anchor"));
+        check_pos(s.head, &format!("all_selections[{i}].head"));
+    }
+}
+
+#[test]
+fn prop_multicursor_append_loaded_and_unwrapped_code_invariants() {
+    let mut rng = Rng::new(0xC0DE_5E1F_0000_000B);
+    let inserts = ["a", "xy", "中文", "🚀", "fn ", "()", "alpha", "  ", "é"];
+
+    for trial in 0..90 {
+        let long_code = (0..18)
+            .map(|i| format!("tok_{i:02}_中文🚀_"))
+            .collect::<String>();
+        let init_blocks = vec![
+            Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("Title 标题")),
+            Block::text("alpha beta alpha 中文 🚀"),
+            Block::new(
+                BlockKind::Code {
+                    lang: "Rust".into(),
+                    caption: None,
+                    wrap: false,
+                    show_code: false,
+                    raw: false,
+                    lines: true,
+                },
+                RichText::plain(&long_code),
+            ),
+            Block::new(BlockKind::Bullet, RichText::plain("bullet alpha"))
+                .with_children(vec![Block::text("nested 中文 item")]),
+        ];
+        let mut core = Core::new(Document {
+            title: RichText::plain("Doc"),
+            blocks: init_blocks,
+            ..Default::default()
+        });
+        core.markdown = true;
+        let first_id = core.doc.blocks[1].id;
+        core.sel = Selection::caret(Pos::new(first_id, 0));
+
+        let tail_batch_a = vec![
+            Block::text(&format!("tail-a0-{trial} 中文")),
+            Block::new(
+                BlockKind::Code {
+                    lang: "Python".into(),
+                    caption: None,
+                    wrap: false,
+                    show_code: false,
+                    raw: false,
+                    lines: true,
+                },
+                RichText::plain(format!("print('tail_a1_{trial}') # {}", "x".repeat(160))),
+            ),
+        ];
+        let tail_batch_b = vec![
+            Block::text(&format!("tail-b0-{trial} 🚀")),
+            Block::text(&format!("tail-b1-{trial}")),
+        ];
+        let tail_a_ids: Vec<BlockId> = tail_batch_a.iter().map(|b| b.id).collect();
+        let tail_b_ids: Vec<BlockId> = tail_batch_b.iter().map(|b| b.id).collect();
+        let mut loaded_tail_ids: HashSet<BlockId> = HashSet::new();
+        let restrict_to_prefix = trial % 2 == 0;
+
+        assert_core_selection_and_id_invariants(&core, &format!("trial {trial} init"));
+
+        for step in 0..35 {
+            let mut text_ids = Vec::new();
+            let mut all_ids = Vec::new();
+            collect_all_block_ids(&core.doc.blocks, &mut all_ids);
+            for id in all_ids {
+                if core.text_of(id).is_some() && (!restrict_to_prefix || !loaded_tail_ids.contains(&id)) {
+                    text_ids.push(id);
+                }
+            }
+            if text_ids.is_empty() {
+                continue;
+            }
+            let op = rng.gen_range(11);
+            match op {
+                0 | 1 => {
+                    let bid = *rng.pick(&text_ids);
+                    let len = core.len_of(bid);
+                    let raw_off = if len == 0 { 0 } else { rng.gen_range(len + 1) };
+                    let _ = core.add_cursor(Pos::new(bid, raw_off));
+                }
+                2 | 3 => {
+                    let s = *rng.pick(&inserts);
+                    core.insert_text(s);
+                }
+                4 => {
+                    if !restrict_to_prefix
+                        || core
+                            .all_selections()
+                            .iter()
+                            .all(|s| s.head.offset > 0 && s.anchor.offset > 0)
+                    {
+                        core.backspace();
+                    }
+                }
+                5 => {
+                    if !restrict_to_prefix
+                        || core.all_selections().iter().all(|s| {
+                            s.head.offset < core.len_of(s.head.block)
+                                && s.anchor.offset < core.len_of(s.anchor.block)
+                        })
+                    {
+                        core.delete_forward();
+                    }
+                }
+                6 => {
+                    core.enter();
+                }
+                7 => {
+                    if !restrict_to_prefix {
+                        let _ = core.select_next_occurrence();
+                    }
+                }
+                8 => {
+                    if rng.gen_bool() {
+                        let _ = core.undo();
+                    } else {
+                        let _ = core.redo();
+                    }
+                }
+                9 => {
+                    let choice = rng.gen_range(3);
+                    let before_len = core.doc.blocks.len();
+                    match choice {
+                        0 => {
+                            let expected_delta = tail_a_ids
+                                .iter()
+                                .filter(|id| !loaded_tail_ids.contains(id))
+                                .count();
+                            core.append_loaded(tail_batch_a.clone());
+                            assert_eq!(
+                                core.doc.blocks.len(),
+                                before_len + expected_delta,
+                                "trial {trial} step {step}: append_loaded(batch_a) added wrong block count"
+                            );
+                            loaded_tail_ids.extend(&tail_a_ids);
+                        }
+                        1 => {
+                            let expected_delta = tail_b_ids
+                                .iter()
+                                .filter(|id| !loaded_tail_ids.contains(id))
+                                .count();
+                            core.append_loaded(tail_batch_b.clone());
+                            assert_eq!(
+                                core.doc.blocks.len(),
+                                before_len + expected_delta,
+                                "trial {trial} step {step}: append_loaded(batch_b) added wrong block count"
+                            );
+                            loaded_tail_ids.extend(&tail_b_ids);
+                        }
+                        _ => {
+                            let mut mixed = vec![tail_batch_a[0].clone()];
+                            let fresh = Block::text(&format!("fresh-{trial}-{step}"));
+                            let fresh_id = fresh.id;
+                            mixed.push(fresh);
+                            let a0_loaded = loaded_tail_ids.contains(&tail_a_ids[0]);
+                            core.append_loaded(mixed);
+                            let expected_delta = if a0_loaded { 1 } else { 2 };
+                            assert_eq!(
+                                core.doc.blocks.len(),
+                                before_len + expected_delta,
+                                "trial {trial} step {step}: partial overlap append_loaded added wrong count"
+                            );
+                            if !a0_loaded {
+                                loaded_tail_ids.insert(tail_a_ids[0]);
+                            }
+                            loaded_tail_ids.insert(fresh_id);
+                        }
+                    }
+                }
+                _ => {
+                    let _ = core.clear_extra_cursors();
+                    let bid = *rng.pick(&text_ids);
+                    let len = core.len_of(bid);
+                    let off = core.text_of(bid).unwrap().text.floor_char_boundary(rng.gen_range(len + 1));
+                    core.sel = Selection::caret(Pos::new(bid, off));
+                }
+            }
+            assert_core_selection_and_id_invariants(&core, &format!("trial {trial} step {step} op {op}"));
+            if restrict_to_prefix {
+                for &tid in &loaded_tail_ids {
+                    assert!(
+                        core.block(tid).is_some(),
+                        "trial {trial} step {step}: loaded tail block {tid:?} vanished after prefix op {op}"
+                    );
+                }
+            }
+        }
+
+        let mut undo_count = 0usize;
+        while core.undo() {
+            undo_count += 1;
+            assert_core_selection_and_id_invariants(&core, &format!("trial {trial} drain-undo {undo_count}"));
+            if restrict_to_prefix {
+                for &tid in &loaded_tail_ids {
+                    assert!(core.block(tid).is_some(), "trial {trial}: loaded tail vanished during undo");
+                }
+            }
+            if undo_count > 120 {
+                break;
+            }
+        }
+        for r in 0..undo_count {
+            assert!(core.redo());
+            assert_core_selection_and_id_invariants(&core, &format!("trial {trial} drain-redo {r}"));
+        }
+    }
+}
+
+fn assert_bidirectional_link_invariants(
+    base: &Base,
+    ta: TableId,
+    f_ab: FieldId,
+    tb: TableId,
+    f_ba: FieldId,
+    single_ab: bool,
+    single_ba: bool,
+    ctx: &str,
+) {
+    let t_a = base.table(ta).unwrap();
+    let t_b = base.table(tb).unwrap();
+    let alive_a: HashSet<RecId> = t_a.records.iter().map(|r| r.id).collect();
+    let alive_b: HashSet<RecId> = t_b.records.iter().map(|r| r.id).collect();
+
+    let mut edges_ab: HashSet<(RecId, RecId)> = HashSet::new();
+    for r in &t_a.records {
+        let links: &[RecId] = match r.get(f_ab) {
+            Value::Links(l) => l,
+            Value::Empty => &[],
+            other => panic!("{ctx}: unexpected value in f_ab: {other:?}"),
+        };
+        let uniq: HashSet<RecId> = links.iter().copied().collect();
+        assert_eq!(uniq.len(), links.len(), "{ctx}: duplicate links in A[{:?}].f_ab", r.id);
+        if single_ab {
+            assert!(links.len() <= 1, "{ctx}: opts.single violated on A[{:?}].f_ab: {links:?}", r.id);
+        }
+        for &b in links {
+            assert!(alive_b.contains(&b), "{ctx}: dangling link A[{:?}] -> dead B[{b:?}]", r.id);
+            edges_ab.insert((r.id, b));
+        }
+    }
+
+    let mut edges_ba: HashSet<(RecId, RecId)> = HashSet::new();
+    for r in &t_b.records {
+        let links: &[RecId] = match r.get(f_ba) {
+            Value::Links(l) => l,
+            Value::Empty => &[],
+            other => panic!("{ctx}: unexpected value in f_ba: {other:?}"),
+        };
+        let uniq: HashSet<RecId> = links.iter().copied().collect();
+        assert_eq!(uniq.len(), links.len(), "{ctx}: duplicate links in B[{:?}].f_ba", r.id);
+        if single_ba {
+            assert!(links.len() <= 1, "{ctx}: opts.single violated on B[{:?}].f_ba: {links:?}", r.id);
+        }
+        for &a in links {
+            assert!(alive_a.contains(&a), "{ctx}: dangling backlink B[{:?}] -> dead A[{a:?}]", r.id);
+            edges_ba.insert((a, r.id));
+        }
+    }
+
+    assert_eq!(
+        edges_ab, edges_ba,
+        "{ctx}: bidirectional link asymmetry (single_ab={single_ab}, single_ba={single_ba})"
+    );
+}
+
+fn collect_bodies_map(base: &Base) -> BTreeMap<(TableId, RecId), Option<String>> {
+    let mut out = BTreeMap::new();
+    for t in &base.tables {
+        for r in &t.records {
+            out.insert((t.id, r.id), r.body_text().map(str::to_string));
+        }
+    }
+    out
+}
+
+#[test]
+fn prop_table_bidirectional_links_single_cardinality_and_record_bodies_sqlite() {
+    let mut rng = Rng::new(0xCE67_7AB1_0000_000C);
+
+    {
+        let dir = TempDir::new("ce7-non-resurrection");
+        let db = dir.join("ce7.sqlite");
+        let mut d = TableDoc::new(Base::blank_seeded(0, 77));
+        let tid = d.base.tables[0].id;
+        let rids: Vec<RecId> = d.base.table(tid).unwrap().records.iter().map(|r| r.id).collect();
+        assert!(rids.len() >= 2);
+        let (r1, r2) = (rids[0], rids[1]);
+        assert!(d.set_record_body(tid, r1, Some("<p>Body One</p>")));
+        assert!(d.set_record_body(tid, r2, Some("<p>Body Two</p>")));
+        table_sqlite::create(&db, &d.base).unwrap();
+        d.dirty = Dirty::default();
+
+        assert!(d.set_record_body(tid, r1, None));
+        assert!(d.remove_records(tid, &[r1]));
+        assert!(d.undo());
+        assert_eq!(d.get_record_body(tid, r1), None);
+
+        table_sqlite::save(&db, &d.base, &d.dirty).unwrap();
+        d.dirty = Dirty::default();
+
+        let disk = table_sqlite::load(&db).unwrap();
+        assert_eq!(
+            collect_bodies_map(&disk),
+            collect_bodies_map(&d.base),
+            "CE-7 regression: deleted record body resurrected on disk after set_record_body(None) -> remove -> undo -> save"
+        );
+    }
+
+    let single_combos = [(false, false), (true, false), (false, true), (true, true)];
+    for (combo_idx, &(single_ab, single_ba)) in single_combos.iter().enumerate() {
+        for trial in 0..8 {
+            let dir = TempDir::new(&format!("ce67-{combo_idx}-{trial}"));
+            let db = dir.join("base.sqlite");
+            let mut d = TableDoc::new(Base::blank_seeded(0, ((combo_idx * 100 + trial) as u64) + 1));
+            let ta = d.base.tables[0].id;
+            let tb = d.add_table("Projects");
+            let f_ab = d
+                .add_field(
+                    ta,
+                    None,
+                    "Project",
+                    FieldType::Link,
+                    FieldOpts {
+                        link_table: Some(tb),
+                        back: Some(0),
+                        single: single_ab,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let f_ba = d.base.table(ta).unwrap().field(f_ab).unwrap().opts.back.unwrap();
+            if single_ba {
+                let mut back_field = d.base.table(tb).unwrap().field(f_ba).unwrap().clone();
+                back_field.opts.single = true;
+                assert!(d.change_field(tb, back_field));
+            }
+            let mut d = TableDoc::new(d.base);
+            table_sqlite::create(&db, &d.base).unwrap();
+
+            for step in 0..24 {
+                let ids_a: Vec<RecId> = d.base.table(ta).unwrap().records.iter().map(|r| r.id).collect();
+                let ids_b: Vec<RecId> = d.base.table(tb).unwrap().records.iter().map(|r| r.id).collect();
+                let op = rng.gen_range(9);
+                match op {
+                    0 => {
+                        let pick_n = rng.gen_range(ids_b.len().min(3) + 1);
+                        let mut targets = Vec::new();
+                        for _ in 0..pick_n {
+                            if !ids_b.is_empty() {
+                                targets.push(*rng.pick(&ids_b));
+                            }
+                        }
+                        d.add_records(ta, None, 1, &[(f_ab, Value::Links(targets))]);
+                    }
+                    1 => {
+                        let pick_n = rng.gen_range(ids_a.len().min(3) + 1);
+                        let mut targets = Vec::new();
+                        for _ in 0..pick_n {
+                            if !ids_a.is_empty() {
+                                targets.push(*rng.pick(&ids_a));
+                            }
+                        }
+                        d.add_records(tb, None, 1, &[(f_ba, Value::Links(targets))]);
+                    }
+                    2 => {
+                        if !ids_a.is_empty() {
+                            let rid = *rng.pick(&ids_a);
+                            let pick_n = rng.gen_range(ids_b.len().min(3) + 1);
+                            let mut targets = Vec::new();
+                            for _ in 0..pick_n {
+                                if !ids_b.is_empty() {
+                                    targets.push(*rng.pick(&ids_b));
+                                }
+                            }
+                            d.set_cells(ta, vec![(rid, f_ab, Value::Links(targets))]);
+                        }
+                    }
+                    3 => {
+                        if !ids_b.is_empty() {
+                            let rid = *rng.pick(&ids_b);
+                            let pick_n = rng.gen_range(ids_a.len().min(3) + 1);
+                            let mut targets = Vec::new();
+                            for _ in 0..pick_n {
+                                if !ids_a.is_empty() {
+                                    targets.push(*rng.pick(&ids_a));
+                                }
+                            }
+                            d.set_cells(tb, vec![(rid, f_ba, Value::Links(targets))]);
+                        }
+                    }
+                    4 => {
+                        if rng.gen_bool() && !ids_a.is_empty() {
+                            let rid = *rng.pick(&ids_a);
+                            d.duplicate_records(ta, &[rid]);
+                        } else if !ids_b.is_empty() {
+                            let rid = *rng.pick(&ids_b);
+                            d.duplicate_records(tb, &[rid]);
+                        }
+                    }
+                    5 => {
+                        let use_a = rng.gen_bool();
+                        let (tid, pool) = if use_a { (ta, &ids_a) } else { (tb, &ids_b) };
+                        if !pool.is_empty() {
+                            let rid = *rng.pick(pool);
+                            if rng.gen_bool() {
+                                let xml = format!("<p>Body c={combo_idx} t={trial} s={step} 中文</p>");
+                                d.set_record_body(tid, rid, Some(&xml));
+                            } else {
+                                d.set_record_body(tid, rid, None);
+                            }
+                        }
+                    }
+                    6 => {
+                        if rng.gen_bool() && ids_a.len() > 1 {
+                            let rid = *rng.pick(&ids_a);
+                            d.remove_records(ta, &[rid]);
+                        } else if ids_b.len() > 1 {
+                            let rid = *rng.pick(&ids_b);
+                            d.remove_records(tb, &[rid]);
+                        }
+                    }
+                    7 => {
+                        let _ = d.undo();
+                    }
+                    _ => {
+                        let _ = d.redo();
+                    }
+                }
+
+                let ctx = format!("combo=({single_ab},{single_ba}) trial={trial} step={step} op={op}");
+                assert_bidirectional_link_invariants(&d.base, ta, f_ab, tb, f_ba, single_ab, single_ba, &ctx);
+
+                if step % 4 == 3 || step == 23 {
+                    table_sqlite::save(&db, &d.base, &d.dirty).unwrap();
+                    d.dirty = Dirty::default();
+                    let disk = table_sqlite::load(&db).unwrap();
+                    assert_bidirectional_link_invariants(&disk, ta, f_ab, tb, f_ba, single_ab, single_ba, &format!("{ctx} disk"));
+                    assert_eq!(
+                        collect_bodies_map(&disk),
+                        collect_bodies_map(&d.base),
+                        "{ctx}: incremental sqlite::save diverged from in-memory _record_bodies"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_well_formed_xml_no_ctrl(xml_bytes: &[u8], entry_name: &str, ctx: &str) {
+    let xml = std::str::from_utf8(xml_bytes)
+        .unwrap_or_else(|e| panic!("{ctx}: {entry_name} invalid UTF-8: {e}"));
+    for (idx, &b) in xml.as_bytes().iter().enumerate() {
+        assert!(
+            b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r'),
+            "{ctx}: {entry_name} contains raw control byte 0x{b:02x} at offset {idx}"
+        );
+    }
+    let mut reader = quick_xml::Reader::from_str(xml);
+    reader.config_mut().check_end_names = true;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(_) => {}
+            Err(e) => panic!("{ctx}: {entry_name} malformed XML: {e}"),
+        }
+    }
+}
+
+fn rand_adversarial_text(rng: &mut Rng) -> String {
+    let atoms = [
+        "",
+        "plain",
+        "<tag>",
+        "</close>",
+        "a & b &amp; c",
+        "\"double\" & 'single'",
+        "]]>cdata",
+        "<!-- comment -->",
+        "<script>alert(1)</script>",
+        "\0",
+        "\x01\x07\x08\x0B\x0C\x1B\x1F",
+        "\t\r\n",
+        "中文标题段落",
+        "🚀👨‍👩‍👧‍👦",
+        "مرحبا",
+        "e\u{0301}",
+        "x^2 + y^2 < z^2",
+    ];
+    let n = rng.gen_range(5);
+    let mut out = String::new();
+    for _ in 0..n {
+        out.push_str(rng.pick(&atoms));
+    }
+    out
+}
+
+fn rand_rich_text(rng: &mut Rng) -> RichText {
+    let mut rt = RichText::default();
+    let spans = 1 + rng.gen_range(3);
+    for _ in 0..spans {
+        let s = rand_adversarial_text(rng);
+        let marks = Marks {
+            bold: rng.gen_bool(),
+            italic: rng.gen_bool(),
+            underline: rng.gen_bool(),
+            strike: rng.gen_bool(),
+            code: rng.gen_bool(),
+            link: rng.gen_bool().then(|| "https://example.com/a?x=1&y=\"2\"".to_string()),
+            ..Default::default()
+        };
+        rt.push(&s, marks);
+    }
+    rt
+}
+
+#[test]
+fn prop_docx_epub_mdz_export_zip_and_xml_safety() {
+    let mut rng = Rng::new(0xE00C_E90B_0000_000D);
+    let langs = ["Rust", "Markdown", "XML", "Plain Text", "C++", "Python"];
+
+    for trial in 0..35 {
+        let block_n = 1 + rng.gen_range(10);
+        let mut blocks = Vec::with_capacity(block_n);
+        for _ in 0..block_n {
+            let kind_sel = rng.gen_range(10);
+            let blk = match kind_sel {
+                0 => Block::new(BlockKind::Text, rand_rich_text(&mut rng)),
+                1 => Block::new(
+                    BlockKind::Heading {
+                        level: (1 + rng.gen_range(6)) as u8,
+                        seq_auto: rng.gen_bool(),
+                    },
+                    rand_rich_text(&mut rng),
+                ),
+                2 => Block::new(BlockKind::Bullet, rand_rich_text(&mut rng))
+                    .with_children(vec![Block::new(BlockKind::Text, rand_rich_text(&mut rng))]),
+                3 => Block::new(
+                    BlockKind::Ordered { seq: rng.gen_bool().then(|| 1 + rng.gen_range(5) as u32) },
+                    rand_rich_text(&mut rng),
+                ),
+                4 => Block::new(BlockKind::Todo { done: rng.gen_bool() }, rand_rich_text(&mut rng)),
+                5 => Block::new(BlockKind::Quote, rand_rich_text(&mut rng))
+                    .with_children(vec![Block::new(BlockKind::Text, rand_rich_text(&mut rng))]),
+                6 => Block::new(
+                    BlockKind::Callout {
+                        emoji: if rng.gen_bool() { "💡".into() } else { "<&>".into() },
+                        bg: None,
+                        border: None,
+                        text_color: None,
+                        md: None,
+                    },
+                    RichText::default(),
+                )
+                .with_children(vec![Block::new(BlockKind::Text, rand_rich_text(&mut rng))]),
+                7 => Block::new(
+                    BlockKind::Code {
+                        lang: (*rng.pick(&langs)).to_string(),
+                        caption: rng.gen_bool().then(|| rand_adversarial_text(&mut rng)),
+                        wrap: rng.gen_bool(),
+                        show_code: false,
+                        raw: false,
+                        lines: true,
+                    },
+                    RichText::plain(rand_adversarial_text(&mut rng)),
+                ),
+                8 => Block::new(BlockKind::Divider, RichText::default()),
+                _ => {
+                    let t = DocTable {
+                        col_widths: vec![120., 140.],
+                        header_rows: 1,
+                        header_col: false,
+                        caption: rng.gen_bool().then(|| rand_adversarial_text(&mut rng)),
+                        rows: vec![
+                            vec![
+                                DocTableCell {
+                                    blocks: vec![Block::new(BlockKind::Text, rand_rich_text(&mut rng))],
+                                    bg: None,
+                                    valign: None,
+                                    colspan: 1,
+                                    rowspan: 1,
+                                },
+                                DocTableCell {
+                                    blocks: vec![Block::new(BlockKind::Text, rand_rich_text(&mut rng))],
+                                    bg: None,
+                                    valign: None,
+                                    colspan: 1,
+                                    rowspan: 1,
+                                },
+                            ],
+                            vec![
+                                DocTableCell {
+                                    blocks: vec![Block::text("")],
+                                    bg: None,
+                                    valign: None,
+                                    colspan: 1,
+                                    rowspan: 1,
+                                },
+                                DocTableCell {
+                                    blocks: vec![Block::new(BlockKind::Text, rand_rich_text(&mut rng))],
+                                    bg: None,
+                                    valign: None,
+                                    colspan: 1,
+                                    rowspan: 1,
+                                },
+                            ],
+                        ],
+                        nowrap: vec![false, false],
+                    };
+                    Block::new(BlockKind::Table(t), RichText::default())
+                }
+            };
+            blocks.push(blk);
+        }
+
+        let doc = Document {
+            title: RichText::plain(rand_adversarial_text(&mut rng)),
+            blocks,
+            ..Default::default()
+        };
+        let author = rand_adversarial_text(&mut rng);
+        let ctx_tag = format!("trial {trial}");
+
+        let (docx_bytes, docx_rep) = export_docx_bytes(
+            &doc,
+            &DocxOptions { author: Some(&author), ..Default::default() },
+        )
+        .unwrap_or_else(|e| panic!("{ctx_tag}: export_docx_bytes failed: {e}"));
+        assert_eq!(docx_rep.bytes_written, docx_bytes.len());
+        let mut docx_zip = ZipArchive::open(Cursor::new(docx_bytes.as_slice()), docx_bytes.len() as u64).unwrap();
+        let mut docx_names = HashSet::new();
+        let docx_entries = docx_zip.entries.clone();
+        for entry in &docx_entries {
+            assert!(!entry.is_symlink, "{ctx_tag}: docx symlink entry {}", entry.name);
+            validate_safe_rel_path(&entry.name).unwrap();
+            docx_names.insert(entry.name.clone());
+            let data = docx_zip.read_entry_bytes(entry, 16 * 1024 * 1024).unwrap();
+            if entry.name.ends_with(".xml") || entry.name.ends_with(".rels") {
+                assert_well_formed_xml_no_ctrl(&data, &entry.name, &format!("{ctx_tag} docx"));
+            }
+        }
+        assert!(docx_names.contains("[Content_Types].xml"));
+        assert!(docx_names.contains("_rels/.rels"));
+        assert!(docx_names.contains("word/document.xml"));
+
+        let (epub_bytes, epub_rep) = export_epub_bytes(
+            &doc,
+            &EpubOptions {
+                author: Some(&author),
+                split_chapters: rng.gen_bool(),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{ctx_tag}: export_epub_bytes failed: {e}"));
+        assert_eq!(epub_rep.bytes_written, epub_bytes.len());
+        let mut epub_zip = ZipArchive::open(Cursor::new(epub_bytes.as_slice()), epub_bytes.len() as u64).unwrap();
+        let epub_entries = epub_zip.entries.clone();
+        assert!(!epub_entries.is_empty());
+        assert_eq!(epub_entries[0].name, "mimetype");
+        assert_eq!(epub_entries[0].method, 0, "{ctx_tag}: epub mimetype must be stored uncompressed");
+        assert_eq!(
+            epub_zip.read_entry_bytes(&epub_entries[0], 1024).unwrap(),
+            b"application/epub+zip"
+        );
+        let mut epub_names = HashSet::new();
+        for entry in &epub_entries {
+            assert!(!entry.is_symlink, "{ctx_tag}: epub symlink entry {}", entry.name);
+            validate_safe_rel_path(&entry.name).unwrap();
+            epub_names.insert(entry.name.clone());
+            let data = epub_zip.read_entry_bytes(entry, 16 * 1024 * 1024).unwrap();
+            if entry.name.ends_with(".xml")
+                || entry.name.ends_with(".opf")
+                || entry.name.ends_with(".xhtml")
+            {
+                assert_well_formed_xml_no_ctrl(&data, &entry.name, &format!("{ctx_tag} epub"));
+            }
+        }
+        assert!(epub_names.contains("META-INF/container.xml"));
+
+        let (mdz_bytes, mdz_rep) = export_mdz_bytes(&doc, &MdzExportOptions::default())
+            .unwrap_or_else(|e| panic!("{ctx_tag}: export_mdz_bytes failed: {e}"));
+        assert_eq!(mdz_rep.bytes_written, mdz_bytes.len());
+        let mut mdz_zip = ZipArchive::open(Cursor::new(mdz_bytes.as_slice()), mdz_bytes.len() as u64).unwrap();
+        let mdz_entries = mdz_zip.entries.clone();
+        let mut mdz_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for entry in &mdz_entries {
+            assert!(!entry.is_symlink, "{ctx_tag}: mdz symlink entry {}", entry.name);
+            validate_safe_rel_path(&entry.name).unwrap();
+            let data = mdz_zip.read_entry_bytes(entry, 16 * 1024 * 1024).unwrap();
+            mdz_files.insert(entry.name.clone(), data);
+        }
+        let manifest_raw = mdz_files.get("manifest.json").expect("mdz manifest.json");
+        let manifest: MdzManifest = serde_json::from_slice(manifest_raw).unwrap();
+        assert_eq!(manifest.format, MDZ_FORMAT);
+        assert_eq!(manifest.version, MDZ_VERSION);
+        let md_entry = mdz_files.get(&manifest.entry).expect("mdz main entry");
+        let md_str = std::str::from_utf8(md_entry).expect("mdz markdown valid UTF-8");
+        assert!(!md_str.is_empty() || doc.blocks.is_empty());
     }
 }

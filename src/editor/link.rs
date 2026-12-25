@@ -153,8 +153,6 @@ pub struct LinkUi {
     shown: u64,
     orig: (String, String),
     pub(super) click: Option<String>,
-    tb_over: Vec<usize>,
-    tb_task: Option<Task<()>>,
 }
 
 impl Editor {
@@ -283,7 +281,7 @@ impl Editor {
         if !file && !anchor && outside.is_none() && !contains_url(&url) {
             return self.toast(crate::settings::tr("请输入有效的链接", "Enter a valid link"), cx);
         }
-        self.core.sel = Selection { anchor: Pos::new(block, range.start), head: Pos::new(block, range.end) };
+        self.core.set_single_sel(Selection { anchor: Pos::new(block, range.start), head: Pos::new(block, range.end) });
         self.core.checkpoint(EditKind::Other);
         self.core.break_coalescing();
         let end = if text == orig_text {
@@ -296,7 +294,7 @@ impl Editor {
             t.update_marks(range.start..end, |m| m.link = Some(url.clone()));
         }
         self.core.break_coalescing();
-        self.core.sel = Selection::caret(Pos::new(block, end));
+        self.core.set_single_sel(Selection::caret(Pos::new(block, end)));
         self.changed(window, cx);
     }
 
@@ -625,13 +623,6 @@ impl Editor {
         self.cache.borrow().get(b).map(|l| l.rects_for(r.clone())).unwrap_or_default()
     }
 
-    pub(super) fn tb_drop_over(&mut self, m: Menu, i: usize, on: bool, _cx: &mut Context<Self>) {
-        self.link_ui.tb_task = None;
-        if self.menu.as_ref() != Some(&m) { return; }
-        self.link_ui.tb_over.retain(|value| *value != i);
-        if on { self.link_ui.tb_over.push(i); }
-    }
-
     fn query_from_selection(&self) -> String {
         if self.core.in_block_mode() {
             self.core.copied().map(|(t, _)| t).unwrap_or_default()
@@ -687,7 +678,6 @@ impl Editor {
             .w(px(if rows.is_empty() { SUBMENU_W } else { crate::design::menu_w::MD }))
             .fit(room)
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_hover(cx.listener(|e, h: &bool, _, cx| e.tb_drop_over(Menu::TbMore, 1, *h, cx)))
             .children(rows)
             .when(has_sep, |d| d.child(MenuSeparator::new()))
             .children(actions)

@@ -208,11 +208,10 @@ describe("encrypted libraries", () => {
     r = await call2(t, "POST", `/v1/libraries/${lib}/encrypt`, body);
     expect(r.status).toBe(200);
     expect(await r.json()).toEqual({ commit: c2.commit, seq: 4 });
-    let l = (await (await call2(t, "GET", `/v1/libraries/${lib}`)).json()) as any;
+    const l = (await (await call2(t, "GET", `/v1/libraries/${lib}`)).json()) as any;
     expect(l).toMatchObject({ name: "", enc: "x1", meta: "bWV0YQ==", head: c2.commit });
-    for (let i = 0; i < 50 && !l.plaintext_purged; i++) { await new Promise((r) => setTimeout(r, 20)); l = (await (await call2(t, "GET", `/v1/libraries/${lib}`)).json()) as any; }
     expect(l.plaintext_purged).toBeGreaterThan(0);
-    expect((await E.DB.prepare("SELECT COUNT(*) AS n FROM file_versions WHERE library_id = ?").bind(lib).first<{ n: number }>())!.n).toBe(0);
+    expect((await E.DB.prepare("SELECT COUNT(*) AS n FROM file_versions WHERE library_id = ?").bind(lib).first()).n).toBe(0);
     expect(await inDO(libraryStub(lib), (o) => o.sql.exec("SELECT COUNT(*) AS n FROM file_versions").one().n)).toBe(0);
     const log = (await (await call2(t, "GET", `/v1/libraries/${lib}/log`)).json()) as any;
     expect(log.commits.map((c: any) => c.commit)).toEqual([c2.commit, c1.commit]);

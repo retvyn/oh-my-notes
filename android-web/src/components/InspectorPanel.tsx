@@ -2,16 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { api } from '../bridge';
 import type { Dict } from '../i18n';
 import { IconClose, IconCopy, IconHistory, IconPin, IconRestore, IconShare, IconTrash } from '../icons';
-import type {
-  CanvasTheme,
-  DiffLineDto,
-  DocTheme,
-  FontPersonality,
-  PageWidthMode,
-  RichDocumentDto,
-  StudioPrefs,
-  VersionDto,
-} from '../types';
+import type { DiffLineDto, RichDocumentDto, StudioPrefs, VersionDto } from '../types';
+import { AppearanceControls } from './AppearanceControls';
 
 export interface InspectorPanelProps {
   doc: RichDocumentDto | null;
@@ -23,6 +15,7 @@ export interface InspectorPanelProps {
   onDocRestored: (next: RichDocumentDto) => void;
   onTogglePin: () => void;
   onTrashCurrent: () => void;
+  onFlushBeforeExport?: () => Promise<void> | void;
   onToast: (msg: string) => void;
 }
 
@@ -45,6 +38,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onDocRestored,
   onTogglePin,
   onTrashCurrent,
+  onFlushBeforeExport,
   onToast,
 }) => {
   const [tab, setTab] = useState<InspectorTab>(doc ? 'outline' : 'style');
@@ -55,19 +49,39 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [loadingVer, setLoadingVer] = useState(false);
 
   useEffect(() => {
+    setSelectedVer(null);
+    setDiffLines([]);
+  }, [doc?.id]);
+
+  useEffect(() => {
+    if (!doc && tab !== 'style') {
+      setTab('style');
+    }
+  }, [doc, tab]);
+
+  useEffect(() => {
     if (!doc || tab !== 'history') return;
+    let alive = true;
     setLoadingVer(true);
     api
       .listVersions(doc.id)
       .then((list) => {
-        setVersions(list);
+        if (alive) setVersions(list);
       })
-      .catch(() => setVersions([]))
-      .finally(() => setLoadingVer(false));
+      .catch(() => {
+        if (alive) setVersions([]);
+      })
+      .finally(() => {
+        if (alive) setLoadingVer(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [doc?.id, tab]);
 
   const handleViewDiff = async (name: string) => {
     if (!doc) return;
+    const targetDocId = doc.id;
     if (selectedVer === name) {
       setSelectedVer(null);
       setDiffLines([]);
@@ -75,7 +89,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     }
     setSelectedVer(name);
     try {
-      const lines = await api.getVersionDiff(doc.id, name);
+      const lines = await api.getVersionDiff(targetDocId, name);
       setDiffLines(lines);
     } catch {
       setDiffLines([]);
@@ -85,6 +99,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const handleSaveSnapshot = async () => {
     if (!doc) return;
     try {
+      await onFlushBeforeExport?.();
       const list = await api.saveVersionNow(doc.id, snapLabel.trim() || null);
       setVersions(list);
       setSnapLabel('');
@@ -109,53 +124,29 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     }
   };
 
-  const canvases: { id: CanvasTheme; label: string; bg: string; paper: string }[] = [
-    { id: 'meadow', label: dict.canvasMeadow, bg: 'url(/canvases/studio-meadow.webp) center/cover', paper: 'rgba(253,252,248,0.94)' },
-    { id: 'mist', label: dict.canvasMist, bg: 'url(/canvases/studio-mist.webp) center/cover', paper: 'rgba(252,253,252,0.94)' },
-    { id: 'paper', label: dict.canvasPaper, bg: '#f2eee5', paper: '#fcfbf7' },
-    { id: 'studio', label: dict.canvasStudio, bg: '#f4f5f7', paper: '#ffffff' },
-    { id: 'obsidian-dark', label: dict.canvasObsidianDark, bg: '#101216', paper: '#191c23' },
-    { id: 'nocturne', label: dict.canvasNocturne, bg: 'url(/canvases/studio-nocturne.webp) center/cover', paper: 'rgba(22,28,38,0.92)' },
-  ];
-
-  const docThemes: { id: DocTheme; label: string }[] = [
-    { id: 'craft', label: dict.themeCraft },
-    { id: 'feishu', label: dict.themeFeishu },
-    { id: 'notion', label: dict.themeNotion },
-    { id: 'obsidian', label: dict.themeObsidian },
-  ];
-
-  const fonts: { id: FontPersonality; label: string }[] = [
-    { id: 'sans', label: dict.fontSans },
-    { id: 'serif', label: dict.fontSerif },
-    { id: 'mono', label: dict.fontMono },
-  ];
-
-  const widths: { id: PageWidthMode; label: string }[] = [
-    { id: 'narrow', label: dict.widthNarrow },
-    { id: 'standard', label: dict.widthStandard },
-    { id: 'wide', label: dict.widthWide },
-  ];
-
   return (
     <aside className="studio-inspector" aria-label="Document inspector">
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 14px 4px' }}>
         <span style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--ink-primary)' }}>{dict.inspectorTitle}</span>
-        <button type="button" className="icon-btn" style={{ width: 32, height: 32 }} onClick={onClose}>
+        <button type="button" className="icon-btn" style={{ width: 32, height: 32 }} aria-label={dict.cancel} onClick={onClose}>
           <IconClose size={16} />
         </button>
       </div>
 
       <div className="inspector-tabs">
-        <button type="button" className={`inspector-tab ${tab === 'outline' ? 'active' : ''}`} onClick={() => setTab('outline')}>
-          {dict.outline}
-        </button>
-        <button type="button" className={`inspector-tab ${tab === 'history' ? 'active' : ''}`} onClick={() => setTab('history')}>
-          {dict.history}
-        </button>
-        <button type="button" className={`inspector-tab ${tab === 'info' ? 'active' : ''}`} onClick={() => setTab('info')}>
-          {dict.info}
-        </button>
+        {doc && (
+          <>
+            <button type="button" className={`inspector-tab ${tab === 'outline' ? 'active' : ''}`} onClick={() => setTab('outline')}>
+              {dict.outline}
+            </button>
+            <button type="button" className={`inspector-tab ${tab === 'history' ? 'active' : ''}`} onClick={() => setTab('history')}>
+              {dict.history}
+            </button>
+            <button type="button" className={`inspector-tab ${tab === 'info' ? 'active' : ''}`} onClick={() => setTab('info')}>
+              {dict.info}
+            </button>
+          </>
+        )}
         <button type="button" className={`inspector-tab ${tab === 'style' ? 'active' : ''}`} onClick={() => setTab('style')}>
           {dict.style}
         </button>
@@ -294,9 +285,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 className="pill-btn"
                 style={{ width: '100%', justifyContent: 'flex-start' }}
                 onClick={async () => {
-                  const md = await api.exportMarkdown(doc.id);
-                  await api.copyText(md);
-                  onToast(dict.copiedToast);
+                  try {
+                    await onFlushBeforeExport?.();
+                    const md = await api.exportMarkdown(doc.id);
+                    await api.copyText(md);
+                    onToast(dict.copiedToast);
+                  } catch (e) {
+                    onToast(e instanceof Error ? e.message : String(e));
+                  }
                 }}
               >
                 <IconCopy size={15} /> {dict.copyMarkdown}
@@ -306,8 +302,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 className="pill-btn"
                 style={{ width: '100%', justifyContent: 'flex-start' }}
                 onClick={async () => {
-                  const md = await api.exportMarkdown(doc.id);
-                  await api.shareText(doc.title, md);
+                  try {
+                    await onFlushBeforeExport?.();
+                    const md = await api.exportMarkdown(doc.id);
+                    await api.shareText(doc.title, md);
+                  } catch (e) {
+                    onToast(e instanceof Error ? e.message : String(e));
+                  }
                 }}
               >
                 <IconShare size={15} /> {dict.shareDoc}
@@ -355,100 +356,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {tab === 'style' && (
-          <>
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-muted)', marginBottom: 8 }}>
-                {dict.canvasLabel}
-              </div>
-              <div className="canvas-swatch-grid" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
-                {canvases.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    className={`canvas-card ${prefs.canvas === c.id ? 'active' : ''}`}
-                    onClick={() => onUpdatePrefs({ canvas: c.id })}
-                  >
-                    <div className="canvas-preview" style={{ background: c.bg, height: 48 }}>
-                      <div className="canvas-mini-paper" style={{ background: c.paper, height: 26 }} />
-                    </div>
-                    <div className="canvas-card-label" style={{ fontSize: 11.5 }}>{c.label}</div>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-muted)', marginBottom: 8 }}>
-                {dict.docThemeLabel}
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 7 }}>
-                {docThemes.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    className={`pill-btn ${prefs.docTheme === t.id ? 'primary' : 'subtle'}`}
-                    onClick={() => onUpdatePrefs({ docTheme: t.id })}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-muted)', marginBottom: 8 }}>
-                {dict.fontFamilyLabel}
-              </div>
-              <div style={{ display: 'flex', gap: 6 }}>
-                {fonts.map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    className={`pill-btn ${prefs.font === f.id ? 'primary' : 'subtle'}`}
-                    style={{ flex: 1, fontSize: 12 }}
-                    onClick={() => onUpdatePrefs({ font: f.id })}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <div className="settings-row" style={{ marginBottom: 6 }}>
-                <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-muted)' }}>{dict.fontSizeLabel}</span>
-                <strong style={{ fontSize: 13 }}>{prefs.fontSize}px</strong>
-              </div>
-              <input
-                type="range"
-                min={14}
-                max={21}
-                step={1}
-                value={prefs.fontSize}
-                style={{ width: '100%' }}
-                onChange={(e) => onUpdatePrefs({ fontSize: parseInt(e.target.value, 10) })}
-              />
-            </div>
-
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-muted)', marginBottom: 8 }}>
-                {dict.pageWidthLabel}
-              </div>
-              <div style={{ display: 'flex', gap: 6 }}>
-                {widths.map((w) => (
-                  <button
-                    key={w.id}
-                    type="button"
-                    className={`pill-btn ${prefs.pageWidth === w.id ? 'primary' : 'subtle'}`}
-                    style={{ flex: 1, fontSize: 12 }}
-                    onClick={() => onUpdatePrefs({ pageWidth: w.id })}
-                  >
-                    {w.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </>
+          <AppearanceControls
+            dict={dict}
+            prefs={prefs}
+            mode="compact"
+            onUpdatePrefs={onUpdatePrefs}
+          />
         )}
       </div>
     </aside>

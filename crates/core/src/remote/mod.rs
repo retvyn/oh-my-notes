@@ -140,6 +140,10 @@ pub trait SyncRemote {
 
 pub use crate::sync_base::blob_sha;
 
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+    crate::store::write_atomic(path, bytes)
+}
+
 pub fn safe_path(path: &str) -> bool {
     !path.is_empty()
         && path.split('/').all(|p| {

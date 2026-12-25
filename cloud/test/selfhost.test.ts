@@ -191,7 +191,7 @@ describe("a self-hosted server", () => {
   it("takes the web client's token in the WebSocket's subprotocol", async () => {
     const t = await token();
     const lib = await newLibrary(t);
-    const r = await SELF.fetch(`${BASE}/v1/libraries/${lib}/live?protocol=1&device=browser-tab-1`, { headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `omn, bearer.${t}` } });
+    const r = await SELF.fetch(`${BASE}/v1/libraries/${lib}/live?protocol=1&device=browser-tab-1`, { headers: { Upgrade: "WebSocket", "Sec-WebSocket-Protocol": `omn, bearer.${t}` } });
     expect(r.status).toBe(101);
     expect(r.headers.get("Sec-WebSocket-Protocol")).toBe("omn");
     r.webSocket!.accept();
@@ -270,6 +270,32 @@ describe("a self-hosted server", () => {
     await gone.uploadPart(1, p2);
     await gone.abort();
     expect(await bucket.get("x/never")).toBeNull();
+    // Aligned multipart upload hits zero-copy SQLite fast path
+    const upA = await bucket.createMultipartUpload("x/aligned");
+    const a1 = new Uint8Array(2 * PIECE).fill(0x5a);
+    a1[0] = 1; a1[PIECE] = 2; a1[a1.length - 1] = 3;
+    const a2 = new Uint8Array(1234).fill(0xa5);
+    a2[0] = 4; a2[a2.length - 1] = 5;
+    const ra1 = await upA.uploadPart(1, a1);
+    const ra2 = await upA.uploadPart(2, a2);
+    await upA.complete([ra1, ra2]);
+    const gotA = new Uint8Array(await (await bucket.get("x/aligned"))!.arrayBuffer());
+    expect(gotA.length).toBe(a1.length + a2.length);
+    expect(gotA[0]).toBe(1);
+    expect(gotA[PIECE]).toBe(2);
+    expect(gotA[a1.length - 1]).toBe(3);
+    expect(gotA[a1.length]).toBe(4);
+    expect(gotA[gotA.length - 1]).toBe(5);
+    // >8 MB PUTs stage via multipart so an existing blob is never destroyed mid-flight
+    const bigPut = new Uint8Array(9 * PIECE + 7).fill(0x33);
+    bigPut[0] = 7; bigPut[PIECE * 4] = 9; bigPut[bigPut.length - 1] = 251;
+    await bucket.put("x/big", bigPut);
+    await bucket.put("x/big", bigPut);
+    const gotBig = new Uint8Array(await (await bucket.get("x/big"))!.arrayBuffer());
+    expect(gotBig.length).toBe(bigPut.length);
+    expect(gotBig[0]).toBe(7);
+    expect(gotBig[PIECE * 4]).toBe(9);
+    expect(gotBig[gotBig.length - 1]).toBe(251);
   });
 
   it("exports through the Blobs object", async () => {

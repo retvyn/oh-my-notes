@@ -502,8 +502,25 @@ impl Editor {
         let Some((id, r)) = self.find.as_ref().and_then(|f| f.matches.get(f.current?).cloned()) else { return };
         let with = self.replace_field.read(cx).text.clone();
         let with = self.replacements(id, std::slice::from_ref(&r), &with, cx).pop().unwrap_or(with);
-        self.core.checkpoint(EditKind::Other);
-        self.replace_range(id, r.clone(), &with);
+        let marks = if id == TITLE || self.core.is_code(id) {
+            Marks::default()
+        } else {
+            self.core
+                .text_of(id)
+                .and_then(|t| t.spans().find(|(sr, _)| sr.start < r.end && sr.end > r.start).map(|(_, m)| m.clone()))
+                .map(|mut m| {
+                    m.inline = None;
+                    m
+                })
+                .unwrap_or_default()
+        };
+        let prev_sel = self.core.sel;
+        self.core.break_coalescing();
+        self.core.pending_marks = Some(marks);
+        self.core.replace_in_block(id, r.clone(), &with);
+        self.core.pending_marks = None;
+        self.core.break_coalescing();
+        self.core.sel = prev_sel;
         if let Some(f) = &mut self.find {
             let next = f.current.map_or(0, |i| i + 1);
             f.current = f.matches.get(next).map(|_| next).or(f.current);
@@ -535,6 +552,7 @@ impl Editor {
             edits.extend(hits.into_iter().zip(texts).map(|(r, s)| (chunk[0].0, r, s)));
         }
         self.core.checkpoint(EditKind::Other);
+        self.core.clear_extra_cursors();
         for (id, r, s) in edits.into_iter().rev() {
             self.replace_range(id, r, &s);
         }
@@ -714,6 +732,7 @@ fn apply_find_selection(
     *md_preview_hold = None;
     core.block_sel = None;
     core.cell_sel = None;
+    core.extra_sels.clear();
     core.sel = Selection { anchor: Pos::new(id, r.start), head: Pos::new(id, r.end) };
     true
 }

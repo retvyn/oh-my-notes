@@ -3,7 +3,7 @@ import { api } from './bridge';
 import { DatabaseStudio } from './components/DatabaseStudio';
 import { InspectorPanel } from './components/InspectorPanel';
 import { RichEditor } from './components/RichEditor';
-import { EntryActionsSheet, PromptModal, SearchModal } from './components/StudioModals';
+import { EntryActionsSheet, ModalShell, PromptModal, SearchModal } from './components/StudioModals';
 import { SettingsAtelier, type SettingsTabId } from './components/SettingsAtelier';
 import { WhiteboardStudio } from './components/WhiteboardStudio';
 import { getDict, resolveLang } from './i18n';
@@ -64,6 +64,8 @@ export const App: React.FC = () => {
   const [prefs, setPrefs] = useState<StudioPrefs>(DEFAULT_PREFS);
   const [ready, setReady] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
+  const [bootSeq, setBootSeq] = useState(0);
+  const [docSyncNonce, setDocSyncNonce] = useState(0);
 
   const [filterMode, setFilterMode] = useState<FilterMode>('folder');
   const [folderId, setFolderId] = useState<string | null>(null);
@@ -125,10 +127,14 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const flushRef = useRef<() => void>(() => {});
+  const flushRef = useRef<() => Promise<void> | void>(() => {});
+  const cancelPendingRef = useRef<() => void>(() => {});
+  const openSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
+  const skipInitialRefreshRef = useRef(true);
 
-  const isDark = prefs.canvas === 'obsidian-dark' || prefs.canvas === 'midnight' || prefs.canvas === 'nocturne';
+  const isDark = prefs.canvas === 'obsidian-dark' || prefs.canvas === 'nocturne';
   const lang = resolveLang(prefs.language, env?.locale || navigator.language || 'en');
   const dict = useMemo(() => getDict(lang), [lang]);
 
@@ -208,28 +214,47 @@ export const App: React.FC = () => {
 
   const refreshLibrary = useCallback(
     async (nextFilter = filterMode, nextFolder = folderId) => {
+      const seq = ++refreshSeqRef.current;
       try {
-        const [info, rootRes] = await Promise.all([
-          api.getLibraryInfo(),
-          api.listEntries({ folderId: null, filter: 'folder' }),
-        ]);
-        setLibraryInfo(info);
-        setRootEntries(rootRes.entries);
-
         if (nextFilter === 'trash') {
-          const t = await api.listTrash();
+          const [info, rootRes, t] = await Promise.all([
+            api.getLibraryInfo(),
+            api.listEntries({ folderId: null, filter: 'folder' }),
+            api.listTrash(),
+          ]);
+          if (seq !== refreshSeqRef.current) return;
+          setLibraryInfo(info);
+          setRootEntries(rootRes.entries);
           setTrashItems(t);
           setEntries([]);
           setBreadcrumbs([{ id: null, title: dict.trash }]);
+        } else if (nextFilter === 'folder' && nextFolder === null) {
+          const [info, rootRes] = await Promise.all([
+            api.getLibraryInfo(),
+            api.listEntries({ folderId: null, filter: 'folder' }),
+          ]);
+          if (seq !== refreshSeqRef.current) return;
+          setLibraryInfo(info);
+          setRootEntries(rootRes.entries);
+          setEntries(rootRes.entries);
+          setBreadcrumbs(rootRes.breadcrumbs);
         } else {
-          const res = await api.listEntries({
-            folderId: nextFilter === 'folder' ? nextFolder : null,
-            filter: nextFilter,
-          });
+          const [info, rootRes, res] = await Promise.all([
+            api.getLibraryInfo(),
+            api.listEntries({ folderId: null, filter: 'folder' }),
+            api.listEntries({
+              folderId: nextFilter === 'folder' ? nextFolder : null,
+              filter: nextFilter,
+            }),
+          ]);
+          if (seq !== refreshSeqRef.current) return;
+          setLibraryInfo(info);
+          setRootEntries(rootRes.entries);
           setEntries(res.entries);
           setBreadcrumbs(res.breadcrumbs);
         }
       } catch (e) {
+        if (seq !== refreshSeqRef.current) return;
         showToast(e instanceof Error ? e.message : String(e));
       }
     },
@@ -239,18 +264,21 @@ export const App: React.FC = () => {
   // Boot sequence
   useEffect(() => {
     let alive = true;
+    setInitError(null);
     async function boot() {
       try {
         const nativeEnv = await api.getEnv();
         if (!alive) return;
         setEnv(nativeEnv);
+        const rawPrefs = nativeEnv.prefs || {};
         const mergedPrefs: StudioPrefs = {
           ...DEFAULT_PREFS,
-          ...(nativeEnv.prefs || {}),
+          ...rawPrefs,
+          canvas:
+            (rawPrefs.canvas as string | undefined) === 'midnight'
+              ? 'nocturne'
+              : rawPrefs.canvas || (nativeEnv.isDarkSystem ? 'nocturne' : DEFAULT_PREFS.canvas),
         };
-        if (!nativeEnv.prefs?.canvas && nativeEnv.isDarkSystem) {
-          mergedPrefs.canvas = 'nocturne';
-        }
         setPrefs(mergedPrefs);
 
         const seedChinese = nativeEnv.locale.toLowerCase().startsWith('zh');
@@ -283,10 +311,14 @@ export const App: React.FC = () => {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [bootSeq]);
 
   useEffect(() => {
     if (!ready) return;
+    if (skipInitialRefreshRef.current) {
+      skipInitialRefreshRef.current = false;
+      return;
+    }
     void refreshLibrary(filterMode, folderId);
   }, [ready, filterMode, folderId]);
 
@@ -325,9 +357,15 @@ export const App: React.FC = () => {
         return true;
       }
       if (surface.kind !== 'gallery') {
-        flushRef.current();
+        ++openSeqRef.current;
+        const flushed = flushRef.current();
         setSurface({ kind: 'gallery' });
         void refreshLibrary();
+        if (flushed && typeof (flushed as Promise<void>).finally === 'function') {
+          void (flushed as Promise<void>).finally(() => {
+            void refreshLibrary();
+          });
+        }
         return true;
       }
       if (folderId) {
@@ -358,7 +396,8 @@ export const App: React.FC = () => {
 
   const openEntry = useCallback(
     async (entry: { id: string; isFolder?: boolean; kind: string }) => {
-      flushRef.current();
+      const seq = ++openSeqRef.current;
+      void flushRef.current();
       setDrawerOpen(false);
       if (entry.isFolder || entry.kind === 'folder') {
         setFilterMode('folder');
@@ -369,18 +408,22 @@ export const App: React.FC = () => {
       try {
         if (entry.kind === 'board') {
           const board = await api.loadBoard(entry.id);
+          if (seq !== openSeqRef.current) return;
           setSurface({ kind: 'board', board });
           setInspectorOpen(false);
         } else if (entry.kind === 'table') {
           const db = await api.loadDatabase(entry.id);
+          if (seq !== openSeqRef.current) return;
           setSurface({ kind: 'db', db });
           setInspectorOpen(false);
         } else {
           const doc = await api.loadRichDocument(entry.id);
+          if (seq !== openSeqRef.current) return;
           setSurface({ kind: 'doc', doc });
         }
         if (prefs.haptics) void api.haptic('light');
       } catch (e) {
+        if (seq !== openSeqRef.current) return;
         showToast(e instanceof Error ? e.message : String(e));
       }
     },
@@ -389,49 +432,63 @@ export const App: React.FC = () => {
 
   const handleCreateNote = async (isMarkdown: boolean) => {
     setShowCreateSheet(false);
+    const seq = ++openSeqRef.current;
+    void flushRef.current();
     try {
       const created = await api.createRichDocument({
-        title: isMarkdown ? 'Untitled Note' : dict.untitled,
+        title: dict.untitled,
         parentId: filterMode === 'folder' ? folderId : null,
         markdown: isMarkdown,
         icon: isMarkdown ? '📝' : '✦',
         coverSrc: isMarkdown ? null : 'preset:gradient-2',
       });
+      if (seq !== openSeqRef.current) return;
       setSurface({ kind: 'doc', doc: created });
       void refreshLibrary();
       if (prefs.haptics) void api.haptic('confirm');
     } catch (e) {
+      if (seq !== openSeqRef.current) return;
       showToast(e instanceof Error ? e.message : String(e));
     }
   };
 
   const handleCreateBoard = async () => {
     setShowCreateSheet(false);
+    const seq = ++openSeqRef.current;
+    void flushRef.current();
     try {
       const created = await api.createBoard(
         dict.newBoard,
         filterMode === 'folder' ? folderId : null
       );
+      if (seq !== openSeqRef.current) return;
       setSurface({ kind: 'board', board: created });
+      setInspectorOpen(false);
       void refreshLibrary();
       if (prefs.haptics) void api.haptic('confirm');
     } catch (e) {
+      if (seq !== openSeqRef.current) return;
       showToast(e instanceof Error ? e.message : String(e));
     }
   };
 
   const handleCreateDatabase = async (template: 'blank' | 'demo') => {
     setShowCreateSheet(false);
+    const seq = ++openSeqRef.current;
+    void flushRef.current();
     try {
       const created = await api.createDatabase(
         template === 'demo' ? dict.newDatabaseDemo : dict.newDatabase,
         filterMode === 'folder' ? folderId : null,
         template
       );
+      if (seq !== openSeqRef.current) return;
       setSurface({ kind: 'db', db: created });
+      setInspectorOpen(false);
       void refreshLibrary();
       if (prefs.haptics) void api.haptic('confirm');
     } catch (e) {
+      if (seq !== openSeqRef.current) return;
       showToast(e instanceof Error ? e.message : String(e));
     }
   };
@@ -451,10 +508,16 @@ export const App: React.FC = () => {
   };
 
   const handleBackToGallery = () => {
-    flushRef.current();
+    ++openSeqRef.current;
+    const flushed = flushRef.current();
     setSurface({ kind: 'gallery' });
     setInspectorOpen(false);
     void refreshLibrary();
+    if (flushed && typeof (flushed as Promise<void>).finally === 'function') {
+      void (flushed as Promise<void>).finally(() => {
+        void refreshLibrary();
+      });
+    }
   };
 
   const handleToggleCurrentPin = async () => {
@@ -482,6 +545,8 @@ export const App: React.FC = () => {
     if (surface.kind === 'gallery') return;
     const id =
       surface.kind === 'doc' ? surface.doc.id : surface.kind === 'board' ? surface.board.id : surface.db.id;
+    cancelPendingRef.current();
+    ++openSeqRef.current;
     try {
       await api.trashEntry(id);
       setSurface({ kind: 'gallery' });
@@ -497,8 +562,15 @@ export const App: React.FC = () => {
       <div className="studio-root" style={{ alignItems: 'center', justifyContent: 'center', padding: 24 }}>
         <div className="empty-atelier">
           <img src="/branding/app-icon-352.webp" alt="Oh My Notes" style={{ width: 72, height: 72, borderRadius: 18 }} />
-          <h3>Unable to initialize library</h3>
+          <h3>{dict.initErrorTitle}</h3>
           <p>{initError}</p>
+          <button
+            type="button"
+            className="pill-btn primary"
+            onClick={() => setBootSeq((n) => n + 1)}
+          >
+            {dict.retry}
+          </button>
         </div>
       </div>
     );
@@ -598,11 +670,17 @@ export const App: React.FC = () => {
               type="button"
               className={`rail-item ${surface.kind === 'gallery' && filterMode === item.id ? 'active' : ''}`}
               onClick={() => {
-                flushRef.current();
+                ++openSeqRef.current;
+                const flushed = flushRef.current();
                 setFilterMode(item.id);
                 if (item.id === 'folder') setFolderId(null);
                 setSurface({ kind: 'gallery' });
                 setDrawerOpen(false);
+                if (flushed && typeof (flushed as Promise<void>).finally === 'function') {
+                  void (flushed as Promise<void>).finally(() => {
+                    void refreshLibrary(item.id, item.id === 'folder' ? null : folderId);
+                  });
+                }
               }}
             >
               {item.icon}
@@ -674,7 +752,7 @@ export const App: React.FC = () => {
             aria-label={dict.settings}
             onClick={() => {
               setDrawerOpen(false);
-              setSettingsTab('sync');
+              setSettingsTab('general');
               setShowSettings(true);
             }}
           >
@@ -773,7 +851,15 @@ export const App: React.FC = () => {
               <button type="button" className="icon-btn" aria-label={dict.style} onClick={() => setInspectorOpen((v) => !v)}>
                 <IconPalette size={18} />
               </button>
-              <button type="button" className="icon-btn" aria-label={dict.settings} onClick={() => setShowSettings(true)}>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={dict.settings}
+                onClick={() => {
+                  setSettingsTab('general');
+                  setShowSettings(true);
+                }}
+              >
                 <IconSettings size={18} />
               </button>
             </>
@@ -1074,8 +1160,12 @@ export const App: React.FC = () => {
                           type="button"
                           className="pill-btn danger"
                           onClick={async () => {
-                            await api.emptyTrash();
-                            void refreshLibrary('trash', null);
+                            try {
+                              await api.emptyTrash();
+                              void refreshLibrary('trash', null);
+                            } catch (e) {
+                              showToast(e instanceof Error ? e.message : String(e));
+                            }
                           }}
                         >
                           <IconTrash size={14} /> {dict.emptyTrash}
@@ -1103,8 +1193,12 @@ export const App: React.FC = () => {
                               className="pill-btn subtle"
                               style={{ height: 32, fontSize: 12.5 }}
                               onClick={async () => {
-                                await api.restoreTrash(t.id);
-                                void refreshLibrary('trash', null);
+                                try {
+                                  await api.restoreTrash(t.id);
+                                  void refreshLibrary('trash', null);
+                                } catch (e) {
+                                  showToast(e instanceof Error ? e.message : String(e));
+                                }
                               }}
                             >
                               <IconRestore size={14} /> {dict.restore}
@@ -1114,8 +1208,12 @@ export const App: React.FC = () => {
                               className="pill-btn danger"
                               style={{ height: 32, fontSize: 12.5 }}
                               onClick={async () => {
-                                await api.purgeTrash(t.id);
-                                void refreshLibrary('trash', null);
+                                try {
+                                  await api.purgeTrash(t.id);
+                                  void refreshLibrary('trash', null);
+                                } catch (e) {
+                                  showToast(e instanceof Error ? e.message : String(e));
+                                }
                               }}
                             >
                               {dict.purge}
@@ -1133,18 +1231,27 @@ export const App: React.FC = () => {
           {surface.kind === 'doc' && (
             <RichEditor
               doc={surface.doc}
+              docSyncNonce={docSyncNonce}
               dict={dict}
               isDark={isDark}
               haptics={prefs.haptics}
               autoSave={prefs.autoSave}
               railCollapsed={prefs.sidebarCollapsed || isNarrow}
               inspectorOpen={inspectorOpen}
-              onDocUpdated={(next) => setSurface({ kind: 'doc', doc: next })}
+              onDocUpdated={(next) =>
+                setSurface((prev) =>
+                  prev.kind === 'doc' && prev.doc.id === next.id ? { kind: 'doc', doc: next } : prev
+                )
+              }
+              onOpenDoc={(id) => void openEntry({ id, kind: 'doc' })}
               onSaveStatus={setSaveStatus}
               onToast={showToast}
               onRequestPrompt={requestPrompt}
               registerFlush={(fn) => {
                 flushRef.current = fn;
+              }}
+              registerCancelPending={(fn) => {
+                cancelPendingRef.current = fn;
               }}
             />
           )}
@@ -1156,10 +1263,20 @@ export const App: React.FC = () => {
               isDark={isDark}
               haptics={prefs.haptics}
               onSaveStatus={setSaveStatus}
-              onBoardUpdated={(next) => setSurface({ kind: 'board', board: next })}
+              onBoardUpdated={(next) =>
+                setSurface((prev) =>
+                  prev.kind === 'board' && prev.board.id === next.id
+                    ? { kind: 'board', board: next }
+                    : prev
+                )
+              }
+              onToast={showToast}
               onRequestPrompt={requestPrompt}
               registerFlush={(fn) => {
                 flushRef.current = fn;
+              }}
+              registerCancelPending={(fn) => {
+                cancelPendingRef.current = fn;
               }}
             />
           )}
@@ -1170,7 +1287,11 @@ export const App: React.FC = () => {
               dict={dict}
               isDark={isDark}
               haptics={prefs.haptics}
-              onDbUpdated={(next) => setSurface({ kind: 'db', db: next })}
+              onDbUpdated={(next) =>
+                setSurface((prev) =>
+                  prev.kind === 'db' && prev.db.id === next.id ? { kind: 'db', db: next } : prev
+                )
+              }
               onToast={showToast}
             />
           )}
@@ -1183,9 +1304,16 @@ export const App: React.FC = () => {
               onUpdatePrefs={updatePrefs}
               onClose={() => setInspectorOpen(false)}
               onOpenDoc={(id) => void openEntry({ id, kind: 'doc' })}
-              onDocRestored={(next) => setSurface({ kind: 'doc', doc: next })}
+              onDocRestored={(next) => {
+                cancelPendingRef.current();
+                setSurface((prev) =>
+                  prev.kind === 'doc' && prev.doc.id === next.id ? { kind: 'doc', doc: next } : prev
+                );
+                setDocSyncNonce((n) => n + 1);
+              }}
               onTogglePin={() => void handleToggleCurrentPin()}
               onTrashCurrent={() => void handleTrashCurrent()}
+              onFlushBeforeExport={() => flushRef.current()}
               onToast={showToast}
             />
           )}
@@ -1194,39 +1322,28 @@ export const App: React.FC = () => {
 
       {/* CREATE NEW ITEM SHEET */}
       {showCreateSheet && (
-        <div className="sheet-overlay" onClick={() => setShowCreateSheet(false)}>
-          <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
-            <div className="sheet-handle" />
-            <div className="modal-head">
-              <h3 className="modal-title">{dict.create}</h3>
-              <button type="button" className="icon-btn" onClick={() => setShowCreateSheet(false)}>
-                <IconClose size={18} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="tile-grid">
-                <button type="button" className="tile-btn" onClick={() => void handleCreateNote(false)}>
-                  <IconDoc size={18} /> {dict.newNote}
-                </button>
-                <button type="button" className="tile-btn" onClick={() => void handleCreateNote(true)}>
-                  <IconDoc size={18} /> {dict.newMarkdown}
-                </button>
-                <button type="button" className="tile-btn" onClick={() => void handleCreateBoard()}>
-                  <IconBoard size={18} /> {dict.newBoard}
-                </button>
-                <button type="button" className="tile-btn" onClick={() => void handleCreateDatabase('blank')}>
-                  <IconDatabase size={18} /> {dict.newDatabase}
-                </button>
-                <button type="button" className="tile-btn" onClick={() => void handleCreateDatabase('demo')}>
-                  <IconDatabase size={18} /> {dict.newDatabaseDemo}
-                </button>
-                <button type="button" className="tile-btn" onClick={handleCreateFolder}>
-                  <IconFolder size={18} /> {dict.newFolder}
-                </button>
-              </div>
-            </div>
+        <ModalShell variant="sheet" title={dict.create} onClose={() => setShowCreateSheet(false)}>
+          <div className="tile-grid">
+            <button type="button" className="tile-btn" onClick={() => void handleCreateNote(false)}>
+              <IconDoc size={18} /> {dict.newNote}
+            </button>
+            <button type="button" className="tile-btn" onClick={() => void handleCreateNote(true)}>
+              <IconDoc size={18} /> {dict.newMarkdown}
+            </button>
+            <button type="button" className="tile-btn" onClick={() => void handleCreateBoard()}>
+              <IconBoard size={18} /> {dict.newBoard}
+            </button>
+            <button type="button" className="tile-btn" onClick={() => void handleCreateDatabase('blank')}>
+              <IconDatabase size={18} /> {dict.newDatabase}
+            </button>
+            <button type="button" className="tile-btn" onClick={() => void handleCreateDatabase('demo')}>
+              <IconDatabase size={18} /> {dict.newDatabaseDemo}
+            </button>
+            <button type="button" className="tile-btn" onClick={handleCreateFolder}>
+              <IconFolder size={18} /> {dict.newFolder}
+            </button>
           </div>
-        </div>
+        </ModalShell>
       )}
 
       {showSearch && (
@@ -1246,6 +1363,15 @@ export const App: React.FC = () => {
           initialTab={settingsTab}
           onUpdatePrefs={updatePrefs}
           onRefreshLibrary={() => void refreshLibrary()}
+          onBackupRestored={() => {
+            cancelPendingRef.current();
+            ++openSeqRef.current;
+            setSurface({ kind: 'gallery' });
+            setInspectorOpen(false);
+            setFolderId(null);
+            setFilterMode('folder');
+            void refreshLibrary('folder', null);
+          }}
           onSyncOverviewChange={setSyncOverview}
           onClose={() => setShowSettings(false)}
           onToast={showToast}
@@ -1258,25 +1384,41 @@ export const App: React.FC = () => {
           dict={dict}
           onClose={() => setActionEntry(null)}
           onPin={async () => {
-            await api.setPinned(actionEntry.id, !actionEntry.pinned);
-            void refreshLibrary();
+            try {
+              await api.setPinned(actionEntry.id, !actionEntry.pinned);
+              void refreshLibrary();
+            } catch (e) {
+              showToast(e instanceof Error ? e.message : String(e));
+            }
           }}
           onRename={() => {
             const target = actionEntry;
             requestPrompt(dict.renamePrompt, target.title, async (newTitle) => {
               const clean = newTitle.trim();
               if (!clean) return;
-              await api.renameEntry(target.id, clean);
-              void refreshLibrary();
+              try {
+                await api.renameEntry(target.id, clean);
+                void refreshLibrary();
+              } catch (e) {
+                showToast(e instanceof Error ? e.message : String(e));
+              }
             });
           }}
           onDuplicate={async () => {
-            await api.duplicateEntry(actionEntry.id);
-            void refreshLibrary();
+            try {
+              await api.duplicateEntry(actionEntry.id);
+              void refreshLibrary();
+            } catch (e) {
+              showToast(e instanceof Error ? e.message : String(e));
+            }
           }}
           onTrash={async () => {
-            await api.trashEntry(actionEntry.id);
-            void refreshLibrary();
+            try {
+              await api.trashEntry(actionEntry.id);
+              void refreshLibrary();
+            } catch (e) {
+              showToast(e instanceof Error ? e.message : String(e));
+            }
           }}
         />
       )}

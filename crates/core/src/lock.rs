@@ -1,7 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{self, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
@@ -20,8 +20,6 @@ pub struct LockedError {
     pub by: LockedBy,
     pub folder: String,
 }
-
-pub type Locked = LockedError;
 
 impl LockedError {
     pub fn from_anyhow(err: &anyhow::Error) -> Option<&LockedError> {
@@ -52,44 +50,6 @@ pub struct LockItem {
     pub is_folder: bool,
     pub is_local: bool,
     pub locked: bool,
-}
-
-impl LockItem {
-    pub fn document(id: impl Into<String>, title: impl Into<String>, rel: impl Into<String>, parent: Option<String>) -> Self {
-        Self {
-            id: id.into(),
-            title: title.into(),
-            rel: normalize_rel(&rel.into()),
-            parent,
-            is_folder: false,
-            is_local: false,
-            locked: false,
-        }
-    }
-
-    pub fn folder(id: impl Into<String>, name: impl Into<String>, rel: impl Into<String>, parent: Option<String>) -> Self {
-        Self {
-            id: id.into(),
-            title: name.into(),
-            rel: normalize_rel(&rel.into()),
-            parent,
-            is_folder: true,
-            is_local: false,
-            locked: false,
-        }
-    }
-
-    pub fn local_file(id: impl Into<String>, title: impl Into<String>, path: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            title: title.into(),
-            rel: path.into(),
-            parent: None,
-            is_folder: false,
-            is_local: true,
-            locked: false,
-        }
-    }
 }
 
 fn normalize_rel(rel: &str) -> String {
@@ -158,11 +118,10 @@ impl LockState {
 
     pub fn held_by(&self, id: &str) -> Option<LockedBy> {
         let item = self.items.get(id).filter(|m| !m.is_local)?;
-        let mut seen = HashSet::new();
-        seen.insert(id);
         let mut cur = item.parent.as_deref();
-        while let Some(key) = cur {
-            if !seen.insert(key) {
+        for _ in 0..=self.items.len() {
+            let Some(key) = cur else { break };
+            if key == id {
                 break;
             }
             let Some(folder) = self.items.get(key) else {
@@ -269,20 +228,19 @@ impl LockState {
         let Some(item) = self.items.get(id) else {
             return false;
         };
-        if !folder_rel.is_empty() && !item.rel.is_empty() {
-            let prefix = format!("{folder_rel}/");
-            if item.rel.starts_with(&prefix) {
-                return true;
-            }
+        if !folder_rel.is_empty()
+            && let Some(rest) = item.rel.strip_prefix(folder_rel)
+            && rest.starts_with('/')
+        {
+            return true;
         }
-        let mut seen = HashSet::new();
-        seen.insert(id);
         let mut cur = item.parent.as_deref();
-        while let Some(key) = cur {
+        for _ in 0..=self.items.len() {
+            let Some(key) = cur else { break };
             if key == folder_id {
                 return true;
             }
-            if !seen.insert(key) {
+            if key == id {
                 break;
             }
             cur = self.items.get(key).and_then(|m| m.parent.as_deref());
@@ -318,7 +276,7 @@ impl LockState {
     }
 
     fn apply_os_marks(&mut self, ids: &[String], resolve_path: impl Fn(&str) -> Option<PathBuf>) -> LockChange {
-        let was = self.marked.clone();
+        let mut marked_changed = false;
         let mut warnings = Vec::new();
         let mut affected = Vec::new();
         for id in ids {
@@ -332,9 +290,12 @@ impl LockState {
             match set_lock_flag(&path, want) {
                 Ok(()) => {
                     if want {
-                        self.marked.insert(id.clone());
-                    } else {
-                        self.marked.remove(id);
+                        if !self.marked.contains(id) {
+                            self.marked.insert(id.clone());
+                            marked_changed = true;
+                        }
+                    } else if self.marked.remove(id) {
+                        marked_changed = true;
                     }
                     affected.push(id.clone());
                 }
@@ -344,7 +305,6 @@ impl LockState {
                 Err(_) => {}
             }
         }
-        let marked_changed = self.marked != was;
         LockChange { affected_ids: affected, marked_changed, warnings }
     }
 
@@ -361,14 +321,13 @@ impl LockState {
         {
             return ReconcileOutcome::default();
         }
-        let was = self.marked.clone();
-        let mut next_marked = was.clone();
+        let mut marked_changed = false;
         let mut relock: Vec<(String, bool)> = Vec::new();
         let mut flags_updated: Vec<(String, bool)> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
 
         for (id, has) in seen {
-            let (has, base) = (*has, next_marked.contains(id));
+            let (has, base) = (*has, self.marked.contains(id));
             let Some(item) = self.items.get(id) else {
                 continue;
             };
@@ -377,21 +336,28 @@ impl LockState {
             }
             let own = item.locked;
             let held = self.held_by(id).is_some();
+            let mut relock_change: Option<bool> = None;
             let want = if has == base {
                 own || held
             } else if has {
                 if !own && !held {
-                    relock.push((id.clone(), true));
+                    relock_change = Some(true);
                 }
                 true
             } else if held {
                 true
             } else {
                 if own {
-                    relock.push((id.clone(), false));
+                    relock_change = Some(false);
                 }
                 false
             };
+
+            if let Some(on) = relock_change
+                && can_write_meta
+            {
+                relock.push((id.clone(), on));
+            }
 
             let Some(path) = resolve_path(id) else {
                 continue;
@@ -406,36 +372,30 @@ impl LockState {
                 }
                 flags_updated.push((id.clone(), want));
             }
-            if want {
-                next_marked.insert(id.clone());
-            } else {
-                next_marked.remove(id);
+            if relock_change.is_none() || can_write_meta {
+                if want {
+                    if !self.marked.contains(id) {
+                        self.marked.insert(id.clone());
+                        marked_changed = true;
+                    }
+                } else if self.marked.remove(id) {
+                    marked_changed = true;
+                }
             }
         }
 
-        next_marked.retain(|id| self.items.contains_key(id));
+        let before_retain = self.marked.len();
+        self.marked.retain(|id| self.items.contains_key(id));
+        if self.marked.len() != before_retain {
+            marked_changed = true;
+        }
 
-        if !relock.is_empty() {
-            if can_write_meta {
-                for (id, on) in &relock {
-                    if let Some(m) = self.items.get_mut(id) {
-                        m.locked = *on;
-                    }
-                }
-            } else {
-                for (id, _) in &relock {
-                    if was.contains(id) {
-                        next_marked.insert(id.clone());
-                    } else {
-                        next_marked.remove(id);
-                    }
-                }
-                relock.clear();
+        for (id, on) in &relock {
+            if let Some(m) = self.items.get_mut(id) {
+                m.locked = *on;
             }
         }
 
-        let marked_changed = next_marked != was;
-        self.marked = next_marked;
         ReconcileOutcome {
             metadata_updates: relock,
             flags_updated,
@@ -618,40 +578,6 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
-pub fn write_atomic_preserving_lock(path: &Path, bytes: &[u8]) -> Result<()> {
-    let guard = TempUnlockGuard::acquire(path)
-        .with_context(|| format!("lifting OS lock flag on {}", path.display()))?;
-    let mut tmp_os = path.as_os_str().to_owned();
-    tmp_os.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let tmp = PathBuf::from(tmp_os);
-    let write_res = (|| -> Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("creating temp file {}", tmp.display()))?;
-        f.write_all(bytes)?;
-        crate::vfs::sync_all(&f)?;
-        drop(f);
-        rename_with_retry(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-        #[cfg(unix)]
-        if let Some(parent) = path.parent()
-            && let Ok(dir) = std::fs::File::open(parent)
-        {
-            let _ = crate::vfs::sync_all(&dir);
-        }
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    write_res?;
-    guard
-        .restore_now()
-        .with_context(|| format!("restoring OS lock flag on {}", path.display()))?;
-    Ok(())
-}
-
 pub fn rename_preserving_lock(from: &Path, to: &Path) -> io::Result<()> {
     let mut from_guard = TempUnlockGuard::acquire(from)?;
     let mut to_guard = TempUnlockGuard::acquire(to)?;
@@ -678,23 +604,45 @@ pub fn remove_dir_all_unmarking(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub const INTEGRATION_HOOKS: &str = "\
-Wave 2 Integration Hooks for F1 (Document/Folder Lock):
-1. crates/core/src/meta.rs:
-   - Add \"locked\" to KNOWN slice so Meta.locked syncs across devices and _root.locked persists for top-level folders.
-2. crates/core/src/store.rs:
-   - Add `#[serde(default, skip_serializing_if = \"std::ops::Not::not\")] pub locked: bool` to `Meta` and `Attached`.
-   - Add `#[serde(default, skip_serializing_if = \"BTreeSet::is_empty\")] marked: BTreeSet<String>` to `Local`.
-   - Expose `Store::lock_of`, `held_by`, `is_locked`, `top_locked`, `set_locked`, `set_top_locked`, `ensure_unlocked`, `ensure_open_folder`, `ensure_none_locked_in` delegating to `crate::lock`.
-   - Guard mutating Store methods (`save`, `save_editor`, `rename`, `delete`, `set_parent`, `move_in_tree`, `convert`, `create_from_in`, `create_folder`, `create_child`, `rewrite_text`) with `ensure_unlocked` / `ensure_open_folder` / `ensure_none_locked_in`.
-   - Call `LockState::reconcile_os_flags` during `Store::list` to reconcile OS flags <-> Meta.locked three ways.
-3. crates/core/src/vfs.rs:
-   - Wrap `write`, `rename`, `remove_file`, `remove_dir_all`, and `TestDir::drop` with `crate::lock::TempUnlockGuard` / `unmark_under` so Oh-My-Notes's own internal writes preserve OS lock flags and test cleanup always removes uchg before deleting temp directories.
-";
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn doc_item(id: impl Into<String>, title: impl Into<String>, rel: impl Into<String>, parent: Option<String>) -> LockItem {
+        LockItem {
+            id: id.into(),
+            title: title.into(),
+            rel: normalize_rel(&rel.into()),
+            parent,
+            is_folder: false,
+            is_local: false,
+            locked: false,
+        }
+    }
+
+    fn folder_item(id: impl Into<String>, name: impl Into<String>, rel: impl Into<String>, parent: Option<String>) -> LockItem {
+        LockItem {
+            id: id.into(),
+            title: name.into(),
+            rel: normalize_rel(&rel.into()),
+            parent,
+            is_folder: true,
+            is_local: false,
+            locked: false,
+        }
+    }
+
+    fn local_item(id: impl Into<String>, title: impl Into<String>, path: impl Into<String>) -> LockItem {
+        LockItem {
+            id: id.into(),
+            title: title.into(),
+            rel: path.into(),
+            parent: None,
+            is_folder: false,
+            is_local: true,
+            locked: false,
+        }
+    }
 
     struct CleanTestDir(crate::vfs::TestDir);
 
@@ -728,8 +676,8 @@ mod tests {
         std::fs::write(&note_path, "# Plan\n").unwrap();
 
         let mut state = LockState::new("Workspace");
-        state.upsert_item(LockItem::document("doc1", "Plan", "Plan.md", None));
-        state.upsert_item(LockItem::folder("f1", "Box", "Box", None));
+        state.upsert_item(doc_item("doc1", "Plan", "Plan.md", None));
+        state.upsert_item(folder_item("f1", "Box", "Box", None));
 
         let resolve = |id: &str| (id == "doc1").then(|| note_path.clone());
 
@@ -771,10 +719,10 @@ mod tests {
         std::fs::write(&out_note, "# Out\n").unwrap();
 
         let mut state = LockState::new("Workspace");
-        state.upsert_item(LockItem::folder("f_box", "Box", "Box", None));
-        state.upsert_item(LockItem::folder("f_sub", "Inner", "Box/Inner", Some("f_box".into())));
-        state.upsert_item(LockItem::document("d_in", "In", "Box/Inner/In.md", Some("f_sub".into())));
-        state.upsert_item(LockItem::document("d_out", "Out", "Out.md", None));
+        state.upsert_item(folder_item("f_box", "Box", "Box", None));
+        state.upsert_item(folder_item("f_sub", "Inner", "Box/Inner", Some("f_box".into())));
+        state.upsert_item(doc_item("d_in", "In", "Box/Inner/In.md", Some("f_sub".into())));
+        state.upsert_item(doc_item("d_out", "Out", "Out.md", None));
 
         let resolve = |id: &str| match id {
             "d_in" => Some(inner_note.clone()),
@@ -824,7 +772,7 @@ mod tests {
         std::fs::write(&p, "# A\n").unwrap();
 
         let mut state = LockState::new("Work");
-        state.upsert_item(LockItem::document("a", "A", "A.md", None));
+        state.upsert_item(doc_item("a", "A", "A.md", None));
         let resolve = |id: &str| (id == "a").then(|| p.clone());
 
         state.set_top_locked(true, resolve).unwrap();
@@ -852,9 +800,9 @@ mod tests {
         std::fs::write(&p2, "# Two\n").unwrap();
 
         let mut state = LockState::new("Notes");
-        state.upsert_item(LockItem::folder("f1", "Folder", "Folder", None));
-        state.upsert_item(LockItem::document("d1", "One", "One.md", None));
-        state.upsert_item(LockItem::document("d2", "Two", "Folder/Two.md", Some("f1".into())));
+        state.upsert_item(folder_item("f1", "Folder", "Folder", None));
+        state.upsert_item(doc_item("d1", "One", "One.md", None));
+        state.upsert_item(doc_item("d2", "Two", "Folder/Two.md", Some("f1".into())));
 
         let resolve = |id: &str| match id {
             "d1" => Some(p1.clone()),
@@ -910,7 +858,7 @@ mod tests {
         assert!(lock_flag(&p));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "v2");
 
-        write_atomic_preserving_lock(&p, b"v3").unwrap();
+        crate::store::write_atomic(&p, b"v3").unwrap();
         assert!(lock_flag(&p));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "v3");
 
@@ -938,12 +886,12 @@ mod tests {
     #[test]
     fn local_files_cannot_be_locked_and_parent_cycles_do_not_hang() {
         let mut state = LockState::new("Notes");
-        state.upsert_item(LockItem::local_file("loc", "Standalone", "/tmp/x.md"));
+        state.upsert_item(local_item("loc", "Standalone", "/tmp/x.md"));
         assert!(state.set_locked("loc", true, |_| None).is_err());
         assert_eq!(state.lock_of("loc"), None);
 
-        state.upsert_item(LockItem::folder("a", "A", "A", Some("b".into())));
-        state.upsert_item(LockItem::folder("b", "B", "B", Some("a".into())));
+        state.upsert_item(folder_item("a", "A", "A", Some("b".into())));
+        state.upsert_item(folder_item("b", "B", "B", Some("a".into())));
         assert_eq!(state.held_by("a"), None);
     }
 
@@ -965,10 +913,10 @@ mod tests {
         std::fs::write(&dropped, "# Dropped").unwrap();
 
         let mut state = LockState::new("Notes");
-        state.upsert_item(LockItem::folder("f1", "Vault", "Vault", None));
+        state.upsert_item(folder_item("f1", "Vault", "Vault", None));
         state.set_locked("f1", true, |_| None).unwrap();
 
-        state.upsert_item(LockItem::document("d_drop", "Dropped", "Vault/Dropped.md", Some("f1".into())));
+        state.upsert_item(doc_item("d_drop", "Dropped", "Vault/Dropped.md", Some("f1".into())));
         let out = state.reconcile_os_flags(
             &[("d_drop".into(), lock_flag(&dropped))],
             |id| (id == "d_drop").then(|| dropped.clone()),
@@ -991,10 +939,10 @@ mod tests {
         std::fs::write(&doc_inner, "# B").unwrap();
 
         let mut state = LockState::new("Notes");
-        state.upsert_item(LockItem::folder("f_out", "Outer", "Outer", None));
-        state.upsert_item(LockItem::folder("f_in", "Inner", "Outer/Inner", Some("f_out".into())));
-        state.upsert_item(LockItem::document("da", "A", "Outer/A.md", Some("f_out".into())));
-        state.upsert_item(LockItem::document("db", "B", "Outer/Inner/B.md", Some("f_in".into())));
+        state.upsert_item(folder_item("f_out", "Outer", "Outer", None));
+        state.upsert_item(folder_item("f_in", "Inner", "Outer/Inner", Some("f_out".into())));
+        state.upsert_item(doc_item("da", "A", "Outer/A.md", Some("f_out".into())));
+        state.upsert_item(doc_item("db", "B", "Outer/Inner/B.md", Some("f_in".into())));
 
         let resolve = |id: &str| match id {
             "da" => Some(doc_outer.clone()),

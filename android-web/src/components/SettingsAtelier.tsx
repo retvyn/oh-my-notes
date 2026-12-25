@@ -23,23 +23,18 @@ import {
   IconUpload,
 } from '../icons';
 import type {
-  CanvasTheme,
   CoreSettingsDto,
   DefaultNewFormat,
-  DocTheme,
-  FontPersonality,
   LanguageMode,
   LibraryInfoDto,
-  LineHeightMode,
   LocalBackupDto,
   NativeEnv,
-  PageWidthMode,
-  PaperTint,
   StudioPrefs,
   SyncOverviewDto,
   SyncProfileDto,
   SyncRunResultDto,
 } from '../types';
+import { AppearanceControls } from './AppearanceControls';
 
 export type SettingsTabId =
   | 'sync'
@@ -57,6 +52,7 @@ export interface SettingsAtelierProps {
   initialTab?: SettingsTabId;
   onUpdatePrefs: (patch: Partial<StudioPrefs>) => void;
   onRefreshLibrary: () => void;
+  onBackupRestored?: () => void;
   onSyncOverviewChange?: (ov: SyncOverviewDto) => void;
   onClose: () => void;
   onToast: (msg: string) => void;
@@ -138,6 +134,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
   initialTab = 'sync',
   onUpdatePrefs,
   onRefreshLibrary,
+  onBackupRestored,
   onSyncOverviewChange,
   onClose,
   onToast,
@@ -301,12 +298,14 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
     }
   };
 
-  const handleGlobalSyncPatch = async (patch: Record<string, unknown>) => {
+  const handleGlobalSyncPatch = async (patch: Record<string, unknown>): Promise<boolean> => {
     try {
       const ov = await api.syncUpdateGlobalSettings(patch);
       applySyncOverview(ov);
+      return true;
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));
+      return false;
     }
   };
 
@@ -427,38 +426,6 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
     { id: 'editing', label: dict.settingsEditing, icon: <IconEdit size={17} /> },
     { id: 'history', label: dict.settingsHistory, icon: <IconHistory size={17} /> },
     { id: 'network', label: dict.settingsNetwork, icon: <IconGlobe size={17} /> },
-  ];
-
-  const canvases: { id: CanvasTheme; label: string; bg: string; paper: string }[] = [
-    {
-      id: 'meadow',
-      label: dict.canvasMeadow,
-      bg: 'url(/canvases/studio-meadow.webp) center/cover',
-      paper: 'rgba(253,252,248,0.93)',
-    },
-    {
-      id: 'mist',
-      label: dict.canvasMist,
-      bg: 'url(/canvases/studio-mist.webp) center/cover',
-      paper: 'rgba(252,253,252,0.93)',
-    },
-    { id: 'paper', label: dict.canvasPaper, bg: '#f2eee5', paper: '#fcfbf7' },
-    { id: 'studio', label: dict.canvasStudio, bg: '#f4f5f7', paper: '#ffffff' },
-    { id: 'obsidian-dark', label: dict.canvasObsidianDark, bg: '#101216', paper: '#191c23' },
-    {
-      id: 'nocturne',
-      label: dict.canvasNocturne,
-      bg: 'url(/canvases/studio-nocturne.webp) center/cover',
-      paper: 'rgba(22,28,38,0.92)',
-    },
-  ];
-
-  const paperTints: { id: PaperTint; label: string; swatch: string }[] = [
-    { id: 'default', label: dict.paperDefault, swatch: 'var(--bg-sheet)' },
-    { id: 'warm', label: dict.paperWarm, swatch: '#FAF8F3' },
-    { id: 'sepia', label: dict.paperSepia, swatch: '#F4ECD8' },
-    { id: 'sage', label: dict.paperSage, swatch: '#F2F6F2' },
-    { id: 'slate', label: dict.paperSlate, swatch: '#F4F6F9' },
   ];
 
   const ToggleRow: React.FC<{
@@ -786,8 +753,12 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                                 type="button"
                                 className={`toggle-switch ${p.enabled ? 'on' : ''}`}
                                 onClick={async () => {
-                                  const ov = await api.syncToggleProfile(p.id, !p.enabled);
-                                  applySyncOverview(ov);
+                                  try {
+                                    const ov = await api.syncToggleProfile(p.id, !p.enabled);
+                                    applySyncOverview(ov);
+                                  } catch (e) {
+                                    onToast(e instanceof Error ? e.message : String(e));
+                                  }
                                 }}
                               >
                                 <span className="toggle-knob" />
@@ -819,8 +790,12 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                                 className="pill-btn danger"
                                 style={{ height: 30, fontSize: 12 }}
                                 onClick={async () => {
-                                  const ov = await api.syncDeleteProfile(p.id);
-                                  applySyncOverview(ov);
+                                  try {
+                                    const ov = await api.syncDeleteProfile(p.id);
+                                    applySyncOverview(ov);
+                                  } catch (e) {
+                                    onToast(e instanceof Error ? e.message : String(e));
+                                  }
                                 }}
                               >
                                 <IconTrash size={13} /> {dict.delete}
@@ -917,9 +892,11 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                               className="pill-btn primary"
                               disabled={!passphraseInput.trim()}
                               onClick={async () => {
-                                await handleGlobalSyncPatch({ passphrase: passphraseInput.trim() });
-                                setPassphraseInput('');
-                                onToast(dict.saved);
+                                const ok = await handleGlobalSyncPatch({ passphrase: passphraseInput.trim() });
+                                if (ok) {
+                                  setPassphraseInput('');
+                                  onToast(dict.saved);
+                                }
                               }}
                             >
                               {dict.confirm}
@@ -1015,8 +992,12 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                       type="button"
                       className="pill-btn subtle"
                       onClick={async () => {
-                        const clip = await api.readClipboard();
-                        if (clip.text) setBundleImportText(clip.text);
+                        try {
+                          const clip = await api.readClipboard();
+                          if (clip.text) setBundleImportText(clip.text);
+                        } catch (e) {
+                          onToast(e instanceof Error ? e.message : String(e));
+                        }
                       }}
                     >
                       {dict.syncPasteClipboard}
@@ -1054,8 +1035,12 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                           className="pill-btn subtle"
                           style={{ height: 30, fontSize: 12 }}
                           onClick={async () => {
-                            await api.copyText(exportedUri);
-                            onToast(dict.copiedToast);
+                            try {
+                              await api.copyText(exportedUri);
+                              onToast(dict.copiedToast);
+                            } catch (e) {
+                              onToast(e instanceof Error ? e.message : String(e));
+                            }
                           }}
                         >
                           <IconCopy size={13} /> {dict.copyLabel}
@@ -1114,7 +1099,13 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                               type="button"
                               className="pill-btn subtle"
                               style={{ height: 30, fontSize: 12 }}
-                              onClick={() => void api.shareFile(b.path, b.fileName, 'application/zip')}
+                              onClick={async () => {
+                                try {
+                                  await api.shareFile(b.path, b.fileName, 'application/zip');
+                                } catch (e) {
+                                  onToast(e instanceof Error ? e.message : String(e));
+                                }
+                              }}
                             >
                               <IconShare size={13} /> {dict.backupShare}
                             </button>
@@ -1123,9 +1114,17 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                               className="pill-btn subtle"
                               style={{ height: 30, fontSize: 12 }}
                               onClick={async () => {
-                                await api.backupRestore(b.fileName);
-                                onRefreshLibrary();
-                                onToast(dict.backupRestored);
+                                try {
+                                  await api.backupRestore(b.fileName);
+                                  if (onBackupRestored) {
+                                    onBackupRestored();
+                                  } else {
+                                    onRefreshLibrary();
+                                  }
+                                  onToast(dict.backupRestored);
+                                } catch (e) {
+                                  onToast(e instanceof Error ? e.message : String(e));
+                                }
                               }}
                             >
                               <IconRestore size={13} /> {dict.backupRestore}
@@ -1135,8 +1134,12 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                               className="pill-btn danger"
                               style={{ height: 30, fontSize: 12 }}
                               onClick={async () => {
-                                const list = await api.backupDelete(b.fileName);
-                                setBackups(list);
+                                try {
+                                  const list = await api.backupDelete(b.fileName);
+                                  setBackups(list);
+                                } catch (e) {
+                                  onToast(e instanceof Error ? e.message : String(e));
+                                }
                               }}
                             >
                               <IconTrash size={13} /> {dict.delete}
@@ -1215,8 +1218,12 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                           type="button"
                           className="pill-btn subtle"
                           onClick={async () => {
-                            const clip = await api.readClipboard();
-                            if (clip.text) setPairingInput(clip.text);
+                            try {
+                              const clip = await api.readClipboard();
+                              if (clip.text) setPairingInput(clip.text);
+                            } catch (e) {
+                              onToast(e instanceof Error ? e.message : String(e));
+                            }
                           }}
                         >
                           {dict.syncPasteClipboard}
@@ -1307,127 +1314,12 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
             )}
 
             {tab === 'appearance' && (
-              <>
-                <div className="settings-card">
-                  <div className="settings-card-title">{dict.canvasLabel}</div>
-                  <div className="canvas-swatch-grid">
-                    {canvases.map((c) => (
-                      <button
-                        key={c.id}
-                        type="button"
-                        className={`canvas-card ${prefs.canvas === c.id || (c.id === 'nocturne' && prefs.canvas === 'midnight') ? 'active' : ''}`}
-                        onClick={() => onUpdatePrefs({ canvas: c.id })}
-                      >
-                        <div className="canvas-preview" style={{ background: c.bg }}>
-                          <div className="canvas-mini-paper" style={{ background: c.paper }} />
-                        </div>
-                        <div className="canvas-card-label">{c.label}</div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="settings-card">
-                  <div className="settings-card-title">{dict.docThemeLabel}</div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    {(['craft', 'feishu', 'notion', 'obsidian'] as DocTheme[]).map((dt) => (
-                      <button
-                        key={dt}
-                        type="button"
-                        className={`pill-btn ${prefs.docTheme === dt ? 'primary' : 'subtle'}`}
-                        onClick={() => onUpdatePrefs({ docTheme: dt })}
-                      >
-                        {dt === 'craft'
-                          ? dict.themeCraft
-                          : dt === 'feishu'
-                          ? dict.themeFeishu
-                          : dt === 'notion'
-                          ? dict.themeNotion
-                          : dict.themeObsidian}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="settings-card-title" style={{ marginTop: 8 }}>{dict.paperTintLabel}</div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    {paperTints.map((pt) => (
-                      <button
-                        key={pt.id}
-                        type="button"
-                        className={`pill-btn ${prefs.paperTint === pt.id ? 'primary' : 'subtle'}`}
-                        onClick={() => onUpdatePrefs({ paperTint: pt.id })}
-                      >
-                        <span className="paper-dot" style={{ background: pt.swatch }} />
-                        <span>{pt.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="settings-card">
-                  <div className="settings-card-title">{dict.fontFamilyLabel}</div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    {(['sans', 'serif', 'mono'] as FontPersonality[]).map((fp) => (
-                      <button
-                        key={fp}
-                        type="button"
-                        className={`pill-btn ${prefs.font === fp ? 'primary' : 'subtle'}`}
-                        onClick={() => onUpdatePrefs({ font: fp })}
-                      >
-                        {fp === 'sans' ? dict.fontSans : fp === 'serif' ? dict.fontSerif : dict.fontMono}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="settings-row" style={{ marginTop: 6 }}>
-                    <span style={{ fontSize: 13.5, fontWeight: 580 }}>{dict.fontSizeLabel}</span>
-                    <strong>{prefs.fontSize}px</strong>
-                  </div>
-                  <input
-                    type="range"
-                    min={14}
-                    max={22}
-                    step={1}
-                    value={prefs.fontSize}
-                    onChange={(e) => onUpdatePrefs({ fontSize: parseInt(e.target.value, 10) })}
-                  />
-
-                  <div className="settings-card-title" style={{ marginTop: 6 }}>{dict.lineHeightLabel}</div>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    {(['compact', 'standard', 'relaxed'] as LineHeightMode[]).map((lh) => (
-                      <button
-                        key={lh}
-                        type="button"
-                        className={`pill-btn ${prefs.lineHeight === lh ? 'primary' : 'subtle'}`}
-                        style={{ flex: 1 }}
-                        onClick={() => onUpdatePrefs({ lineHeight: lh })}
-                      >
-                        {lh === 'compact' ? dict.lineCompact : lh === 'relaxed' ? dict.lineRelaxed : dict.lineStandard}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="settings-card-title" style={{ marginTop: 6 }}>{dict.pageWidthLabel}</div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(96px, 1fr))', gap: 8 }}>
-                    {(['narrow', 'standard', 'wide', 'full'] as PageWidthMode[]).map((pw) => (
-                      <button
-                        key={pw}
-                        type="button"
-                        className={`pill-btn ${prefs.pageWidth === pw ? 'primary' : 'subtle'}`}
-                        onClick={() => onUpdatePrefs({ pageWidth: pw })}
-                      >
-                        {pw === 'narrow'
-                          ? dict.widthNarrow
-                          : pw === 'standard'
-                          ? dict.widthStandard
-                          : pw === 'wide'
-                          ? dict.widthWide
-                          : dict.widthFull}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </>
+              <AppearanceControls
+                dict={dict}
+                prefs={prefs}
+                mode="full"
+                onUpdatePrefs={onUpdatePrefs}
+              />
             )}
 
             {tab === 'editing' && (
@@ -1514,9 +1406,13 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                       className="pill-btn danger"
                       style={{ height: 34, fontSize: 12.5 }}
                       onClick={async () => {
-                        const next = await api.clearHistory();
-                        setCoreSettings(next);
-                        onToast(dict.historyCleared);
+                        try {
+                          const next = await api.clearHistory();
+                          setCoreSettings(next);
+                          onToast(dict.historyCleared);
+                        } catch (e) {
+                          onToast(e instanceof Error ? e.message : String(e));
+                        }
                       }}
                     >
                       <IconTrash size={14} /> {dict.clearHistoryBtn}
@@ -1549,9 +1445,13 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                       style={{ height: 34, fontSize: 12.5 }}
                       disabled={(libraryInfo?.trashCount ?? 0) === 0}
                       onClick={async () => {
-                        await api.emptyTrash();
-                        onRefreshLibrary();
-                        onToast(dict.trashCleared);
+                        try {
+                          await api.emptyTrash();
+                          onRefreshLibrary();
+                          onToast(dict.trashCleared);
+                        } catch (e) {
+                          onToast(e instanceof Error ? e.message : String(e));
+                        }
                       }}
                     >
                       <IconTrash size={14} /> {dict.emptyTrash}
@@ -1614,9 +1514,13 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                         type="button"
                         className="pill-btn subtle"
                         onClick={async () => {
-                          await api.importGuides(true);
-                          onRefreshLibrary();
-                          onToast(dict.guidesImported);
+                          try {
+                            await api.importGuides(true);
+                            onRefreshLibrary();
+                            onToast(dict.guidesImported);
+                          } catch (e) {
+                            onToast(e instanceof Error ? e.message : String(e));
+                          }
                         }}
                       >
                         {dict.importGuidesZh}
@@ -1625,9 +1529,13 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                         type="button"
                         className="pill-btn subtle"
                         onClick={async () => {
-                          await api.importGuides(false);
-                          onRefreshLibrary();
-                          onToast(dict.guidesImported);
+                          try {
+                            await api.importGuides(false);
+                            onRefreshLibrary();
+                            onToast(dict.guidesImported);
+                          } catch (e) {
+                            onToast(e instanceof Error ? e.message : String(e));
+                          }
                         }}
                       >
                         {dict.importGuidesEn}
@@ -1644,7 +1552,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                   />
                   <h3 style={{ margin: '10px 0 2px', fontSize: 19, fontWeight: 720 }}>{dict.appName}</h3>
                   <div style={{ fontSize: 13, color: 'var(--ink-muted)' }}>
-                    v{env?.versionName || '0.0.8'}
+                    v{env?.versionName || '0.0.9'}
                   </div>
                 </div>
               </>

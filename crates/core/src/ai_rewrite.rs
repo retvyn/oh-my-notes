@@ -1,11 +1,12 @@
+use crate::clipper::url as net_url;
 use crate::diff::{self as line_diff, Kind as LineKind};
 use crate::editor::core::{Core, DropPlace, Pos, Selection, TITLE};
 use crate::model::{Block, BlockId};
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -60,40 +61,66 @@ impl AiProtocol {
     }
 }
 
-fn default_profile_id() -> String {
-    "openai".into()
+pub const PRESETS: [(&str, &str, AiProtocol, &str, &str); 6] = [
+    ("openai", "OpenAI", AiProtocol::OpenAi, "https://api.openai.com/v1", "gpt-4o-mini"),
+    ("anthropic", "Anthropic Claude", AiProtocol::Anthropic, "https://api.anthropic.com", "claude-sonnet-4-20250514"),
+    ("gemini", "Google Gemini", AiProtocol::Gemini, "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash"),
+    ("deepseek", "DeepSeek", AiProtocol::OpenAi, "https://api.deepseek.com/v1", "deepseek-chat"),
+    ("ollama", "Ollama (Local)", AiProtocol::OpenAi, "http://localhost:11434/v1", "qwen2.5:7b"),
+    ("lm-studio", "LM Studio (Local)", AiProtocol::OpenAi, "http://127.0.0.1:1234/v1", "local-model"),
+];
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct AiProfileDe {
+    id: String,
+    name: String,
+    protocol: AiProtocol,
+    base_url: String,
+    model: String,
+    api_key: String,
+    enabled: bool,
 }
-fn default_profile_name() -> String {
-    "OpenAI".into()
+
+impl Default for AiProfileDe {
+    fn default() -> Self {
+        let (id, name, protocol, base_url, model) = PRESETS[0];
+        AiProfileDe {
+            id: id.into(),
+            name: name.into(),
+            protocol,
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key: String::new(),
+            enabled: true,
+        }
+    }
 }
-fn default_profile_protocol() -> AiProtocol {
-    AiProtocol::OpenAi
-}
-fn default_profile_base_url() -> String {
-    AiProtocol::OpenAi.default_base_url().into()
-}
-fn default_profile_model() -> String {
-    AiProtocol::OpenAi.default_model().into()
-}
-fn default_profile_enabled() -> bool {
-    true
+
+impl From<AiProfileDe> for AiProfile {
+    fn from(de: AiProfileDe) -> Self {
+        AiProfile {
+            id: de.id,
+            name: de.name,
+            protocol: de.protocol,
+            base_url: de.base_url,
+            model: de.model,
+            api_key: de.api_key,
+            enabled: de.enabled,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "AiProfileDe")]
 pub struct AiProfile {
-    #[serde(default = "default_profile_id")]
     pub id: String,
-    #[serde(default = "default_profile_name")]
     pub name: String,
-    #[serde(default = "default_profile_protocol")]
     pub protocol: AiProtocol,
-    #[serde(default = "default_profile_base_url")]
     pub base_url: String,
-    #[serde(default = "default_profile_model")]
     pub model: String,
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub api_key: String,
-    #[serde(default = "default_profile_enabled")]
     pub enabled: bool,
 }
 
@@ -125,77 +152,25 @@ impl fmt::Debug for AiProfile {
 }
 
 impl AiProfile {
-    pub fn preset_openai() -> Self {
+    pub fn from_preset(idx: usize) -> Self {
+        let (id, name, protocol, base_url, model) = PRESETS[idx];
         AiProfile {
-            id: "openai".into(),
-            name: "OpenAI".into(),
-            protocol: AiProtocol::OpenAi,
-            base_url: AiProtocol::OpenAi.default_base_url().into(),
-            model: AiProtocol::OpenAi.default_model().into(),
+            id: id.into(),
+            name: name.into(),
+            protocol,
+            base_url: base_url.into(),
+            model: model.into(),
             api_key: String::new(),
             enabled: true,
         }
     }
 
-    pub fn preset_anthropic() -> Self {
-        AiProfile {
-            id: "anthropic".into(),
-            name: "Anthropic Claude".into(),
-            protocol: AiProtocol::Anthropic,
-            base_url: AiProtocol::Anthropic.default_base_url().into(),
-            model: AiProtocol::Anthropic.default_model().into(),
-            api_key: String::new(),
-            enabled: true,
-        }
-    }
-
-    pub fn preset_gemini() -> Self {
-        AiProfile {
-            id: "gemini".into(),
-            name: "Google Gemini".into(),
-            protocol: AiProtocol::Gemini,
-            base_url: AiProtocol::Gemini.default_base_url().into(),
-            model: AiProtocol::Gemini.default_model().into(),
-            api_key: String::new(),
-            enabled: true,
-        }
-    }
-
-    pub fn preset_deepseek() -> Self {
-        AiProfile {
-            id: "deepseek".into(),
-            name: "DeepSeek".into(),
-            protocol: AiProtocol::OpenAi,
-            base_url: "https://api.deepseek.com/v1".into(),
-            model: "deepseek-chat".into(),
-            api_key: String::new(),
-            enabled: true,
-        }
-    }
-
-    pub fn preset_ollama() -> Self {
-        AiProfile {
-            id: "ollama".into(),
-            name: "Ollama (Local)".into(),
-            protocol: AiProtocol::OpenAi,
-            base_url: "http://localhost:11434/v1".into(),
-            model: "qwen2.5:7b".into(),
-            api_key: String::new(),
-            enabled: true,
-        }
-    }
-
-    pub fn preset_lm_studio() -> Self {
-        AiProfile {
-            id: "lm-studio".into(),
-            name: "LM Studio (Local)".into(),
-            protocol: AiProtocol::OpenAi,
-            base_url: "http://127.0.0.1:1234/v1".into(),
-            model: "local-model".into(),
-            api_key: String::new(),
-            enabled: true,
-        }
-    }
+    pub fn preset_openai() -> Self { Self::from_preset(0) }
+    pub fn preset_anthropic() -> Self { Self::from_preset(1) }
+    pub fn preset_gemini() -> Self { Self::from_preset(2) }
+    pub fn preset_deepseek() -> Self { Self::from_preset(3) }
+    pub fn preset_ollama() -> Self { Self::from_preset(4) }
+    pub fn preset_lm_studio() -> Self { Self::from_preset(5) }
 
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         self.api_key = key.into();
@@ -251,28 +226,24 @@ impl AiConfig {
         if !self.enabled {
             return None;
         }
-        if let Some(id) = &self.active_profile_id
-            && let Some(p) = self.profiles.iter().find(|p| p.id == *id && p.enabled)
-        {
-            return Some(p);
-        }
-        self.profiles.iter().find(|p| p.enabled)
+        self.active_profile_id
+            .as_deref()
+            .and_then(|id| self.profiles.iter().find(|p| p.id == id && p.enabled))
+            .or_else(|| self.profiles.iter().find(|p| p.enabled))
     }
 
     pub fn selected_profile(&self) -> Option<&AiProfile> {
-        if let Some(id) = &self.active_profile_id
-            && let Some(p) = self.profiles.iter().find(|p| p.id == *id)
-        {
-            return Some(p);
-        }
-        self.profiles.first()
+        self.active_profile_id
+            .as_deref()
+            .and_then(|id| self.profiles.iter().find(|p| p.id == id))
+            .or_else(|| self.profiles.first())
     }
 
     pub fn selected_profile_mut(&mut self) -> Option<&mut AiProfile> {
         let idx = self
             .active_profile_id
-            .as_ref()
-            .and_then(|id| self.profiles.iter().position(|p| p.id == *id))
+            .as_deref()
+            .and_then(|id| self.profiles.iter().position(|p| p.id == id))
             .or_else(|| (!self.profiles.is_empty()).then_some(0))?;
         self.profiles.get_mut(idx)
     }
@@ -338,11 +309,7 @@ impl AiConfigStore {
 
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     fn keychain_entry(&self, profile_id: &str) -> Option<keyring::Entry> {
-        if self.keychain {
-            keyring::Entry::new(KEYCHAIN_SERVICE, profile_id).ok()
-        } else {
-            None
-        }
+        self.keychain.then(|| keyring::Entry::new(KEYCHAIN_SERVICE, profile_id).ok()).flatten()
     }
 
     #[cfg(any(target_family = "wasm", target_os = "ios", target_os = "android"))]
@@ -424,15 +391,9 @@ impl AiConfigStore {
 struct NoKeychain;
 #[cfg(any(target_family = "wasm", target_os = "ios", target_os = "android"))]
 impl NoKeychain {
-    fn get_password(&self) -> anyhow::Result<String> {
-        anyhow::bail!("no keychain")
-    }
-    fn set_password(&self, _: &str) -> anyhow::Result<()> {
-        anyhow::bail!("no keychain")
-    }
-    fn delete_credential(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
+    fn get_password(&self) -> anyhow::Result<String> { anyhow::bail!("no keychain") }
+    fn set_password(&self, _: &str) -> anyhow::Result<()> { anyhow::bail!("no keychain") }
+    fn delete_credential(&self) -> anyhow::Result<()> { Ok(()) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -496,160 +457,58 @@ impl ValidatedUrl {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" {
-        return true;
-    }
-    if let Ok(ip) = lower.parse::<Ipv4Addr>() {
-        return ip.is_loopback();
-    }
-    let bare = lower.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&lower);
-    if let Ok(ip) = bare.parse::<Ipv6Addr>() {
-        return ip.is_loopback();
-    }
-    false
-}
-
-fn is_blocked_ssrf_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    if let Ok(ip) = lower.parse::<Ipv4Addr>() {
-        return ip.is_unspecified() || ip.is_link_local() || ip.is_broadcast() || ip.is_multicast();
-    }
-    let bare = lower.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&lower);
-    if let Ok(ip) = bare.parse::<Ipv6Addr>() {
-        if ip.is_unspecified() || ip.is_multicast() {
-            return true;
-        }
-        let segs = ip.segments();
-        let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-        let is_aws_meta = segs[0] == 0xfd00 && segs[1] == 0x0ec2 && segs[7] == 0x0254;
-        if let Some(v4) = ip.to_ipv4_mapped()
-            && (v4.is_unspecified() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast())
-        {
-            return true;
-        }
-        return is_link_local || is_aws_meta;
-    }
-    false
-}
-
-fn parse_authority(authority: &str) -> Result<(String, Option<u16>), AiError> {
-    if authority.is_empty() {
-        return Err(AiError::InsecureUrl("missing host".into()));
-    }
-    if authority.contains('@') {
-        return Err(AiError::InsecureUrl("credentials in URL authority are not allowed".into()));
-    }
-    if authority.starts_with('[') {
-        let Some(end) = authority.find(']') else {
-            return Err(AiError::InsecureUrl("unterminated IPv6 host".into()));
-        };
-        let host = &authority[..=end];
-        let bare = &authority[1..end];
-        if bare.parse::<Ipv6Addr>().is_err() {
-            return Err(AiError::InsecureUrl("invalid IPv6 address".into()));
-        }
-        let rest = &authority[end + 1..];
-        let port = if rest.is_empty() {
-            None
-        } else if let Some(p) = rest.strip_prefix(':') {
-            let parsed = p.parse::<u16>().map_err(|_| AiError::InsecureUrl("invalid port".into()))?;
-            if parsed == 0 {
-                return Err(AiError::InsecureUrl("port 0 is not allowed".into()));
-            }
-            Some(parsed)
-        } else {
-            return Err(AiError::InsecureUrl("malformed host authority".into()));
-        };
-        return Ok((host.to_ascii_lowercase(), port));
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => {
-            if h.contains(':') {
-                return Err(AiError::InsecureUrl("IPv6 literals must be bracketed".into()));
-            }
-            let parsed = p.parse::<u16>().map_err(|_| AiError::InsecureUrl("invalid port".into()))?;
-            if parsed == 0 {
-                return Err(AiError::InsecureUrl("port 0 is not allowed".into()));
-            }
-            (h, Some(parsed))
-        }
-        None => (authority, None),
-    };
-    if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-        || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-    {
-        return Err(AiError::InsecureUrl("invalid host name".into()));
-    }
-    Ok((host.to_ascii_lowercase(), port))
-}
-
 pub fn validate_endpoint_url(raw: &str) -> Result<ValidatedUrl, AiError> {
-    validate_url_internal(raw, false)
+    validate_url_internal(raw, false, true)
 }
 
-fn validate_url_internal(raw: &str, allow_query: bool) -> Result<ValidatedUrl, AiError> {
+fn validate_url_internal(raw: &str, allow_query: bool, allow_local: bool) -> Result<ValidatedUrl, AiError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(AiError::InsecureUrl("URL must not be empty".into()));
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('\\')
+    {
+        return Err(AiError::InsecureUrl("invalid endpoint URL".into()));
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(AiError::InsecureUrl("URL contains whitespace or control characters".into()));
-    }
-    if trimmed.contains('#') {
+    let parsed = net_url::parse_http_url(trimmed).map_err(AiError::InsecureUrl)?;
+    if parsed.fragment.is_some() {
         return Err(AiError::InsecureUrl("URL fragments are not allowed".into()));
     }
-    if !allow_query && trimmed.contains('?') {
+    if !allow_query && parsed.query.is_some() {
         return Err(AiError::InsecureUrl("base URL must not contain query parameters".into()));
     }
-    let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
-        return Err(AiError::InsecureUrl("URL must specify https:// or local http:// scheme".into()));
-    };
-    let scheme = raw_scheme.to_ascii_lowercase();
-    let is_https = match scheme.as_str() {
-        "https" => true,
-        "http" => false,
-        _ => return Err(AiError::InsecureUrl(format!("unsupported scheme '{scheme}'"))),
-    };
-    let split_idx = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = &rest[..split_idx];
-    let tail = &rest[split_idx..];
-    if tail.contains('\\') {
-        return Err(AiError::InsecureUrl("backslashes are not allowed in URL".into()));
+    let bare = parsed.host_for_connect();
+    let is_loopback = bare == "localhost" || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if is_loopback {
+        if !allow_local {
+            return Err(AiError::InsecureUrl(format!("blocked loopback host '{bare}'")));
+        }
+    } else {
+        net_url::validate_fetch_url(trimmed, false).map_err(AiError::InsecureUrl)?;
+        if bare.parse::<IpAddr>().is_ok_and(net_url::is_forbidden_ip) {
+            return Err(AiError::InsecureUrl(format!("host '{bare}' is blocked")));
+        }
     }
-    let (host, port) = parse_authority(authority)?;
-    if is_blocked_ssrf_host(&host) {
-        return Err(AiError::InsecureUrl(format!("host '{host}' is blocked")));
-    }
-    let is_loopback = is_loopback_host(&host);
+    let is_https = parsed.scheme == "https";
     if !is_https && !is_loopback {
         return Err(AiError::InsecureUrl(format!(
-            "plain HTTP is only allowed for localhost/127.0.0.1/[::1], got '{host}'"
+            "plain HTTP is only allowed for localhost/127.0.0.1/[::1], got '{bare}'"
         )));
     }
-    let (path_part, query_part) = match tail.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (tail, None),
-    };
-    let clean_path = if path_part.is_empty() || path_part == "/" {
+    let clean_path = if parsed.path == "/" {
         String::new()
     } else {
-        path_part.trim_end_matches('/').to_string()
+        parsed.path.trim_end_matches('/').to_string()
     };
-    let port_str = port.map(|p| format!(":{p}")).unwrap_or_default();
-    let normalized = match query_part {
-        Some(q) => format!("{scheme}://{host}{port_str}{clean_path}?{q}"),
-        None => format!("{scheme}://{host}{port_str}{clean_path}"),
-    };
+    let mut normalized = format!("{}{clean_path}", parsed.origin());
+    if let Some(q) = &parsed.query {
+        normalized.push('?');
+        normalized.push_str(q);
+    }
     Ok(ValidatedUrl {
         normalized,
-        scheme,
-        host,
-        port,
+        scheme: parsed.scheme,
+        host: parsed.host,
+        port: parsed.port,
         path: clean_path,
         is_https,
         is_loopback,
@@ -667,17 +526,15 @@ pub fn validate_redirect(from: &ValidatedUrl, location: &str) -> Result<Validate
     } else {
         loc.to_string()
     };
-    let next = validate_url_internal(&resolved, true).map_err(|e| AiError::RedirectRejected(e.to_string()))?;
+    let next = validate_url_internal(&resolved, true, from.is_loopback)
+        .map_err(|e| AiError::RedirectRejected(e.to_string()))?;
     if from.is_https && !next.is_https {
         return Err(AiError::RedirectRejected("HTTPS to HTTP downgrade is forbidden".into()));
-    }
-    if !from.is_loopback && next.is_loopback {
-        return Err(AiError::RedirectRejected("remote endpoint cannot redirect to loopback".into()));
     }
     Ok(next)
 }
 
-pub fn build_endpoint_url(profile: &AiProfile, stream: bool) -> Result<ValidatedUrl, AiError> {
+pub fn build_endpoint_url(profile: &AiProfile) -> Result<ValidatedUrl, AiError> {
     let base = validate_endpoint_url(&profile.base_url)?;
     let model = profile.model.trim();
     if model.is_empty() {
@@ -711,7 +568,7 @@ pub fn build_endpoint_url(profile: &AiProfile, stream: bool) -> Result<Validated
                 if clean_model.contains(['/', '?', '#', ' ', '\\']) {
                     return Err(AiError::InvalidConfig("model name contains invalid path characters".into()));
                 }
-                let action = if stream { "streamGenerateContent?alt=sse" } else { "generateContent" };
+                let action = "streamGenerateContent?alt=sse";
                 if root.ends_with("/v1beta") || root.ends_with("/v1") {
                     format!("{root}/models/{clean_model}:{action}")
                 } else {
@@ -720,7 +577,7 @@ pub fn build_endpoint_url(profile: &AiProfile, stream: bool) -> Result<Validated
             }
         }
     };
-    validate_url_internal(&full, true)
+    validate_url_internal(&full, true, base.is_loopback)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -729,14 +586,9 @@ pub enum Tone {
     Casual,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TranslateTarget {
     AutoZhEn,
-    Chinese,
-    English,
-    Japanese,
-    Korean,
-    Custom(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -773,11 +625,6 @@ impl RewriteAction {
             RewriteAction::Expand => "扩写丰富",
             RewriteAction::Summarize => "总结要点",
             RewriteAction::Translate(TranslateTarget::AutoZhEn) => "中↔英翻译",
-            RewriteAction::Translate(TranslateTarget::Chinese) => "译为中文",
-            RewriteAction::Translate(TranslateTarget::English) => "译为英文",
-            RewriteAction::Translate(TranslateTarget::Japanese) => "译为日文",
-            RewriteAction::Translate(TranslateTarget::Korean) => "译为韩文",
-            RewriteAction::Translate(TranslateTarget::Custom(_)) => "翻译",
             RewriteAction::ChangeTone(Tone::Professional) => "专业语气",
             RewriteAction::ChangeTone(Tone::Casual) => "轻松语气",
             RewriteAction::Custom(_) => "自定义指令",
@@ -792,11 +639,6 @@ impl RewriteAction {
             RewriteAction::Expand => "Expand",
             RewriteAction::Summarize => "Summarize",
             RewriteAction::Translate(TranslateTarget::AutoZhEn) => "Translate ZH↔EN",
-            RewriteAction::Translate(TranslateTarget::Chinese) => "To Chinese",
-            RewriteAction::Translate(TranslateTarget::English) => "To English",
-            RewriteAction::Translate(TranslateTarget::Japanese) => "To Japanese",
-            RewriteAction::Translate(TranslateTarget::Korean) => "To Korean",
-            RewriteAction::Translate(TranslateTarget::Custom(_)) => "Translate",
             RewriteAction::ChangeTone(Tone::Professional) => "Professional",
             RewriteAction::ChangeTone(Tone::Casual) => "Casual",
             RewriteAction::Custom(_) => "Custom",
@@ -810,7 +652,6 @@ pub struct RewriteRequest {
     pub action: RewriteAction,
     pub context_before: Option<String>,
     pub context_after: Option<String>,
-    pub preserve_markdown: bool,
 }
 
 impl RewriteRequest {
@@ -820,7 +661,6 @@ impl RewriteRequest {
             action,
             context_before: None,
             context_after: None,
-            preserve_markdown: true,
         }
     }
 }
@@ -844,8 +684,7 @@ fn is_cjk_char(c: char) -> bool {
 }
 
 fn contains_majority_cjk(text: &str) -> bool {
-    let mut cjk = 0usize;
-    let mut latin = 0usize;
+    let (mut cjk, mut latin) = (0usize, 0usize);
     for c in text.chars() {
         if is_cjk_char(c) {
             cjk += 1;
@@ -861,99 +700,72 @@ fn truncate_tail_chars(s: &str, max_chars: usize) -> &str {
     if count <= max_chars {
         return s;
     }
-    let skip = count - max_chars;
-    s.char_indices().nth(skip).map_or("", |(idx, _)| &s[idx..])
+    s.char_indices().nth(count - max_chars).map_or("", |(idx, _)| &s[idx..])
 }
 
 fn truncate_head_chars(s: &str, max_chars: usize) -> &str {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => &s[..idx],
-        None => s,
-    }
+    s.char_indices().nth(max_chars).map_or(s, |(idx, _)| &s[..idx])
 }
 
 pub fn build_prompt(req: &RewriteRequest) -> Result<PromptMessages, AiError> {
     if req.selection.trim().is_empty() {
         return Err(AiError::EmptySelection);
     }
-    let directive = match &req.action {
-        RewriteAction::Polish => {
-            "Polish and improve the writing for clarity, flow, and natural phrasing while preserving the original meaning and language.".to_string()
-        }
-        RewriteAction::FixGrammar => {
-            "Fix spelling, grammar, punctuation, and awkward phrasing with minimal changes to tone, structure, and meaning.".to_string()
-        }
-        RewriteAction::Concise => {
-            "Make the text significantly more concise and direct while retaining all essential information and original language.".to_string()
-        }
-        RewriteAction::Expand => {
-            "Expand and enrich the text with helpful clarity, supporting detail, and smooth transitions while staying faithful to the original intent and language.".to_string()
-        }
-        RewriteAction::Summarize => {
-            "Summarize the key points clearly and concisely in the same language as the input.".to_string()
-        }
-        RewriteAction::Translate(target) => match target {
-            TranslateTarget::AutoZhEn => {
-                if contains_majority_cjk(&req.selection) {
-                    "Translate the text into natural, idiomatic English.".to_string()
-                } else {
-                    "Translate the text into natural, idiomatic Simplified Chinese.".to_string()
-                }
-            }
-            TranslateTarget::Chinese => "Translate the text into natural, idiomatic Simplified Chinese.".to_string(),
-            TranslateTarget::English => "Translate the text into natural, idiomatic English.".to_string(),
-            TranslateTarget::Japanese => "Translate the text into natural, idiomatic Japanese.".to_string(),
-            TranslateTarget::Korean => "Translate the text into natural, idiomatic Korean.".to_string(),
-            TranslateTarget::Custom(lang) => {
-                let l = lang.trim();
-                if l.is_empty() {
-                    return Err(AiError::EmptyInstruction);
-                }
-                format!("Translate the text into natural, idiomatic {l}.")
-            }
-        },
-        RewriteAction::ChangeTone(Tone::Professional) => {
-            "Rewrite the text in a clear, polished, professional tone while keeping the same meaning and language.".to_string()
-        }
-        RewriteAction::ChangeTone(Tone::Casual) => {
-            "Rewrite the text in a friendly, relaxed, conversational tone while keeping the same meaning and language.".to_string()
-        }
+    let directive: Cow<'_, str> = match &req.action {
+        RewriteAction::Polish => Cow::Borrowed(
+            "Polish and improve the writing for clarity, flow, and natural phrasing while preserving the original meaning and language.",
+        ),
+        RewriteAction::FixGrammar => Cow::Borrowed(
+            "Fix spelling, grammar, punctuation, and awkward phrasing with minimal changes to tone, structure, and meaning.",
+        ),
+        RewriteAction::Concise => Cow::Borrowed(
+            "Make the text significantly more concise and direct while retaining all essential information and original language.",
+        ),
+        RewriteAction::Expand => Cow::Borrowed(
+            "Expand and enrich the text with helpful clarity, supporting detail, and smooth transitions while staying faithful to the original intent and language.",
+        ),
+        RewriteAction::Summarize => Cow::Borrowed(
+            "Summarize the key points clearly and concisely in the same language as the input.",
+        ),
+        RewriteAction::Translate(TranslateTarget::AutoZhEn) => Cow::Borrowed(if contains_majority_cjk(&req.selection) {
+            "Translate the text into natural, idiomatic English."
+        } else {
+            "Translate the text into natural, idiomatic Simplified Chinese."
+        }),
+        RewriteAction::ChangeTone(Tone::Professional) => Cow::Borrowed(
+            "Rewrite the text in a clear, polished, professional tone while keeping the same meaning and language.",
+        ),
+        RewriteAction::ChangeTone(Tone::Casual) => Cow::Borrowed(
+            "Rewrite the text in a friendly, relaxed, conversational tone while keeping the same meaning and language.",
+        ),
         RewriteAction::Custom(instr) => {
             let trimmed = instr.trim();
             if trimmed.is_empty() {
                 return Err(AiError::EmptyInstruction);
             }
-            format!("Follow this user instruction strictly: {trimmed}")
+            Cow::Owned(format!("Follow this user instruction strictly: {trimmed}"))
         }
     };
 
-    let markdown_rule = if req.preserve_markdown {
-        "Preserve existing Markdown formatting, links, inline code, and math expressions unless the instruction asks to change structure."
-    } else {
-        "Return clean plain text without adding Markdown syntax."
-    };
-
-    let system = format!(
-        "You are an inline writing assistant inside a local-first notes editor. \
+    let system = "You are an inline writing assistant inside a local-first notes editor. \
          Output ONLY the rewritten replacement for the content inside <selection>...</selection>. \
          Do not include greetings, explanations, quotes, or wrapping code fences around your answer. \
-         Never repeat content from <context_before> or <context_after>. {markdown_rule}"
-    );
+         Never repeat content from <context_before> or <context_after>. \
+         Preserve existing Markdown formatting, links, inline code, and math expressions unless the instruction asks to change structure."
+        .to_string();
 
     let mut user = format!("Task: {directive}\n");
     if let Some(before) = req.context_before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let clip = truncate_tail_chars(before, MAX_CONTEXT_CHARS);
         user.push_str("\n<context_before>\n");
-        user.push_str(clip);
+        user.push_str(truncate_tail_chars(before, MAX_CONTEXT_CHARS));
         user.push_str("\n</context_before>\n");
     }
     user.push_str("\n<selection>\n");
     user.push_str(&req.selection);
     user.push_str("\n</selection>\n");
     if let Some(after) = req.context_after.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let clip = truncate_head_chars(after, MAX_CONTEXT_CHARS);
         user.push_str("\n<context_after>\n");
-        user.push_str(clip);
+        user.push_str(truncate_head_chars(after, MAX_CONTEXT_CHARS));
         user.push_str("\n</context_after>\n");
     }
 
@@ -971,24 +783,24 @@ pub fn build_provider_request(
     profile: &AiProfile,
     config: &AiConfig,
     messages: &PromptMessages,
-    stream: bool,
 ) -> Result<PreparedHttpRequest, AiError> {
     profile.validate()?;
-    let url = build_endpoint_url(profile, stream)?;
+    let url = build_endpoint_url(profile)?;
     let temp = config.temperature.map(|t| t.clamp(0.0, 2.0));
     let max_tokens = config.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).clamp(1, 32768);
-    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-    if stream {
-        headers.push(("Accept".to_string(), "text/event-stream".to_string()));
-    }
+    let mut headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("Accept".to_string(), "text/event-stream".to_string()),
+    ];
+    let key = profile.api_key.trim();
     let body_value = match profile.protocol {
         AiProtocol::OpenAi => {
-            if !profile.api_key.trim().is_empty() {
-                headers.push(("Authorization".into(), format!("Bearer {}", profile.api_key.trim())));
+            if !key.is_empty() {
+                headers.push(("Authorization".into(), format!("Bearer {key}")));
             }
             let mut obj = serde_json::json!({
                 "model": profile.model.trim(),
-                "stream": stream,
+                "stream": true,
                 "messages": [
                     { "role": "system", "content": messages.system },
                     { "role": "user", "content": messages.user }
@@ -1003,18 +815,16 @@ pub fn build_provider_request(
             obj
         }
         AiProtocol::Anthropic => {
-            if !profile.api_key.trim().is_empty() {
-                headers.push(("x-api-key".into(), profile.api_key.trim().to_string()));
+            if !key.is_empty() {
+                headers.push(("x-api-key".into(), key.to_string()));
             }
             headers.push(("anthropic-version".into(), ANTHROPIC_VERSION.into()));
             let mut obj = serde_json::json!({
                 "model": profile.model.trim(),
                 "max_tokens": max_tokens,
-                "stream": stream,
+                "stream": true,
                 "system": messages.system,
-                "messages": [
-                    { "role": "user", "content": messages.user }
-                ]
+                "messages": [{ "role": "user", "content": messages.user }]
             });
             if let Some(t) = temp {
                 obj["temperature"] = serde_json::json!(t.clamp(0.0, 1.0));
@@ -1022,25 +832,17 @@ pub fn build_provider_request(
             obj
         }
         AiProtocol::Gemini => {
-            if !profile.api_key.trim().is_empty() {
-                headers.push(("x-goog-api-key".into(), profile.api_key.trim().to_string()));
+            if !key.is_empty() {
+                headers.push(("x-goog-api-key".into(), key.to_string()));
             }
-            let mut gen_cfg = serde_json::Map::new();
+            let mut gen_cfg = serde_json::json!({ "maxOutputTokens": max_tokens });
             if let Some(t) = temp {
-                gen_cfg.insert("temperature".into(), serde_json::json!(t));
+                gen_cfg["temperature"] = serde_json::json!(t);
             }
-            gen_cfg.insert("maxOutputTokens".into(), serde_json::json!(max_tokens));
             serde_json::json!({
-                "systemInstruction": {
-                    "parts": [{ "text": messages.system }]
-                },
-                "contents": [
-                    {
-                        "role": "user",
-                        "parts": [{ "text": messages.user }]
-                    }
-                ],
-                "generationConfig": serde_json::Value::Object(gen_cfg)
+                "systemInstruction": { "parts": [{ "text": messages.system }] },
+                "contents": [{ "role": "user", "parts": [{ "text": messages.user }] }],
+                "generationConfig": gen_cfg
             })
         }
     };
@@ -1056,6 +858,100 @@ pub enum SseEvent {
     Error(String),
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ErrBody {
+    Obj { message: Option<String> },
+    Str(String),
+    Other(serde::de::IgnoredAny),
+}
+
+impl ErrBody {
+    fn into_message(self, fallback: &str) -> String {
+        match self {
+            Self::Obj { message: Some(m) } => m,
+            Self::Str(s) => s,
+            _ => fallback.to_string(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenAiChunk<'a> {
+    error: Option<ErrBody>,
+    #[serde(default, borrow)]
+    choices: Vec<OpenAiChoice<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChoice<'a> {
+    #[serde(borrow)]
+    delta: Option<OpenAiContent<'a>>,
+    #[serde(borrow)]
+    message: Option<OpenAiContent<'a>>,
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiContent<'a> {
+    #[serde(borrow)]
+    content: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicChunk<'a> {
+    #[serde(rename = "type", borrow)]
+    ty: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    delta: Option<AnthropicText<'a>>,
+    #[serde(default, borrow)]
+    content: Vec<AnthropicText<'a>>,
+    error: Option<ErrBody>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicText<'a> {
+    #[serde(rename = "type", borrow)]
+    ty: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiChunk<'a> {
+    error: Option<ErrBody>,
+    #[serde(default, borrow)]
+    candidates: Vec<GeminiCandidate<'a>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiCandidate<'a> {
+    #[serde(borrow)]
+    content: Option<GeminiContent<'a>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiContent<'a> {
+    #[serde(default, borrow)]
+    parts: Vec<GeminiPart<'a>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiPart<'a> {
+    #[serde(default)]
+    thought: bool,
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct HttpErrBody {
+    error: Option<ErrBody>,
+    message: Option<String>,
+    detail: Option<String>,
+}
+
 pub fn parse_openai_sse_data(data: &str) -> Result<SseEvent, AiError> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
@@ -1064,30 +960,20 @@ pub fn parse_openai_sse_data(data: &str) -> Result<SseEvent, AiError> {
     if trimmed == "[DONE]" {
         return Ok(SseEvent::Done);
     }
-    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| AiError::Parse(e.to_string()))?;
-    if let Some(err) = val.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| err.to_string());
-        return Ok(SseEvent::Error(msg));
+    let chunk: OpenAiChunk<'_> = serde_json::from_str(trimmed).map_err(|e| AiError::Parse(e.to_string()))?;
+    if let Some(err) = chunk.error {
+        return Ok(SseEvent::Error(err.into_message(trimmed)));
     }
-    if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
-        if let Some(text) = choice.get("delta").and_then(|d| d.get("content")).and_then(|c| c.as_str())
-            && !text.is_empty()
+    if let Some(choice) = chunk.choices.into_iter().next() {
+        let text = choice
+            .delta
+            .and_then(|d| d.content)
+            .or_else(|| choice.message.and_then(|m| m.content))
+            .or(choice.text);
+        if let Some(t) = text
+            && !t.is_empty()
         {
-            return Ok(SseEvent::Delta(text.to_string()));
-        }
-        if let Some(text) = choice.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_str())
-            && !text.is_empty()
-        {
-            return Ok(SseEvent::Delta(text.to_string()));
-        }
-        if let Some(text) = choice.get("text").and_then(|c| c.as_str())
-            && !text.is_empty()
-        {
-            return Ok(SseEvent::Delta(text.to_string()));
+            return Ok(SseEvent::Delta(t.into_owned()));
         }
     }
     Ok(SseEvent::Ignore)
@@ -1101,81 +987,51 @@ pub fn parse_anthropic_sse_data(event_name: Option<&str>, data: &str) -> Result<
     if event_name == Some("message_stop") {
         return Ok(SseEvent::Done);
     }
-    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| AiError::Parse(e.to_string()))?;
-    let ty = val.get("type").and_then(|v| v.as_str()).or(event_name);
-    match ty {
+    let chunk: AnthropicChunk<'_> = serde_json::from_str(trimmed).map_err(|e| AiError::Parse(e.to_string()))?;
+    match chunk.ty.as_deref().or(event_name) {
         Some("content_block_delta") => {
-            if let Some(delta) = val.get("delta") {
-                let kind = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if (kind == "text_delta" || kind.is_empty())
-                    && let Some(text) = delta.get("text").and_then(|v| v.as_str())
-                    && !text.is_empty()
-                {
-                    return Ok(SseEvent::Delta(text.to_string()));
-                }
+            if let Some(d) = chunk.delta
+                && matches!(d.ty.as_deref(), None | Some("") | Some("text_delta"))
+                && let Some(t) = d.text
+                && !t.is_empty()
+            {
+                return Ok(SseEvent::Delta(t.into_owned()));
             }
             Ok(SseEvent::Ignore)
         }
         Some("message_stop") => Ok(SseEvent::Done),
-        Some("error") => {
-            let msg = val
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| trimmed.to_string());
-            Ok(SseEvent::Error(msg))
-        }
+        Some("error") => Ok(SseEvent::Error(
+            chunk.error.map_or_else(|| trimmed.to_string(), |e| e.into_message(trimmed)),
+        )),
         Some("message") => {
-            if let Some(parts) = val.get("content").and_then(|c| c.as_array()) {
-                let mut combined = String::new();
-                for part in parts {
-                    if part.get("type").and_then(|v| v.as_str()) == Some("text")
-                        && let Some(t) = part.get("text").and_then(|v| v.as_str())
-                    {
-                        combined.push_str(t);
-                    }
-                }
-                if !combined.is_empty() {
-                    return Ok(SseEvent::Delta(combined));
+            let mut combined = String::new();
+            for part in chunk.content {
+                if part.ty.as_deref() == Some("text")
+                    && let Some(t) = part.text
+                {
+                    combined.push_str(&t);
                 }
             }
-            Ok(SseEvent::Ignore)
+            Ok(if combined.is_empty() { SseEvent::Ignore } else { SseEvent::Delta(combined) })
         }
         _ => Ok(SseEvent::Ignore),
     }
 }
 
-fn extract_gemini_text(val: &serde_json::Value) -> Result<Option<String>, String> {
-    if let Some(err) = val.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| err.to_string());
-        return Err(msg);
+fn push_gemini_chunk(chunk: GeminiChunk<'_>, out: &mut String, fallback: &str) -> Result<(), String> {
+    if let Some(err) = chunk.error {
+        return Err(err.into_message(fallback));
     }
-    if let Some(parts) = val
-        .get("candidates")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("content"))
-        .and_then(|c| c.get("parts"))
-        .and_then(|p| p.as_array())
-    {
-        let mut combined = String::new();
+    if let Some(parts) = chunk.candidates.into_iter().next().and_then(|c| c.content).map(|c| c.parts) {
         for part in parts {
-            if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
-                continue;
+            if !part.thought
+                && let Some(t) = part.text
+            {
+                out.push_str(&t);
             }
-            if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                combined.push_str(text);
-            }
-        }
-        if !combined.is_empty() {
-            return Ok(Some(combined));
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 pub fn parse_gemini_sse_data(data: &str) -> Result<SseEvent, AiError> {
@@ -1186,22 +1042,18 @@ pub fn parse_gemini_sse_data(data: &str) -> Result<SseEvent, AiError> {
     if trimmed == "[DONE]" {
         return Ok(SseEvent::Done);
     }
-    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| AiError::Parse(e.to_string()))?;
-    if let Some(arr) = val.as_array() {
-        let mut combined = String::new();
-        for item in arr {
-            match extract_gemini_text(item) {
-                Ok(Some(t)) => combined.push_str(&t),
-                Ok(None) => {}
-                Err(msg) => return Ok(SseEvent::Error(msg)),
-            }
-        }
-        return Ok(if combined.is_empty() { SseEvent::Ignore } else { SseEvent::Delta(combined) });
-    }
-    match extract_gemini_text(&val) {
-        Ok(Some(t)) => Ok(SseEvent::Delta(t)),
-        Ok(None) => Ok(SseEvent::Ignore),
+    let mut combined = String::new();
+    let res = if trimmed.starts_with('[') {
+        let items: Vec<GeminiChunk<'_>> = serde_json::from_str(trimmed).map_err(|e| AiError::Parse(e.to_string()))?;
+        items.into_iter().try_for_each(|c| push_gemini_chunk(c, &mut combined, trimmed))
+    } else {
+        let item: GeminiChunk<'_> = serde_json::from_str(trimmed).map_err(|e| AiError::Parse(e.to_string()))?;
+        push_gemini_chunk(item, &mut combined, trimmed)
+    };
+    match res {
         Err(msg) => Ok(SseEvent::Error(msg)),
+        Ok(()) if combined.is_empty() => Ok(SseEvent::Ignore),
+        Ok(()) => Ok(SseEvent::Delta(combined)),
     }
 }
 
@@ -1248,20 +1100,22 @@ pub fn consume_sse_stream<R: BufRead>(
     let mut full = String::new();
     let mut line_buf = Vec::with_capacity(1024);
     let mut event_name: Option<String> = None;
-    let mut data_lines: Vec<String> = Vec::new();
+    let mut data_buf = String::with_capacity(512);
+    let mut has_data = false;
     let mut non_sse_buf = String::new();
     let mut saw_sse_field = false;
     let mut total_bytes: u64 = 0;
 
-    let flush_event = |ev: &mut Option<String>, data: &mut Vec<String>, out: &mut String, cb: &mut dyn FnMut(&str)| -> Result<bool, AiError> {
-        if data.is_empty() {
+    let flush_event = |ev: &mut Option<String>, buf: &mut String, has: &mut bool, out: &mut String, cb: &mut dyn FnMut(&str)| -> Result<bool, AiError> {
+        if !*has {
             *ev = None;
             return Ok(false);
         }
-        let payload = data.join("\n");
-        data.clear();
+        *has = false;
         let name = ev.take();
-        match parse_protocol_sse(protocol, name.as_deref(), &payload) {
+        let res = parse_protocol_sse(protocol, name.as_deref(), buf);
+        buf.clear();
+        match res {
             Ok(SseEvent::Delta(chunk)) => {
                 out.push_str(&chunk);
                 cb(&chunk);
@@ -1294,12 +1148,12 @@ pub fn consume_sse_stream<R: BufRead>(
         let line = raw_line.trim_end_matches(['\r', '\n']);
 
         if line.is_empty() {
-            if flush_event(&mut event_name, &mut data_lines, &mut full, on_delta)? {
+            if flush_event(&mut event_name, &mut data_buf, &mut has_data, &mut full, on_delta)? {
                 return Ok(full);
             }
             continue;
         }
-        if line.starts_with(':') {
+        if line.starts_with(':') || line.starts_with("id:") || line.starts_with("retry:") {
             saw_sse_field = true;
             continue;
         }
@@ -1310,12 +1164,11 @@ pub fn consume_sse_stream<R: BufRead>(
         }
         if let Some(rest) = line.strip_prefix("data:") {
             saw_sse_field = true;
-            let value = rest.strip_prefix(' ').unwrap_or(rest);
-            data_lines.push(value.to_string());
-            continue;
-        }
-        if line.starts_with("id:") || line.starts_with("retry:") {
-            saw_sse_field = true;
+            if has_data {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            has_data = true;
             continue;
         }
         if !saw_sse_field {
@@ -1327,8 +1180,8 @@ pub fn consume_sse_stream<R: BufRead>(
     if cancel.load(Ordering::Relaxed) {
         return Err(AiError::Cancelled);
     }
-    if !data_lines.is_empty() {
-        let _ = flush_event(&mut event_name, &mut data_lines, &mut full, on_delta)?;
+    if has_data {
+        let _ = flush_event(&mut event_name, &mut data_buf, &mut has_data, &mut full, on_delta)?;
         return Ok(full);
     }
     if !saw_sse_field && !non_sse_buf.trim().is_empty() {
@@ -1358,15 +1211,12 @@ fn extract_http_error_message(body: &[u8]) -> String {
     if trimmed.is_empty() {
         return "empty error response".into();
     }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let Some(m) = val.get("error").and_then(|e| e.get("message")).and_then(|v| v.as_str()) {
-            return m.to_string();
+    if let Ok(parsed) = serde_json::from_str::<HttpErrBody>(trimmed) {
+        if let Some(err) = parsed.error {
+            return err.into_message(trimmed);
         }
-        if let Some(m) = val.get("message").and_then(|v| v.as_str()) {
-            return m.to_string();
-        }
-        if let Some(m) = val.get("detail").and_then(|v| v.as_str()) {
-            return m.to_string();
+        if let Some(m) = parsed.message.or(parsed.detail) {
+            return m;
         }
     }
     truncate_head_chars(trimmed, 300).to_string()
@@ -1396,7 +1246,7 @@ fn build_ureq_agent(url: &ValidatedUrl, timeout_secs: u64, proxy_url: Option<&st
         Some(p) if !url.is_loopback => Some(ureq::Proxy::new(p).map_err(|e| AiError::Network(e.to_string()))?),
         _ => None,
     };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    Ok(ureq::Agent::config_builder()
         .http_status_as_error(false)
         .https_only(!url.is_loopback)
         .max_redirects(0)
@@ -1407,8 +1257,7 @@ fn build_ureq_agent(url: &ValidatedUrl, timeout_secs: u64, proxy_url: Option<&st
         .timeout_global(Some(std::time::Duration::from_secs(global)))
         .user_agent(concat!("Oh My Notes/", env!("CARGO_PKG_VERSION")))
         .build()
-        .into();
-    Ok(agent)
+        .into())
 }
 
 #[cfg(not(any(target_family = "wasm", target_os = "ios")))]
@@ -1426,7 +1275,7 @@ pub fn stream_rewrite(
         return Err(AiError::Cancelled);
     }
     let messages = build_prompt(req)?;
-    let prepared = build_provider_request(profile, config, &messages, true)?;
+    let prepared = build_provider_request(profile, config, &messages)?;
     let initial_origin = prepared.url.origin_key();
     let mut current_url = prepared.url.clone();
     let mut redirects = 0usize;
@@ -1541,7 +1390,7 @@ pub fn stream_rewrite(
         return Err(AiError::Cancelled);
     }
     let messages = build_prompt(req)?;
-    let _ = build_provider_request(profile, config, &messages, true)?;
+    let _ = build_provider_request(profile, config, &messages)?;
     Err(AiError::Network("HTTP client unavailable on this target".into()))
 }
 
@@ -1607,156 +1456,44 @@ fn tokenize_for_diff(text: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = match text[i..].chars().next() {
-            Some(c) => c,
-            None => break,
-        };
-        if ch == '\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            tokens.push(&text[i..i + 2]);
+    while let Some(ch) = text[i..].chars().next() {
+        let start = i;
+        if ch == '\r' && bytes.get(i + 1) == Some(&b'\n') {
             i += 2;
-            continue;
-        }
-        if ch == '\n' || ch == '\r' {
-            tokens.push(&text[i..i + ch.len_utf8()]);
-            i += ch.len_utf8();
-            continue;
-        }
-        if ch == ' ' || ch == '\t' {
-            let start = i;
-            i += ch.len_utf8();
-            while i < bytes.len() {
-                let next = text[i..].chars().next().unwrap_or('\0');
-                if next == ' ' || next == '\t' {
-                    i += next.len_utf8();
-                } else {
-                    break;
-                }
+        } else if ch == ' ' || ch == '\t' {
+            i += 1;
+            while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+                i += 1;
             }
-            tokens.push(&text[start..i]);
-            continue;
-        }
-        if is_cjk_char(ch) {
-            let end = i + ch.len_utf8();
-            tokens.push(&text[i..end]);
-            i = end;
-            continue;
-        }
-        if ch.is_alphanumeric() || ch == '_' {
-            let start = i;
+        } else if !is_cjk_char(ch) && (ch.is_alphanumeric() || ch == '_') {
             i += ch.len_utf8();
-            while i < bytes.len() {
-                let next = text[i..].chars().next().unwrap_or('\0');
+            while let Some(next) = text[i..].chars().next() {
                 if !is_cjk_char(next) && (next.is_alphanumeric() || next == '_' || next == '\'') {
                     i += next.len_utf8();
                 } else {
                     break;
                 }
             }
-            tokens.push(&text[start..i]);
-            continue;
+        } else {
+            i += ch.len_utf8();
         }
-        let end = i + ch.len_utf8();
-        tokens.push(&text[i..end]);
-        i = end;
+        tokens.push(&text[start..i]);
     }
     tokens
 }
 
-fn push_seg(out: &mut Vec<DiffSeg>, kind: u8, s: &str) {
+fn push_seg(out: &mut Vec<DiffSeg>, kind: LineKind, s: &str) {
     if s.is_empty() {
         return;
     }
     match (out.last_mut(), kind) {
-        (Some(DiffSeg::Equal(prev)), 0) => prev.push_str(s),
-        (Some(DiffSeg::Delete(prev)), 1) => prev.push_str(s),
-        (Some(DiffSeg::Insert(prev)), 2) => prev.push_str(s),
-        (_, 0) => out.push(DiffSeg::Equal(s.to_string())),
-        (_, 1) => out.push(DiffSeg::Delete(s.to_string())),
-        _ => out.push(DiffSeg::Insert(s.to_string())),
+        (Some(DiffSeg::Equal(prev)), LineKind::Same) => prev.push_str(s),
+        (Some(DiffSeg::Delete(prev)), LineKind::Removed) => prev.push_str(s),
+        (Some(DiffSeg::Insert(prev)), LineKind::Added) => prev.push_str(s),
+        (_, LineKind::Same) => out.push(DiffSeg::Equal(s.to_string())),
+        (_, LineKind::Removed) => out.push(DiffSeg::Delete(s.to_string())),
+        (_, LineKind::Added) => out.push(DiffSeg::Insert(s.to_string())),
     }
-}
-
-fn myers_tokens(a: &[u32], b: &[u32]) -> Vec<(u8, usize)> {
-    let (n, m) = (a.len(), b.len());
-    let max_d = n + m;
-    let off = max_d as isize;
-    let mut v = vec![0i32; 2 * max_d + 1];
-    let mut trace: Vec<i32> = Vec::with_capacity(64);
-    let mut trace_off: Vec<usize> = Vec::with_capacity(16);
-
-    let mut x0 = 0usize;
-    while x0 < n && x0 < m && a[x0] == b[x0] {
-        x0 += 1;
-    }
-    v[max_d] = x0 as i32;
-    let mut found_d = 0usize;
-    if x0 < n || x0 < m {
-        trace_off.push(0);
-        trace.push(x0 as i32);
-        'search: for d in 1..=max_d {
-            let di = d as isize;
-            let mut k = -di;
-            while k <= di {
-                let ki = (off + k) as usize;
-                let mut x = if k == -di || (k != di && v[ki - 1] < v[ki + 1]) {
-                    v[ki + 1] as usize
-                } else {
-                    (v[ki - 1] + 1) as usize
-                };
-                let mut y = (x as isize - k) as usize;
-                while x < n && y < m && a[x] == b[y] {
-                    x += 1;
-                    y += 1;
-                }
-                v[ki] = x as i32;
-                if x >= n && y >= m {
-                    found_d = d;
-                    break 'search;
-                }
-                k += 2;
-            }
-            trace_off.push(trace.len());
-            trace.extend_from_slice(&v[(off - di) as usize..=(off + di) as usize]);
-        }
-    }
-
-    let mut rev_ops: Vec<(u8, usize)> = Vec::with_capacity(n + m);
-    let (mut x, mut y) = (n, m);
-    for d in (1..=found_d).rev() {
-        let di = d as isize;
-        let prev_di = di - 1;
-        let prev = &trace[trace_off[d - 1]..trace_off[d - 1] + 2 * (d - 1) + 1];
-        let k = x as isize - y as isize;
-        let prev_k = if k == -di
-            || (k != di && prev[(k - 1 + prev_di) as usize] < prev[(k + 1 + prev_di) as usize])
-        {
-            k + 1
-        } else {
-            k - 1
-        };
-        let prev_x = prev[(prev_k + prev_di) as usize] as usize;
-        let prev_y = (prev_x as isize - prev_k) as usize;
-        while x > prev_x && y > prev_y {
-            x -= 1;
-            y -= 1;
-            rev_ops.push((0, x));
-        }
-        if x > prev_x {
-            x -= 1;
-            rev_ops.push((1, x));
-        } else {
-            y -= 1;
-            rev_ops.push((2, y));
-        }
-    }
-    while x > 0 && y > 0 {
-        x -= 1;
-        y -= 1;
-        rev_ops.push((0, x));
-    }
-    rev_ops.reverse();
-    rev_ops
 }
 
 pub fn inline_diff(old: &str, new: &str) -> Vec<DiffSeg> {
@@ -1769,76 +1506,21 @@ pub fn inline_diff(old: &str, new: &str) -> Vec<DiffSeg> {
         let lines = line_diff::diff(old, new, true);
         let mut out = Vec::with_capacity(lines.len());
         for (idx, line) in lines.iter().enumerate() {
-            let mut text = line.text.clone();
+            push_seg(&mut out, line.kind, &line.text);
             if idx + 1 < lines.len() {
-                text.push('\n');
+                push_seg(&mut out, line.kind, "\n");
             }
-            let kind = match line.kind {
-                LineKind::Same => 0,
-                LineKind::Removed => 1,
-                LineKind::Added => 2,
-            };
-            push_seg(&mut out, kind, &text);
         }
         return out;
     }
 
-    let (n, m) = (a.len(), b.len());
-    let mut pref = 0usize;
-    let min_len = n.min(m);
-    while pref < min_len && a[pref] == b[pref] {
-        pref += 1;
-    }
-    let (mut end_a, mut end_b) = (n, m);
-    while end_a > pref && end_b > pref && a[end_a - 1] == b[end_b - 1] {
-        end_a -= 1;
-        end_b -= 1;
-    }
-
-    let ma = &a[pref..end_a];
-    let mb = &b[pref..end_b];
     let mut out = Vec::new();
-    for &t in &a[..pref] {
-        push_seg(&mut out, 0, t);
-    }
-    if ma.is_empty() || mb.is_empty() {
-        for &t in ma {
-            push_seg(&mut out, 1, t);
-        }
-        for &t in mb {
-            push_seg(&mut out, 2, t);
-        }
-    } else {
-        let mut ids: FxHashMap<&str, u32> = FxHashMap::with_capacity_and_hasher(ma.len() + mb.len(), Default::default());
-        let mut next_id = 0u32;
-        let mut ia = Vec::with_capacity(ma.len());
-        for &t in ma {
-            let id = *ids.entry(t).or_insert_with(|| {
-                let v = next_id;
-                next_id += 1;
-                v
-            });
-            ia.push(id);
-        }
-        let mut ib = Vec::with_capacity(mb.len());
-        for &t in mb {
-            let id = *ids.entry(t).or_insert_with(|| {
-                let v = next_id;
-                next_id += 1;
-                v
-            });
-            ib.push(id);
-        }
-        for (kind, idx) in myers_tokens(&ia, &ib) {
-            let text = match kind {
-                0 | 1 => ma[idx],
-                _ => mb[idx],
-            };
-            push_seg(&mut out, kind, text);
-        }
-    }
-    for &t in &a[end_a..] {
-        push_seg(&mut out, 0, t);
+    for (kind, idx) in line_diff::myers_slices(&a, &b) {
+        let text = match kind {
+            LineKind::Same | LineKind::Removed => a[idx],
+            LineKind::Added => b[idx],
+        };
+        push_seg(&mut out, kind, text);
     }
     out
 }
@@ -1869,13 +1551,11 @@ pub fn capture_target(core: &Core) -> Option<RewriteTarget> {
     let block_sel = core.in_block_mode().then(|| core.block_sel_ids());
     let mut sel = core.sel;
     let original_text = if let Some(ids) = &block_sel {
-        let mut parts = Vec::new();
-        for id in core.text_blocks_in(ids) {
-            if let Some(t) = core.text_of(id) {
-                parts.push(t.plain_text());
-            }
-        }
-        parts.join("\n")
+        core.text_blocks_in(ids)
+            .into_iter()
+            .filter_map(|id| core.text_of(id).map(|t| t.plain_text()))
+            .collect::<Vec<_>>()
+            .join("\n")
     } else if core.sel.is_collapsed() && core.sel.head.block != TITLE {
         if let Some(t) = core.text_of(core.sel.head.block) {
             let plain = t.plain_text();
@@ -1895,11 +1575,7 @@ pub fn capture_target(core: &Core) -> Option<RewriteTarget> {
     if original_text.trim().is_empty() {
         return None;
     }
-    let (s, e) = if sel == core.sel {
-        core.ordered()
-    } else {
-        (sel.anchor, sel.head)
-    };
+    let (s, e) = if sel == core.sel { core.ordered() } else { (sel.anchor, sel.head) };
     let context_before = core
         .text_of(s.block)
         .map(|t| t.slice(0..s.offset.min(t.len())).plain_text())
@@ -1934,13 +1610,13 @@ pub fn apply_replace(core: &mut Core, target: &RewriteTarget, proposal: &str) ->
             return false;
         }
         if core.generation != target.doc_generation {
-            let mut parts = Vec::new();
-            for id in core.text_blocks_in(&valid) {
-                if let Some(t) = core.text_of(id) {
-                    parts.push(t.plain_text());
-                }
-            }
-            if parts.join("\n") != target.original_text {
+            let current = core
+                .text_blocks_in(&valid)
+                .into_iter()
+                .filter_map(|id| core.text_of(id).map(|t| t.plain_text()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if current != target.original_text {
                 return false;
             }
         }
@@ -1959,8 +1635,7 @@ pub fn apply_replace(core: &mut Core, target: &RewriteTarget, proposal: &str) ->
         return false;
     };
     if core.generation != target.doc_generation {
-        let prev_sel = core.sel;
-        let prev_bs = core.block_sel;
+        let (prev_sel, prev_bs) = (core.sel, core.block_sel);
         core.block_sel = None;
         core.sel = Selection { anchor, head };
         let current = core.selected_text();
@@ -1989,14 +1664,13 @@ pub fn apply_insert_below(core: &mut Core, target: &RewriteTarget, proposal: &st
             core.ordered()
         } else {
             let prev = core.sel;
-            if let (Some(a), Some(h)) = (clamp_pos(core, target.sel.anchor), clamp_pos(core, target.sel.head)) {
-                core.sel = Selection { anchor: a, head: h };
-                let ordered = core.ordered();
-                core.sel = prev;
-                ordered
-            } else {
+            let (Some(a), Some(h)) = (clamp_pos(core, target.sel.anchor), clamp_pos(core, target.sel.head)) else {
                 return false;
-            }
+            };
+            core.sel = Selection { anchor: a, head: h };
+            let ordered = core.ordered();
+            core.sel = prev;
+            ordered
         };
         Some(end.block)
     };
@@ -2077,18 +1751,29 @@ mod tests {
         let local_v6 = validate_endpoint_url("http://[::1]:11434").unwrap();
         assert!(local_v6.is_loopback && !local_v6.is_https);
 
-        assert!(matches!(validate_endpoint_url("http://api.openai.com/v1"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("http://192.168.1.5:11434"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("http://10.0.0.1:8080"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("http://localhost.evil.com/v1"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("http://169.254.169.254/latest/meta-data"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("https://169.254.169.254/v1"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("https://0.0.0.0/v1"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("file:///etc/passwd"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("ftp://example.com/v1"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("https://user:pass@api.openai.com/v1"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("https://api.openai.com/v1?key=123"), Err(AiError::InsecureUrl(_))));
-        assert!(matches!(validate_endpoint_url("https://api.openai.com/v1#frag"), Err(AiError::InsecureUrl(_))));
+        for bad in [
+            "http://api.openai.com/v1",
+            "http://192.168.1.5:11434",
+            "https://192.168.1.5/v1",
+            "http://10.0.0.1:8080",
+            "https://10.0.0.1/v1",
+            "https://172.16.0.1/v1",
+            "https://100.64.0.1/v1",
+            "https://[fc00::1]/v1",
+            "https://[fd00:ec2::254]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+            "http://localhost.evil.com/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/v1",
+            "https://0.0.0.0/v1",
+            "file:///etc/passwd",
+            "ftp://example.com/v1",
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com/v1?key=123",
+            "https://api.openai.com/v1#frag",
+        ] {
+            assert!(matches!(validate_endpoint_url(bad), Err(AiError::InsecureUrl(_))), "expected blocked: {bad}");
+        }
     }
 
     #[test]
@@ -2096,22 +1781,15 @@ mod tests {
         let https = validate_endpoint_url("https://api.openai.com/v1").unwrap();
         assert!(validate_redirect(&https, "https://api.openai.com/v2/chat/completions").is_ok());
         assert!(validate_redirect(&https, "/v2/chat/completions").is_ok());
-        assert!(matches!(
-            validate_redirect(&https, "http://api.openai.com/v1"),
-            Err(AiError::RedirectRejected(_))
-        ));
-        assert!(matches!(
-            validate_redirect(&https, "http://127.0.0.1:11434/v1"),
-            Err(AiError::RedirectRejected(_))
-        ));
-        assert!(matches!(
-            validate_redirect(&https, "https://127.0.0.1/v1"),
-            Err(AiError::RedirectRejected(_))
-        ));
-        assert!(matches!(
-            validate_redirect(&https, "https://169.254.169.254/latest"),
-            Err(AiError::RedirectRejected(_))
-        ));
+        for bad in [
+            "http://api.openai.com/v1",
+            "http://127.0.0.1:11434/v1",
+            "https://127.0.0.1/v1",
+            "https://169.254.169.254/latest",
+            "https://10.0.0.1/v1",
+        ] {
+            assert!(matches!(validate_redirect(&https, bad), Err(AiError::RedirectRejected(_))), "expected blocked: {bad}");
+        }
     }
 
     #[test]
@@ -2126,10 +1804,7 @@ mod tests {
 
         let dir = crate::vfs::TestDir::new("omn-ai-store");
         let store = AiConfigStore::in_dir(&dir, false);
-        let mut cfg = AiConfig {
-            enabled: true,
-            ..AiConfig::default()
-        };
+        let mut cfg = AiConfig { enabled: true, ..AiConfig::default() };
         cfg.add_profile(profile);
         store.save(&cfg).unwrap();
 
@@ -2143,30 +1818,27 @@ mod tests {
 
     #[test]
     fn endpoint_urls_and_headers_match_each_provider_protocol() {
-        let cfg = AiConfig {
-            enabled: true,
-            ..AiConfig::default()
-        };
+        let cfg = AiConfig { enabled: true, ..AiConfig::default() };
         let prompt = build_prompt(&RewriteRequest::new("hello", RewriteAction::Polish)).unwrap();
 
         let openai = AiProfile::preset_openai().with_api_key("sk-test");
-        let req = build_provider_request(&openai, &cfg, &prompt, true).unwrap();
+        let req = build_provider_request(&openai, &cfg, &prompt).unwrap();
         assert_eq!(req.url.normalized, "https://api.openai.com/v1/chat/completions");
         assert!(req.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer sk-test"));
 
         let ollama = AiProfile::preset_ollama();
-        let req = build_provider_request(&ollama, &cfg, &prompt, true).unwrap();
+        let req = build_provider_request(&ollama, &cfg, &prompt).unwrap();
         assert_eq!(req.url.normalized, "http://localhost:11434/v1/chat/completions");
         assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
 
         let anthropic = AiProfile::preset_anthropic().with_api_key("sk-ant-test");
-        let req = build_provider_request(&anthropic, &cfg, &prompt, true).unwrap();
+        let req = build_provider_request(&anthropic, &cfg, &prompt).unwrap();
         assert_eq!(req.url.normalized, "https://api.anthropic.com/v1/messages");
         assert!(req.headers.iter().any(|(k, v)| k == "x-api-key" && v == "sk-ant-test"));
         assert!(req.headers.iter().any(|(k, v)| k == "anthropic-version" && v == ANTHROPIC_VERSION));
 
         let gemini = AiProfile::preset_gemini().with_api_key("AIza-test-key");
-        let req = build_provider_request(&gemini, &cfg, &prompt, true).unwrap();
+        let req = build_provider_request(&gemini, &cfg, &prompt).unwrap();
         assert_eq!(
             req.url.normalized,
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
@@ -2177,37 +1849,20 @@ mod tests {
 
     #[test]
     fn prompt_construction_covers_presets_translation_and_validation() {
-        assert_eq!(
-            build_prompt(&RewriteRequest::new("   ", RewriteAction::Polish)).unwrap_err(),
-            AiError::EmptySelection
-        );
-        assert_eq!(
-            build_prompt(&RewriteRequest::new("text", RewriteAction::Custom("  ".into()))).unwrap_err(),
-            AiError::EmptyInstruction
-        );
+        assert_eq!(build_prompt(&RewriteRequest::new("   ", RewriteAction::Polish)).unwrap_err(), AiError::EmptySelection);
+        assert_eq!(build_prompt(&RewriteRequest::new("text", RewriteAction::Custom("  ".into()))).unwrap_err(), AiError::EmptyInstruction);
 
-        let zh_to_en = build_prompt(&RewriteRequest::new(
-            "今天天气很好，我们去散步吧。",
-            RewriteAction::Translate(TranslateTarget::AutoZhEn),
-        ))
-        .unwrap();
-        assert!(zh_to_en.user.contains("English"));
-        assert!(zh_to_en.user.contains("<selection>"));
+        let zh_to_en = build_prompt(&RewriteRequest::new("今天天气很好，我们去散步吧。", RewriteAction::Translate(TranslateTarget::AutoZhEn))).unwrap();
+        assert!(zh_to_en.user.contains("English") && zh_to_en.user.contains("<selection>"));
 
-        let en_to_zh = build_prompt(&RewriteRequest::new(
-            "Local-first notes keep your data on disk.",
-            RewriteAction::Translate(TranslateTarget::AutoZhEn),
-        ))
-        .unwrap();
+        let en_to_zh = build_prompt(&RewriteRequest::new("Local-first notes keep your data on disk.", RewriteAction::Translate(TranslateTarget::AutoZhEn))).unwrap();
         assert!(en_to_zh.user.contains("Simplified Chinese"));
 
         let mut custom = RewriteRequest::new("Draft text", RewriteAction::Custom("Make it a haiku".into()));
         custom.context_before = Some("Before paragraph".into());
         custom.context_after = Some("After paragraph".into());
         let msgs = build_prompt(&custom).unwrap();
-        assert!(msgs.user.contains("Make it a haiku"));
-        assert!(msgs.user.contains("<context_before>"));
-        assert!(msgs.user.contains("<context_after>"));
+        assert!(msgs.user.contains("Make it a haiku") && msgs.user.contains("<context_before>") && msgs.user.contains("<context_after>"));
         assert!(msgs.system.contains("ONLY the rewritten replacement"));
 
         for preset in RewriteAction::quick_presets() {
@@ -2227,13 +1882,7 @@ mod tests {
         );
         let cancel = AtomicBool::new(false);
         let mut chunks = Vec::new();
-        let full = consume_sse_stream(
-            AiProtocol::OpenAi,
-            Cursor::new(stream.as_bytes()),
-            &cancel,
-            &mut |c| chunks.push(c.to_string()),
-        )
-        .unwrap();
+        let full = consume_sse_stream(AiProtocol::OpenAi, Cursor::new(stream.as_bytes()), &cancel, &mut |c| chunks.push(c.to_string())).unwrap();
         assert_eq!(chunks, vec!["Hello ", "世界!"]);
         assert_eq!(full, "Hello 世界!");
     }
@@ -2254,13 +1903,7 @@ mod tests {
         );
         let cancel = AtomicBool::new(false);
         let mut chunks = Vec::new();
-        let full = consume_sse_stream(
-            AiProtocol::Anthropic,
-            Cursor::new(stream.as_bytes()),
-            &cancel,
-            &mut |c| chunks.push(c.to_string()),
-        )
-        .unwrap();
+        let full = consume_sse_stream(AiProtocol::Anthropic, Cursor::new(stream.as_bytes()), &cancel, &mut |c| chunks.push(c.to_string())).unwrap();
         assert_eq!(chunks, vec!["Concise ", "output."]);
         assert_eq!(full, "Concise output.");
     }
@@ -2273,13 +1916,7 @@ mod tests {
         );
         let cancel = AtomicBool::new(false);
         let mut chunks = Vec::new();
-        let full = consume_sse_stream(
-            AiProtocol::Gemini,
-            Cursor::new(stream.as_bytes()),
-            &cancel,
-            &mut |c| chunks.push(c.to_string()),
-        )
-        .unwrap();
+        let full = consume_sse_stream(AiProtocol::Gemini, Cursor::new(stream.as_bytes()), &cancel, &mut |c| chunks.push(c.to_string())).unwrap();
         assert_eq!(chunks, vec!["Clean ", "result"]);
         assert_eq!(full, "Clean result");
     }
@@ -2294,15 +1931,10 @@ mod tests {
         );
         let cancel = AtomicBool::new(false);
         let mut chunks = Vec::new();
-        let res = consume_sse_stream(
-            AiProtocol::OpenAi,
-            Cursor::new(stream.as_bytes()),
-            &cancel,
-            &mut |c| {
-                chunks.push(c.to_string());
-                cancel.store(true, Ordering::Relaxed);
-            },
-        );
+        let res = consume_sse_stream(AiProtocol::OpenAi, Cursor::new(stream.as_bytes()), &cancel, &mut |c| {
+            chunks.push(c.to_string());
+            cancel.store(true, Ordering::Relaxed);
+        });
         assert_eq!(res, Err(AiError::Cancelled));
         assert_eq!(chunks, vec!["first "]);
     }
@@ -2329,10 +1961,7 @@ mod tests {
             }
         });
 
-        let mut cfg = AiConfig {
-            enabled: true,
-            ..AiConfig::default()
-        };
+        let mut cfg = AiConfig { enabled: true, ..AiConfig::default() };
         let mut profile = AiProfile::preset_ollama();
         profile.base_url = format!("http://127.0.0.1:{port}/v1");
         cfg.add_profile(profile);
@@ -2368,24 +1997,11 @@ mod tests {
             ]
         );
         let stats = diff_stats(&segs);
-        assert_eq!(stats.deleted_chars, 8);
-        assert_eq!(stats.inserted_chars, 7);
+        assert_eq!((stats.deleted_chars, stats.inserted_chars), (8, 7));
 
         let zh = inline_diff("应用内原位改写功能", "应用内实时原地改写功能");
-        let rec_old: String = zh
-            .iter()
-            .filter_map(|s| match s {
-                DiffSeg::Equal(t) | DiffSeg::Delete(t) => Some(t.as_str()),
-                DiffSeg::Insert(_) => None,
-            })
-            .collect();
-        let rec_new: String = zh
-            .iter()
-            .filter_map(|s| match s {
-                DiffSeg::Equal(t) | DiffSeg::Insert(t) => Some(t.as_str()),
-                DiffSeg::Delete(_) => None,
-            })
-            .collect();
+        let rec_old: String = zh.iter().filter_map(|s| match s { DiffSeg::Equal(t) | DiffSeg::Delete(t) => Some(t.as_str()), DiffSeg::Insert(_) => None }).collect();
+        let rec_new: String = zh.iter().filter_map(|s| match s { DiffSeg::Equal(t) | DiffSeg::Insert(t) => Some(t.as_str()), DiffSeg::Delete(_) => None }).collect();
         assert_eq!(rec_old, "应用内原位改写功能");
         assert_eq!(rec_new, "应用内实时原地改写功能");
         assert!(zh.iter().any(|s| matches!(s, DiffSeg::Delete(t) if t == "位")));
@@ -2398,10 +2014,7 @@ mod tests {
         doc.blocks = vec![Block::text("Original sentence here.")];
         let b0 = doc.blocks[0].id;
         let mut core = Core::new(doc);
-        core.sel = Selection {
-            anchor: Pos::new(b0, 0),
-            head: Pos::new(b0, "Original sentence here.".len()),
-        };
+        core.sel = Selection { anchor: Pos::new(b0, 0), head: Pos::new(b0, "Original sentence here.".len()) };
 
         let target = capture_target(&core).unwrap();
         assert_eq!(target.original_text, "Original sentence here.");
@@ -2425,18 +2038,14 @@ mod tests {
     #[test]
     fn non_sse_json_fallback_works_for_all_protocols() {
         let cancel = AtomicBool::new(false);
-
         let openai_json = r#"{"choices":[{"message":{"content":"OpenAI plain"}}]}"#;
-        let out = consume_sse_stream(AiProtocol::OpenAi, Cursor::new(openai_json.as_bytes()), &cancel, &mut |_| {}).unwrap();
-        assert_eq!(out, "OpenAI plain");
+        assert_eq!(consume_sse_stream(AiProtocol::OpenAi, Cursor::new(openai_json.as_bytes()), &cancel, &mut |_| {}).unwrap(), "OpenAI plain");
 
         let anthropic_json = r#"{"type":"message","content":[{"type":"text","text":"Anthropic "},{"type":"text","text":"plain"}]}"#;
-        let out = consume_sse_stream(AiProtocol::Anthropic, Cursor::new(anthropic_json.as_bytes()), &cancel, &mut |_| {}).unwrap();
-        assert_eq!(out, "Anthropic plain");
+        assert_eq!(consume_sse_stream(AiProtocol::Anthropic, Cursor::new(anthropic_json.as_bytes()), &cancel, &mut |_| {}).unwrap(), "Anthropic plain");
 
         let gemini_json = r#"{"candidates":[{"content":{"parts":[{"text":"Gemini plain"}]}}]}"#;
-        let out = consume_sse_stream(AiProtocol::Gemini, Cursor::new(gemini_json.as_bytes()), &cancel, &mut |_| {}).unwrap();
-        assert_eq!(out, "Gemini plain");
+        assert_eq!(consume_sse_stream(AiProtocol::Gemini, Cursor::new(gemini_json.as_bytes()), &cancel, &mut |_| {}).unwrap(), "Gemini plain");
     }
 
     #[test]
@@ -2450,19 +2059,12 @@ mod tests {
                 let mut req_buf = [0u8; 4096];
                 let _ = sock.read(&mut req_buf);
                 let body = format!("{{\"error\":{{\"message\":\"Invalid key {secret_copy}\"}}}}");
-                let resp = format!(
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
+                let resp = format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                 let _ = sock.write_all(resp.as_bytes());
             }
         });
 
-        let mut cfg = AiConfig {
-            enabled: true,
-            ..AiConfig::default()
-        };
+        let mut cfg = AiConfig { enabled: true, ..AiConfig::default() };
         let mut profile = AiProfile::preset_ollama().with_api_key(secret);
         profile.base_url = format!("http://127.0.0.1:{port}/v1");
         cfg.add_profile(profile);
@@ -2503,10 +2105,7 @@ mod tests {
             }
         });
 
-        let mut cfg = AiConfig {
-            enabled: true,
-            ..AiConfig::default()
-        };
+        let mut cfg = AiConfig { enabled: true, ..AiConfig::default() };
         let mut profile = AiProfile::preset_ollama();
         profile.base_url = format!("http://127.0.0.1:{port}/v1");
         cfg.add_profile(profile);
@@ -2523,10 +2122,7 @@ mod tests {
         doc.blocks = vec![Block::text("First paragraph."), Block::text("Second paragraph.")];
         let (b0, b1) = (doc.blocks[0].id, doc.blocks[1].id);
         let mut core = Core::new(doc);
-        core.sel = Selection {
-            anchor: Pos::new(b0, 0),
-            head: Pos::new(b1, "Second paragraph.".len()),
-        };
+        core.sel = Selection { anchor: Pos::new(b0, 0), head: Pos::new(b1, "Second paragraph.".len()) };
 
         let target = capture_target(&core).unwrap();
         assert_eq!(target.original_text, "First paragraph.\nSecond paragraph.");
@@ -2571,10 +2167,7 @@ mod tests {
         let stale_target = capture_target(&core).unwrap();
         core.sel = Selection::caret(Pos::new(b0, 0));
         core.insert_text("MUTATED ");
-        assert!(
-            !apply_replace(&mut core, &stale_target, "Stale proposal"),
-            "apply_replace must reject stale target after document changed"
-        );
+        assert!(!apply_replace(&mut core, &stale_target, "Stale proposal"));
         assert!(core.doc.blocks[0].text.plain_text().starts_with("MUTATED "));
 
         core.sel = Selection { anchor: Pos::new(b0, 0), head: Pos::new(b0, 7) };

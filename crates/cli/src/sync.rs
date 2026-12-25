@@ -17,12 +17,32 @@ const PLATFORM: &str = "cli";
 pub(crate) fn err(e: Error) -> Fail {
     match e {
         Error::Auth(m) => fail("signed_out", format!("not connected to your sync server: {m}")).hint("`omn sync deploy` sets one up; `omn sync connect LINK` connects to one"),
-        Error::Offline(m) => fail("offline", format!("can't connect: {m}")).hint("check the network; edits stay here and go up on the next sync"),
+        Error::Offline(m) => {
+            let low = m.to_lowercase();
+            let h = if low.contains("1027") || low.contains("daily limit") {
+                "Cloudflare Workers Free daily limit (error 1027, 100,000 requests/day) resets at 00:00 UTC; Workers Paid lifts it"
+            } else if low.contains("doesn't answer yet") || low.contains("tls") || low.contains("certificate") || low.contains("handshake") {
+                "a brand-new workers.dev or custom domain TLS certificate can take up to 4 minutes to provision; wait a couple of minutes and retry (edits stay local)"
+            } else {
+                "check the network; edits stay here and go up on the next sync"
+            };
+            fail("offline", format!("can't connect: {m}")).hint(h)
+        }
         Error::Quota(m) => fail("quota", format!("the cloud space is full: {m}")).hint("free some space with `omn sync space`"),
         Error::Upgrade => fail("upgrade", "this version of Oh My Notes is too old for the cloud").hint("update Oh My Notes"),
         Error::NotFound(m) => fail("not_found", m),
-        Error::RateLimited { .. } => fail("rate_limited", "too many requests just now").hint("try again in a minute"),
-        e => fail("sync", e.to_string()),
+        Error::RateLimited { .. } => fail("rate_limited", "too many requests just now")
+            .hint("try again in a minute; on Cloudflare Workers Free (error 1027), the 100,000 daily request limit resets at 00:00 UTC (Workers Paid lifts it)"),
+        e => {
+            let msg = e.to_string();
+            let low = msg.to_lowercase();
+            let f = fail("sync", msg);
+            if low.contains("1027") || low.contains("daily limit") {
+                f.hint("Cloudflare Workers Free daily limit (error 1027, 100,000 requests/day) resets at 00:00 UTC; Workers Paid lifts it")
+            } else {
+                f
+            }
+        }
     }
 }
 
@@ -40,7 +60,7 @@ fn wrangler_token() -> R<String> {
     let out = std::process::Command::new(npx).args(["-y", "wrangler@4", "auth", "token", "--json"]).stderr(std::process::Stdio::inherit()).output()
         .map_err(|e| fail("usage", format!("couldn't run wrangler: {e}")).hint("--wrangler needs Node.js (npx); or make a token and use --token-stdin"))?;
     let token = serde_json::from_slice::<serde_json::Value>(&out.stdout).ok().and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_string)).filter(|t| !t.is_empty());
-    token.ok_or_else(|| fail("usage", "wrangler has no Cloudflare sign-in").hint("run `npx wrangler login` and choose Allow in the browser, then try again"))
+    token.ok_or_else(|| fail("usage", "wrangler has no Cloudflare sign-in").hint("run `npx -y wrangler@4 login` and choose Allow in the browser, then try again"))
 }
 
 fn read_stdin(what: &str) -> R<String> {
@@ -66,11 +86,43 @@ fn step_text(s: Step) -> &'static str {
     }
 }
 
-fn deploy_err(e: Error) -> Fail {
+fn deploy_err(e: Error, wrangler: bool) -> Fail {
     match e {
-        Error::Auth(m) => fail("cloudflare_token", format!("Cloudflare refused the token: {m}")).hint(format!("make one with the permissions this needs at {}", deploy::token_page())),
-        Error::Offline(m) => fail("offline", format!("can't reach Cloudflare: {m}")),
-        e => fail("deploy", e.to_string()),
+        Error::Auth(m) => {
+            let h = if wrangler {
+                "wrangler's Cloudflare sign-in may have expired (error 10000): run `npx -y wrangler@4 login` and retry".to_string()
+            } else {
+                format!("if using wrangler, run `npx -y wrangler@4 login` (expired sign-in gives error 10000); otherwise make a token with the required permissions at {}", deploy::token_page())
+            };
+            fail("cloudflare_token", format!("Cloudflare refused the token: {m}")).hint(h)
+        }
+        Error::Offline(m) => {
+            let low = m.to_lowercase();
+            let h = if low.contains("doesn't answer yet") || low.contains("new address") || low.contains("tls") || low.contains("certificate") || low.contains("handshake") {
+                "a brand-new workers.dev subdomain or custom domain TLS certificate can take up to 4 minutes to provision: wait a couple of minutes and retry (re-running reuses existing resources)"
+            } else {
+                "check your network/proxy settings; if deploying to a new workers.dev or custom domain, wait 2-4 minutes for TLS certificate provisioning and retry"
+            };
+            fail("offline", format!("can't reach Cloudflare: {m}")).hint(h)
+        }
+        Error::RateLimited { .. } => fail("rate_limited", "Cloudflare rate-limited the request")
+            .hint("try again in a minute; on Cloudflare Workers Free (error 1027), the 100,000 daily request limit resets at 00:00 UTC (Workers Paid lifts it)"),
+        e => {
+            let msg = e.to_string();
+            let low = msg.to_lowercase();
+            let f = fail("deploy", msg);
+            if low.contains("10000") || low.contains("authentication error") {
+                f.hint("Cloudflare sign-in expired (error 10000): run `npx -y wrangler@4 login` (or refresh your API token) and retry")
+            } else if low.contains("subdomain") || low.contains("workers.dev") {
+                f.hint("open the Cloudflare dashboard's Workers & Pages once to initialize your workers.dev subdomain, then retry")
+            } else if low.contains("1027") || low.contains("daily limit") {
+                f.hint("Cloudflare Workers Free daily limit (error 1027, 100,000 requests/day) resets at 00:00 UTC; Workers Paid lifts it")
+            } else if low.contains("tls") || low.contains("certificate") || low.contains("handshake") {
+                f.hint("a brand-new workers.dev subdomain or custom domain TLS certificate can take up to 4 minutes to provision: wait a couple of minutes and retry")
+            } else {
+                f
+            }
+        }
     }
 }
 
@@ -303,7 +355,7 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
             o.storage = match a.get("storage").unwrap_or("auto") { "auto" => Storage::Auto, "do" => Storage::DurableObjects, "r2" => Storage::R2, x => return Err(fail("bad_args", format!("--storage {x:?}: auto, do or r2"))) };
             if let Some(q) = a.get("quota-gb") { o.quota = Some(q.parse::<u64>().map_err(|_| fail("bad_args", "--quota-gb takes a whole number"))? << 30) }
             let cf = local::http_for(deploy::API, None);
-            let d = deploy::deploy(&*cf, &token, &o, &|st| eprintln!("{}", step_text(st))).map_err(deploy_err)?;
+            let d = deploy::deploy(&*cf, &token, &o, &|st| eprintln!("{}", step_text(st))).map_err(|e| deploy_err(e, a.has("wrangler")))?;
             let (home, _) = local::connect(http_for(&d.connection.base), &d.connection, PLATFORM)
                 .map_err(|e| { let f = err(e); let h = format!("the server is up; connect to it with `omn sync connect {}` (keep the link to yourself)", d.connection.link()); f.hint(h) })?;
             home.update(|c| c.worker = Some(d.name.clone())).map_err(err)?;
@@ -336,7 +388,7 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
             let cf = local::http_for(deploy::API, None);
             let c = deploy::recover(&*cf, &token, &base).map_err(|e| match e {
                 Error::NotFound(m) => fail("not_found", m).hint(format!("sign in to the Cloudflare account it was deployed with and make a token at {}", deploy::token_page())),
-                e => deploy_err(e),
+                e => deploy_err(e, a.has("wrangler")),
             })?;
             let (home, _) = local::connect(http_for(&c.base), &c, PLATFORM)
                 .map_err(|e| { let h = format!("the new key is made; connect with `omn sync connect {}` (keep the link to yourself)", c.link()); err(e).hint(h) })?;
@@ -392,7 +444,7 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
             let name = a.get("name").map(String::from).or_else(|| deploy::worker_name(&home.base)).or_else(|| home.load().worker).ok_or_else(|| fail("usage", "which Worker? the server isn't on workers.dev").hint("pass --name WORKER"))?;
             let token = cf_token(a)?;
             let cf = local::http_for(deploy::API, None);
-            deploy::upgrade(&*cf, &token, a.get("account"), &name, env!("CARGO_PKG_VERSION")).map_err(deploy_err)?;
+            deploy::upgrade(&*cf, &token, a.get("account"), &name, env!("CARGO_PKG_VERSION")).map_err(|e| deploy_err(e, a.has("wrangler")))?;
             *out += &format!("{name} now runs the server of Oh My Notes {}\n", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
@@ -809,18 +861,76 @@ fn doc(home: &Home, spec: &str) -> R<(Link, String)> {
     Err(fail("not_found", format!("{spec:?} isn't in a synced folder")).hint("write it as FOLDER/path/to/doc.xml, or give its path on disk"))
 }
 
+fn check_clone_dest(dest: &Path) -> Result<bool, Error> {
+    match std::fs::read_dir(dest) {
+        Ok(mut rd) => {
+            if rd.next().is_some() {
+                return Err(Error::Local(format!("{} is not empty", dest.display())));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::Local(format!("{}: {e}", dest.display()))),
+    }
+}
+
+fn commit_staged_dir(stage: &Path, dest: &Path, dest_existed: bool) -> Result<(), Error> {
+    if dest_existed {
+        std::fs::remove_dir(dest).map_err(|e| Error::Local(format!("{}: {e}", dest.display())))?;
+    } else if dest.exists() {
+        return Err(Error::Local(format!("{} already exists", dest.display())));
+    }
+    if let Err(e) = std::fs::rename(stage, dest) {
+        if dest_existed {
+            let _ = std::fs::create_dir(dest);
+        }
+        return Err(Error::Local(format!("{}: {e}", dest.display())));
+    }
+    Ok(())
+}
+
 fn clone(run: &Run, lib: &Library, dest: &Path, entries: Vec<TopFolderEntry>) -> Result<String, Error> {
-    local::empty_dest(dest)?;
-    let temp = format!("clone-{}", uuid::Uuid::new_v4().simple());
-    let link = Link { key: temp.clone(), path: dest.to_path_buf(), library: lib.id.clone(), merge: false, paused: false, apart: false };
-    let first = local::sync_folder(run, &link, &|| false, &|_, d, t, _| if t > 0 { eprintln!("downloading {d}/{t}") });
-    if let Err(e) = first { let _ = std::fs::remove_dir_all(run.home.state_dir(&temp)); return Err(e) }
+    let dest_existed = check_clone_dest(dest)?;
+    let parent = dest.parent().ok_or_else(|| Error::Local(format!("{} has no parent directory", dest.display())))?;
+    std::fs::create_dir_all(parent).map_err(|e| Error::Local(format!("{}: {e}", parent.display())))?;
     let mut tops = TopFolders::open_with(entries, false, crate::session::open_top);
-    let key = tops.add(dest).map_err(|e| Error::Local(e.to_string()))?;
+    tops.check(dest).map_err(|e| Error::Local(e.to_string()))?;
+    let base_name = dest.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("clone");
+    let temp = format!("clone-{}", uuid::Uuid::new_v4().simple());
+    let stage = parent.join(format!(".{base_name}.omn-{temp}"));
+    std::fs::create_dir_all(&stage).map_err(|e| Error::Local(format!("{}: {e}", stage.display())))?;
+    let cleanup = |stage: &Path, temp: &str| {
+        let _ = std::fs::remove_dir_all(stage);
+        let _ = std::fs::remove_dir_all(run.home.state_dir(temp));
+        let _ = std::fs::remove_file(run.home.dir().join("folders").join(format!("{temp}.lock")));
+    };
+    let link = Link { key: temp.clone(), path: stage.clone(), library: lib.id.clone(), merge: false, paused: false, apart: false };
+    let first = local::sync_folder(run, &link, &|| false, &|_, d, t, _| if t > 0 { eprintln!("downloading {d}/{t}") });
+    if let Err(e) = first {
+        cleanup(&stage, &temp);
+        return Err(e);
+    }
+    if let Err(e) = commit_staged_dir(&stage, dest, dest_existed) {
+        cleanup(&stage, &temp);
+        return Err(e);
+    }
+    let key = match tops.add(dest) {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(dest);
+            if dest_existed {
+                let _ = std::fs::create_dir(dest);
+            }
+            cleanup(&stage, &temp);
+            return Err(Error::Local(e.to_string()));
+        }
+    };
     let state = run.home.state_dir(&key);
     if let Some(p) = state.parent() { let _ = std::fs::create_dir_all(p); }
+    let _ = std::fs::remove_dir_all(&state);
     std::fs::rename(run.home.state_dir(&temp), &state).map_err(|e| Error::Local(e.to_string()))?;
-    let link = Link { key: key.clone(), ..link };
+    let _ = std::fs::remove_file(run.home.dir().join("folders").join(format!("{temp}.lock")));
+    let link = Link { key: key.clone(), path: dest.to_path_buf(), ..link };
     run.home.update(|c| { c.folders.retain(|x| x.key != key); c.folders.push(link) })?;
     run.home.set_last_state(&key, &SyncState::Synced { at: fdl_core::remote::cloud::now() });
     Ok(key)
@@ -1258,6 +1368,53 @@ mod tests {
     fn times_print_in_the_local_zone_once() {
         let t = fdl_core::time::local_to_unix(2026, 12, 5, 7, 46) as u64;
         assert_eq!(super::fmt_time(t * 1000 + 59_999), "2026-12-05 07:46");
+    }
+
+    #[test]
+    fn clone_staging_keeps_dest_clean_for_idempotent_retry() {
+        let tmp = fdl_core::vfs::TestDir::new("omn-cli-clone-stage");
+        std::fs::create_dir_all(&*tmp).unwrap();
+
+        let fresh = tmp.join("fresh");
+        assert!(!super::check_clone_dest(&fresh).unwrap());
+        let stage1 = tmp.join(".fresh.omn-clone-1");
+        std::fs::create_dir_all(&stage1).unwrap();
+        std::fs::write(stage1.join("partial.xml"), "half").unwrap();
+        std::fs::remove_dir_all(&stage1).unwrap();
+        assert!(!fresh.exists());
+        assert!(!super::check_clone_dest(&fresh).unwrap());
+
+        let stage2 = tmp.join(".fresh.omn-clone-2");
+        std::fs::create_dir_all(&stage2).unwrap();
+        std::fs::write(stage2.join("done.xml"), "full").unwrap();
+        super::commit_staged_dir(&stage2, &fresh, false).unwrap();
+        assert!(!stage2.exists());
+        assert_eq!(std::fs::read_to_string(fresh.join("done.xml")).unwrap(), "full");
+        assert!(super::check_clone_dest(&fresh).is_err());
+
+        let empty = tmp.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(super::check_clone_dest(&empty).unwrap());
+        let stage3 = tmp.join(".empty.omn-clone-3");
+        std::fs::create_dir_all(&stage3).unwrap();
+        std::fs::write(stage3.join("ok.xml"), "ok").unwrap();
+        super::commit_staged_dir(&stage3, &empty, true).unwrap();
+        assert_eq!(std::fs::read_to_string(empty.join("ok.xml")).unwrap(), "ok");
+    }
+
+    #[test]
+    fn deploy_and_sync_errors_include_actionable_cloudflare_hints() {
+        use fdl_core::remote::Error;
+        let auth = super::deploy_err(Error::Auth("bad token".into()), true);
+        assert!(auth.hint.as_deref().unwrap_or("").contains("10000") && auth.hint.as_deref().unwrap_or("").contains("wrangler@4 login"));
+        let sub = super::deploy_err(Error::Other("Cloudflare: not found (workers/subdomain)".into()), true);
+        assert!(sub.hint.as_deref().unwrap_or("").contains("workers.dev"));
+        let tls = super::deploy_err(Error::Offline("https://sync.example.workers.dev doesn't answer yet".into()), false);
+        assert!(tls.hint.as_deref().unwrap_or("").contains("TLS certificate"));
+        let limit = super::deploy_err(Error::Other("Cloudflare error 1027".into()), false);
+        assert!(limit.hint.as_deref().unwrap_or("").contains("1027") && limit.hint.as_deref().unwrap_or("").contains("00:00 UTC"));
+        let rate = super::err(Error::RateLimited { reset: None });
+        assert!(rate.hint.as_deref().unwrap_or("").contains("1027"));
     }
 
     #[test]

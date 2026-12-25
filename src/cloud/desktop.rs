@@ -17,6 +17,34 @@ const BEAT: Duration = Duration::from_secs(2);
 struct Rt(Runtime);
 impl Global for Rt {}
 
+#[derive(Clone, Default)]
+struct InFlight(Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+impl Global for InFlight {}
+
+struct InFlightGuard {
+    set: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+    }
+}
+
+impl InFlight {
+    fn try_acquire(&self, key: impl Into<String>) -> Option<InFlightGuard> {
+        let key = key.into();
+        let mut set = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(key.clone()) { return None }
+        Some(InFlightGuard { set: self.0.clone(), key })
+    }
+}
+
+fn acquire_in_flight(key: impl Into<String>, cx: &mut App) -> Option<InFlightGuard> {
+    cx.default_global::<InFlight>().try_acquire(key)
+}
+
 fn the(cx: &mut App) -> Option<&mut Runtime> { if cx.has_global::<Rt>() { Some(&mut cx.global_mut::<Rt>().0) } else { None } }
 
 fn cloud_configured(home: &Home) -> bool {
@@ -635,12 +663,17 @@ pub fn note_unused(library: &str, key: &str, files: Vec<(String, u64)>, cx: &mut
 }
 
 pub fn remove_library(library: &str, cx: &mut App) {
+    let Some(guard) = acquire_in_flight(format!("remove:{library}"), cx) else { return };
     let Some(rt) = the(cx) else { return };
     let Some(token) = rt.token.clone() else { return };
     let id = library.to_string();
     rt.libraries.retain(|l| l.id != id);
     rt.space.get_or_insert_default().busy = Some(id.clone());
-    runtime::space_action(rt.home.clone(), rt.http.clone(), token, rt.events.clone(), "cloud-remove", move |api| { api.remove(&id)?; api.space() });
+    runtime::space_action(rt.home.clone(), rt.http.clone(), token, rt.events.clone(), "cloud-remove", move |api| {
+        let _guard = guard;
+        api.remove(&id)?;
+        api.space()
+    });
     rt.refresh_account(true);
     changed(cx)
 }
@@ -655,21 +688,26 @@ pub fn restore_file(library: &str, path: &str, cx: &mut App) -> Task<anyhow::Res
         let last = v.into_iter().find(|v| v.sha.is_some()).ok_or_else(|| anyhow::anyhow!("no version of {path} is kept"))?;
         let bytes = cx.update(|cx| version_at(&k, &last.commit, &path, cx)).await?;
         let to = root.join(&path);
+        if fdl_core::lock::lock_flag(&to) { anyhow::bail!("{path} is locked") }
         if to.exists() { anyhow::bail!("{path} is there already") }
         if let Some(d) = to.parent() { std::fs::create_dir_all(d)? }
-        std::fs::write(&to, bytes)?;
+        fdl_core::remote::write_atomic(&to, &bytes)?;
         cx.update(|cx| sync_now(Some(&k), cx));
         Ok(())
     })
 }
 
 pub fn purge_library(library: &str, cx: &mut App) {
+    let Some(guard) = acquire_in_flight(format!("purge:{library}"), cx) else { return };
     let Some(rt) = the(cx) else { return };
     let Some(token) = rt.token.clone() else { return };
     let id = library.to_string();
     rt.deleted.retain(|d| d.library.id != id);
     rt.space.get_or_insert_default().busy = Some(id.clone());
-    runtime::space_action(rt.home.clone(), rt.http.clone(), token, rt.events.clone(), "cloud-purge", move |api| api.purge(&id));
+    runtime::space_action(rt.home.clone(), rt.http.clone(), token, rt.events.clone(), "cloud-purge", move |api| {
+        let _guard = guard;
+        api.purge(&id)
+    });
     changed(cx)
 }
 
@@ -683,10 +721,12 @@ pub fn restore(library: &str, cx: &mut App) {
 }
 
 pub fn start_export(history: bool, cx: &mut App) {
+    let Some(guard) = acquire_in_flight("export", cx) else { return };
     let Some(rt) = the(cx) else { return };
     let Some(token) = rt.token.clone() else { return };
     let tx = rt.events.clone();
     runtime::account_action(rt.home.clone(), rt.http.clone(), token, rt.events.clone(), "cloud-export", move |api| {
+        let _guard = guard;
         let x = api.start_export(history)?;
         let _ = tx.send(Event::Account { token: None, usage: None, sign_ins: None, libraries: None, sessions: None, deleted: None, export: Some(Some(x)) });
         Ok(None)
@@ -916,10 +956,12 @@ pub fn connect(text: &str, cx: &mut App) {
         return setup(Some(Setup::Failed { message: super::ui::own::not_a_link().into() }), cx);
     };
     ensure_started(cx);
+    let Some(guard) = acquire_in_flight("setup", cx) else { return };
     let Some(rt) = the(cx) else { return };
     let (http, tx) = (rt.http_to(&c.base), rt.events.clone());
     rt.setup = Some(Setup::Connecting);
     runtime::background("cloud-connect", move || {
+        let _guard = guard;
         let home = Home::for_base(&c.base);
         let r = local::connect_in(&home, http, &c, local::platform()).and_then(|_| local::select(&home.data, Some(&c.base)));
         let _ = tx.send(match r { Ok(()) => Event::Connected(c.base.clone(), None), Err(e) => setup_failed(connect_error(&e, &c.base)) });
@@ -940,12 +982,14 @@ pub fn deploy(token: &str, domain: Option<String>, cx: &mut App) {
     let token = token.trim().to_string();
     if token.is_empty() { return }
     ensure_started(cx);
+    let Some(guard) = acquire_in_flight("setup", cx) else { return };
     let Some(rt) = the(cx) else { return };
     let (http, tx) = (rt.http_to(deploy::API), rt.events.clone());
     let proxy_http = rt.http.clone();
     rt.setup = Some(Setup::Deploying { step: 0, of: Step::ALL.len() });
     let version = env!("CARGO_PKG_VERSION").to_string();
     runtime::background("cloud-deploy", move || {
+        let _guard = guard;
         let mut o = Options::new(&version);
         o.domain = domain.filter(|d| !d.trim().is_empty());
         let step_tx = tx.clone();
@@ -966,10 +1010,12 @@ pub fn recover(token: Option<&str>, base: &str, cx: &mut App) {
     let home = Home::for_base(&base);
     let Some(token) = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).or_else(|| home.cloudflare_token()) else { return await_token(Some(base), cx) };
     ensure_started(cx);
+    let Some(guard) = acquire_in_flight("setup", cx) else { return };
     let Some(rt) = the(cx) else { return };
     let (http, own, tx) = (rt.http_to(deploy::API), rt.http_to(&base), rt.events.clone());
     rt.setup = Some(Setup::Connecting);
     runtime::background("cloud-recover", move || {
+        let _guard = guard;
         let c = match deploy::recover(&*http, &token, &base) { Ok(c) => c, Err(e) => { runtime::log(&format!("cloud: recover {base}: {e}")); let _ = tx.send(setup_failed(recover_error(&e))); return } };
         if let Err(e) = home.set_cloudflare_token(&token) { runtime::log(&format!("cloud: keep the Cloudflare token: {e}")) }
         let r = local::connect_in(&home, own, &c, local::platform()).and_then(|_| local::select(&home.data, Some(&c.base)));
@@ -1145,5 +1191,16 @@ mod tests {
         }
         assert!(idle_start.elapsed() >= Duration::from_millis(150), "beat fired too early: {:?}", idle_start.elapsed());
         drop(tx);
+    }
+
+    #[test]
+    fn in_flight_guard_blocks_double_trigger_and_releases_on_drop() {
+        let inflight = super::InFlight::default();
+        let g1 = inflight.try_acquire("setup").expect("first acquire");
+        assert!(inflight.try_acquire("setup").is_none());
+        let g2 = inflight.try_acquire("export").expect("distinct key");
+        drop(g1);
+        assert!(inflight.try_acquire("setup").is_some());
+        drop(g2);
     }
 }

@@ -1,12 +1,12 @@
 {
   "name": "oh-my-notes",
-  "version": "0.0.8",
-  "description": "Oh My Notes itself in the side panel: your notes, editable, beside the conversation; send a selection or a comment to the thread.",
+  "version": "0.0.9",
+  "description": "Read, search, and edit your local Oh My Notes library (documents, databases, and boards) via the omn and omn_run MCP tools.",
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Oh My Notes",
-    "shortDescription": "Edit your Oh My Notes notes beside the conversation",
+    "shortDescription": "Read, search, and edit your local Oh My Notes library",
     "category": "Productivity",
-    "defaultPrompt": ["Open my Oh My Notes notes"]
+    "defaultPrompt": ["List and search my Oh My Notes library"]
   }
 }

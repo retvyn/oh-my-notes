@@ -209,38 +209,113 @@ def cached_rust_code(path: Path) -> str:
     return rust_scan(cached_read_text(path))[0]
 
 
-_CFG_TEST_RE = re.compile(
-    r"#\[cfg\(\s*(?:all\([^)]*\btest\b[^)]*\)|test)\s*\)\]"
-)
+_CFG_START_RE = re.compile(r"#\[\s*cfg\s*\(")
+
+
+def _split_cfg_args(expr: str) -> list[str]:
+    args: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(expr):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            part = expr[start:idx].strip()
+            if part:
+                args.append(part)
+            start = idx + 1
+    tail = expr[start:].strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _is_test_only_cfg(expr: str) -> bool:
+    s = expr.strip()
+    if s == "test":
+        return True
+    for op in ("all", "any"):
+        if s.startswith(op) and s.endswith(")"):
+            rest = s[len(op):].lstrip()
+            if rest.startswith("("):
+                depth = 0
+                matched_end = -1
+                for idx, ch in enumerate(rest):
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            matched_end = idx
+                            break
+                if matched_end == len(rest) - 1:
+                    parts = _split_cfg_args(rest[1:-1])
+                    if not parts:
+                        return False
+                    if op == "all":
+                        return any(_is_test_only_cfg(p) for p in parts)
+                    return all(_is_test_only_cfg(p) for p in parts)
+    return False
 
 
 def strip_cfg_test(code: str) -> str:
-    """Blank out #[cfg(test)] item bodies from string/comment-stripped Rust code, preserving line numbers."""
+    """Blank out #[cfg(test)] (including nested cfg(all(test, ...))) item bodies from string/comment-stripped Rust code, preserving line numbers."""
     if "cfg" not in code or "test" not in code:
         return code
     n = len(code)
     out: list[str] = []
     pos = 0
     while pos < n:
-        m = _CFG_TEST_RE.search(code, pos)
+        m = _CFG_START_RE.search(code, pos)
         if m is None:
             out.append(code[pos:])
             break
+        depth = 1
+        p = m.end()
+        while p < n and depth > 0:
+            ch = code[p]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            p += 1
+        if depth != 0:
+            out.append(code[pos:m.end()])
+            pos = m.end()
+            continue
+        expr = code[m.end():p - 1]
+        q = p
+        while q < n and code[q].isspace():
+            q += 1
+        if q >= n or code[q] != "]" or not _is_test_only_cfg(expr):
+            out.append(code[pos:q])
+            pos = q
+            continue
         out.append(code[pos:m.start()])
-        i = m.end()
+        i = q + 1
         # Skip whitespace and stacked attributes before the item itself.
         while i < n:
             if code[i].isspace():
                 i += 1
             elif code[i] == "#" and i + 1 < n and code[i + 1] == "[":
-                end_attr = code.find("]", i + 2)
-                if end_attr == -1:
+                bdepth = 1
+                bi = i + 2
+                while bi < n and bdepth > 0:
+                    if code[bi] == "[":
+                        bdepth += 1
+                    elif code[bi] == "]":
+                        bdepth -= 1
+                    bi += 1
+                if bdepth != 0:
                     break
-                i = end_attr + 1
+                i = bi
             else:
                 break
         # Find the opening brace or terminating semicolon of the attributed item.
         brace = -1
+        hit_close_brace = False
         j = i
         while j < n:
             ch = code[j]
@@ -249,10 +324,14 @@ def strip_cfg_test(code: str) -> str:
                 break
             if ch == ";":
                 break
+            if ch == "}":
+                hit_close_brace = True
+                break
             j += 1
         if brace == -1:
-            out.append(code[m.start():j + (1 if j < n else 0)])
-            pos = j + (1 if j < n else 0)
+            end_pos = j if hit_close_brace else j + (1 if j < n else 0)
+            out.append("\n" * code[m.start():end_pos].count("\n"))
+            pos = end_pos
             continue
         depth = 1
         k = brace + 1
@@ -320,6 +399,8 @@ def gate_version_lockstep() -> tuple[bool, list[str]]:
             versions["packaging/windows/oh-my-notes.iss"] = m.group(1)
 
     for rel in (
+        "android-web/package.json",
+        "integrations/web-clipper/manifest.json",
         "integrations/claude/plugins/oh-my-notes/.claude-plugin/plugin.json",
         "integrations/codex/plugins/oh-my-notes/.codex-plugin/plugin.json",
     ):
@@ -593,6 +674,25 @@ def gate_rs_comment_policy(warn_only: bool = False) -> tuple[bool, list[str]]:
     return not findings, findings
 
 
+_JSONC_TOK_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"'       # 1. JSON string literal (keep verbatim)
+    r"|//[^\n]*"               # 2. line comment (strip)
+    r"|/\*.*?\*/",             # 3. block comment (strip, preserving newlines)
+    re.DOTALL,
+)
+
+
+def strip_jsonc_comments(text: str) -> str:
+    """Strip // and /* */ comments from JSONC outside string literals while preserving line numbers."""
+    def repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok.startswith('"'):
+            return tok
+        return "\n" * tok.count("\n")
+
+    return _JSONC_TOK_RE.sub(repl, text)
+
+
 def gate_config_syntax() -> tuple[bool, list[str]]:
     errors: list[str] = []
     files = list(git_tracked_files())
@@ -633,6 +733,12 @@ def gate_config_syntax() -> tuple[bool, list[str]]:
                 json.loads(p.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
                 errors.append(f"{rel}: JSON parse error ({exc})")
+
+        elif suf == ".jsonc":
+            try:
+                json.loads(strip_jsonc_comments(p.read_text(encoding="utf-8")))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+                errors.append(f"{rel}: JSONC parse error ({exc})")
 
         elif suf == ".py":
             try:
@@ -963,6 +1069,63 @@ def gate_secret_and_userdata_hygiene() -> tuple[bool, list[str]]:
         if p.suffix.lower() in forbidden_exts or p.name in forbidden_names:
             errors.append(f"{rel}: forbidden secret/key/certificate file tracked in git")
 
+    # Scan tracked non-binary files for PEM private-key blocks (build pattern dynamically so lint.py has no literal match).
+    pem_pattern = "-" * 5 + r"BEGIN [A-Z0-9 ]*PRIVATE KEY" + "-" * 5
+    pem_key_re = re.compile(pem_pattern)
+    pem_helper_files = {"cloud/api/src/apple.ts", "cloud/selfhost/worker.js"}
+
+    pem_body_re = re.compile(pem_pattern + r"[\r\n]+[A-Za-z0-9+/=]{32,}")
+
+    def is_pem_helper_line(rel: str, line_no: int, line_text: str) -> bool:
+        if rel not in pem_helper_files:
+            return False
+        try:
+            return pem_body_re.search(cached_read_text(ROOT / rel)) is None
+        except OSError:
+            return False
+
+    pem_scanned_via_git = False
+    if shutil.which("git") is not None:
+        proc = subprocess.run(
+            ["git", "grep", "-n", "-I", "-E", "-e", pem_pattern],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode in (0, 1):
+            pem_scanned_via_git = True
+            for row in proc.stdout.splitlines():
+                rel, sep, rest = row.partition(":")
+                if not sep or rel == "scripts/lint.py" or Path(rel).suffix.lower() in BINARY_SUFFIXES:
+                    continue
+                line_no_s, _, line_text = rest.partition(":")
+                try:
+                    line_no = int(line_no_s)
+                except ValueError:
+                    line_no = 0
+                m = pem_key_re.search(line_text)
+                if m and not is_pem_helper_line(rel, line_no, line_text):
+                    errors.append(f"{rel}:{line_no}: forbidden PEM private key material '{m.group(0)}'")
+
+    if not pem_scanned_via_git:
+        for p in git_tracked_files():
+            rel = p.relative_to(ROOT).as_posix()
+            if rel == "scripts/lint.py" or p.suffix.lower() in BINARY_SUFFIXES:
+                continue
+            try:
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if not pem_key_re.search(txt):
+                continue
+            for idx, line in enumerate(txt.splitlines(), 1):
+                m = pem_key_re.search(line)
+                if m and not is_pem_helper_line(rel, idx, line):
+                    errors.append(f"{rel}:{idx}: forbidden PEM private key material '{m.group(0)}'")
+
     # Build path regex dynamically so lint.py itself never trips literal scans.
     real_lib_pat = re.compile(
         r"Documents/Oh" + r" My Note" + r"|/Users/[A-Za-z0-9_-]+"
@@ -1067,6 +1230,43 @@ def gate_core_edit_and_privacy_boundaries() -> tuple[bool, list[str]]:
                 m = cli_tel_re.search(line)
                 if m:
                     errors.append(f"{rel}:{idx}: forbidden CLI telemetry reference '{m.group(0)}'")
+
+    return not errors, errors
+
+
+def gate_web_clipper_security() -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    rel = "integrations/web-clipper/manifest.json"
+    p = ROOT / rel
+    if not p.is_file():
+        return False, [f"missing {rel}"]
+
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        return False, [f"{rel}: JSON parse error ({exc})"]
+
+    if not isinstance(data, dict):
+        return False, [f"{rel}: manifest root must be a JSON object"]
+
+    mv = data.get("manifest_version")
+    if type(mv) is not int or mv != 3:
+        errors.append(f"{rel}: manifest_version must be 3 (got {mv!r})")
+
+    for forbidden_key in ("background", "host_permissions", "content_scripts"):
+        if forbidden_key in data:
+            errors.append(f"{rel}: forbidden MV3 key '{forbidden_key}'")
+
+    allowed_perms = {"activeTab", "scripting", "clipboardWrite"}
+    perms = data.get("permissions", [])
+    if not isinstance(perms, list) or not all(isinstance(x, str) for x in perms):
+        errors.append(f"{rel}: 'permissions' must be a list of strings")
+    else:
+        disallowed = sorted(set(perms) - allowed_perms)
+        if disallowed:
+            errors.append(
+                f"{rel}: disallowed permissions {disallowed} (allowed: {sorted(allowed_perms)})"
+            )
 
     return not errors, errors
 
@@ -1196,6 +1396,7 @@ def main() -> int:
         ("guides-hygiene", gate_guides_hygiene),
         ("secret-userdata-hygiene", gate_secret_and_userdata_hygiene),
         ("core-edit-privacy", gate_core_edit_and_privacy_boundaries),
+        ("web-clipper-security", gate_web_clipper_security),
         ("gallery-coverage", gate_gallery_coverage),
         ("harness-safety", gate_harness_safety),
         ("doc-links", gate_doc_links),

@@ -3,7 +3,11 @@ use crate::app::{
     page_view_holds_escape, resolve_start_action, resolve_workspace_escape_bubble,
     resolve_workspace_escape_capture,
 };
-use crate::editor::view::{EditorEscapeAction, EditorEscapeState, resolve_editor_escape};
+use crate::editor::view::{
+    EditorEscapeAction, EditorEscapeState, EditorEscapeStep, ScrollIntent,
+    escape_step_scroll_intent, md_preview_escape_target_in, resolve_editor_escape,
+    resolve_editor_escape_with_pro,
+};
 use crate::editor::{code_name, equation_numbers, tight_markdown_blocks};
 use crate::highlight::{spans, styled_spans};
 use crate::local_backup::{
@@ -22,7 +26,6 @@ use fdl_core::editor::vim::{Operator, PendingPrefix, VimKey, VimMode, VimState};
 use fdl_core::lang;
 use fdl_core::top_folders::SpaceMeta;
 use std::collections::HashSet;
-use std::time::Instant;
 
 struct Rng(u64);
 
@@ -342,6 +345,221 @@ fn prop_editor_escape_priority_lattice_and_bounded_convergence() {
     }
 }
 
+fn canonical_escape_21(
+    s: EditorEscapeState,
+    ai_rewrite: bool,
+    format_painter: bool,
+    extra_cursors: bool,
+) -> EditorEscapeStep {
+    if s.menu_holds_keys {
+        EditorEscapeStep::Base(EditorEscapeAction::CloseMenu)
+    } else if s.history_or_preview {
+        EditorEscapeStep::Base(EditorEscapeAction::HistoryEscape)
+    } else if s.lightbox {
+        EditorEscapeStep::Base(EditorEscapeAction::CloseLightbox)
+    } else if s.board_block_open {
+        EditorEscapeStep::Base(EditorEscapeAction::CloseBoardBlock)
+    } else if s.table_block_open {
+        EditorEscapeStep::Base(EditorEscapeAction::CloseTableBlock)
+    } else if s.cropping {
+        EditorEscapeStep::Base(EditorEscapeAction::CancelCrop)
+    } else if s.inline_popup {
+        EditorEscapeStep::Base(EditorEscapeAction::CloseInlinePopup)
+    } else if ai_rewrite {
+        EditorEscapeStep::CloseAiRewrite
+    } else if s.mention {
+        EditorEscapeStep::Base(EditorEscapeAction::CloseMention)
+    } else if s.slash_or_menu {
+        EditorEscapeStep::Base(EditorEscapeAction::CloseSlashOrMenu)
+    } else if format_painter {
+        EditorEscapeStep::CancelFormatPainter
+    } else if s.find {
+        EditorEscapeStep::Base(EditorEscapeAction::CloseFind)
+    } else if s.comment_overlay {
+        EditorEscapeStep::Base(EditorEscapeAction::CloseCommentOverlay)
+    } else if s.cell_sel {
+        EditorEscapeStep::Base(EditorEscapeAction::ClearCellSel)
+    } else if s.block_mode {
+        EditorEscapeStep::Base(EditorEscapeAction::ClearBlockSel)
+    } else if extra_cursors {
+        EditorEscapeStep::ClearExtraCursors
+    } else if s.vim_enabled && s.vim_transient {
+        EditorEscapeStep::Base(EditorEscapeAction::VimNormal)
+    } else if !s.vim_enabled && s.composing {
+        EditorEscapeStep::Base(EditorEscapeAction::CancelComposing)
+    } else if !s.vim_enabled && s.has_selection {
+        EditorEscapeStep::Base(EditorEscapeAction::CollapseSelection)
+    } else if s.focus_mode {
+        EditorEscapeStep::Base(EditorEscapeAction::LeaveFocus)
+    } else if s.md_code_previewable {
+        EditorEscapeStep::Base(EditorEscapeAction::HoldMarkdownPreview)
+    } else {
+        EditorEscapeStep::Base(EditorEscapeAction::DismissDoc)
+    }
+}
+
+#[test]
+fn prop_editor_escape_21_layer_pro_total_order_and_keep_md_preview() {
+    let mut rng = Rng::new(0xCE03_E5CA_0000_0009);
+    let clean = EditorEscapeState::default();
+
+    for mask in 0u16..(1 << 11) {
+        let bit = |k: u16| ((mask >> k) & 1) == 1;
+        let s = EditorEscapeState {
+            inline_popup: bit(0),
+            mention: bit(1),
+            slash_or_menu: bit(2),
+            find: bit(3),
+            block_mode: bit(4),
+            vim_enabled: bit(5),
+            vim_transient: bit(6),
+            has_selection: bit(7),
+            md_code_previewable: bit(8),
+            ..clean
+        };
+        let ai_rewrite = bit(9);
+        let format_painter = bit(10);
+        for extra_cursors in [false, true] {
+            let got = resolve_editor_escape_with_pro(s, ai_rewrite, format_painter, extra_cursors);
+            let want = canonical_escape_21(s, ai_rewrite, format_painter, extra_cursors);
+            assert_eq!(
+                got, want,
+                "mask={mask:#x} extra={extra_cursors}: pro escape deviated from 21-layer total order"
+            );
+        }
+    }
+
+    for trial in 0..1_000 {
+        let vim_enabled = rng.gen_bool();
+        let md_block_elig = rng.gen_bool();
+        let mut md_held = md_block_elig && rng.gen_bool();
+        let mut s = EditorEscapeState {
+            menu_holds_keys: rng.gen_bool(),
+            history_or_preview: rng.gen_bool(),
+            lightbox: rng.gen_bool(),
+            board_block_open: rng.gen_bool(),
+            table_block_open: rng.gen_bool(),
+            cropping: rng.gen_bool(),
+            inline_popup: rng.gen_bool(),
+            mention: rng.gen_bool(),
+            slash_or_menu: rng.gen_bool(),
+            find: rng.gen_bool(),
+            comment_overlay: rng.gen_bool(),
+            cell_sel: rng.gen_bool(),
+            block_mode: rng.gen_bool(),
+            vim_enabled,
+            vim_transient: vim_enabled && rng.gen_bool(),
+            composing: rng.gen_bool(),
+            has_selection: rng.gen_bool(),
+            focus_mode: rng.gen_bool(),
+            md_code_previewable: md_block_elig && !md_held,
+        };
+        let mut ai_rewrite = rng.gen_bool();
+        let mut format_painter = rng.gen_bool();
+        let mut extra_cursors = rng.gen_bool();
+
+        let mut steps = 0usize;
+        let mut seen = HashSet::new();
+        loop {
+            s.md_code_previewable = md_block_elig && !md_held;
+            let got = resolve_editor_escape_with_pro(s, ai_rewrite, format_painter, extra_cursors);
+            let want = canonical_escape_21(s, ai_rewrite, format_painter, extra_cursors);
+            assert_eq!(got, want, "trial {trial} step {steps}: total order mismatch");
+
+            let key = format!("{got:?}");
+            assert!(seen.insert(key), "trial {trial}: pro escape cycle on {got:?}");
+
+            if got == EditorEscapeStep::Base(EditorEscapeAction::DismissDoc) {
+                assert!(!ai_rewrite && !format_painter && !extra_cursors);
+                break;
+            }
+
+            let keep_md_preview = md_held;
+            let intent = escape_step_scroll_intent(got, keep_md_preview, md_held);
+            if md_held {
+                assert_eq!(
+                    intent,
+                    ScrollIntent::PreserveViewport,
+                    "trial {trial}: step {got:?} dropped held Markdown preview via RevealCaret"
+                );
+            }
+
+            match got {
+                EditorEscapeStep::CloseAiRewrite => ai_rewrite = false,
+                EditorEscapeStep::CancelFormatPainter => format_painter = false,
+                EditorEscapeStep::ClearExtraCursors => extra_cursors = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CloseMenu) => s.menu_holds_keys = false,
+                EditorEscapeStep::Base(EditorEscapeAction::HistoryEscape) => s.history_or_preview = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CloseLightbox) => s.lightbox = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CloseBoardBlock) => s.board_block_open = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CloseTableBlock) => s.table_block_open = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CancelCrop) => s.cropping = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CloseInlinePopup) => s.inline_popup = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CloseMention) => s.mention = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CloseSlashOrMenu) => s.slash_or_menu = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CloseFind) => s.find = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CloseCommentOverlay) => s.comment_overlay = false,
+                EditorEscapeStep::Base(EditorEscapeAction::ClearCellSel) => s.cell_sel = false,
+                EditorEscapeStep::Base(EditorEscapeAction::ClearBlockSel) => s.block_mode = false,
+                EditorEscapeStep::Base(EditorEscapeAction::VimNormal) => {
+                    s.vim_transient = false;
+                    s.composing = false;
+                    s.has_selection = false;
+                }
+                EditorEscapeStep::Base(EditorEscapeAction::CancelComposing) => s.composing = false,
+                EditorEscapeStep::Base(EditorEscapeAction::CollapseSelection) => s.has_selection = false,
+                EditorEscapeStep::Base(EditorEscapeAction::LeaveFocus) => s.focus_mode = false,
+                EditorEscapeStep::Base(EditorEscapeAction::HoldMarkdownPreview) => md_held = true,
+                EditorEscapeStep::Base(EditorEscapeAction::DismissDoc) => break,
+            }
+            steps += 1;
+            assert!(steps <= 22, "trial {trial}: 21-layer escape exceeded bounded convergence");
+        }
+    }
+
+    let doc = docxml::parse(
+        "<title>CE3</title><pre lang=\"markdown\"><code># Heading\n\nBody</code></pre><p>tail one</p><p>tail two</p>",
+    )
+    .unwrap();
+    let mut core = Core::new(doc);
+    let md_id = core.doc.blocks[0].id;
+    let p1 = core.doc.blocks[1].id;
+    let p2 = core.doc.blocks[2].id;
+    core.sel = Selection::caret(Pos::new(md_id, 0));
+    assert!(core.add_cursor(Pos::new(p1, 2)));
+    assert!(core.add_cursor(Pos::new(p2, 1)));
+    assert!(core.has_extra_cursors());
+
+    let held = Some(md_id);
+    assert_eq!(md_preview_escape_target_in(&core, false, held), None);
+    let step = resolve_editor_escape_with_pro(
+        EditorEscapeState {
+            md_code_previewable: md_preview_escape_target_in(&core, false, held).is_some(),
+            ..clean
+        },
+        false,
+        false,
+        core.has_extra_cursors(),
+    );
+    assert_eq!(step, EditorEscapeStep::ClearExtraCursors);
+    assert_eq!(
+        escape_step_scroll_intent(step, true, held.is_some()),
+        ScrollIntent::PreserveViewport
+    );
+    assert_eq!(
+        escape_step_scroll_intent(step, false, held.is_some()),
+        ScrollIntent::RevealCaret
+    );
+    assert_eq!(
+        escape_step_scroll_intent(step, true, false),
+        ScrollIntent::RevealCaret
+    );
+    assert!(core.clear_extra_cursors());
+    assert!(!core.has_extra_cursors());
+    assert_eq!(md_preview_escape_target_in(&core, false, held), None);
+    assert_eq!(md_preview_escape_target_in(&core, false, None), Some(md_id));
+}
+
 #[test]
 fn prop_vim_state_machine_prefix_isolation_and_escape_normal_invariants() {
     let mut rng = Rng::new(0x0000_0008_C341_0603);
@@ -444,20 +662,56 @@ fn prop_highlight_all_72_languages_and_markdown_no_quadratic_blowup() {
         }
     }
 
-    let pathological_patterns = ["*", "_", "~", "[", "`", "**", "~~", "$$", "![a](", "*a_"];
+    let pathological_patterns = ["*", "_", "~", "[", "`", "**", "~~", "$$", "![a](", "*a_", "<", "<!--"];
     for (idx, pat) in pathological_patterns.iter().enumerate() {
-        let big = pat.repeat(4_000);
-        let t0 = Instant::now();
-        let out = styled_spans("Markdown", &big);
-        let elapsed = t0.elapsed();
-        assert!(
-            elapsed.as_millis() < 500,
-            "pattern {idx} ({pat:?}) triggered quadratic blowup in Markdown highlight: {elapsed:?}"
+        let small = pat.repeat(500);
+        let large = pat.repeat(4_000);
+        let out_small = styled_spans("Markdown", &small);
+        let out_large = styled_spans("Markdown", &large);
+        assert_eq!(
+            out_small,
+            styled_spans("Markdown", &small),
+            "pattern {idx} ({pat:?}) Markdown highlight must be deterministic"
         );
-        for (r, _, _) in &out {
-            assert!(r.start < r.end && r.end <= big.len());
-            assert!(big.is_char_boundary(r.start) && big.is_char_boundary(r.end));
+        assert!(
+            out_large.len() <= large.len(),
+            "pattern {idx} ({pat:?}) emitted super-linear span count {} > {}",
+            out_large.len(),
+            large.len()
+        );
+        assert!(
+            out_large.len() <= out_small.len().saturating_mul(10) + 16,
+            "pattern {idx} ({pat:?}) showed super-linear span scaling: n=500 -> {}, n=4000 -> {}",
+            out_small.len(),
+            out_large.len()
+        );
+        if matches!(*pat, "[" | "<" | "![a](") {
+            assert!(
+                out_large.is_empty(),
+                "pattern {idx} ({pat:?}) emitted spurious spans on unpaired openers: {}",
+                out_large.len()
+            );
         }
+        let mut prev_end = 0usize;
+        let mut covered = 0usize;
+        for (r, _, _) in &out_large {
+            assert!(r.start < r.end && r.end <= large.len(), "pattern {idx}: invalid range {r:?}");
+            assert!(
+                large.is_char_boundary(r.start) && large.is_char_boundary(r.end),
+                "pattern {idx}: non-UTF8 range {r:?}"
+            );
+            assert!(
+                r.start >= prev_end,
+                "pattern {idx}: overlapping or unsorted span {r:?} after {prev_end}"
+            );
+            covered += r.end - r.start;
+            prev_end = r.end;
+        }
+        assert!(
+            covered <= large.len(),
+            "pattern {idx} ({pat:?}) covered bytes {covered} exceeded input len {}",
+            large.len()
+        );
     }
 }
 

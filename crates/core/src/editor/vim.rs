@@ -1,4 +1,4 @@
-use super::core::{next_grapheme, prev_grapheme, Core, DropPlace, EditKind, Pos, Seg, Selection, TITLE};
+use super::core::{next_grapheme, prev_grapheme, Core, DropPlace, Pos, Seg, Selection, TITLE};
 use crate::model::{Block, BlockKind, RichText};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -263,6 +263,7 @@ impl VimState {
     pub fn format(&mut self, core: &mut Core, f: impl FnOnce(&mut Core)) {
         if self.mode == VimMode::Insert { return f(core) }
         self.clear_pending();
+        core.clear_extra_cursors();
         let Some(range) = self.format_range(core) else { return };
         let was = std::mem::replace(&mut core.sel, range);
         f(core);
@@ -437,6 +438,7 @@ impl VimState {
     pub fn handle_key(&mut self, core: &mut Core, key: VimKey) -> VimOutcome {
         let top = !self.replaying;
         if top && self.mode != VimMode::Insert {
+            core.clear_extra_cursors();
             core.begin_group();
         }
         let out = self.key(core, key);
@@ -1123,8 +1125,9 @@ impl VimState {
                     return true;
                 }
                 if linewise && op == Operator::Delete && a.block != b.block && a.block != TITLE && a.offset == 0 && b.offset >= core.len_of(b.block) && !core.is_code(a.block) && !core.is_code(b.block) {
-                    let us = core.units();
-                    let after = us.iter().position(|u| u.id == b.block).and_then(|i| us.get(i + 1)).map(|u| u.id);
+                    let after = core.with_units_and_pos(|us, pos| {
+                        pos.get(&b.block).and_then(|&i| us.get(i + 1)).map(|u| u.id)
+                    });
                     core.select_blocks(a.block, b.block);
                     core.delete_selected_blocks();
                     if let Some(bs) = core.block_sel.take() {
@@ -1171,7 +1174,6 @@ impl VimState {
                             return false;
                         }
                         if len > 0 {
-                            core.checkpoint(EditKind::Other);
                             core.replace_in_block(TITLE, 0..len, "");
                             return true;
                         }
@@ -1262,7 +1264,6 @@ impl VimState {
         let old = &t.text[h.offset..end];
         let new: String = old.chars().flat_map(|c| if c.is_lowercase() { c.to_uppercase().collect::<Vec<_>>() } else { c.to_lowercase().collect() }).collect();
         if new != old {
-            core.checkpoint(EditKind::Other);
             core.replace_in_block(h.block, h.offset..end, &new);
         }
         core.sel = Selection::caret(Pos::new(h.block, h.offset + new.len()));
@@ -1285,7 +1286,6 @@ impl VimState {
             return false;
         }
         let s: String = std::iter::repeat_n(ch, n).collect();
-        core.checkpoint(EditKind::Other);
         core.replace_in_block(h.block, h.offset..end, &s);
         let final_off = prev_grapheme(&core.text_of(h.block).unwrap().text, h.offset + s.len()).max(h.offset);
         core.sel = Selection::caret(Pos::new(h.block, final_off));
@@ -1323,7 +1323,6 @@ impl VimState {
                 return true;
             }
             let (ls, le) = line_bounds(&t.text, h.offset);
-            core.checkpoint(EditKind::Other);
             let at = if after {
                 core.replace_in_block(target, le..le, &format!("\n{line}").repeat(n));
                 le + 1
@@ -1390,7 +1389,6 @@ impl VimState {
             let text = core.text_of(h.block).map(|t| t.text.clone()).unwrap_or_default();
             let (ls, le) = line_bounds(&text, h.offset);
             let indent: String = text[ls..le].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-            core.checkpoint(EditKind::Other);
             if below {
                 let ins = format!("\n{indent}");
                 core.replace_in_block(h.block, le..le, &ins);
@@ -1886,60 +1884,55 @@ fn is_heading_unit(core: &Core, id: crate::model::BlockId) -> bool {
 }
 
 fn step_motion(core: &Core, p: Pos, m: &Motion, clamp_normal: bool) -> Pos {
-    let us = core.units();
-    let Some(ui) = us.iter().position(|u| u.id == p.block) else { return p };
-    let text_opt = core.text_of(p.block);
     match m {
         Motion::Left => {
-            let Some(t) = text_opt else { return p };
+            let Some(t) = core.text_of(p.block) else { return p };
             let (ls, _) = line_bounds(&t.text, p.offset);
-            Pos::new(p.block, if p.offset > ls { prev_grapheme(&t.text, p.offset).max(ls) } else { ls })
+            return Pos::new(p.block, if p.offset > ls { prev_grapheme(&t.text, p.offset).max(ls) } else { ls });
         }
         Motion::Right => {
-            let Some(t) = text_opt else { return p };
+            let Some(t) = core.text_of(p.block) else { return p };
             let (ls, le) = line_bounds(&t.text, p.offset);
             let limit = if clamp_normal && le > ls { prev_grapheme(&t.text, le).max(ls) } else { le };
-            Pos::new(p.block, if p.offset < limit { next_grapheme(&t.text, p.offset).min(limit) } else { limit })
+            return Pos::new(p.block, if p.offset < limit { next_grapheme(&t.text, p.offset).min(limit) } else { limit });
+        }
+        Motion::LineStart => {
+            let Some(t) = core.text_of(p.block) else { return p };
+            let (ls, _) = line_bounds(&t.text, p.offset);
+            return Pos::new(p.block, ls);
+        }
+        Motion::LineFirstNonBlank => {
+            return first_non_blank(core, p);
+        }
+        Motion::LineEnd => {
+            let Some(t) = core.text_of(p.block) else { return p };
+            let (ls, le) = line_bounds(&t.text, p.offset);
+            let target = if clamp_normal && le > ls { prev_grapheme(&t.text, le).max(ls) } else { le };
+            return Pos::new(p.block, target);
+        }
+        Motion::FindChar(kind, c, repeat) => {
+            return find_char(core, p, *kind, *c, 1, *repeat).unwrap_or(p);
         }
         Motion::Up => {
-            if let Some(t) = text_opt {
+            if let Some(t) = core.text_of(p.block) {
                 let (ls, _) = line_bounds(&t.text, p.offset);
                 if ls > 0 {
                     let (pls, _) = line_bounds(&t.text, ls - 1);
                     return Pos::new(p.block, pls);
                 }
             }
-            ui.checked_sub(1).map_or(p, |k| Pos::new(us[k].id, 0))
         }
         Motion::Down => {
-            if let Some(t) = text_opt {
+            if let Some(t) = core.text_of(p.block) {
                 let (_, le) = line_bounds(&t.text, p.offset);
                 if le < t.len() && t.text[le..].starts_with('\n') {
                     return Pos::new(p.block, le + 1);
                 }
             }
-            us.get(ui + 1).map_or(p, |u| Pos::new(u.id, 0))
-        }
-        Motion::LineStart => {
-            let Some(t) = text_opt else { return p };
-            let (ls, _) = line_bounds(&t.text, p.offset);
-            Pos::new(p.block, ls)
-        }
-        Motion::LineFirstNonBlank => {
-            let Some(t) = text_opt else { return p };
-            let (ls, le) = line_bounds(&t.text, p.offset);
-            let skip = t.text[ls..le].grapheme_indices(true).find(|(_, g)| !g.chars().all(char::is_whitespace)).map_or(0, |(i, _)| i);
-            Pos::new(p.block, ls + skip)
-        }
-        Motion::LineEnd => {
-            let Some(t) = text_opt else { return p };
-            let (ls, le) = line_bounds(&t.text, p.offset);
-            let target = if clamp_normal && le > ls { prev_grapheme(&t.text, le).max(ls) } else { le };
-            Pos::new(p.block, target)
         }
         Motion::WordStart | Motion::BigWordStart => {
             let big = matches!(m, Motion::BigWordStart);
-            if let Some(t) = text_opt {
+            if let Some(t) = core.text_of(p.block) {
                 let (_, le) = line_bounds(&t.text, p.offset);
                 if p.offset < le {
                     let nw = vim_next_word(&t.text, p.offset, big);
@@ -1957,15 +1950,10 @@ fn step_motion(core: &Core, p: Pos, m: &Motion, clamp_normal: bool) -> Pos {
                     ls = e + 1;
                 }
             }
-            match us.get(ui + 1) {
-                Some(n) if clamp_normal => first_non_blank(core, Pos::new(n.id, 0)),
-                Some(n) => Pos::new(n.id, 0),
-                None => p,
-            }
         }
         Motion::WordBack | Motion::BigWordBack => {
             let big = matches!(m, Motion::BigWordBack);
-            if let Some(t) = text_opt {
+            if let Some(t) = core.text_of(p.block) {
                 let (ls, _) = line_bounds(&t.text, p.offset);
                 if p.offset > ls {
                     let pw = vim_prev_word(&t.text, p.offset, big);
@@ -1977,80 +1965,99 @@ fn step_motion(core: &Core, p: Pos, m: &Motion, clamp_normal: bool) -> Pos {
                     return Pos::new(p.block, vim_prev_word(&t.text, ls - 1, big));
                 }
             }
-            if let Some(prev_u) = ui.checked_sub(1).map(|k| us[k]) {
-                let len = core.len_of(prev_u.id);
-                let off = core.text_of(prev_u.id).map_or(0, |t| if len > 0 { vim_prev_word(&t.text, len, big) } else { 0 });
-                Pos::new(prev_u.id, off)
-            } else {
-                p
-            }
         }
         Motion::WordEnd | Motion::BigWordEnd => {
             let big = matches!(m, Motion::BigWordEnd);
-            if let Some(t) = text_opt
+            if let Some(t) = core.text_of(p.block)
                 && let Some(e) = word_end_from(&t.text, next_grapheme(&t.text, p.offset.min(t.len())), big)
             {
                 return Pos::new(p.block, e);
             }
-            for u in &us[ui + 1..] {
-                match core.text_of(u.id) {
-                    Some(t) => {
-                        if let Some(e) = word_end_from(&t.text, 0, big) {
-                            return Pos::new(u.id, e);
-                        }
-                    }
-                    None => return Pos::new(u.id, 0),
-                }
-            }
-            p
         }
-        Motion::DocStart => first_non_blank(core, Pos::new(us.get(1).unwrap_or(&us[0]).id, 0)),
-        Motion::DocEnd => first_non_blank(core, Pos::new(us.last().unwrap_or(&us[0]).id, 0)),
-        Motion::GotoLine(n) => first_non_blank(core, Pos::new(us[(*n).clamp(1, us.len().max(2) - 1).min(us.len() - 1)].id, 0)),
-        Motion::ParagraphNext => {
-            for k in ui + 1..us.len() {
-                if core.text_of(us[k].id).is_some_and(|t| t.is_empty()) {
-                    return Pos::new(us[k].id, 0);
-                }
-            }
-            let last = us.last().unwrap_or(&us[0]).id;
-            let len = core.len_of(last);
-            let end = Pos::new(last, len);
-            match core.text_of(last) {
-                Some(t) if clamp_normal && len > 0 => Pos::new(last, prev_grapheme(&t.text, len).max(line_start_pos(core, end).offset)),
-                _ => end,
-            }
+        Motion::HeadingPrev if p.offset > 0 && is_heading_unit(core, p.block) => {
+            return Pos::new(p.block, 0);
         }
-        Motion::ParagraphPrev => {
-            for k in (0..ui).rev() {
-                if core.text_of(us[k].id).is_some_and(|t| t.is_empty()) {
-                    return Pos::new(us[k].id, 0);
-                }
-            }
-            let first = us.get(1).unwrap_or(&us[0]);
-            Pos::new(first.id, 0)
-        }
-        Motion::HeadingNext => {
-            for k in ui + 1..us.len() {
-                if is_heading_unit(core, us[k].id) {
-                    return Pos::new(us[k].id, 0);
-                }
-            }
-            p
-        }
-        Motion::HeadingPrev => {
-            if p.offset > 0 && is_heading_unit(core, p.block) {
-                return Pos::new(p.block, 0);
-            }
-            for k in (0..ui).rev() {
-                if is_heading_unit(core, us[k].id) {
-                    return Pos::new(us[k].id, 0);
-                }
-            }
-            p
-        }
-        Motion::FindChar(kind, c, repeat) => find_char(core, p, *kind, *c, 1, *repeat).unwrap_or(p),
+        _ => {}
     }
+    core.with_units_and_pos(|us, pos| {
+        let Some(&ui) = pos.get(&p.block) else { return p };
+        match m {
+            Motion::Up => ui.checked_sub(1).map_or(p, |k| Pos::new(us[k].id, 0)),
+            Motion::Down => us.get(ui + 1).map_or(p, |u| Pos::new(u.id, 0)),
+            Motion::WordStart | Motion::BigWordStart => match us.get(ui + 1) {
+                Some(n) if clamp_normal => first_non_blank(core, Pos::new(n.id, 0)),
+                Some(n) => Pos::new(n.id, 0),
+                None => p,
+            },
+            Motion::WordBack | Motion::BigWordBack => {
+                let big = matches!(m, Motion::BigWordBack);
+                if let Some(prev_u) = ui.checked_sub(1).map(|k| us[k]) {
+                    let len = core.len_of(prev_u.id);
+                    let off = core.text_of(prev_u.id).map_or(0, |t| if len > 0 { vim_prev_word(&t.text, len, big) } else { 0 });
+                    Pos::new(prev_u.id, off)
+                } else {
+                    p
+                }
+            }
+            Motion::WordEnd | Motion::BigWordEnd => {
+                let big = matches!(m, Motion::BigWordEnd);
+                for u in &us[ui + 1..] {
+                    match core.text_of(u.id) {
+                        Some(t) => {
+                            if let Some(e) = word_end_from(&t.text, 0, big) {
+                                return Pos::new(u.id, e);
+                            }
+                        }
+                        None => return Pos::new(u.id, 0),
+                    }
+                }
+                p
+            }
+            Motion::DocStart => first_non_blank(core, Pos::new(us.get(1).unwrap_or(&us[0]).id, 0)),
+            Motion::DocEnd => first_non_blank(core, Pos::new(us.last().unwrap_or(&us[0]).id, 0)),
+            Motion::GotoLine(n) => first_non_blank(core, Pos::new(us[(*n).clamp(1, us.len().max(2) - 1).min(us.len() - 1)].id, 0)),
+            Motion::ParagraphNext => {
+                for k in ui + 1..us.len() {
+                    if core.text_of(us[k].id).is_some_and(|t| t.is_empty()) {
+                        return Pos::new(us[k].id, 0);
+                    }
+                }
+                let last = us.last().unwrap_or(&us[0]).id;
+                let len = core.len_of(last);
+                let end = Pos::new(last, len);
+                match core.text_of(last) {
+                    Some(t) if clamp_normal && len > 0 => Pos::new(last, prev_grapheme(&t.text, len).max(line_start_pos(core, end).offset)),
+                    _ => end,
+                }
+            }
+            Motion::ParagraphPrev => {
+                for k in (0..ui).rev() {
+                    if core.text_of(us[k].id).is_some_and(|t| t.is_empty()) {
+                        return Pos::new(us[k].id, 0);
+                    }
+                }
+                let first = us.get(1).unwrap_or(&us[0]);
+                Pos::new(first.id, 0)
+            }
+            Motion::HeadingNext => {
+                for k in ui + 1..us.len() {
+                    if is_heading_unit(core, us[k].id) {
+                        return Pos::new(us[k].id, 0);
+                    }
+                }
+                p
+            }
+            Motion::HeadingPrev => {
+                for k in (0..ui).rev() {
+                    if is_heading_unit(core, us[k].id) {
+                        return Pos::new(us[k].id, 0);
+                    }
+                }
+                p
+            }
+            _ => p,
+        }
+    })
 }
 
 fn motion_target(core: &Core, start: Pos, m: &Motion, count: usize, clamp: bool) -> Pos {
@@ -2094,44 +2101,65 @@ fn find_char(core: &Core, p: Pos, kind: FindKind, target: char, count: usize, re
 }
 
 fn first_non_blank(core: &Core, p: Pos) -> Pos {
-    step_motion(core, p, &Motion::LineFirstNonBlank, false)
+    let Some(t) = core.text_of(p.block) else { return p };
+    let (ls, le) = line_bounds(&t.text, p.offset);
+    let skip = t.text[ls..le]
+        .grapheme_indices(true)
+        .find(|(_, g)| !g.chars().all(char::is_whitespace))
+        .map_or(0, |(i, _)| i);
+    Pos::new(p.block, ls + skip)
 }
 
 fn clamp_scope(core: &Core, from: Pos, p: Pos) -> Pos {
-    let us = core.units();
-    let (Some(fi), Some(pi)) = (us.iter().position(|u| u.id == from.block), us.iter().position(|u| u.id == p.block)) else { return p };
-    let home = |k: usize| (us[k].scope, core.cell_of(us[k].id));
-    let scope = home(fi);
-    if home(pi) == scope {
+    if from.block == p.block {
         return p;
     }
-    if pi > fi {
-        let k = (fi..pi).take_while(|&k| home(k) == scope).last().unwrap_or(fi);
-        Pos::new(us[k].id, core.len_of(us[k].id))
-    } else {
-        let k = (pi + 1..=fi).rev().take_while(|&k| home(k) == scope).last().unwrap_or(fi);
-        Pos::new(us[k].id, 0)
-    }
+    core.with_units_and_pos(|us, pos| {
+        let (Some(&fi), Some(&pi)) = (pos.get(&from.block), pos.get(&p.block)) else { return p };
+        let home = |k: usize| (us[k].scope, core.cell_of(us[k].id));
+        let scope = home(fi);
+        if home(pi) == scope {
+            return p;
+        }
+        if pi > fi {
+            let k = (fi..pi).take_while(|&k| home(k) == scope).last().unwrap_or(fi);
+            Pos::new(us[k].id, core.len_of(us[k].id))
+        } else {
+            let k = (pi + 1..=fi).rev().take_while(|&k| home(k) == scope).last().unwrap_or(fi);
+            Pos::new(us[k].id, 0)
+        }
+    })
 }
 
 fn order_pair_in(units: &[crate::editor::core::Unit], a: Pos, b: Pos) -> (Pos, Pos) {
+    if a.block == b.block {
+        return if a.offset <= b.offset { (a, b) } else { (b, a) };
+    }
     let ai = units.iter().position(|u| u.id == a.block).unwrap_or(0);
     let bi = units.iter().position(|u| u.id == b.block).unwrap_or(0);
     if (ai, a.offset) <= (bi, b.offset) { (a, b) } else { (b, a) }
 }
 
 fn order_pair(core: &Core, a: Pos, b: Pos) -> (Pos, Pos) {
-    order_pair_in(&core.units(), a, b)
+    if a.block == b.block {
+        return if a.offset <= b.offset { (a, b) } else { (b, a) };
+    }
+    core.with_units_and_pos(|_, pos| {
+        let ai = pos.get(&a.block).copied().unwrap_or(0);
+        let bi = pos.get(&b.block).copied().unwrap_or(0);
+        if (ai, a.offset) <= (bi, b.offset) { (a, b) } else { (b, a) }
+    })
 }
 
 fn operator_range(core: &Core, start: Pos, end: Pos, inclusive: bool, linewise: bool) -> ((Pos, Pos), bool) {
     let (a, mut b) = order_pair(core, start, end);
     if !linewise && !inclusive && b != a && line_start_pos(core, b) == b && line_start_pos(core, a) != b {
-        let us = core.units();
         let prev = if b.offset > 0 {
             Some(Pos::new(b.block, b.offset - 1))
         } else {
-            us.iter().position(|u| u.id == b.block).filter(|&i| i > 1).map(|i| Pos::new(us[i - 1].id, core.len_of(us[i - 1].id)))
+            core.with_units_and_pos(|us, pos| {
+                pos.get(&b.block).copied().filter(|&i| i > 1).map(|i| Pos::new(us[i - 1].id, core.len_of(us[i - 1].id)))
+            })
         };
         if let Some(prev) = prev.filter(|p| order_pair(core, a, *p).0 == a) {
             let lw = a.offset <= first_non_blank(core, a).offset;
@@ -2175,16 +2203,16 @@ fn join_once(core: &mut Core) -> bool {
     if le < t.len() {
         let ws = t[le + 1..].bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
         let sp = space(&t[le + 1 + ws..]);
-        core.checkpoint(EditKind::Other);
         core.replace_in_block(h.block, le..le + 1 + ws, if sp { " " } else { "" });
         core.sel = Selection::caret(Pos::new(h.block, le));
         return true;
     }
-    let us = core.units();
-    let Some(i) = us.iter().position(|u| u.id == h.block) else { return false };
-    let Some(next) = us.get(i + 1).copied() else { return false };
+    let Some((cur, next)) = core.with_units_and_pos(|us, pos| {
+        let &i = pos.get(&h.block)?;
+        Some((us[i], *us.get(i + 1)?))
+    }) else { return false };
     let first_in_cell = core.path(next.id).is_some_and(|q| matches!(q.last(), Some(Seg::Cell(_, _, 0))));
-    if !next.text || next.scope != us[i].scope || first_in_cell || core.is_code(h.block) || core.is_code(next.id) || h.block == TITLE {
+    if !next.text || next.scope != cur.scope || first_in_cell || core.is_code(h.block) || core.is_code(next.id) || h.block == TITLE {
         return false;
     }
     let nt = core.text_of(next.id).map(|t| t.text.clone()).unwrap_or_default();
@@ -2235,7 +2263,6 @@ fn delete_single_block_safely(core: &mut Core, id: crate::model::BlockId) {
     if core.doc.blocks.len() == 1 && core.doc.blocks[0].id == id && core.doc.blocks[0].children.is_empty() && matches!(core.doc.blocks[0].kind, BlockKind::Text) {
         let len = core.len_of(id);
         if len > 0 {
-            core.checkpoint(EditKind::Other);
             core.replace_in_block(id, 0..len, "");
             core.sel = Selection::caret(Pos::new(id, 0));
         }
@@ -2280,7 +2307,6 @@ fn indent_code_lines(core: &mut Core, a: Pos, b: Pos, indent: bool) {
         .collect::<Vec<_>>()
         .join("\n");
     if out != slice {
-        core.checkpoint(EditKind::Other);
         core.replace_in_block(a.block, ls..le, &out);
     }
     core.sel = Selection::caret(first_non_blank(core, Pos::new(a.block, ls)));

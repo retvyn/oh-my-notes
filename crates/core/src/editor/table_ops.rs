@@ -120,6 +120,7 @@ impl Core {
         if ids.is_empty() { return 0 }
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
+        self.extra_sels.clear();
         for id in &ids {
             let Some(t) = self.text_of(*id) else { continue };
             let mut marks = t.runs.first().map(|r| r.marks.clone()).unwrap_or_default();
@@ -163,6 +164,7 @@ impl Core {
         }
         let (r, c) = t.origin(r.min(t.rows.len() - 1), c.min(t.ncols() - 1));
         if let Some(id) = first_leaf(&t.rows[r][c].blocks) {
+            self.extra_sels.clear();
             self.sel = Selection::caret(Pos::new(id, 0));
         }
     }
@@ -187,6 +189,7 @@ impl Core {
 
     pub fn select_cells(&mut self, s: CellSel) {
         self.block_sel = None;
+        self.extra_sels.clear();
         self.cell_sel = Some(s);
         self.caret_in_cell(s.table, s.anchor.0, s.anchor.1);
     }
@@ -196,6 +199,7 @@ impl Core {
             return false;
         }
         self.checkpoint(EditKind::Other);
+        self.extra_sels.clear();
         let t = self.table_mut(id).unwrap();
         f(t);
         t.repair();

@@ -340,13 +340,11 @@ pub(crate) fn import_file(store: &mut Store, top: &Path, path: &Path, parent: Op
             let mut doc = fdl_core::markdown::parse_file(text, &stem, path.parent());
             if let Some(dir) = path.parent() { fdl_core::markdown::wiki_images(&mut doc.blocks, dir, root); }
             let assets = Store::assets_in(top);
-            let mut n = 0;
             let mut failed = None;
             crate::blocks::each_block(&mut doc.blocks, &mut |b| {
                 let fdl_core::model::BlockKind::Image { src, .. } = &mut b.kind else { return };
-                let Some((from, to)) = picture_copy(top, &assets, src, n) else { return };
-                n += 1;
-                match to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::copy(&from, &to)) {
+                let Some((from, to)) = picture_copy(top, &assets, src) else { return };
+                match copy_picture_if_needed(&from, &to) {
                     Ok(_) => *src = to.to_string_lossy().into_owned(),
                     Err(e) => { failed.get_or_insert(format!("{}: {e}", from.display())); }
                 }
@@ -369,16 +367,43 @@ pub(crate) fn import_file(store: &mut Store, top: &Path, path: &Path, parent: Op
     made.map_err(|e| fail("io", format!("{}: {e:#}", path.display())))
 }
 
-pub(crate) fn picture_copy(top: &Path, assets: &Path, src: &str, n: usize) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn picture_copy(top: &Path, assets: &Path, src: &str) -> Option<(PathBuf, PathBuf)> {
     let from = PathBuf::from(fdl_core::markdown::percent_decode(src.strip_prefix("file://").unwrap_or(src)));
     if !from.is_absolute() || from.starts_with(top) { return None; }
     let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if !["jpeg", "jpg", "png", "gif", "webp", "bmp"].contains(&ext.as_str()) || !from.is_file() { return None; }
-    if from.metadata().map(|m| m.len()).unwrap_or(0) > IMPORT_LIMIT { return None; }
+    let bytes = fdl_core::store::read_bounded(&from, IMPORT_LIMIT).ok()?;
     let stem: String = from.file_stem().and_then(|s| s.to_str()).unwrap_or("image").chars().map(|c| if matches!(c, '/' | '\\' | ':') || c.is_control() { '_' } else { c }).take(80).collect();
     let stem = stem.trim().trim_start_matches('.');
-    let tag = sha1_smol::Sha1::from(format!("{}\0{n}\0{}", from.display(), fdl_core::time::now_ms())).digest().to_string();
-    Some((from.clone(), assets.join(format!("{}-{}.{ext}", &tag[..8], if stem.is_empty() { "image" } else { stem }))))
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
+    let mut tag = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut tag, "{b:02x}");
+    }
+    Some((from, assets.join(format!("{tag}-{}.{ext}", if stem.is_empty() { "image" } else { stem }))))
+}
+
+pub(crate) fn picture_matches(from: &Path, to: &Path) -> bool {
+    let (Ok(fm), Ok(tm)) = (std::fs::metadata(from), std::fs::metadata(to)) else { return false };
+    if !tm.is_file() || fm.len() != tm.len() {
+        return false;
+    }
+    match (fdl_core::store::read_bounded(from, IMPORT_LIMIT), fdl_core::store::read_bounded(to, IMPORT_LIMIT)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub(crate) fn copy_picture_if_needed(from: &Path, to: &Path) -> std::io::Result<bool> {
+    if picture_matches(from, to) {
+        return Ok(false);
+    }
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::copy(from, to)?;
+    Ok(true)
 }
 
 pub(crate) struct EditPref { pub key: &'static str, field: &'static str, values: &'static [(&'static str, &'static str)], default: &'static str }
@@ -443,7 +468,7 @@ pub(crate) fn write_prefs(set: &[(&'static str, Value)]) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_pref_updates;
+    use super::{apply_pref_updates, copy_picture_if_needed, picture_copy};
     use serde_json::{Map, Value};
 
     #[test]
@@ -458,5 +483,41 @@ mod tests {
         prefs.insert("last_code_wrap".into(), Value::Bool(true));
         apply_pref_updates(&mut prefs, &[("vim", Value::Bool(true))]);
         assert_eq!(prefs.get("last_code_wrap"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn picture_copy_hashes_content_and_skips_matching_dest() {
+        let tmp = fdl_core::vfs::TestDir::new("omn-cli-pic-copy");
+        let top = tmp.join("lib");
+        let assets = top.join(".assets");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let img = outside.join("diagram.png");
+        let payload = b"\x89PNG\r\n\x1a\npayload-v1";
+        std::fs::write(&img, payload).unwrap();
+
+        let (from1, to1) = picture_copy(&top, &assets, img.to_str().unwrap()).unwrap();
+        let (from2, to2) = picture_copy(&top, &assets, img.to_str().unwrap()).unwrap();
+        assert_eq!(from1, img);
+        assert_eq!(from2, img);
+        assert_eq!(to1, to2);
+        let name = to1.file_name().unwrap().to_str().unwrap();
+        let prefix = name.split('-').next().unwrap();
+        assert_eq!(prefix.len(), 16);
+        assert!(prefix.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(name.ends_with("-diagram.png"));
+
+        assert!(copy_picture_if_needed(&from1, &to1).unwrap());
+        assert!(!copy_picture_if_needed(&from2, &to2).unwrap());
+        assert_eq!(std::fs::read_dir(&assets).unwrap().count(), 1);
+
+        std::fs::write(&to1, b"truncated").unwrap();
+        assert!(copy_picture_if_needed(&from1, &to1).unwrap());
+        assert_eq!(std::fs::read(&to1).unwrap(), payload);
+
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\npayload-v2").unwrap();
+        let (_, to3) = picture_copy(&top, &assets, img.to_str().unwrap()).unwrap();
+        assert_ne!(to3, to1);
     }
 }

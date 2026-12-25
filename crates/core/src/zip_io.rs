@@ -367,7 +367,7 @@ fn parse_cd_entry(cd: &[u8], pos: usize) -> Result<(ZipEntry, usize)> {
     Ok((ZipEntry { name, method, crc, packed_size: packed, uncompressed_size: uncomp, local_header_offset: local_off, is_dir, is_symlink: unix_type == 0o12_0000 }, next_pos))
 }
 
-fn verify_and_pump(mut reader: impl Read, entry: &ZipEntry, sink: &mut dyn Write, max_bytes: u64, buf: &mut [u8]) -> Result<u64> {
+fn verify_and_pump(mut reader: impl Read, entry: &ZipEntry, sink: &mut dyn Write, max_bytes: u64, buf: &mut [u8], allow_zero_crc: bool) -> Result<u64> {
     let (mut crc, mut total) = (flate2::Crc::new(), 0u64);
     loop {
         let n = reader.read(buf)?;
@@ -378,11 +378,11 @@ fn verify_and_pump(mut reader: impl Read, entry: &ZipEntry, sink: &mut dyn Write
         sink.write_all(&buf[..n])?;
     }
     anyhow::ensure!(total == entry.uncompressed_size, "归档文件 {} 解压长度不匹配", entry.name);
-    anyhow::ensure!(crc.sum() == entry.crc, "归档文件 {} CRC32 校验失败", entry.name);
+    anyhow::ensure!((allow_zero_crc && entry.crc == 0) || crc.sum() == entry.crc, "归档文件 {} CRC32 校验失败", entry.name);
     Ok(total)
 }
 
-fn stream_entry_raw<R: Read + Seek>(r: &mut R, file_len: u64, entry: &ZipEntry, sink: &mut dyn Write, max_bytes: u64, buf: &mut [u8]) -> Result<u64> {
+fn stream_entry_raw<R: Read + Seek>(r: &mut R, file_len: u64, entry: &ZipEntry, sink: &mut dyn Write, max_bytes: u64, buf: &mut [u8], allow_zero_crc: bool) -> Result<u64> {
     anyhow::ensure!(entry.uncompressed_size <= max_bytes, "归档文件 {} 体积超出安全限制", entry.name);
     anyhow::ensure!(entry.local_header_offset.checked_add(30).is_some_and(|e| e <= file_len), "zip 本地头越界");
     r.seek(SeekFrom::Start(entry.local_header_offset))?;
@@ -397,8 +397,8 @@ fn stream_entry_raw<R: Read + Seek>(r: &mut R, file_len: u64, entry: &ZipEntry, 
     r.seek(SeekFrom::Start(data_start))?;
     let limited = r.take(entry.packed_size);
     match entry.method {
-        0 => verify_and_pump(limited, entry, sink, max_bytes, buf),
-        8 => verify_and_pump(flate2::read::DeflateDecoder::new(limited), entry, sink, max_bytes, buf),
+        0 => verify_and_pump(limited, entry, sink, max_bytes, buf, allow_zero_crc),
+        8 => verify_and_pump(flate2::read::DeflateDecoder::new(limited), entry, sink, max_bytes, buf, allow_zero_crc),
         m => anyhow::bail!("不支持的 zip 压缩方式：{m}"),
     }
 }
@@ -452,7 +452,7 @@ pub fn read_named_entry<R: Read + Seek>(r: &mut R, file_len: u64, target: &str, 
         }
     }
     let (mut out, mut buf) = (Vec::with_capacity((entry.uncompressed_size.min(max_bytes) as usize).min(1024 * 1024)), [0u8; 4096]);
-    stream_entry_raw(r, file_len, &entry, &mut out, max_bytes, &mut buf)?;
+    stream_entry_raw(r, file_len, &entry, &mut out, max_bytes, &mut buf, false)?;
     Ok(Some((entry, out)))
 }
 
@@ -491,12 +491,19 @@ impl<R: Read + Seek> ZipArchive<R> {
 
     pub fn stream_entry(&mut self, entry: &ZipEntry, sink: &mut dyn Write, max_bytes: u64) -> Result<u64> {
         let mut buf = [0u8; 64 * 1024];
-        stream_entry_raw(&mut self.reader, self.file_len, entry, sink, max_bytes, &mut buf)
+        stream_entry_raw(&mut self.reader, self.file_len, entry, sink, max_bytes, &mut buf, false)
     }
 
     pub fn read_entry_bytes(&mut self, entry: &ZipEntry, max_bytes: u64) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity((entry.uncompressed_size.min(max_bytes) as usize).min(1024 * 1024));
         self.stream_entry(entry, &mut out, max_bytes)?;
+        Ok(out)
+    }
+
+    pub fn read_entry_bytes_allow_zero_crc(&mut self, entry: &ZipEntry, max_bytes: u64) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity((entry.uncompressed_size.min(max_bytes) as usize).min(1024 * 1024));
+        let mut buf = [0u8; 64 * 1024];
+        stream_entry_raw(&mut self.reader, self.file_len, entry, &mut out, max_bytes, &mut buf, true)?;
         Ok(out)
     }
 }

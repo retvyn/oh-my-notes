@@ -82,7 +82,11 @@ pub(super) struct Seen { pub stat: Stat, pub contents: Option<u64> }
 const TICK: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub(super) fn stat(p: &Path, m: Option<&crate::vfs::Metadata>) -> Stat {
-    let dataless = crate::vfs::is_dataless(p);
+    #[cfg(test)]
+    let test_dl = crate::vfs::is_test_dataless(p);
+    #[cfg(not(test))]
+    let test_dl = false;
+    let dataless = test_dl || m.map_or_else(|| crate::vfs::is_dataless(p), crate::vfs::metadata_is_dataless);
     #[cfg(unix)]
     let changed = m.map(|m| { use std::os::unix::fs::MetadataExt; let (s, n) = (m.ctime(), m.ctime_nsec()); let d = std::time::Duration::new(s.unsigned_abs(), n as u32);
         if s < 0 { web_time::SystemTime::UNIX_EPOCH - d } else { web_time::SystemTime::UNIX_EPOCH + d } });
@@ -303,14 +307,6 @@ impl Merged {
         }
         out.into_iter().map(|(k, (_, id))| (k, id)).collect()
     }
-
-    pub fn root_object(&self, prefix: &str) -> Value {
-        let mut obj = serde_json::Map::new();
-        if let Some(fields) = self.items.get(FOLDER_ITEM) {
-            for (k, w) in fields { if let Some(k) = k.strip_prefix(prefix) && !w.v.is_null() { obj.insert(k.to_string(), w.v.clone()); } }
-        }
-        Value::Object(obj)
-    }
 }
 
 fn tomb(fields: &BTreeMap<String, Won>) -> Option<&Won> {
@@ -434,17 +430,12 @@ pub(super) fn diff(before: &HashMap<String, BTreeMap<String, Value>>, after: &Ha
 
 pub(super) fn dir(root: &Path) -> PathBuf { root.join(INTERNAL).join(META) }
 
-pub(super) fn load(root: &Path, me: &str, warnings: &mut Vec<String>) -> Merged { load_shards(root, me, None, warnings) }
-
-pub(super) fn load_item(root: &Path, me: &str, item: &str, warnings: &mut Vec<String>) -> Merged { load_shards(root, me, Some(shard_of(item)), warnings) }
-
-fn load_shards(root: &Path, me: &str, only: Option<u8>, warnings: &mut Vec<String>) -> Merged {
+pub(super) fn load(root: &Path, me: &str, warnings: &mut Vec<String>) -> Merged {
     let mut merged = Merged::default();
     let (files, dirs) = listing(root);
     for (rel, p) in files {
         match kind_of(&rel) {
             Kind::Device => {}
-            Kind::Shard(Some(n)) if only.is_some_and(|o| o != n) => {}
             Kind::Shard(_) => read_shard(root, me, &rel, &mut merged, warnings),
             Kind::Whole => {
                 let stem = rel.trim_end_matches(".json").to_string();
@@ -764,87 +755,6 @@ impl Device {
         };
         format!("{platform} {}", self.id.chars().take(4).collect::<String>())
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct DeviceInfo {
-    pub device: Device,
-    pub last: u64,
-}
-
-pub(super) fn devices(root: &Path) -> Vec<DeviceInfo> {
-    let mut by_id: BTreeMap<String, DeviceInfo> = BTreeMap::new();
-    for (_, f) in device_files(root) {
-        let last = f.items.values().flat_map(|fields| fields.values().map(|(_, ts)| *ts)).max().unwrap_or(0);
-        let e = by_id.entry(f.device.id.clone()).or_insert(DeviceInfo { device: f.device.clone(), last: 0 });
-        if last >= e.last { *e = DeviceInfo { device: f.device, last }; }
-    }
-    let mut out: Vec<DeviceInfo> = by_id.into_values().collect();
-    out.sort_by(|a, b| (b.last, &a.device.id).cmp(&(a.last, &b.device.id)));
-    out
-}
-
-fn device_files(root: &Path) -> Vec<(PathBuf, DeviceFile)> {
-    let (files, dirs) = listing(root);
-    let mut out: Vec<(PathBuf, DeviceFile)> = vec![];
-    for dev in &dirs {
-        let mut f: DeviceFile = reread(&dir(root).join(dev).join("device.json")).map(|device| DeviceFile { device, ..Default::default() }).unwrap_or_default();
-        f.device.id = dev.clone();
-        for (_, p) in files.iter().filter(|(rel, _)| rel.split_once('/').is_some_and(|(d, _)| d == dev) && matches!(kind_of(rel), Kind::Shard(_))) {
-            if crate::vfs::is_dataless(p) { continue }
-            let Some(s) = crate::vfs::read(p).ok().and_then(|b| serde_json::from_slice::<ShardFile>(&b).ok()) else { continue };
-            f.items.extend(s.items);
-        }
-        out.push((dir(root).join(dev), f));
-    }
-    for (rel, p) in files.iter().filter(|(rel, _)| kind_of(rel) == Kind::Whole && !dirs.contains(rel.trim_end_matches(".json"))) {
-        if crate::vfs::is_dataless(p) { continue }
-        let Some(mut f) = crate::vfs::read(p).ok().and_then(|b| serde_json::from_slice::<DeviceFile>(&b).ok()) else { continue };
-        if f.device.id.is_empty() { f.device.id = rel.trim_end_matches(".json").to_string(); }
-        if !dirs.contains(&f.device.id) { out.push((p.clone(), f)); }
-    }
-    out
-}
-
-pub(super) fn retire(root: &Path, me: &Device, gone: &str, warnings: &mut Vec<String>) -> Result<Merged> {
-    anyhow::ensure!(gone != me.id, "不能移除当前设备");
-    let all = load(root, &me.id, warnings);
-    let files = device_files(root);
-    anyhow::ensure!(files.iter().any(|(_, f)| f.device.id == gone), "没有这台设备");
-    let mine = own_items(root, &me.id, warnings);
-    let mut rest = Merged { last: all.last.iter().filter(|(_, (d, _))| d != gone).map(|(k, v)| (k.clone(), v.clone())).collect(), ..Default::default() };
-    for (dev, items) in files.iter().filter(|(p, f)| f.device.id != gone && !is_own(root, &me.id, p)).map(|(_, f)| (&f.device.id, &f.items)).chain([(&me.id, &mine)]) {
-        for (item, fields) in items {
-            for (k, (v, ts)) in fields { rest.put(item, k, Won { v: v.clone(), ts: *ts, dev: dev.clone() }); }
-        }
-    }
-    for (item, fields) in &all.items {
-        for (k, w) in fields.iter().filter(|(_, w)| w.dev == gone) {
-            let slot = rest.items.entry(item.clone()).or_default();
-            let ts = match slot.get(k) { Some(o) if o.dev != me.id && (o.ts, &o.dev) >= (w.ts, &me.id) => o.ts + 1, _ => w.ts };
-            rest.max = rest.max.max(ts);
-            slot.insert(k.clone(), Won { v: w.v.clone(), ts, dev: me.id.clone() });
-        }
-    }
-    write_own(root, me, &mut rest, None)?;
-    for (p, f) in files {
-        if f.device.id != gone { continue }
-        if p.fs_is_dir() { crate::vfs::remove_dir_all(&p)?; } else { crate::vfs::remove_file(&p)?; }
-    }
-    Ok(rest)
-}
-
-fn is_own(root: &Path, me: &str, p: &Path) -> bool { *p == dir(root).join(me) || *p == dir(root).join(format!("{me}.json")) }
-
-fn own_items(root: &Path, me: &str, warnings: &mut Vec<String>) -> BTreeMap<String, Fields> {
-    let own = dir(root).join(me);
-    if !own.fs_is_dir() { return load_json::<DeviceFile>(&dir(root).join(format!("{me}.json")), "文档索引", warnings).items }
-    let mut items = BTreeMap::new();
-    for n in 0..SHARDS {
-        let p = own.join(shard_name(n));
-        if p.fs_exists() { items.extend(load_json::<ShardFile>(&p, "文档索引", warnings).items); }
-    }
-    items
 }
 
 pub(super) fn path_id(key: &str) -> String {

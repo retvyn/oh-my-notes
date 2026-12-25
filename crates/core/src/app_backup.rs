@@ -11,6 +11,9 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 
 const SETTINGS_JSON_FILES: &[&str] = &["preferences.json", "shortcuts.json", "settings.json", "emoji.json", "folder-views.json"];
 const SETTINGS_OTHER_FILES: &[&str] = &["spelling-words.txt", "board-library.excalidrawlib"];
+const BEFORE_IMPORT_PREFIX: &str = "before-import-";
+const BEFORE_IMPORT_SUFFIX: &str = ".zip";
+const BEFORE_IMPORT_KEEP: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -261,14 +264,74 @@ fn parse_bundle(bundle: &Path) -> Result<(BundleSummary, BTreeMap<String, (Confi
 
 pub fn inspect_bundle(bundle: &Path) -> Result<BundleSummary> { Ok(parse_bundle(bundle)?.0) }
 
+fn before_import_filename(ts: u64, seq: u32) -> String {
+    if seq <= 1 {
+        format!("{BEFORE_IMPORT_PREFIX}{ts}{BEFORE_IMPORT_SUFFIX}")
+    } else {
+        format!("{BEFORE_IMPORT_PREFIX}{ts}-{seq}{BEFORE_IMPORT_SUFFIX}")
+    }
+}
+
+fn parse_before_import_key(name: &str) -> Option<(u64, u32)> {
+    if !zip_io::is_safe_leaf(name) { return None }
+    let stem = name.strip_prefix(BEFORE_IMPORT_PREFIX)?.strip_suffix(BEFORE_IMPORT_SUFFIX)?;
+    if let Some((ts_str, seq_str)) = stem.split_once('-') {
+        let ts = ts_str.parse::<u64>().ok()?;
+        let seq = seq_str.parse::<u32>().ok()?;
+        Some((ts, seq))
+    } else {
+        let ts = stem.parse::<u64>().ok()?;
+        Some((ts, 1))
+    }
+}
+
+fn next_before_import_path(bdir: &Path, ts: u64) -> Result<PathBuf> {
+    let mut max_seq = 0u32;
+    if let Ok(rd) = crate::vfs::read_dir(bdir) {
+        for entry in rd.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            if let Some((file_ts, seq)) = parse_before_import_key(&name)
+                && file_ts == ts
+            {
+                max_seq = max_seq.max(seq);
+            }
+        }
+    }
+    let start = max_seq.saturating_add(1).max(1);
+    (start..=9_999u32)
+        .map(|seq| bdir.join(before_import_filename(ts, seq)))
+        .find(|p| !p.fs_exists())
+        .ok_or_else(|| anyhow::anyhow!("同一秒内已存在过多导入前备份文件"))
+}
+
+fn prune_before_import_backups(bdir: &Path, keep: usize) {
+    let Ok(rd) = crate::vfs::read_dir(bdir) else { return };
+    let mut items: Vec<((u64, u32), PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() || !ft.is_file() { return None }
+            let name = e.file_name().to_str()?.to_string();
+            let key = parse_before_import_key(&name)?;
+            Some((key, e.path()))
+        })
+        .collect();
+    if items.len() <= keep { return }
+    items.sort_by_key(|item| std::cmp::Reverse(item.0));
+    for (_, path) in items.into_iter().skip(keep) {
+        let _ = crate::vfs::remove_file(path);
+    }
+}
+
 pub fn import_bundle_into(
     bundle: &Path, settings_dir: &Path, folders_file: &Path, backup_dir: Option<&Path>, opts: ImportOptions, app_version: &str,
 ) -> Result<ImportReport> {
     let (_, entries) = parse_bundle(bundle)?;
     let backup_path = if let Some(bdir) = backup_dir && has_existing_config(settings_dir, folders_file) {
         crate::vfs::create_dir_all(bdir)?;
-        let path = bdir.join(format!("before-import-{}.zip", crate::time::now()));
+        let path = next_before_import_path(bdir, crate::time::now())?;
         let _ = export_bundle_from(settings_dir, folders_file, &path, app_version)?;
+        prune_before_import_backups(bdir, BEFORE_IMPORT_KEEP);
         Some(path)
     } else { None };
     let (files_restored, themes_restored, folders_restored) = apply_config_entries(
@@ -365,5 +428,40 @@ mod tests {
         let rep = import_bundle_into(&skip_folders, &dst_settings, &dst_folders, None, ImportOptions { include_folders: false }, "0.0.1").unwrap();
         assert!(!rep.folders_restored && !dst_folders.exists());
         assert_eq!(std::fs::read_to_string(dst_settings.join("preferences.json")).unwrap(), r#"{"language":"ja"}"#);
+    }
+
+    #[test]
+    fn before_import_backups_handle_same_second_collisions_and_prune_to_five() {
+        let wrap = crate::vfs::TestDir::new("omn-app-backup-cap");
+        let (dst_settings, dst_folders, backup_dir) = (wrap.join("dst/settings"), wrap.join("dst/folders.json"), wrap.join("dst/backups"));
+        std::fs::create_dir_all(&dst_settings).unwrap();
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(dst_settings.join("preferences.json"), r#"{"language":"en"}"#).unwrap();
+        std::fs::write(backup_dir.join("keep-other.zip"), b"other").unwrap();
+
+        let bundle = wrap.join("in.zip");
+        std::fs::write(&bundle, pack_test(&[
+            (MANIFEST_FILE, br#"{"schema_version":1,"app_version":"0.0.1","exported_at":1,"platform":"macos","files":["settings/preferences.json"]}"#),
+            ("settings/preferences.json", br#"{"language":"zh"}"#),
+        ])).unwrap();
+
+        let mut created = Vec::new();
+        for _ in 0..7 {
+            let rep = import_bundle_into(&bundle, &dst_settings, &dst_folders, Some(&backup_dir), ImportOptions { include_folders: false }, "0.0.1").unwrap();
+            let p = rep.backup_path.expect("safety backup path");
+            assert!(p.is_file());
+            created.push(p);
+        }
+        let unique: std::collections::HashSet<_> = created.iter().collect();
+        assert_eq!(unique.len(), 7);
+        let remaining: Vec<_> = std::fs::read_dir(&backup_dir).unwrap().flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.starts_with(BEFORE_IMPORT_PREFIX) && n.ends_with(BEFORE_IMPORT_SUFFIX))
+            .collect();
+        assert_eq!(remaining.len(), BEFORE_IMPORT_KEEP);
+        assert!(created[6].is_file());
+        assert!(!created[0].exists());
+        assert!(!created[1].exists());
+        assert!(backup_dir.join("keep-other.zip").is_file());
     }
 }

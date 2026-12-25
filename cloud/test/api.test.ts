@@ -1,48 +1,9 @@
-import { SELF, env, runInDurableObject } from "cloudflare:test";
-import { INLINE_BLOB } from "../api/src/account";
+import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { P, encodeBatch, type Head, type Library, type SignedIn } from "../shared/api";
-import { encodeCommit, encodeTree, objectSha, type Item, type Kind } from "../shared/objects";
-
-const enc = new TextEncoder();
-const BASE = "https://api.test";
-
-async function call(token: string | null, method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
-  const h: Record<string, string> = { [P.headers.protocol]: "1", ...headers };
-  if (token) h.Authorization = `Bearer ${token}`;
-  const b = body instanceof Uint8Array ? body : body === undefined ? undefined : JSON.stringify(body);
-  return SELF.fetch(`${BASE}${path}`, { method, headers: h, body: b });
-}
-
-async function signIn(email: string): Promise<string> {
-  const r = await call(null, "POST", "/v1/auth/google", { id_token: `dev:${email}`, device_id: `dev-${email}`, device_name: "Mac", platform: "macos" });
-  expect(r.status).toBe(200);
-  return ((await r.json()) as SignedIn).token;
-}
-
-async function put(token: string, kind: Kind, bytes: Uint8Array) {
-  const sha = await objectSha(kind, bytes);
-  const r = await call(token, "PUT", `/v1/objects/${sha}`, bytes, { [P.headers.object]: kind });
-  return { sha, status: r.status };
-}
-
-async function commit(token: string, files: Record<string, string>, parent: string | null, upload = true) {
-  const items: Item[] = [];
-  for (const [name, text] of Object.entries(files)) {
-    const b = enc.encode(text);
-    const sha = upload ? (await put(token, "blob", b)).sha : await objectSha("blob", b);
-    items.push({ name, kind: "file", sha, size: b.length });
-  }
-  const tree = await put(token, "tree", encodeTree(items));
-  const c = await put(token, "commit", encodeCommit({ v: 1, tree: tree.sha, parent, device: "d", device_name: "Mac", time: 1, message: "m", enc: "none", format: 6, app: "test" }));
-  return c.sha;
-}
-
-async function newLibrary(token: string): Promise<string> {
-  const r = await call(token, "POST", "/v1/libraries", { name: "Oh My Notes", format: 6 });
-  expect(r.status).toBe(201);
-  return ((await r.json()) as Library).id;
-}
+import { INLINE_BLOB } from "../api/src/account";
+import { P, encodeBatch, type Head } from "../shared/api";
+import { encodeCommit, encodeTree, objectSha } from "../shared/objects";
+import { BASE, E, accountStub, call, commit, enc, inDO, newLibrary, put, signIn } from "./helpers";
 
 describe("api", () => {
   it("answers status without signing in, and wants the protocol header", async () => {
@@ -74,13 +35,15 @@ describe("api", () => {
     r = await call(t, "POST", `/v1/libraries/${lib}/head`, { expect: null, commit: c2 });
     expect(r.status).toBe(409);
     expect(await r.json()).toMatchObject({ error: { code: "head_moved" } });
-    const c3 = await commit(t, { "a.md": "never uploaded" }, c1, false);
+    const unuploaded = enc.encode("never uploaded");
+    const blob = await objectSha("blob", unuploaded);
+    const c3Tree = await put(t, "tree", encodeTree([{ name: "a.md", kind: "file", sha: blob, size: unuploaded.length }]));
+    const c3 = await put(t, "commit", encodeCommit({ v: 1, tree: c3Tree, parent: c1, device: "d", device_name: "Mac", time: 1, message: "m", enc: "none", format: 6, app: "test" }));
     r = await call(t, "POST", `/v1/libraries/${lib}/head`, { expect: c1, commit: c3 });
     expect(r.status).toBe(409);
-    expect(await r.json()).toMatchObject({ error: { code: "missing_objects", missing: [await objectSha("blob", enc.encode("never uploaded"))] } });
-    const blob = await objectSha("blob", enc.encode("never uploaded"));
+    expect(await r.json()).toMatchObject({ error: { code: "missing_objects", missing: [blob] } });
     expect(await (await call(t, "POST", "/v1/objects/missing", { shas: [blob, c1] })).json()).toEqual({ missing: [blob] });
-    await put(t, "blob", enc.encode("never uploaded"));
+    await put(t, "blob", unuploaded);
     r = await call(t, "POST", `/v1/libraries/${lib}/head`, { expect: c1, commit: c3 });
     expect(((await r.json()) as Head).seq).toBe(2);
     const log = await (await call(t, "GET", `/v1/libraries/${lib}/log`)).json() as any;
@@ -91,8 +54,7 @@ describe("api", () => {
     const a = await signIn("one@example.com"), b = await signIn("two@example.com");
     const sha = await objectSha("blob", enc.encode("x"));
     expect((await call(a, "PUT", `/v1/objects/${sha}`, enc.encode("not x"), { [P.headers.object]: "blob" })).status).toBe(400);
-    expect((await put(a, "blob", enc.encode("secret"))).status).toBe(200);
-    const s = await objectSha("blob", enc.encode("secret"));
+    const s = await put(a, "blob", enc.encode("secret"));
     expect((await call(a, "GET", `/v1/objects/${s}`)).status).toBe(200);
     expect((await call(b, "GET", `/v1/objects/${s}`)).status).toBe(404);
     const lib = await newLibrary(a);
@@ -104,10 +66,10 @@ describe("api", () => {
   it("takes many objects in one upload, all or none", async () => {
     const t = await signIn("upload@example.com");
     const a = enc.encode("aaa"), b = enc.encode("bb");
-    const tree = encodeTree([{ name: "a.md", kind: "file", sha: await objectSha("blob", a), size: 3 }]);
-    const body = encodeBatch([[await objectSha("blob", a), "blob", a], [await objectSha("blob", b), "blob", b], [await objectSha("tree", tree), "tree", tree]]);
+    const tr = encodeTree([{ name: "a.md", kind: "file", sha: await objectSha("blob", a), size: 3 }]);
+    const body = encodeBatch([[await objectSha("blob", a), "blob", a], [await objectSha("blob", b), "blob", b], [await objectSha("tree", tr), "tree", tr]]);
     expect((await call(t, "POST", "/v1/objects/upload", body)).status).toBe(200);
-    expect(await (await call(t, "POST", "/v1/objects/missing", { shas: [await objectSha("blob", a), await objectSha("tree", tree)] })).json()).toEqual({ missing: [] });
+    expect(await (await call(t, "POST", "/v1/objects/missing", { shas: [await objectSha("blob", a), await objectSha("tree", tr)] })).json()).toEqual({ missing: [] });
     const bad = encodeBatch([[await objectSha("blob", a), "blob", b]]);
     expect((await call(t, "POST", "/v1/objects/upload", bad)).status).toBe(400);
     const whole = new Uint8Array(P.max_request_bytes).fill(7);
@@ -118,9 +80,9 @@ describe("api", () => {
     const t = await signIn("inline@example.com");
     const user = ((await (await call(t, "GET", "/v1/me")).json()) as any).user.id;
     const small = enc.encode("a note"), big = new Uint8Array(INLINE_BLOB + 1).fill(120), edge = new Uint8Array(INLINE_BLOB).fill(121);
-    const [s, b, e] = [(await put(t, "blob", small)).sha, (await put(t, "blob", big)).sha, await objectSha("blob", edge)];
+    const [s, b, e] = [await put(t, "blob", small), await put(t, "blob", big), await objectSha("blob", edge)];
     expect((await call(t, "POST", "/v1/objects/upload", encodeBatch([[e, "blob", edge]]))).status).toBe(200);
-    const inR2 = async (sha: string) => (await (env as any).OBJECTS.list({ prefix: `u/${user}/o/${sha}` })).objects.length;
+    const inR2 = async (sha: string) => (await E.OBJECTS.list({ prefix: `u/${user}/o/${sha}` })).objects.length;
     expect([await inR2(s), await inR2(e), await inR2(b)]).toEqual([0, 0, 1]);
     for (const [sha, bytes] of [[s, small], [e, edge], [b, big]] as const) {
       for (const hint of [{}, { [P.headers.object]: "blob" }]) {
@@ -135,9 +97,7 @@ describe("api", () => {
   it("refuses uploads past the account's space", async () => {
     const t = await signIn("full@example.com");
     const me = await (await call(t, "GET", "/v1/me")).json() as any;
-    const ns = (env as any).ACCOUNT as DurableObjectNamespace;
-    const run = (runInDurableObject as unknown) as (stub: unknown, f: (o: any) => unknown) => Promise<unknown>;
-    await run(ns.get(ns.idFromName(me.user.id)), (o) => o.setQuota(10));
+    await inDO(accountStub(me.user.id), (o) => o.setQuota(10));
     const r = await call(t, "PUT", `/v1/objects/${await objectSha("blob", enc.encode("x".repeat(11)))}`, enc.encode("x".repeat(11)), { [P.headers.object]: "blob" });
     expect(r.status).toBe(413);
     expect(await r.json()).toMatchObject({ error: { code: "quota_exceeded" } });

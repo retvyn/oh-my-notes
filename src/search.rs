@@ -4,7 +4,9 @@ use crate::store::Entry;
 use crate::design::{Button, ButtonSize, Dialog, Pointer as _, Separator, scrim};
 use crate::theme::{self, Theme};
 use crate::ui::{ROW_RADIUS, TipExt, TipSide, format_visit, icon, ui_runs, ui_text};
+use fdl_core::find::PlainMatcher;
 use gpui::{prelude::FluentBuilder, *};
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -16,6 +18,9 @@ const SUMMARY_CHARS: usize = 160;
 const SUMMARY_SEP: &str = "\u{a0}\u{a0}\u{a0}";
 const INFO_W: f32 = 474.;
 const MORE: usize = 3;
+const MORE_ROWS_CAP: usize = 200;
+const MORE_SCAN_BYTES: usize = 256 * 1024;
+const MAX_LINE_HITS: usize = 256;
 const LINE_CHARS: usize = 120;
 
 fn search_summary_lh() -> f32 { crate::design::text::secondary_line() }
@@ -23,21 +28,22 @@ fn search_extra_h() -> f32 { crate::design::geo().badge_h.max(search_summary_lh(
 fn search_row_h() -> f32 { 16. + crate::design::text::primary_line() + 2. + search_extra_h() }
 fn search_more_h() -> f32 { search_summary_lh() + 10. }
 
-pub(crate) fn find_ci(hay: &str, needle_lower: &str) -> Option<Range<usize>> {
-    if needle_lower.is_empty() {
-        return None;
-    }
-    find_folded(hay, &hay.to_lowercase(), needle_lower)
+fn exact_ci(matched: &str, needle: &str) -> bool {
+    (matched.is_ascii() && needle.is_ascii())
+        || matched.chars().flat_map(char::to_lowercase).eq(needle.chars().flat_map(char::to_lowercase))
 }
 
-fn find_folded(hay: &str, lower: &str, needle_lower: &str) -> Option<Range<usize>> {
-    if lower.len() == hay.len() {
-        let i = lower.find(needle_lower)?;
-        (hay.is_char_boundary(i) && hay.is_char_boundary(i + needle_lower.len())).then(|| i..i + needle_lower.len())
-    } else {
-        let i = hay.find(needle_lower)?;
-        Some(i..i + needle_lower.len())
+fn find_ci_with(matcher: &mut PlainMatcher, hay: &str, needle: &str, mut from: usize, scratch: &mut Vec<Range<usize>>) -> Option<Range<usize>> {
+    if needle.is_empty() { return None; }
+    while from < hay.len() {
+        scratch.clear();
+        matcher.find_str_into(&hay[from..], 1, scratch);
+        let r = scratch.first()?.clone();
+        let m = from + r.start..from + r.end;
+        if exact_ci(&hay[m.clone()], needle) { return Some(m); }
+        from = m.start + hay[m.start..].chars().next().map_or(1, char::len_utf8);
     }
+    None
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -86,23 +92,43 @@ fn whole(hay: &str, m: &Range<usize>, q: &str) -> bool {
     !joins(q.chars().next(), hay[..m.start].chars().next_back()) && !joins(q.chars().next_back(), hay[m.end..].chars().next())
 }
 
-fn find_opt(hay: &str, lower: &str, q: &str, o: SearchOptions, mut from: usize) -> Option<Range<usize>> {
-    if q.is_empty() {
-        return None;
+struct TermMatchers<'a> {
+    terms: Vec<&'a str>,
+    matchers: Vec<PlainMatcher>,
+    scratch: Vec<Range<usize>>,
+}
+
+impl<'a> TermMatchers<'a> {
+    fn new(q: &'a str, case: bool) -> Self {
+        let terms = terms(q);
+        let matchers = if case { vec![] } else { terms.iter().map(|t| PlainMatcher::new(t)).collect() };
+        Self { terms, matchers, scratch: Vec::with_capacity(1) }
     }
-    loop {
-        let r = if o.case {
-            hay[from..].find(q).map(|i| i..i + q.len())
-        } else if lower.len() == hay.len() && lower.is_char_boundary(from) {
-            find_folded(&hay[from..], &lower[from..], q)
-        } else {
-            find_ci(&hay[from..], q)
-        }?;
-        let m = from + r.start..from + r.end;
-        if !o.word || whole(hay, &m, q) {
-            return Some(m);
+
+    fn find_term(&mut self, idx: usize, hay: &str, o: SearchOptions, mut from: usize) -> Option<Range<usize>> {
+        let q = self.terms[idx];
+        if q.is_empty() { return None; }
+        while from < hay.len() {
+            let m = if o.case {
+                let i = hay[from..].find(q)?;
+                from + i..from + i + q.len()
+            } else {
+                find_ci_with(&mut self.matchers[idx], hay, q, from, &mut self.scratch)?
+            };
+            if !o.word || whole(hay, &m, q) { return Some(m); }
+            from = m.start + hay[m.start..].chars().next().map_or(1, char::len_utf8);
         }
-        from = m.start + hay[m.start..].chars().next().map_or(1, char::len_utf8);
+        None
+    }
+
+    fn find_any(&mut self, hay: &str, o: SearchOptions, from: usize) -> Option<Range<usize>> {
+        (0..self.terms.len())
+            .filter_map(|idx| self.find_term(idx, hay, o, from))
+            .min_by_key(|m| (m.start, std::cmp::Reverse(m.end)))
+    }
+
+    fn has_all(&mut self, hay: &str, o: SearchOptions) -> bool {
+        !self.terms.is_empty() && (0..self.terms.len()).all(|i| self.find_term(i, hay, o, 0).is_some())
     }
 }
 
@@ -221,36 +247,43 @@ fn props_match(fields: &[(String, Vec<String>)], filters: &[(String, String)]) -
     })
 }
 
-fn find_any(hay: &str, lower: &str, q: &str, o: SearchOptions, from: usize) -> Option<Range<usize>> {
-    terms(q).into_iter().filter_map(|t| find_opt(hay, lower, t, o, from)).min_by_key(|m| (m.start, std::cmp::Reverse(m.end)))
-}
-
-fn has_all(hay: &str, lower: &str, q: &str, o: SearchOptions) -> bool {
-    let ts = terms(q);
-    !ts.is_empty() && ts.into_iter().all(|t| find_opt(hay, lower, t, o, 0).is_some())
-}
-
 fn find_all(hay: &str, q: &str, o: SearchOptions) -> Vec<Range<usize>> {
-    let lower = if o.case { String::new() } else { hay.to_lowercase() };
+    let mut tm = TermMatchers::new(q, o.case);
     let mut out = vec![];
     let mut at = 0;
-    while let Some(m) = find_any(hay, &lower, q, o, at) {
+    while out.len() < MAX_LINE_HITS && let Some(m) = tm.find_any(hay, o, at) {
         at = m.end;
         out.push(m);
     }
     out
 }
 
-fn more_hits(body: &str, lower: &str, q: &str, o: SearchOptions) -> Vec<usize> {
+fn more_hits_with(tm: &mut TermMatchers<'_>, body: &str, o: SearchOptions) -> Vec<usize> {
     let mut out = vec![];
-    let Some(mut m) = find_any(body, lower, q, o, 0) else { return out };
+    if tm.terms.is_empty() {
+        return out;
+    }
+    let Some(mut m) = tm.find_any(body, o, 0) else { return out };
+    let mut cap = m.end.saturating_add(MORE_SCAN_BYTES).min(body.len());
+    while cap > 0 && !body.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let window = &body[..cap];
     while out.len() < MORE {
-        let Some(nl) = body[m.end..].find('\n') else { break };
-        let Some(next) = find_any(body, lower, q, o, m.end + nl + 1) else { break };
+        let Some(nl) = window[m.end..].find('\n') else { break };
+        let from = m.end + nl + 1;
+        if from >= window.len() { break }
+        let Some(next) = tm.find_any(window, o, from) else { break };
         out.push(next.start);
         m = next;
     }
     out
+}
+
+#[cfg(test)]
+fn more_hits(body: &str, q: &str, o: SearchOptions) -> Vec<usize> {
+    let mut tm = TermMatchers::new(q, o.case);
+    more_hits_with(&mut tm, body, o)
 }
 
 fn hit_line(body: &str, at: usize, q: &str, o: SearchOptions) -> (String, Vec<Range<usize>>) {
@@ -265,35 +298,40 @@ fn hit_line(body: &str, at: usize, q: &str, o: SearchOptions) -> (String, Vec<Ra
 }
 
 pub(crate) fn hit_anchor(body: &str, at: usize, q: &str, o: SearchOptions) -> Option<(String, String, usize)> {
-    let lower = if o.case { String::new() } else { body.to_lowercase() };
-    let m = find_any(body, &lower, q, o, at)?;
+    let mut tm = TermMatchers::new(q, o.case);
+    let m = tm.find_any(body, o, at)?;
     let term = body[m.clone()].to_lowercase();
     let start = body[..m.start].rfind('\n').map_or(0, |i| i + 1);
     let end = body[m.start..].find('\n').map_or(body.len(), |i| m.start + i);
     let line = &body[start..end];
-    let count = |s: &str| fdl_core::find::find_in(&fdl_core::model::RichText::plain(s), &term).len();
-    let nth = body[..start].split('\n').filter(|l| *l == line).map(count).sum::<usize>() + count(&line[..m.start - start]);
+    let mut cm = PlainMatcher::new(&term);
+    let mut hits = Vec::new();
+    let mut count = |s: &str| {
+        hits.clear();
+        cm.find_str_into(s, usize::MAX, &mut hits);
+        hits.len()
+    };
+    let mut nth = 0usize;
+    for l in body[..start].split('\n') {
+        if l == line {
+            nth += count(l);
+        }
+    }
+    nth += count(&line[..m.start - start]);
     Some((term, line.to_string(), nth))
 }
 
 pub(crate) fn snippet(body: &str, q: &str, o: SearchOptions) -> Option<(String, Vec<Range<usize>>)> {
-    if q.is_empty() || o.title_only {
-        return None;
-    }
-    snippet_folded(body, &if o.case { String::new() } else { body.to_lowercase() }, q, o)
-}
-
-fn snippet_folded(body: &str, lower: &str, q: &str, o: SearchOptions) -> Option<(String, Vec<Range<usize>>)> {
-    let text = snippet_text(body, lower, q, o)?;
+    let text = snippet_text(body, q, o)?;
     let hits = find_all(&text, q, o);
     Some((text, hits))
 }
 
-fn snippet_text(body: &str, lower: &str, q: &str, o: SearchOptions) -> Option<String> {
+fn snippet_text(body: &str, q: &str, o: SearchOptions) -> Option<String> {
     if q.is_empty() || o.title_only {
         return None;
     }
-    let m = find_any(body, lower, q, o, 0)?;
+    let m = TermMatchers::new(q, o.case).find_any(body, o, 0)?;
     let line_start = body[..m.start].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let before: Vec<(usize, char)> = body[line_start..m.start].char_indices().collect();
     let cut = if before.len() > 16 { line_start + before[before.len() - 16].0 } else { line_start };
@@ -317,11 +355,12 @@ fn snippet_text(body: &str, lower: &str, q: &str, o: SearchOptions) -> Option<St
     Some(text)
 }
 
-pub(crate) fn summary_text(text: String, mut hits: Vec<Range<usize>>, width: f32, window: &Window) -> StyledText {
+fn summary_text_measured(text: String, mut hits: Vec<Range<usize>>, width: f32, window: &Window) -> (StyledText, usize) {
     let style = summary_style(window);
     let lines = |s: &str| summary_lines(s, &style, &[], width, window);
-    let text = if lines(&text) <= 2 {
-        text
+    let n = lines(&text);
+    let (text, shown) = if n <= 2 {
+        (text, n.max(1))
     } else {
         let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
         let (mut lo, mut hi) = (0, ends.len());
@@ -331,10 +370,10 @@ pub(crate) fn summary_text(text: String, mut hits: Vec<Range<usize>>, width: f32
         }
         let cut = ends[lo];
         hits.retain(|r| r.end <= cut);
-        format!("{}…", &text[..cut])
+        (format!("{}…", &text[..cut]), 2)
     };
     let runs = ui_runs(&text, &style, &hits, crate::design::color::foreground());
-    StyledText::new(text).with_runs(runs)
+    (StyledText::new(text).with_runs(runs), shown)
 }
 
 fn summary_style(window: &Window) -> TextStyle {
@@ -367,8 +406,6 @@ struct Folded {
     id: String,
     title: String,
     body: Arc<str>,
-    title_l: Option<String>,
-    body_l: Option<Box<str>>,
     spelling: Option<fdl_core::spell::Spelling>,
     tags: Vec<String>,
     aliases: Vec<String>,
@@ -378,14 +415,10 @@ struct Folded {
 
 impl Folded {
     fn new(e: &Entry) -> Self {
-        let title_l = e.title.to_lowercase();
-        let body_l = e.body.to_lowercase();
         Folded {
             id: e.id.clone(),
             title: e.title.clone(),
             body: e.body.clone(),
-            title_l: (title_l != e.title).then_some(title_l),
-            body_l: (*body_l != *e.body).then(|| body_l.into()),
             spelling: fdl_core::spell::spelling(&e.title),
             tags: e.tags.clone(),
             aliases: e.aliases.clone(),
@@ -393,8 +426,6 @@ impl Folded {
             props: e.props.as_deref().map(fold_props).unwrap_or_default().into(),
         }
     }
-    fn title_l(&self) -> &str { self.title_l.as_deref().unwrap_or(&self.title) }
-    fn body_l(&self) -> &str { self.body_l.as_deref().unwrap_or(&self.body) }
     fn holds(&self, e: &Entry) -> bool {
         self.id == e.id && self.title == e.title && self.tags == e.tags && self.aliases == e.aliases && same(&self.body, &e.body) && same_props(&self.props_src, &e.props)
     }
@@ -407,7 +438,6 @@ pub(crate) struct SearchCache {
     hits: Option<Hits>,
     pub(crate) options: SearchOptions,
     pub(crate) menu: Option<(usize, Point<Pixels>)>,
-    ascii: Option<(&'static str, u32, [f32; 128])>,
     prop_keys: std::rc::Rc<Vec<String>>,
 }
 
@@ -418,7 +448,7 @@ struct Hits {
     rows: Vec<usize>,
     items: Vec<(usize, Option<usize>)>,
     twins: Vec<bool>,
-    heights: Option<(&'static str, u32, Vec<f32>)>,
+    measured: Option<(&'static str, u32, FxHashMap<usize, f32>)>,
 }
 
 impl SearchCache {
@@ -455,32 +485,37 @@ impl SearchCache {
         let o = self.options;
         if !matches!(&self.hits, Some(h) if h.generation == self.generation && h.q == q && h.options == o && h.twins == twins) {
             let filters = prop_filters(q);
-            let plain = o == SearchOptions::default();
-            let ts = terms(q);
+            let mut tm = TermMatchers::new(q, o.case);
             let tags: Vec<String> = q.split_whitespace().filter_map(tag_term).map(str::to_lowercase).collect();
-            let hit = |text: &str, lower: &str, t: &str| if plain { lower.contains(t) } else { find_opt(text, lower, t, o, 0).is_some() };
             let (mut rows, mut body) = (vec![], vec![]);
-            let mut in_title = vec![false; ts.len()];
+            let mut in_title = vec![false; tm.terms.len()];
             for (i, d) in self.docs.iter().enumerate() {
                 if entries[i].note.is_some() || twins[i] { continue; }
                 if !tags.iter().all(|t| has_tag(&d.tags, t)) { continue; }
                 if !filters.is_empty() && !props_match(&d.props, &filters) { continue; }
-                if ts.is_empty() { rows.push(i); continue; }
-                for (k, t) in ts.iter().enumerate() { in_title[k] = hit(&d.title, d.title_l(), t) || !o.case && t.len() > 1 && d.spelling.as_ref().is_some_and(|s| s.finds(t))
-                    || d.aliases.iter().any(|a| hit(a, &a.to_lowercase(), t)) }
+                if tm.terms.is_empty() { rows.push(i); continue; }
+                for k in 0..tm.terms.len() {
+                    let t = tm.terms[k];
+                    in_title[k] = tm.find_term(k, &d.title, o, 0).is_some()
+                        || (!o.case && t.len() > 1 && d.spelling.as_ref().is_some_and(|s| s.finds(t)))
+                        || d.aliases.iter().any(|a| tm.find_term(k, a, o, 0).is_some());
+                }
                 if in_title.iter().all(|&b| b) {
                     rows.push(i)
-                } else if !o.title_only && ts.iter().zip(&in_title).all(|(t, &b)| b || hit(&d.body, d.body_l(), t)) {
+                } else if !o.title_only && (0..tm.terms.len()).all(|k| in_title[k] || tm.find_term(k, &d.body, o, 0).is_some()) {
                     body.push(i)
                 }
             }
             rows.extend(body);
             let mut items = Vec::with_capacity(rows.len());
-            for &i in &rows {
+            for (rank, &i) in rows.iter().enumerate() {
                 items.push((i, None));
-                if !o.title_only { let d = &self.docs[i]; items.extend(more_hits(&d.body, d.body_l(), q, o).into_iter().map(|at| (i, Some(at)))) }
+                if !o.title_only && !tm.terms.is_empty() && rank < MORE_ROWS_CAP {
+                    let d = &self.docs[i];
+                    items.extend(more_hits_with(&mut tm, &d.body, o).into_iter().map(|at| (i, Some(at))));
+                }
             }
-            self.hits = Some(Hits { generation: self.generation, q: q.into(), options: o, rows, items, twins, heights: None });
+            self.hits = Some(Hits { generation: self.generation, q: q.into(), options: o, rows, items, twins, measured: None });
         }
         self.hits.as_mut().unwrap()
     }
@@ -491,47 +526,27 @@ impl SearchCache {
         PROP_KEYS.with(|k| *k.borrow_mut() = self.prop_keys.clone());
         let q = q.to_lowercase();
         let filters = prop_filters(&q);
-        let ts = terms(&q);
+        let mut tm = TermMatchers::new(&q, false);
+        let plain = SearchOptions::default();
         let tags: Vec<String> = q.split_whitespace().filter_map(tag_term).map(str::to_lowercase).collect();
         self.docs.iter().enumerate().any(|(i, d)| {
             if entries[i].note.is_some() || base_twins.get(i).copied().unwrap_or(false) { return false }
             if !tags.iter().all(|t| has_tag(&d.tags, t)) { return false }
             if !filters.is_empty() && !props_match(&d.props, &filters) { return false }
-            if ts.is_empty() { return true }
-            ts.iter().all(|t| {
-                d.title_l().contains(t)
+            if tm.terms.is_empty() { return true }
+            (0..tm.terms.len()).all(|k| {
+                let t = tm.terms[k];
+                tm.find_term(k, &d.title, plain, 0).is_some()
                     || (t.len() > 1 && d.spelling.as_ref().is_some_and(|s| s.finds(t)))
-                    || d.aliases.iter().any(|a| a.to_lowercase().contains(t))
-                    || d.body_l().contains(t)
+                    || d.aliases.iter().any(|a| tm.find_term(k, a, plain, 0).is_some())
+                    || tm.find_term(k, &d.body, plain, 0).is_some()
             })
         })
     }
 }
 
-fn min_width(ascii: &mut Option<(&'static str, u32, [f32; 128])>, s: &str, style: &TextStyle, window: &Window) -> f32 {
-    let family = theme::ui_family();
-    let sz = theme::ui_font_small();
-    let bits = sz.to_bits();
-    if ascii.as_ref().is_none_or(|(f, b, _)| *f != family || *b != bits) {
-        let ts = window.text_system();
-        let font = ts.resolve_font(&style.font());
-        *ascii = Some((family, bits, std::array::from_fn(|c| match c as u8 {
-            b' '..=b'~' => ts.advance(font, px(sz), c as u8 as char).map(|s| f32::from(s.width)).unwrap_or(0.),
-            _ => 0.,
-        })));
-    }
-    let adv = &ascii.as_ref().unwrap().2;
-    s.chars()
-        .map(|c| match c as u32 {
-            c @ 0..128 => adv[c as usize] * 0.9,
-            0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7a3 => sz * 0.8,
-            _ => 0.,
-        })
-        .sum()
-}
-
 fn body_hit(e: &Entry, q: &str, o: SearchOptions) -> bool {
-    !q.is_empty() && !o.title_only && !has_all(&e.title, &if o.case { String::new() } else { e.title.to_lowercase() }, q, o)
+    !q.is_empty() && !o.title_only && !TermMatchers::new(q, o.case).has_all(&e.title, o)
 }
 
 pub(crate) fn file_glyph(m: &crate::store::Meta) -> &'static str {
@@ -614,11 +629,18 @@ pub(crate) fn extra_line(e: &Entry, path: String) -> Div {
         .children(when.map(|t| div().flex_none().text_color(Theme::text_placeholder()).child(ui_text(format_visit(t)))))
 }
 
-pub(crate) fn result_info(e: &Entry, path: String, q: &str, o: SearchOptions, summary: Option<(String, Vec<Range<usize>>)>, width: f32, window: &Window) -> Div {
+fn result_info_measured(e: &Entry, path: String, q: &str, o: SearchOptions, summary: Option<(String, Vec<Range<usize>>)>, width: f32, window: &Window) -> (Div, usize) {
     let g = crate::design::geo();
     let title = display_title(&e.title);
     let title_hits = find_all(&title, q, o);
-    div()
+    let (sum_el, sum_lines) = match summary {
+        Some((text, hits)) => {
+            let (styled, n) = summary_text_measured(text, hits, width, window);
+            (Some(div().text_size(px(g.text_xs)).line_height(px(search_summary_lh())).child(styled)), n)
+        }
+        None => (None, 0),
+    };
+    let el = div()
         .flex_1()
         .min_w_0()
         .flex()
@@ -635,8 +657,9 @@ pub(crate) fn result_info(e: &Entry, path: String, q: &str, o: SearchOptions, su
                 .text_ellipsis()
                 .child(ui_text(title).hits(title_hits, crate::design::color::foreground())),
         )
-        .children(summary.map(|(text, hits)| div().text_size(px(g.text_xs)).line_height(px(search_summary_lh())).child(summary_text(text, hits, width, window))))
-        .child(extra_line(e, path))
+        .children(sum_el)
+        .child(extra_line(e, path));
+    (el, sum_lines)
 }
 
 pub(crate) fn sync_entry_from_doc(entry: &mut Entry, doc: &fdl_core::model::Document) {
@@ -849,46 +872,12 @@ impl Workspace {
         self.search_cache.borrow_mut().rows(&self.entries, q, twins).items.clone()
     }
 
-    fn search_heights(&self, q: &str, window: &Window) -> Vec<f32> {
-        let twins = self.search_mask();
-        let bits = theme::ui_font().to_bits();
-        let mut cache = self.search_cache.borrow_mut();
-        let cache = &mut *cache;
-        if let Some((font, b, h)) = &cache.rows(&self.entries, q, twins).heights && *font == theme::ui_family() && *b == bits {
-            return h.clone();
-        }
-        let SearchCache { docs, hits, ascii, options, .. } = cache;
-        let o = *options;
-        let hits = hits.as_mut().unwrap();
-        let style = summary_style(window);
-        let (row_h, more_h, sum_lh) = (search_row_h(), search_more_h(), search_summary_lh());
-        let mut heights = Vec::with_capacity(hits.items.len());
-        for &(i, at) in &hits.items {
-            let d = &docs[i];
-            if at.is_some() { heights.push(more_h); continue }
-            heights.push(match snippet_text(&d.body, d.body_l(), q, o) {
-                None => row_h,
-                Some(text) if min_width(ascii, &text, &style, window) > INFO_W + 12. => row_h + sum_lh * 2.,
-                Some(text) if summary_lines(&text, &style, &[], INFO_W, window) > 2 => row_h + sum_lh * 2.,
-                Some(text) => {
-                    let hits = find_all(&text, q, o);
-                    row_h + sum_lh * summary_lines(&text, &style, &hits, INFO_W, window) as f32
-                }
-            });
-        }
-        hits.heights = Some((theme::ui_family(), bits, heights.clone()));
-        heights
-    }
-
-    fn search_row(&self, i: usize, ix: usize, q: &str, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn search_row_measured(&self, i: usize, ix: usize, q: &str, o: SearchOptions, window: &Window, cx: &mut Context<Self>) -> (impl IntoElement, f32) {
         let e = &self.entries[i];
-        let o = self.search_options();
-        let summary = match self.search_cache.borrow().docs.get(i) {
-            Some(d) if d.holds(e) && !o.title_only => snippet_folded(&d.body, d.body_l(), q, o),
-            _ => snippet(&e.body, q, o),
-        };
+        let summary = snippet(&e.body, q, o);
+        let (info, sum_lines) = result_info_measured(e, crate::entries::path_line(&self.entries.folder_path(&e.id)), q, o, summary, INFO_W, window);
         let row = ix;
-        div()
+        let el = div()
             .id(("search-hit", ix))
             .flex_none()
             .pt(px(8.))
@@ -908,11 +897,12 @@ impl Workspace {
             }))
             .map(|d| self.result_clicks(d, row, cx))
             .child(entry_icon(e))
-            .child(result_info(e, crate::entries::path_line(&self.entries.folder_path(&e.id)), q, o, summary, INFO_W, window))
+            .child(info);
+        (el, search_row_h() + search_summary_lh() * sum_lines as f32)
     }
 
-    fn search_more_row(&self, i: usize, at: usize, ix: usize, q: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let (text, hits) = hit_line(&self.entries[i].body, at, q, self.search_options());
+    fn search_more_row(&self, i: usize, at: usize, ix: usize, q: &str, o: SearchOptions, cx: &mut Context<Self>) -> impl IntoElement {
+        let (text, hits) = hit_line(&self.entries[i].body, at, q, o);
         div()
             .id(("search-more", ix))
             .flex_none()
@@ -1158,28 +1148,51 @@ impl Workspace {
         }
         if q.is_empty() {
             for (ix, &(i, _)) in results.iter().enumerate() {
-                list = list.child(self.search_row(i, ix, &q, window, cx).into_any_element());
+                list = list.child(self.search_row_measured(i, ix, &q, o, window, cx).0.into_any_element());
             }
         } else {
-            let heights = self.search_heights(&q, window);
+            let (row_h, more_h, sum_lh) = (search_row_h(), search_more_h(), search_summary_lh());
+            let est_primary = if o.title_only { row_h } else { row_h + sum_lh };
+            let (font, bits) = (theme::ui_family(), theme::ui_font().to_bits());
             let view = dialog_h - 46. - 1. - footer_h;
             let top = -f32::from(self.search_scroll.offset().y);
-            let (mut y, mut sel) = (4., None);
-            if let Some(s) = self.search_sel.filter(|&s| s < heights.len()) {
-                let (y0, y1) = (4. + heights[..s].iter().sum::<f32>(), 4. + heights[..=s].iter().sum::<f32>());
-                if y0 < top || y1 > top + view { sel = Some((y0 - view, y1 + view)) }
+            let mut new_measured: Vec<(usize, f32)> = Vec::new();
+            {
+                let cache = self.search_cache.borrow();
+                let measured = cache.hits.as_ref().and_then(|h| h.measured.as_ref()).filter(|(f, b, _)| *f == font && *b == bits).map(|(_, _, m)| m);
+                let item_h = |ix: usize, at: Option<usize>| if at.is_some() { more_h } else { measured.and_then(|m| m.get(&ix).copied()).unwrap_or(est_primary) };
+                let sel = self.search_sel.filter(|&s| s < results.len()).and_then(|s| {
+                    let y0 = 4. + results[..s].iter().enumerate().map(|(ix, &(_, at))| item_h(ix, at)).sum::<f32>();
+                    let y1 = y0 + item_h(s, results[s].1);
+                    (y0 < top || y1 > top + view).then_some((y0 - view, y1 + view))
+                });
+                let mut y = 4.;
+                for (ix, &(i, at)) in results.iter().enumerate() {
+                    let h = item_h(ix, at);
+                    let near = |(a, b): (f32, f32)| y + h > a && y < b;
+                    list = if near((top - 160., top + view + 160.)) || sel.is_some_and(near) {
+                        match at {
+                            Some(at) => list.child(self.search_more_row(i, at, ix, &q, o, cx).into_any_element()),
+                            None => {
+                                let (el, actual_h) = self.search_row_measured(i, ix, &q, o, window, cx);
+                                if measured.and_then(|m| m.get(&ix).copied()).is_none_or(|prev| (prev - actual_h).abs() > 0.5) {
+                                    new_measured.push((ix, actual_h));
+                                }
+                                list.child(el.into_any_element())
+                            }
+                        }
+                    } else {
+                        list.child(div().flex_none().h(px(h)).into_any_element())
+                    };
+                    y += h;
+                }
             }
-            for (ix, (&(i, at), &h)) in results.iter().zip(&heights).enumerate() {
-                let near = |(a, b): (f32, f32)| y + h > a && y < b;
-                list = if near((top - 100., top + view + 100.)) || sel.is_some_and(near) {
-                    match at {
-                        Some(at) => list.child(self.search_more_row(i, at, ix, &q, cx).into_any_element()),
-                        None => list.child(self.search_row(i, ix, &q, window, cx).into_any_element()),
-                    }
-                } else {
-                    list.child(div().flex_none().h(px(h)).into_any_element())
+            if !new_measured.is_empty() && let Some(hits) = self.search_cache.borrow_mut().hits.as_mut() {
+                let map = match &mut hits.measured {
+                    Some((f, b, m)) if *f == font && *b == bits => m,
+                    slot => { *slot = Some((font, bits, FxHashMap::default())); &mut slot.as_mut().unwrap().2 }
                 };
-                y += h;
+                map.extend(new_measured);
             }
         }
 
@@ -1351,14 +1364,18 @@ mod tests {
         assert!(r.len() == 2 && &s[r[1].clone()] == "内容" && snippet("abc", "x", d).is_none());
 
         let body = "an apple here, apple there\nno fruit\nApple pie\npear\nbig apple\napple\napple again";
-        let more = more_hits(body, &body.to_lowercase(), "apple", d);
+        let more = more_hits(body, "apple", d);
         assert_eq!(more.iter().map(|&at| &body[at..at + 5]).collect::<Vec<_>>(), ["Apple", "apple", "apple"]);
         let (text, hits) = hit_line(body, more[1], "apple", d);
         assert_eq!((text.as_str(), hits.len(), hits[0].clone()), ("big apple", 1, 4..9));
         let long = format!("{}apple", "字".repeat(30));
         let (text, hits) = hit_line(&long, long.find("apple").unwrap(), "apple", d);
         assert!(text.starts_with('…') && text.chars().count() == 22 && hits.len() == 1);
-        assert!(more_hits("apple apple", "apple apple", "apple", d).is_empty() && more_hits("rust\nnone\nnotes", "rust\nnone\nnotes", "notes rust", d) == [10]);
+        assert!(more_hits("apple apple", "apple", d).is_empty() && more_hits("rust\nnone\nnotes", "notes rust", d) == [10]);
+        let giant = format!("apple\n{}\napple\n", "x".repeat(super::MORE_SCAN_BYTES + 1024));
+        assert!(more_hits(&giant, "apple", d).is_empty());
+        let dense = "apple\n".repeat(500);
+        assert_eq!(more_hits(&dense, "apple", d).len(), super::MORE);
         let body2 = "Apple pie\nan apple, apple\nAPPLE PIE\nan apple, apple";
         assert_eq!(hit_anchor(body2, 0, "apple", d), Some(("apple".into(), "Apple pie".into(), 0)));
         assert_eq!(hit_anchor(body2, 20, "apple", d), Some(("apple".into(), "an apple, apple".into(), 1)));
@@ -1371,13 +1388,21 @@ mod tests {
         let mut entries = vec![entry("a", "One", "alpha"), entry("b", "Two", "beta")];
         let mut cache = SearchCache::default();
         assert_eq!(cache.rows(&entries, "beta", vec![false; 2]).rows, [1]);
-        cache.rows(&entries, "beta", vec![false; 2]).heights = Some(("", 13f32.to_bits(), vec![58.]));
+        let mut measured = rustc_hash::FxHashMap::default();
+        measured.insert(0, 58.);
+        cache.rows(&entries, "beta", vec![false; 2]).measured = Some(("", 13f32.to_bits(), measured));
         let gen0 = cache.generation;
         let fresh: Vec<Entry> = entries.iter().map(|e| entry(&e.id, &e.title, e.body.as_ref())).collect();
-        assert!(cache.rows(&fresh, "beta", vec![false; 2]).heights.is_some() && cache.generation == gen0);
+        assert!(cache.rows(&fresh, "beta", vec![false; 2]).measured.is_some() && cache.generation == gen0);
         entries[0].body = "alpha beta".into();
         assert_eq!(cache.rows(&entries, "beta", vec![false; 2]).rows, [0, 1]);
-        assert!(cache.rows(&entries, "beta", vec![false; 2]).heights.is_none());
+        assert!(cache.rows(&entries, "beta", vec![false; 2]).measured.is_none());
+        let many: Vec<Entry> = (0..super::MORE_ROWS_CAP + 20)
+            .map(|k| entry(&format!("d{k}"), &format!("Doc {k}"), "apple\napple\napple\napple"))
+            .collect();
+        let hits = cache.rows(&many, "apple", vec![false; many.len()]);
+        assert_eq!(hits.rows.len(), many.len());
+        assert_eq!(hits.items.iter().filter(|(_, at)| at.is_some()).count(), super::MORE_ROWS_CAP * super::MORE);
         entries.insert(0, entry("c", "Gamma", "BETA"));
         entries.remove(2);
         entries.reverse();

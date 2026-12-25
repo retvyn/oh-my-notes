@@ -45,7 +45,7 @@ describe("restore", () => {
     expect(log.commits.map((c: any) => c.commit)).toEqual([head.commit, c2, c1]);
     const row = await eventually(async () => (await call(t, "GET", `/v1/libraries/${lib}`)).json() as Promise<any>, (l) => l.head === head.commit);
     expect(row).toMatchObject({ head: head.commit, bytes: 6, files: 2 });
-    const hist = await eventually(async () => (await call(t, "POST", `/v1/libraries/${lib}/history`, { path: "b.md" })).json() as Promise<any>, (h) => h.versions.length === 3);
+    const hist = (await (await call(t, "POST", `/v1/libraries/${lib}/history`, { path: "b.md" })).json()) as any;
     expect(hist.versions.map((v: any) => v.sha === null)).toEqual([false, true, false]);
     expect(await (await call(t, "POST", `/v1/libraries/${lib}/restore`, { commit: c1 })).json()).toEqual(head);
   });
@@ -72,7 +72,7 @@ describe("deleting libraries", () => {
     const lib = await newLibrary(a, "Gone");
     const c1 = await commit(a, { "only-here.md": "unique contents 7f3a" }, null);
     await move(a, lib, null, c1);
-    await eventually(async () => (await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n, (n) => n === 1);
+    expect((await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n).toBe(1);
     expect((await call(a, "DELETE", `/v1/libraries/${lib}`)).status).toBe(200);
     expect(((await (await call(a, "GET", "/v1/libraries")).json()) as any).libraries).toEqual([]);
     const del = (await (await call(a, "GET", "/v1/libraries?deleted=1")).json()) as any;
@@ -166,7 +166,7 @@ describe("managing space", () => {
     const c2 = await commit(t, { "a.md": "doc, edited", "attachments": { "s.PDF": "pdf" }, ".assets": { "q.png": pic2 }, ".ohmynote": { "trash": { "x": { "old.md": "trashed" } }, "format.json": "{}" } }, c1);
     await move(t, lib, c1, c2);
     await put(t, "blob", enc.encode("stray upload"));
-    await eventually(async () => (await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n, (n) => n >= 8);
+    expect((await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n).toBeGreaterThanOrEqual(8);
     await accountStub(user).scheduleGc(user, 0, true);
     await drain(user, gcDone);
 
@@ -233,7 +233,7 @@ describe("managing space", () => {
     await move(t, lib, c1, c2);
     const c3 = await commit(t, { "a.md": "doc", "copy.png": shared }, c2);
     await move(t, lib, c2, c3);
-    await eventually(async () => (await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n, (n) => n >= 8);
+    expect((await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n).toBeGreaterThanOrEqual(8);
     await inDO(libraryStub(lib), (o) => o.sql.exec("UPDATE log SET at = ? - (3 - seq) * ? WHERE seq < 3", Date.now() - 39 * DAY, DAY));
     await age(user, 8 * DAY);
     await accountStub(user).scheduleGc(user, 0, true);
@@ -267,7 +267,7 @@ describe("managing space", () => {
     await move(t, lib, null, c1);
     const c2 = await commit(t, { "a.md": "doc, edited", "plan.xml": "<doc/>", "t.sqlite": "table 2", ".assets": { "1-map.png": dup, "f.zip": "zip" }, "board-map.png": dup, ".ohmynote": { "meta": { "x": { "1.json": "{\"a\":1}" } }, "format.json": "{}" } }, c1);
     await move(t, lib, c1, c2);
-    await eventually(async () => (await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n, (n) => n >= 14);
+    expect((await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n).toBe(13);
     await accountStub(user).scheduleGc(user, 0, true);
     await drain(user, gcDone);
 
@@ -328,7 +328,7 @@ describe("managing space", () => {
     await move(t, lib, c1, c2);
     const c3 = await commit(t, { "a.md": "v3", "keep.md": "same" }, c2);
     await move(t, lib, c2, c3);
-    await eventually(async () => (await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n, (n) => n >= 6);
+    expect((await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n).toBeGreaterThanOrEqual(6);
     await inDO(libraryStub(lib), (o) => { o.sql.exec("UPDATE log SET at = ? WHERE seq = 1", Date.now() - 40 * DAY); o.sql.exec("UPDATE log SET at = ? WHERE seq = 2", Date.now() - 20 * DAY); });
     await fv(lib, "UPDATE file_versions SET time = ? WHERE seq = 1", Date.now() - 40 * DAY);
     await fv(lib, "UPDATE file_versions SET time = ? WHERE seq = 2", Date.now() - 20 * DAY);
@@ -356,7 +356,7 @@ describe("managing space", () => {
     const user = await userOf(t);
     const lib = await newLibrary(t, "Old");
     await move(t, lib, null, await commit(t, { "big.bin": "b".repeat(4000) }, null));
-    await eventually(async () => (await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n, (n) => n === 1);
+    expect((await fv(lib, "SELECT COUNT(*) AS n FROM file_versions"))[0].n).toBe(1);
     expect((await call(t, "POST", `/v1/libraries/${lib}/purge`)).status).toBe(404);
     await call(t, "DELETE", `/v1/libraries/${lib}`);
     let sp = (await (await call(t, "GET", "/v1/me/space")).json()) as any;

@@ -1,7 +1,8 @@
 use base64::Engine;
 use fdl_core::remote::s3::{S3Client, S3Config};
 use fdl_core::remote::storage_sync::{
-    StorageProvider, StorageSyncConfig, SyncSummary, state_path, sync_library, sync_with_config, test_s3, test_webdav,
+    BackendConfig, ConflictStrategy, GlobalSyncSettings, RemoteBackend, SyncProfile, SyncSummary,
+    backend_state_path, sync_profile_with_backend,
 };
 use fdl_core::remote::webdav::{WebDavClient, WebDavConfig};
 use hmac::{Hmac, Mac};
@@ -53,6 +54,24 @@ impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn sync_v3(vault: &Path, state_root: &Path, backend: &dyn RemoteBackend) -> Result<SyncSummary, String> {
+    let profile = SyncProfile {
+        id: "test".into(),
+        name: "Test".into(),
+        enabled: true,
+        backend: BackendConfig::default(),
+    };
+    let settings = GlobalSyncSettings {
+        conflict: ConflictStrategy::KeepBoth,
+        protect_modify_percentage: 100,
+        accurate_mtime: false,
+        ..Default::default()
+    };
+    sync_profile_with_backend(vault, state_root, &profile, &settings, backend, false)
+        .map(|o| o.summary)
+        .map_err(|e| e.to_string())
 }
 
 struct HttpReq {
@@ -638,11 +657,11 @@ fn s3_connection_auth_pagination_and_cjk_keys() {
         secret_key: "SK_SECRET".into(),
         path_style: true,
     };
-    assert!(test_s3(&cfg).is_ok());
+    assert!(S3Client::new(cfg.clone()).unwrap().test_connection().is_ok());
 
     let mut bad_cfg = cfg.clone();
     bad_cfg.secret_key = "WRONG_SECRET".into();
-    let err = test_s3(&bad_cfg).unwrap_err();
+    let err = S3Client::new(bad_cfg).unwrap().test_connection().unwrap_err();
     assert!(err.contains("403") && err.contains("SignatureDoesNotMatch"), "{err}");
 
     let client = S3Client::new(cfg).unwrap();
@@ -672,24 +691,21 @@ fn s3_connection_auth_pagination_and_cjk_keys() {
 #[test]
 fn s3_full_bidirectional_sync_lifecycle_and_conflict() {
     let (srv, state) = spawn_mock_s3("sync-bucket", "us-east-1", "AK1", "SK1", 2);
-    let cfg = StorageSyncConfig {
-        provider: StorageProvider::S3,
-        s3: S3Config {
-            endpoint: srv.url(),
-            bucket: "sync-bucket".into(),
-            region: "us-east-1".into(),
-            prefix: "oh-my-notes".into(),
-            access_key: "AK1".into(),
-            secret_key: "SK1".into(),
-            path_style: true,
-        },
-        webdav: WebDavConfig::default(),
-        auto_sync_mins: 0,
-        vault_path: String::new(),
-    };
+    let client = S3Client::new(S3Config {
+        endpoint: srv.url(),
+        bucket: "sync-bucket".into(),
+        region: "us-east-1".into(),
+        prefix: "oh-my-notes".into(),
+        access_key: "AK1".into(),
+        secret_key: "SK1".into(),
+        path_style: true,
+    })
+    .unwrap();
 
     let dev_a = TestDir::new("s3-a");
     let dev_b = TestDir::new("s3-b");
+    let st_a = TestDir::new("s3-st-a");
+    let st_b = TestDir::new("s3-st-b");
 
     dev_a.write("notes/shared.md", b"v1 shared");
     dev_a.write("中文目录/会议 纪要.md", "第一版".as_bytes());
@@ -702,9 +718,9 @@ fn s3_full_bidirectional_sync_lifecycle_and_conflict() {
     dev_a.write("notes/scratch.tmp", b"tmp");
     dev_a.write("notes/active.lock", b"lock");
 
-    let s1 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let s1 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(s1, SyncSummary { uploaded: 3, downloaded: 0, deleted_local: 0, deleted_remote: 0, conflicts: 0, unchanged: 0 });
-    assert!(state_path(dev_a.path()).is_file());
+    assert!(backend_state_path(st_a.path(), "test").is_file());
     {
         let st = state.lock().unwrap();
         assert_eq!(st.objects.len(), 3);
@@ -713,52 +729,52 @@ fn s3_full_bidirectional_sync_lifecycle_and_conflict() {
         assert!(st.objects.contains_key("oh-my-notes/.ohmynote/meta/m1.json"));
     }
 
-    let s_noop = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let s_noop = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(s_noop, SyncSummary { uploaded: 0, downloaded: 0, deleted_local: 0, deleted_remote: 0, conflicts: 0, unchanged: 3 });
 
-    let b1 = sync_with_config(dev_b.path(), &cfg).unwrap();
+    let b1 = sync_v3(dev_b.path(), st_b.path(), &client).unwrap();
     assert_eq!(b1, SyncSummary { uploaded: 0, downloaded: 3, deleted_local: 0, deleted_remote: 0, conflicts: 0, unchanged: 0 });
     assert_eq!(dev_b.read("notes/shared.md"), b"v1 shared");
     assert_eq!(dev_b.read("中文目录/会议 纪要.md"), "第一版".as_bytes());
 
     dev_a.write("a_only.md", b"from A");
     dev_a.write("中文目录/会议 纪要.md", "第二版-A".as_bytes());
-    let a2 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let a2 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a2.uploaded, 2);
     assert_eq!(a2.unchanged, 2);
 
     dev_b.write("b_only.md", b"from B");
-    let b2 = sync_with_config(dev_b.path(), &cfg).unwrap();
+    let b2 = sync_v3(dev_b.path(), st_b.path(), &client).unwrap();
     assert_eq!(b2.uploaded, 1);
     assert_eq!(b2.downloaded, 2);
     assert_eq!(dev_b.read("a_only.md"), b"from A");
     assert_eq!(dev_b.read("中文目录/会议 纪要.md"), "第二版-A".as_bytes());
 
-    let a3 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let a3 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a3.downloaded, 1);
     assert_eq!(dev_a.read("b_only.md"), b"from B");
 
     dev_a.remove("a_only.md");
-    let a4 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let a4 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a4.deleted_remote, 1);
-    let b4 = sync_with_config(dev_b.path(), &cfg).unwrap();
+    let b4 = sync_v3(dev_b.path(), st_b.path(), &client).unwrap();
     assert_eq!(b4.deleted_local, 1);
     assert!(!dev_b.exists("a_only.md"));
 
     dev_a.remove("b_only.md");
     dev_b.write("b_only.md", b"updated on B before A deleted");
-    let b5 = sync_with_config(dev_b.path(), &cfg).unwrap();
+    let b5 = sync_v3(dev_b.path(), st_b.path(), &client).unwrap();
     assert_eq!(b5.uploaded, 1);
-    let a5 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let a5 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a5.downloaded, 1);
     assert_eq!(dev_a.read("b_only.md"), b"updated on B before A deleted");
 
     dev_a.write("notes/shared.md", b"local edit on A");
     dev_b.write("notes/shared.md", b"remote edit on B");
-    let b6 = sync_with_config(dev_b.path(), &cfg).unwrap();
+    let b6 = sync_v3(dev_b.path(), st_b.path(), &client).unwrap();
     assert_eq!(b6.uploaded, 1);
 
-    let a6 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let a6 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a6.conflicts, 1);
     assert_eq!(dev_a.read("notes/shared.md"), b"local edit on A");
 
@@ -775,35 +791,31 @@ fn s3_full_bidirectional_sync_lifecycle_and_conflict() {
     assert_eq!(conflict_files.len(), 1);
     assert_eq!(std::fs::read(&conflict_files[0]).unwrap(), b"remote edit on B");
 
-    let a7 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let a7 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a7.conflicts, 0);
 }
 
 #[test]
 fn webdav_connection_auth_mkcol_cjk_and_full_sync_lifecycle() {
     let (srv, _) = spawn_mock_webdav("/dav", "alice", "app-password-123", false);
-    let cfg = StorageSyncConfig {
-        provider: StorageProvider::WebDav,
-        s3: S3Config::default(),
-        webdav: WebDavConfig {
-            url: format!("{}/dav/", srv.url()),
-            remote_path: "/Oh My Notes/云同步".into(),
-            username: "alice".into(),
-            password: "app-password-123".into(),
-        },
-        auto_sync_mins: 5,
-        vault_path: String::new(),
+    let dav_cfg = WebDavConfig {
+        url: format!("{}/dav/", srv.url()),
+        remote_path: "/Oh My Notes/云同步".into(),
+        username: "alice".into(),
+        password: "app-password-123".into(),
     };
+    let client = WebDavClient::new(dav_cfg.clone()).unwrap();
+    assert!(client.test_connection().is_ok());
 
-    assert!(test_webdav(&cfg.webdav).is_ok());
-
-    let mut bad = cfg.webdav.clone();
+    let mut bad = dav_cfg.clone();
     bad.password = "wrong".into();
-    let err = test_webdav(&bad).unwrap_err();
+    let err = WebDavClient::new(bad).unwrap().test_connection().unwrap_err();
     assert!(err.contains("401"), "{err}");
 
     let dev_a = TestDir::new("dav-a");
     let dev_b = TestDir::new("dav-b");
+    let st_a = TestDir::new("dav-st-a");
+    let st_b = TestDir::new("dav-st-b");
 
     dev_a.write("中文目录/子目录/测试 笔记.md", "WebDAV 内容 v1".as_bytes());
     dev_a.write("readme.md", b"hello webdav");
@@ -811,24 +823,24 @@ fn webdav_connection_auth_mkcol_cjk_and_full_sync_lifecycle() {
     dev_a.write("Thumbs.db", b"ignore");
     dev_a.write(".ohmynote/cache/c.bin", b"ignore");
 
-    let a1 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let a1 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a1, SyncSummary { uploaded: 3, downloaded: 0, deleted_local: 0, deleted_remote: 0, conflicts: 0, unchanged: 0 });
 
-    let a_noop = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let a_noop = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a_noop, SyncSummary { uploaded: 0, downloaded: 0, deleted_local: 0, deleted_remote: 0, conflicts: 0, unchanged: 3 });
 
-    let b1 = sync_with_config(dev_b.path(), &cfg).unwrap();
+    let b1 = sync_v3(dev_b.path(), st_b.path(), &client).unwrap();
     assert_eq!(b1, SyncSummary { uploaded: 0, downloaded: 3, deleted_local: 0, deleted_remote: 0, conflicts: 0, unchanged: 0 });
     assert_eq!(dev_b.read("中文目录/子目录/测试 笔记.md"), "WebDAV 内容 v1".as_bytes());
     assert_eq!(dev_b.read("readme.md"), b"hello webdav");
 
     dev_b.write("readme.md", b"edited on B");
     dev_b.remove(".ohmynote/meta/doc.json");
-    let b2 = sync_with_config(dev_b.path(), &cfg).unwrap();
+    let b2 = sync_v3(dev_b.path(), st_b.path(), &client).unwrap();
     assert_eq!(b2.uploaded, 1);
     assert_eq!(b2.deleted_remote, 1);
 
-    let a2 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let a2 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a2.downloaded, 1);
     assert_eq!(a2.deleted_local, 1);
     assert_eq!(dev_a.read("readme.md"), b"edited on B");
@@ -836,9 +848,9 @@ fn webdav_connection_auth_mkcol_cjk_and_full_sync_lifecycle() {
 
     dev_a.write("中文目录/子目录/测试 笔记.md", "A 的修改".as_bytes());
     dev_b.write("中文目录/子目录/测试 笔记.md", "B 的修改".as_bytes());
-    assert_eq!(sync_with_config(dev_b.path(), &cfg).unwrap().uploaded, 1);
+    assert_eq!(sync_v3(dev_b.path(), st_b.path(), &client).unwrap().uploaded, 1);
 
-    let a3 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let a3 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a3.conflicts, 1);
     assert_eq!(dev_a.read("中文目录/子目录/测试 笔记.md"), "A 的修改".as_bytes());
 
@@ -867,23 +879,24 @@ fn webdav_fallback_lastmodified_when_etag_omitted() {
     })
     .unwrap();
     let dev = TestDir::new("dav-lm");
+    let st = TestDir::new("dav-lm-st");
     dev.write("note.md", b"initial");
 
-    let s1 = sync_library(dev.path(), &client).unwrap();
+    let s1 = sync_v3(dev.path(), st.path(), &client).unwrap();
     assert_eq!(s1.uploaded, 1);
-    let s2 = sync_library(dev.path(), &client).unwrap();
+    let s2 = sync_v3(dev.path(), st.path(), &client).unwrap();
     assert_eq!(s2.unchanged, 1);
     assert_eq!(s2.downloaded, 0);
 
     state.lock().unwrap().put_direct("Vault/note.md", b"remote update without etag".to_vec());
-    let s3 = sync_library(dev.path(), &client).unwrap();
+    let s3 = sync_v3(dev.path(), st.path(), &client).unwrap();
     assert_eq!(s3.downloaded, 1);
     assert_eq!(dev.read("note.md"), b"remote update without etag");
 }
 
 #[test]
 fn conflict_converges_in_two_syncs_and_remote_delete_is_safe() {
-    use fdl_core::remote::storage_sync::{RemoteBackend, RemoteObject};
+    use fdl_core::remote::storage_sync::RemoteObject;
 
     struct MockBackend {
         objects: Mutex<BTreeMap<String, (Vec<u8>, u64)>>,
@@ -936,27 +949,29 @@ fn conflict_converges_in_two_syncs_and_remote_delete_is_safe() {
     let backend = MockBackend::new();
     let dev_a = TestDir::new("conv-a");
     let dev_b = TestDir::new("conv-b");
+    let st_a = TestDir::new("conv-st-a");
+    let st_b = TestDir::new("conv-st-b");
 
     dev_a.write("shared.md", b"v1");
-    assert_eq!(sync_library(dev_a.path(), &backend).unwrap().uploaded, 1);
-    assert_eq!(sync_library(dev_b.path(), &backend).unwrap().downloaded, 1);
+    assert_eq!(sync_v3(dev_a.path(), st_a.path(), &backend).unwrap().uploaded, 1);
+    assert_eq!(sync_v3(dev_b.path(), st_b.path(), &backend).unwrap().downloaded, 1);
 
     dev_a.write("shared.md", b"edit from A");
     dev_b.write("shared.md", b"edit from B");
-    assert_eq!(sync_library(dev_b.path(), &backend).unwrap().uploaded, 1);
+    assert_eq!(sync_v3(dev_b.path(), st_b.path(), &backend).unwrap().uploaded, 1);
 
-    let a_conflict = sync_library(dev_a.path(), &backend).unwrap();
+    let a_conflict = sync_v3(dev_a.path(), st_a.path(), &backend).unwrap();
     assert_eq!(a_conflict.conflicts, 1);
     assert_eq!(dev_a.read("shared.md"), b"edit from A");
     assert_eq!(backend.read_remote("shared.md").as_deref(), Some(b"edit from A".as_slice()));
 
-    let a_after = sync_library(dev_a.path(), &backend).unwrap();
+    let a_after = sync_v3(dev_a.path(), st_a.path(), &backend).unwrap();
     assert_eq!(a_after.conflicts, 0);
     assert_eq!(a_after.uploaded, 0);
     assert_eq!(a_after.downloaded, 0);
 
     dev_b.remove("shared.md");
-    let b_after_del = sync_library(dev_b.path(), &backend).unwrap();
+    let b_after_del = sync_v3(dev_b.path(), st_b.path(), &backend).unwrap();
     assert_eq!(b_after_del.deleted_remote, 0);
     assert_eq!(b_after_del.downloaded, 2);
     assert_eq!(dev_b.read("shared.md"), b"edit from A");
@@ -972,19 +987,21 @@ fn conflict_converges_in_two_syncs_and_remote_delete_is_safe() {
     let backend2 = MockBackend::new();
     let dev_c = TestDir::new("conv-fallback-c");
     let dev_d = TestDir::new("conv-fallback-d");
+    let st_c = TestDir::new("conv-st-c");
+    let st_d = TestDir::new("conv-st-d");
     dev_c.write("note.md", b"local only C");
     dev_d.write("note.md", b"remote only D");
-    assert_eq!(sync_library(dev_d.path(), &backend2).unwrap().uploaded, 1);
+    assert_eq!(sync_v3(dev_d.path(), st_d.path(), &backend2).unwrap().uploaded, 1);
 
     *backend2.fail_put_key.lock().unwrap() = Some("note.md".into());
-    let c1 = sync_library(dev_c.path(), &backend2).unwrap();
+    let c1 = sync_v3(dev_c.path(), st_c.path(), &backend2).unwrap();
     assert_eq!(c1.conflicts, 1);
     assert_eq!(dev_c.read("note.md"), b"local only C");
     assert_eq!(backend2.read_remote("note.md").as_deref(), Some(b"remote only D".as_slice()));
 
     *backend2.fail_put_key.lock().unwrap() = None;
     backend2.remove_remote("note.md");
-    let c2 = sync_library(dev_c.path(), &backend2).unwrap();
+    let c2 = sync_v3(dev_c.path(), st_c.path(), &backend2).unwrap();
     assert_eq!(c2.deleted_local, 0);
     assert_eq!(c2.uploaded, 1);
     assert_eq!(dev_c.read("note.md"), b"local only C");
@@ -993,7 +1010,7 @@ fn conflict_converges_in_two_syncs_and_remote_delete_is_safe() {
 
 #[test]
 fn partial_mid_sync_failure_persists_completed_progress() {
-    use fdl_core::remote::storage_sync::{RemoteBackend, RemoteObject};
+    use fdl_core::remote::storage_sync::RemoteObject;
 
     struct FaultyBackend {
         objects: Mutex<BTreeMap<String, (Vec<u8>, u64)>>,
@@ -1040,18 +1057,19 @@ fn partial_mid_sync_failure_persists_completed_progress() {
         put_counts: Mutex::new(BTreeMap::new()),
     };
     let dev = TestDir::new("partial-progress");
+    let st = TestDir::new("partial-progress-st");
     dev.write("c_existing.md", b"already synced");
-    assert_eq!(sync_library(dev.path(), &backend).unwrap().uploaded, 1);
+    assert_eq!(sync_v3(dev.path(), st.path(), &backend).unwrap().uploaded, 1);
 
     dev.write("a_first.md", b"first new file");
     dev.write("b_second.md", b"second new file");
     *backend.fail_key.lock().unwrap() = Some("b_second.md".into());
 
-    let err = sync_library(dev.path(), &backend).unwrap_err();
+    let err = sync_v3(dev.path(), st.path(), &backend).unwrap_err();
     assert!(err.contains("b_second.md"), "{err}");
 
     *backend.fail_key.lock().unwrap() = None;
-    let retry = sync_library(dev.path(), &backend).unwrap();
+    let retry = sync_v3(dev.path(), st.path(), &backend).unwrap();
     assert_eq!(retry.conflicts, 0);
     assert_eq!(retry.uploaded, 1);
     assert_eq!(retry.unchanged, 2);
@@ -1070,25 +1088,26 @@ fn webdav_etagless_and_lastmodifiedless_server_does_not_loop_or_resurrect() {
     })
     .unwrap();
     let dev = TestDir::new("dav-no-etag-no-lm");
+    let st = TestDir::new("dav-no-etag-no-lm-st");
     dev.write("note.md", b"hello");
 
-    let s1 = sync_library(dev.path(), &client).unwrap();
+    let s1 = sync_v3(dev.path(), st.path(), &client).unwrap();
     assert_eq!(s1.uploaded, 1);
-    let s2 = sync_library(dev.path(), &client).unwrap();
+    let s2 = sync_v3(dev.path(), st.path(), &client).unwrap();
     assert_eq!(s2.unchanged, 1);
     assert_eq!(s2.conflicts, 0);
     assert_eq!(s2.downloaded, 0);
 
     dev.write("note.md", b"edited locally");
-    let s3 = sync_library(dev.path(), &client).unwrap();
+    let s3 = sync_v3(dev.path(), st.path(), &client).unwrap();
     assert_eq!(s3.uploaded, 1);
     assert_eq!(s3.conflicts, 0);
 
     dev.remove("note.md");
-    let s4 = sync_library(dev.path(), &client).unwrap();
+    let s4 = sync_v3(dev.path(), st.path(), &client).unwrap();
     assert_eq!(s4.deleted_remote, 1);
     assert!(!dev.exists("note.md"));
-    let s5 = sync_library(dev.path(), &client).unwrap();
+    let s5 = sync_v3(dev.path(), st.path(), &client).unwrap();
     assert_eq!(s5.downloaded, 0);
     assert!(!dev.exists("note.md"));
 }
@@ -1108,26 +1127,28 @@ fn webdav_handles_403_existing_mkcol_cjk_base_leading_space_and_nested_owner_hre
         username: "alice".into(),
         password: "secret".into(),
     };
-    assert!(test_webdav(&cfg).is_ok());
-
     let client = WebDavClient::new(cfg).unwrap();
+    assert!(client.test_connection().is_ok());
+
     let dev_a = TestDir::new("dav-edge-a");
     let dev_b = TestDir::new("dav-edge-b");
+    let st_a = TestDir::new("dav-edge-st-a");
+    let st_b = TestDir::new("dav-edge-st-b");
 
     dev_a.write(" leading.md", b"leading space root");
     dev_a.write(" sub/ indented.md", b"leading space nested");
     dev_a.write(".ohmynote/meta/doc.json.bak", b"backup ignored");
 
-    let a1 = sync_library(dev_a.path(), &client).unwrap();
+    let a1 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a1.uploaded, 2);
 
-    let b1 = sync_library(dev_b.path(), &client).unwrap();
+    let b1 = sync_v3(dev_b.path(), st_b.path(), &client).unwrap();
     assert_eq!(b1.downloaded, 2);
     assert_eq!(dev_b.read(" leading.md"), b"leading space root");
     assert_eq!(dev_b.read(" sub/ indented.md"), b"leading space nested");
     assert!(!dev_b.exists(".ohmynote/meta/doc.json.bak"));
 
-    let a2 = sync_library(dev_a.path(), &client).unwrap();
+    let a2 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(a2.unchanged, 2);
     assert_eq!(a2.conflicts, 0);
 }
@@ -1135,34 +1156,31 @@ fn webdav_handles_403_existing_mkcol_cjk_base_leading_space_and_nested_owner_hre
 #[test]
 fn storage_sync_checkpoints_wal_sqlite_and_skips_bak() {
     let (srv, _state) = spawn_mock_s3("wal-bucket", "us-east-1", "AK1", "SK1", 10);
-    let cfg = StorageSyncConfig {
-        provider: StorageProvider::S3,
-        s3: S3Config {
-            endpoint: srv.url(),
-            bucket: "wal-bucket".into(),
-            region: "us-east-1".into(),
-            prefix: "vault".into(),
-            access_key: "AK1".into(),
-            secret_key: "SK1".into(),
-            path_style: true,
-        },
-        webdav: WebDavConfig::default(),
-        auto_sync_mins: 0,
-        vault_path: String::new(),
-    };
+    let client = S3Client::new(S3Config {
+        endpoint: srv.url(),
+        bucket: "wal-bucket".into(),
+        region: "us-east-1".into(),
+        prefix: "vault".into(),
+        access_key: "AK1".into(),
+        secret_key: "SK1".into(),
+        path_style: true,
+    })
+    .unwrap();
 
     let dev_a = TestDir::new("wal-a");
     let dev_b = TestDir::new("wal-b");
+    let st_a = TestDir::new("wal-st-a");
+    let st_b = TestDir::new("wal-st-b");
     let db_path = dev_a.path().join("items.sqlite");
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('from-wal');").unwrap();
     dev_a.write(".ohmynote/meta/m.json.bak", b"should not sync");
 
-    let s1 = sync_with_config(dev_a.path(), &cfg).unwrap();
+    let s1 = sync_v3(dev_a.path(), st_a.path(), &client).unwrap();
     assert_eq!(s1.uploaded, 1);
     drop(conn);
 
-    let s2 = sync_with_config(dev_b.path(), &cfg).unwrap();
+    let s2 = sync_v3(dev_b.path(), st_b.path(), &client).unwrap();
     assert_eq!(s2.downloaded, 1);
     assert!(!dev_b.exists(".ohmynote/meta/m.json.bak"));
 

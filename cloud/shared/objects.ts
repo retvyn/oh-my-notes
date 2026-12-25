@@ -43,9 +43,15 @@ export const isSha = (s: unknown): s is string => typeof s === "string" && /^[0-
 export const validName = (n: unknown): n is string => typeof n === "string" && n !== "" && n !== "." && n !== ".." && !/[\/\0]/.test(n);
 
 export function compareNames(a: string, b: string): number {
-  const x = enc.encode(a), y = enc.encode(b);
-  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] - y[i];
-  return x.length - y.length;
+  if (a === b) return 0;
+  const al = a.length, bl = b.length;
+  let i = 0;
+  while (i < al && i < bl) {
+    const ca = a.codePointAt(i)!, cb = b.codePointAt(i)!;
+    if (ca !== cb) return ca - cb;
+    i += ca > 0xffff ? 2 : 1;
+  }
+  return al - bl;
 }
 
 export function encodeTree(items: Item[]): Uint8Array {
@@ -165,13 +171,18 @@ export async function acceptable(kind: Kind, sha: string, bytes: Uint8Array, sea
   return (await objectSha(kind, bytes)) === sha;
 }
 
-export async function introducedRefs(next: string, prev: string | null, refs: (sha: string) => Promise<string[] | null>): Promise<{ added: string[]; missing: string[] }> {
-  const added: string[] = [], missing: string[] = [];
-  const seen = new Set<string>();
+export async function introducedRefs(
+  next: string,
+  prev: string | null,
+  refs: (sha: string) => Promise<string[] | null>,
+  withRemoved = false,
+): Promise<{ added: string[]; missing: string[]; removed: string[] }> {
+  const added: string[] = [], missing: string[] = [], removed: string[] = [];
+  const seen = new Set<string>(), seenGone = new Set<string>();
   let fresh = [next], gone = prev ? [prev] : [];
-  while (fresh.length) {
+  while (fresh.length || (withRemoved && gone.length)) {
     const f = new Set(fresh), g = new Set(gone);
-    const nf = fresh.filter((s) => !g.has(s) && !seen.has(s)), ng = gone.filter((s) => !f.has(s));
+    const nf = fresh.filter((s) => !g.has(s) && !seen.has(s)), ng = gone.filter((s) => !f.has(s) && !seenGone.has(s));
     const nextFresh: string[] = [], nextGone: string[] = [];
     for (const s of nf) {
       seen.add(s);
@@ -179,9 +190,14 @@ export async function introducedRefs(next: string, prev: string | null, refs: (s
       const r = await refs(s);
       if (r === null) missing.push(s); else nextFresh.push(...r);
     }
-    for (const s of ng) { const r = await refs(s); if (r) nextGone.push(...r); }
+    for (const s of ng) {
+      seenGone.add(s);
+      removed.push(s);
+      const r = await refs(s);
+      if (r) nextGone.push(...r);
+    }
     fresh = [...new Set(nextFresh)];
     gone = [...new Set(nextGone)];
   }
-  return { added, missing };
+  return { added, missing, removed };
 }

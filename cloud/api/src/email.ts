@@ -45,13 +45,20 @@ export async function start(env: Env, email: string, ip: string | null): Promise
   if (ip && !(await take(env, `email-ip:${await ipHash(ip)}`, PER_IP_PER_HOUR, HOUR))) fail("rate_limited", "too many codes from this network; try again later", { retry_after: 600 });
   if (!(await take(env, `email:${await ipHash(email)}`, PER_EMAIL_PER_HOUR, HOUR))) fail("rate_limited", "too many codes for this address; try again later", { retry_after: 600 });
   const code = newCode();
-  await env.DB.prepare("INSERT INTO email_codes (email, code_hash, tries, created_at, expires_at) VALUES (?, ?, 0, ?, ?) ON CONFLICT (email) DO UPDATE SET code_hash = excluded.code_hash, tries = 0, created_at = excluded.created_at, expires_at = excluded.expires_at")
-    .bind(email, await hmac(key, email, code), t, t + CODE_TTL).run();
+  const hash = await hmac(key, email, code);
+  const up = await env.DB.prepare(
+    "INSERT INTO email_codes (email, code_hash, tries, created_at, expires_at) VALUES (?, ?, 0, ?, ?) ON CONFLICT (email) DO UPDATE SET code_hash = excluded.code_hash, tries = 0, created_at = excluded.created_at, expires_at = excluded.expires_at WHERE ? - email_codes.created_at >= ?",
+  ).bind(email, hash, t, t + CODE_TTL, t, RESEND_AFTER).run();
+  if (!up.meta.changes) {
+    const cur = await env.DB.prepare("SELECT created_at FROM email_codes WHERE email = ?").bind(email).first<{ created_at: number }>();
+    const wait = cur ? Math.min(RESEND_AFTER / 1000, Math.max(1, Math.ceil((RESEND_AFTER - Math.max(0, t - cur.created_at)) / 1000))) : RESEND_AFTER / 1000;
+    fail("rate_limited", "a code was sent just now; wait a moment before asking for another", { retry_after: wait });
+  }
   try {
     await env.EMAIL!.send({ to: email, from: { email: env.EMAIL_FROM!, name: "Oh My Notes" }, subject: subject(code), text: text(code), html: html(code) });
   } catch (e) {
     console.error("email: sending failed", (e as { code?: string }).code ?? "", String(e));
-    await env.DB.prepare("DELETE FROM email_codes WHERE email = ? AND created_at = ?").bind(email, t).run();
+    await env.DB.prepare("DELETE FROM email_codes WHERE email = ? AND code_hash = ?").bind(email, hash).run();
     fail("unavailable", "the email couldn't be sent; try again in a moment");
   }
   return { sent: true, resend_after: RESEND_AFTER / 1000, expires_in: CODE_TTL / 1000 };

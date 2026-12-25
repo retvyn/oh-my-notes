@@ -32,8 +32,6 @@ export function jobTables(sql: SqlStorage) {
     CREATE TABLE IF NOT EXISTS ex_carry (i INTEGER PRIMARY KEY, bytes BLOB NOT NULL);`);
 }
 
-const inList = (n: number) => Array(n).fill("?").join(",");
-
 export async function migrating(env: Env, user: string): Promise<boolean> {
   return !!(await env.DB.prepare(`SELECT 1 FROM libraries l WHERE l.user_id = ? AND l.deleted_at IS NULL AND l.enc = 'none'
       AND EXISTS (SELECT 1 FROM library_keys k WHERE k.library_id = l.id AND k.created_at > ?)`).bind(user, Date.now() - 7 * DAY).first());
@@ -103,10 +101,7 @@ async function gc(a: Account, user: string, s: any): Promise<Step> {
           const rows = a.sql.exec("SELECT sha, kind, size, created, bytes IS NULL AS r2 FROM objects WHERE (epoch IS NULL OR epoch != ?) AND (created < ? OR ((epoch IS NOT NULL OR ?) AND created < ?)) LIMIT 1000", s.epoch, cutoff, pending, released).toArray();
           const keys = rows.filter((r) => r.kind === "blob" && r.r2).map((r) => blobKey(user, r.sha as string));
           if (keys.length) { try { await env.OBJECTS.delete(keys); } catch (e) { console.error(e); return -1; } }
-          for (let i = 0; i < rows.length; i += 90) {
-            const part = rows.slice(i, i + 90).map((r) => r.sha as string);
-            a.sql.exec(`DELETE FROM objects WHERE sha IN (${inList(part.length)})`, ...part);
-          }
+          if (rows.length) a.sql.exec("DELETE FROM objects WHERE sha IN (SELECT value FROM json_each(?))", JSON.stringify(rows.map((r) => r.sha as string)));
           const freed = rows.reduce((n, r) => n + ((r.created as number) < s.started ? (r.size as number) : 0), 0);
           if (freed) { a.set("history", Math.max(0, (a.get("history") ?? 0) - freed)); a.set("pending", Math.max(0, (a.get("pending") ?? 0) - freed)); }
           return rows.length;
@@ -413,14 +408,11 @@ async function readRange(a: Account, user: string, f: { sha: string; size: numbe
 async function dropLibrary(a: Account, user: string, id: string): Promise<boolean> {
   const env = a.x;
   await env.LIBRARY.get(env.LIBRARY.idFromName(id)).purge(user);
-  for (let k = 0; k < 4; k++) {
-    const r = await env.DB.prepare("DELETE FROM file_versions WHERE rowid IN (SELECT rowid FROM file_versions WHERE library_id = ? LIMIT 5000)").bind(id).run();
-    if ((r.meta.changes ?? 0) < 5000) {
-      await env.DB.prepare("DELETE FROM libraries WHERE id = ? AND user_id = ?").bind(id, user).run();
-      return true;
-    }
-  }
-  return false;
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM library_keys WHERE library_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM libraries WHERE id = ? AND user_id = ?").bind(id, user),
+  ]);
+  return true;
 }
 
 async function drop(a: Account, user: string, s: any): Promise<Step> {
@@ -466,6 +458,9 @@ async function purge(a: Account, user: string, s: any): Promise<Step> {
     case "rows": {
       const t = Date.now();
       await env.DB.batch([
+        env.DB.prepare("DELETE FROM library_keys WHERE library_id IN (SELECT id FROM libraries WHERE user_id = ?)").bind(user),
+        env.DB.prepare("DELETE FROM key_boxes WHERE user_id = ?").bind(user),
+        env.DB.prepare("DELETE FROM key_log WHERE user_id = ?").bind(user),
         env.DB.prepare("DELETE FROM exports WHERE user_id = ?").bind(user),
         env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(user),
         env.DB.prepare("DELETE FROM identities WHERE user_id = ?").bind(user),

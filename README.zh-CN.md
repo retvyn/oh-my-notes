@@ -35,8 +35,7 @@
   <a href="#同步与备份">同步</a> ·
   <a href="#与-ai-agent-协作">AI Agent</a> ·
   <a href="#性能与架构">性能</a> ·
-  <a href="docs/BUILD_PLATFORMS.md">构建与打包</a> ·
-  <a href="CONTRIBUTING.md">参与开发</a>
+  <a href="#参与贡献">参与贡献</a>
 </p>
 
 <p align="center">
@@ -89,7 +88,7 @@
 - **空间、标签页与分屏：** 为顶层文件夹自定义多彩**空间**（`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`）与跨空间**全局收藏**；支持固定标签页（`⌘T` / `⌘⇧T`）、可拖拽水平/垂直分屏、多窗口、窗口置顶与 macOS 全局快速笔记（`⌥ Space`）。
 - **真实文件夹、检索与保护：** 叠放笔记卡片或可排序列表视图，多层嵌套与可撤销拖拽、原地编辑独立 `.md` 与 `.mdz`、`⌘J` 当前空间正文搜索并联动定位侧栏、正则查找替换、**文档与文件夹锁定**（含系统只读保护）、**XChaCha20-Poly1305 文档/文件夹密码加密**（锁定时屏蔽搜索与预览并支持空闲自动锁定）与自定义保留天数的回收站。
 - **原生液态玻璃、工作台氛围、主题与 10 种语言：** macOS Liquid Glass / Vibrancy 与 Windows DWM 窗口材质，桌面端与 Android 共享 6 套**工作台氛围**（**日光草甸**、**青岚晨雾**、**暖白宣纸**、**纯净画室**、**黑曜夜读**、**星夜林岚**，含写实风景底图），4 套文档主题（**飞书**、**Craft**、**Notion**、**Obsidian**）、5 种**纸张预设**、自适应深色模式（`⌃⌘D`）、热重载自定义 CSS（[docs/THEMES.md](docs/THEMES.md)）、10 种界面语言（含阿拉伯语 RTL）与全自定义快捷键（`⌘ /`）。
-- **导入、导出与版本历史：** 无损迁移 **Obsidian**、**Logseq**、**iA Writer**、**Typora**、**思源笔记**及任意 Markdown 文件夹；导出 **Word（`.docx`）**、**EPUB（`.epub`）**、自包含 **`.mdz`** 归档、Markdown、HTML、SVG、PDF 或打印；自动本地快照（最高 30 份）支持原地对比还原，并可用 `omn assets clean` 清理无引用附件。
+- **导入、导出与版本历史：** 无损迁移 **Obsidian**、**Logseq**、**iA Writer**、**Typora**、**思源笔记**及任意 Markdown 文件夹；导出 **Word（`.docx`）**、**EPUB（`.epub`）**、自包含 **`.mdz`** 归档、Markdown、HTML、SVG、PDF 或打印；自动本地快照（默认永久保留，支持按天数配置保留期）支持原地对比还原，并可用 `omn assets clean` 清理无引用附件。
 
 ## 下载
 
@@ -105,9 +104,9 @@
 - **macOS：** 打开对应 `.dmg` 并将 **Oh My Notes** 拖入「应用程序」（`.zip` 包含同一个 `.app`）。
 - **Windows 安装版（`-setup.exe`）：** 默认仅安装至当前用户、自动将 `omn.exe` 加入 `PATH`，卸载不删笔记（如遇 SmartScreen 请点 **更多信息 → 仍要运行**）。
 - **Windows 便携版（`-portable.zip`）：** 解压后直接运行 `oh_my_notes.exe`，配置与缓存保存在程序旁的 `data/` 目录。
-- **Android（`.apk`）：** 现代 64 位 ARM 手机与平板推荐安装精简版 `android-arm64-v8a.apk`（约 8.6 MB）；旧 32 位 ARM 或 `x86_64` 设备/模拟器可安装 `android-universal.apk`（约 21 MB）。与桌面端共用 `fdl_core` Rust 引擎，自适应平板横竖屏与手机布局，支持富文档、画板、SQLite 数据库、WebDAV/S3/Cloudflare 同步与本地 Zip64 备份。
+- **Android（`.apk`）：** 现代 64 位 ARM 手机与平板推荐安装精简版 `android-arm64-v8a.apk`（约 8.7 MB）；旧 32 位 ARM 或 `x86_64` 设备/模拟器可安装 `android-universal.apk`（约 21 MB）。与桌面端共用 `fdl_core` Rust 引擎，自适应平板横竖屏与手机布局，支持富文档、画板、SQLite 数据库、WebDAV/S3/Cloudflare 同步与本地 Zip64 备份。
 
-发行版与 `SHA256SUMS.txt` 见 [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases)，源码构建见 [docs/BUILD_PLATFORMS.md](docs/BUILD_PLATFORMS.md)。首次启动会打开「文稿」中的 **Oh My Notes** 文件夹并附带交互式**开始指南**，绝不覆盖已有笔记。
+发行版与 `SHA256SUMS.txt` 见 [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases)。首次启动会打开「文稿」中的 **Oh My Notes** 文件夹并附带交互式**开始指南**，绝不覆盖已有笔记。
 
 ## 同步与备份
 
@@ -120,7 +119,7 @@
 
 ## 与 AI Agent 协作
 
-内置命令行 `omn` 与桌面端共用 `fdl_core` 引擎，支持大纲与块级读写（`--expect-rev`、`--dry-run`）、网页剪藏、数据库视图、画板与评论操作、原子化 JS 事务脚本（`omn run`）以及 MCP stdio 服务（`omn mcp` / `omn mcp --app`），写入实时同步至已打开窗口并自动留存快照。
+内置命令行 `omn` 与桌面端共用 `fdl_core` 引擎，支持大纲与块级读写（`--expect-rev`、`--dry-run`）、网页剪藏、数据库视图、画板与评论操作、原子化 JS 事务脚本（`omn run`）以及 MCP stdio 服务（`omn mcp`），写入实时同步至已打开窗口并自动留存快照。
 
 1. **安装 Agent Skill**（[skills/oh-my-notes/SKILL.md](skills/oh-my-notes/SKILL.md)，需 Node.js）：
 
@@ -133,7 +132,7 @@
 
 ### Codex 与 Claude MCP 插件
 
-暴露 `omn` 与 `omn_run` 工具（在支持 MCP Apps 的宿主侧栏中可直接打开编辑）：
+直接向 Codex 与 Claude 暴露 `omn` 与 `omn_run` MCP stdio 工具：
 
 ```sh
 # Codex
@@ -157,11 +156,11 @@ claude plugin install oh-my-notes@oh-my-notes
 | 连续退格 | **4.99 ms** | 5.55 ms |
 | 连续滚动 | **2.08 ms** | 4.14 ms |
 
-**体量：** macOS 安装包约 18 MB · Windows 安装包约 14 MB · Android `arm64-v8a` APK 约 8.6 MB · 无后台常驻服务。
+**体量：** macOS `arm64` DMG 约 26 MB · Windows `x64` 安装包约 27 MB · Android `arm64-v8a` APK 约 8.7 MB · 无后台常驻服务。
 
-**核心引擎与验证：** 零分配 SIMD 检索（1.35 MB 文档约 0.09–0.11 ms，CJK 提速 26× / ASCII 提速 5×）、Myers 差异计算（最高提速 35×）、单块格式切换（提速 >1,000×）、约 1.3 GB/s 本地 Zip64 备份，并配备 **69 项 Z3 形式化不变量证明**（`formal/z3/verify.sh`）与历史缺陷属性测试。
+**核心引擎与验证：** 零分配 SIMD 检索（1.35 MB 文档约 0.09–0.11 ms，CJK 提速 26× / ASCII 提速 5×）、Myers 差异计算（最高提速 35×）、单块格式切换（提速 >1,000×）、约 1.3 GB/s 本地 Zip64 备份，内置白名单式 Android WebView XSS/SVG 净化、沙箱隔离本地附件与竞态安全保存/版本恢复链路，以及 MCP 固定文档库隔离，并配备 **115 项 Z3 形式化不变量证明**（`formal/z3/verify.sh`）、幂等性与历史缺陷属性测试以及 15 项静态卫生门禁（`python3 scripts/lint.py`）。
 
-<sub>测试环境：Apple M5 Pro / 48 GiB，macOS 26.5，Release 构建。复现步骤、核心分配预算门禁（`tools/perf/check_core_budget.py`）与 5 场景 GUI 基准（`tools/perf/oh_my_notes_bench.py`）见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。</sub>
+<sub>测试环境：Apple M5 Pro / 48 GiB，macOS 26.5，Release 构建。确定性核心分配与延迟预算门禁：`python3 tools/perf/check_core_budget.py`；全量验证套件：`python3 scripts/check.py --full`。</sub>
 
 ### 工作区架构
 
@@ -175,7 +174,7 @@ claude plugin install oh-my-notes@oh-my-notes
 
 ## 参与贡献
 
-欢迎在 [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues) 反馈问题与建议。本地构建、测试分级、静态门禁（`python3 scripts/lint.py`）与规范见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [docs/BUILD_PLATFORMS.md](docs/BUILD_PLATFORMS.md)。贡献者列表见 [Contributors](https://github.com/retvyn/oh-my-notes/graphs/contributors)。
+欢迎在 [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues) 反馈问题与建议。本地可通过 `python3 scripts/lint.py`、`bash formal/z3/verify.sh` 与 `python3 scripts/check.py --full` 运行全量验证。贡献者列表见 [Contributors](https://github.com/retvyn/oh-my-notes/graphs/contributors)。
 
 ## 开源许可
 

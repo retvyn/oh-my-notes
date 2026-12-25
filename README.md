@@ -35,8 +35,7 @@
   <a href="#sync-and-backup">Sync</a> ·
   <a href="#work-with-ai-agents">AI Agents</a> ·
   <a href="#performance-and-architecture">Performance</a> ·
-  <a href="docs/BUILD_PLATFORMS.md">Build &amp; Packaging</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="#contributing">Contributing</a>
 </p>
 
 <p align="center">
@@ -89,7 +88,7 @@ Embed Excalidraw-compatible whiteboards in any note or save standalone `.excalid
 - **Spaces, tabs & splits:** Color-coded **Spaces** (`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`) with **Global Favorites**, pinned tabs (`⌘T` / `⌘⇧T`), draggable horizontal/vertical splits, multi-window, Always-on-Top, and macOS Quick Notes (`⌥ Space`).
 - **Real folders, search & protection:** Stacked card decks or sortable lists, nested folders with undoable drag-and-drop, in-place `.md` and `.mdz` editing, active-space full-text search (`⌘J`) with sidebar reveal, regex find/replace, **document & folder locking** (OS read-only protection), **XChaCha20-Poly1305 document & folder encryption** (excluded from search/previews while locked, with idle auto-lock), and configurable Trash retention.
 - **Native glass, atmospheres, themes & 10 languages:** macOS Liquid Glass / Vibrancy & Windows DWM translucency, 6 **Workbench Atmospheres** (**Sunlit Meadow**, **Celadon Mist**, **Warm Paper**, **Crisp Studio**, **Obsidian Night**, **Nocturne Ridge**) with photorealistic backdrops synchronized across desktop and Android, 4 document themes (**Feishu**, **Craft**, **Notion**, **Obsidian**), 5 **Paper Tones**, adaptive Dark Mode (`⌃⌘D`), live custom CSS ([docs/THEMES.md](docs/THEMES.md)), 10 UI languages (including RTL Arabic), and rebindable shortcuts (`⌘ /`).
-- **Import, export & history:** Non-destructive import from **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan**, or any Markdown folder; export to **Word (`.docx`)**, **EPUB (`.epub`)**, self-contained **`.mdz`** archives, Markdown, HTML, SVG, PDF, or Print; automatic local snapshots (up to 30) with inline diff/restore and `omn assets clean`.
+- **Import, export & history:** Non-destructive import from **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan**, or any Markdown folder; export to **Word (`.docx`)**, **EPUB (`.epub`)**, self-contained **`.mdz`** archives, Markdown, HTML, SVG, PDF, or Print; automatic local snapshots with configurable retention (kept indefinitely by default), inline diff/restore, and `omn assets clean`.
 
 ## Download
 
@@ -105,9 +104,9 @@ Embed Excalidraw-compatible whiteboards in any note or save standalone `.excalid
 - **macOS:** Open the matching `.dmg` and drag **Oh My Notes** to Applications (`.zip` contains the same `.app`).
 - **Windows installer (`-setup.exe`):** Installs per-user, adds `omn.exe` to `PATH`, and never deletes notes on uninstall (click **More info → Run anyway** if SmartScreen prompts).
 - **Windows portable (`-portable.zip`):** Extract and run `oh_my_notes.exe`; settings and caches live beside it in `data/`.
-- **Android (`.apk`):** Install `android-arm64-v8a.apk` (~8.6 MB) on modern 64-bit ARM phones and tablets, or `android-universal.apk` (~21 MB) for 32-bit ARM / `x86_64` devices and emulators. Shares the same `fdl_core` engine with automatic phone/tablet orientation layout, rich docs, whiteboards, SQLite databases, WebDAV/S3/Cloudflare sync, and local Zip64 backup.
+- **Android (`.apk`):** Install `android-arm64-v8a.apk` (~8.7 MB) on modern 64-bit ARM phones and tablets, or `android-universal.apk` (~21 MB) for 32-bit ARM / `x86_64` devices and emulators. Shares the same `fdl_core` engine with automatic phone/tablet orientation layout, rich docs, whiteboards, SQLite databases, WebDAV/S3/Cloudflare sync, and local Zip64 backup.
 
-Binaries and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases); source builds are covered in [docs/BUILD_PLATFORMS.md](docs/BUILD_PLATFORMS.md). First launch opens an **Oh My Notes** folder in Documents with an interactive **Getting started** guide without touching existing files.
+Binaries and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases). First launch opens an **Oh My Notes** folder in Documents with an interactive **Getting started** guide without touching existing files.
 
 ## Sync and backup
 
@@ -120,7 +119,7 @@ Choose how you sync and back up — no official hosted cloud:
 
 ## Work with AI agents
 
-The bundled `omn` CLI shares `fdl_core` with the desktop app for outline/block edits (`--expect-rev`, `--dry-run`), web clipping, database views, boards, comments, atomic JS transactions (`omn run`), and stdio MCP (`omn mcp` / `omn mcp --app`) — streaming live into open windows with automatic snapshots.
+The bundled `omn` CLI shares `fdl_core` with the desktop app for outline/block edits (`--expect-rev`, `--dry-run`), web clipping, database views, boards, comments, atomic JS transactions (`omn run`), and stdio MCP (`omn mcp`) — streaming live into open windows with automatic snapshots.
 
 1. **Install the agent skill** ([skills/oh-my-notes/SKILL.md](skills/oh-my-notes/SKILL.md), requires Node.js):
 
@@ -133,7 +132,7 @@ The bundled `omn` CLI shares `fdl_core` with the desktop app for outline/block e
 
 ### Codex and Claude MCP plugins
 
-Expose `omn` and `omn_run` tools (and side-panel MCP Apps where supported):
+Expose the `omn` and `omn_run` stdio MCP tools directly to Codex and Claude:
 
 ```sh
 # Codex
@@ -157,11 +156,11 @@ Frame time across 100 consecutive operations in a **1,001,307-character**, 549-c
 | Backspace | **4.99 ms** | 5.55 ms |
 | Scrolling | **2.08 ms** | 4.14 ms |
 
-**Footprint:** ~18 MB macOS package · ~14 MB Windows installer · ~8.6 MB Android `arm64-v8a` APK · zero background daemon.
+**Footprint:** ~26 MB macOS `arm64` DMG · ~27 MB Windows `x64` installer · ~8.7 MB Android `arm64-v8a` APK · zero background daemon.
 
-**Core engine & verification:** Zero-allocation SIMD search (~0.09–0.11 ms on 1.35 MB docs; 26× faster CJK / 5× faster ASCII), Myers diff (up to 35× faster), single-block mark toggling (>1,000× faster), ~1.3 GB/s local Zip64 backups, plus **69 Z3 formal invariant proofs** (`formal/z3/verify.sh`) and bug-history property tests.
+**Core engine & verification:** Zero-allocation SIMD search (~0.09–0.11 ms on 1.35 MB docs; 26× faster CJK / 5× faster ASCII), Myers diff (up to 35× faster), single-block mark toggling (>1,000× faster), ~1.3 GB/s local Zip64 backups, allowlist-based Android WebView XSS/SVG sanitization with origin-sandboxed library serving and race-safe save/version-restore paths, pinned MCP library isolation, plus **115 Z3 formal invariant proofs** (`formal/z3/verify.sh`), idempotency & bug-history property tests, and 15 static hygiene gates (`python3 scripts/lint.py`).
 
-<sub>Measured on Apple M5 Pro / 48 GiB, macOS 26.5, release build. Reproduction scripts, allocation budget gate (`tools/perf/check_core_budget.py`), and 5-scenario GUI benchmark (`tools/perf/oh_my_notes_bench.py`): [docs/PERFORMANCE.md](docs/PERFORMANCE.md).</sub>
+<sub>Measured on Apple M5 Pro / 48 GiB, macOS 26.5, release build. Deterministic core allocation & latency budget gate: `python3 tools/perf/check_core_budget.py`; full verification suite: `python3 scripts/check.py --full`.</sub>
 
 ### Workspace crates
 
@@ -175,7 +174,7 @@ Frame time across 100 consecutive operations in a **1,001,307-character**, 549-c
 
 ## Contributing
 
-Bug reports and feature requests belong on [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues). Build instructions, test tiers, static lint gates (`python3 scripts/lint.py`), and conventions live in [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/BUILD_PLATFORMS.md](docs/BUILD_PLATFORMS.md). See all [Contributors](https://github.com/retvyn/oh-my-notes/graphs/contributors).
+Bug reports and feature requests belong on [GitHub Issues](https://github.com/retvyn/oh-my-notes/issues). Local verification runs via `python3 scripts/lint.py`, `bash formal/z3/verify.sh`, and `python3 scripts/check.py --full`. See all [Contributors](https://github.com/retvyn/oh-my-notes/graphs/contributors).
 
 ## License
 

@@ -88,7 +88,8 @@ export async function drain(user: string, done: (jobs: { name: string; due: numb
 export async function age(user: string, ms: number) {
   const stub = accountStub(user);
   for (let i = 0; i < 2000; i++) {
-    const gc = (await stub.jobs()).find((j) => j.name === "gc");
+    const jobs: { name: string; due: number; state: any }[] = await (stub as any).jobs();
+    const gc = jobs.find((j) => j.name === "gc");
     if (!gc || gc.state.phase === "start") break;
     await runDurableObjectAlarm(stub as any);
   }

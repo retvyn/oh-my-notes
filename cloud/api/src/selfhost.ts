@@ -15,11 +15,12 @@ export const selfhost = (env: Env) => env.MODE === "selfhost";
 
 export const newKey = () => `qk_${newId("")}${newId("")}`.slice(0, 55);
 
-let migrated: Promise<void> | null = null;
+const migrated = new WeakSet<D1Database>();
 
-export function migrate(env: Env): Promise<void> {
-  migrated ??= run(env).catch((e) => { migrated = null; throw e; });
-  return migrated;
+export async function migrate(env: Env): Promise<void> {
+  if (migrated.has(env.DB)) return;
+  await run(env);
+  migrated.add(env.DB);
 }
 
 export function statements(sql: string): string[] {
@@ -35,15 +36,19 @@ async function applied(env: Env): Promise<Set<string>> {
 }
 
 async function run(env: Env) {
-  for (let tries = 0; ; tries++) {
+  let prev = -1, stalled = 0;
+  for (;;) {
     const done = await applied(env);
     const todo = MIGRATIONS.filter((m) => !done.has(m.name));
     if (!todo.length) return;
+    if (done.size > prev) { prev = done.size; stalled = 0; }
     try {
       for (const m of todo) await env.DB.batch([...statements(m.sql).map((s) => env.DB.prepare(s)), env.DB.prepare("INSERT INTO d1_migrations (name) VALUES (?)").bind(m.name)]);
       return;
     } catch (e) {
-      if (tries >= 2) throw e;
+      const after = (await applied(env).catch(() => null))?.size ?? done.size;
+      if (after > done.size) { prev = after; stalled = 0; continue; }
+      if (++stalled >= 2) throw e;
     }
   }
 }
@@ -147,7 +152,7 @@ export function allowedOrigin(env: Env, req: Request): string | null {
   return list.includes(o) ? o : null;
 }
 
-const CORS_HEADERS = "Authorization, Content-Type, Oh-My-Note-Protocol, Oh-My-Note-App, Oh-My-Note-Object, Oh-My-Note-Device";
+const CORS_HEADERS = "Authorization, Content-Type, Idempotency-Key, Oh-My-Note-Protocol, Oh-My-Note-App, Oh-My-Note-Object, Oh-My-Note-Device";
 
 export function preflight(env: Env, req: Request): Response {
   const o = allowedOrigin(env, req);

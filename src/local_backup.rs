@@ -18,7 +18,7 @@ pub const MAX_COUNTS: [u32; 8] = [0, 3, 5, 10, 20, 30, 50, 100];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BusyKind { ManualBackup, AutoBackup, Restore, Delete }
 
-struct LocalBackupGlobal { busy: Option<BusyKind>, auto_gen: u64, backoff_until: u64 }
+struct LocalBackupGlobal { busy: Option<BusyKind>, auto_gen: u64, backoff_until: u64, last_auto_at: u64 }
 impl Global for LocalBackupGlobal {}
 
 pub enum ManagerAction {
@@ -43,7 +43,7 @@ impl BackupManagerDialog {
 }
 
 pub fn init(cx: &mut App) {
-    cx.set_global(LocalBackupGlobal { busy: None, auto_gen: 0, backoff_until: 0 });
+    cx.set_global(LocalBackupGlobal { busy: None, auto_gen: 0, backoff_until: 0, last_auto_at: 0 });
     reschedule(cx);
 }
 
@@ -66,6 +66,12 @@ fn refresh_open_managers(cx: &mut App) {
 
 pub fn is_auto_backup_due(dir: &str, interval_hours: u32, last_at: u64, now: u64) -> bool {
     !dir.trim().is_empty() && interval_hours > 0 && now.saturating_sub(last_at) >= u64::from(interval_hours) * 3600
+}
+pub(crate) fn effective_last_backup_at(pref_last_at: u64, disk: &[LocalBackupEntry]) -> u64 {
+    std::iter::once(pref_last_at)
+        .chain(disk.iter().filter(|b| b.valid).map(|b| b.created_at))
+        .max()
+        .unwrap_or(0)
 }
 pub fn interval_index(hours: u32) -> usize { INTERVAL_HOURS.iter().position(|&h| h == hours).unwrap_or(0) }
 pub fn max_count_index(count: u32) -> usize { MAX_COUNTS.iter().position(|&c| c == count).unwrap_or(0) }
@@ -111,7 +117,8 @@ pub fn reschedule(cx: &mut App) {
                 let p = prefs();
                 if g.auto_gen != epoch || p.local_backup_dir.trim().is_empty() || p.local_backup_interval_hours == 0 { return false }
                 let now = fdl_core::time::now();
-                if g.busy.is_none() && now >= g.backoff_until && is_auto_backup_due(&p.local_backup_dir, p.local_backup_interval_hours, p.local_backup_last_at, now) {
+                let last_at = p.local_backup_last_at.max(g.last_auto_at);
+                if g.busy.is_none() && now >= g.backoff_until && is_auto_backup_due(&p.local_backup_dir, p.local_backup_interval_hours, last_at, now) {
                     start_auto_backup(cx);
                 }
                 true
@@ -132,27 +139,43 @@ fn start_auto_backup(cx: &mut App) {
         cx.update_global::<LocalBackupGlobal, _>(|g, _| g.backoff_until = fdl_core::time::now() + 120);
         return;
     }
-    let (spaces, backup_dir, max_count) = (collect_spaces_from_store(&store), PathBuf::from(dir_str), max_count_option(p.local_backup_max_count));
+    let (spaces, backup_dir, max_count) = (collect_spaces_from_store(&store), PathBuf::from(&dir_str), max_count_option(p.local_backup_max_count));
+    let pref_last_at = p.local_backup_last_at.max(cx.try_global::<LocalBackupGlobal>().map_or(0, |g| g.last_auto_at));
+    let interval_hours = p.local_backup_interval_hours;
     set_busy(Some(BusyKind::AutoBackup), cx);
     cx.spawn(async move |cx| {
         let res = cx.background_executor().spawn(async move {
+            let disk = fdl_core::local_backup::list_backups(&backup_dir).unwrap_or_default();
+            let effective_last_at = effective_last_backup_at(pref_last_at, &disk);
+            let now = fdl_core::time::now();
+            if !is_auto_backup_due(&dir_str, interval_hours, effective_last_at, now) {
+                return Ok((effective_last_at, None));
+            }
             fdl_core::local_backup::create_backup(&backup_dir, &spaces, BackupTrigger::Auto, max_count, env!("CARGO_PKG_VERSION"))
+                .map(|report| (report.created_at, Some(report)))
         }).await;
         cx.update(|cx| {
             set_busy(None, cx);
             match res {
-                Ok(report) => {
+                Ok((effective_at, maybe_report)) => {
+                    cx.update_global::<LocalBackupGlobal, _>(|g, _| g.last_auto_at = g.last_auto_at.max(effective_at));
                     let mut next = prefs();
-                    next.local_backup_last_at = report.created_at;
-                    match crate::settings::save(&next) {
-                        Ok(()) => cx.update_global::<LocalBackupGlobal, _>(|g, _| g.backoff_until = 0),
-                        Err(err) => {
-                            cx.update_global::<LocalBackupGlobal, _>(|g, _| g.backoff_until = fdl_core::time::now() + 300);
-                            crate::logging::write(&format!("local auto backup failed to save last_at pref: {err:#}"));
+                    if effective_at > next.local_backup_last_at {
+                        next.local_backup_last_at = effective_at;
+                        match crate::settings::save(&next) {
+                            Ok(()) => cx.update_global::<LocalBackupGlobal, _>(|g, _| g.backoff_until = 0),
+                            Err(err) => {
+                                cx.update_global::<LocalBackupGlobal, _>(|g, _| g.backoff_until = fdl_core::time::now() + 300);
+                                crate::logging::write(&format!("local auto backup failed to save last_at pref: {err:#}"));
+                            }
                         }
+                    } else {
+                        cx.update_global::<LocalBackupGlobal, _>(|g, _| g.backoff_until = 0);
                     }
-                    crate::logging::write(&format!("local auto backup created: {} ({} spaces, {} files, pruned {})", report.file_name, report.space_count, report.file_count, report.pruned_files.len()));
-                    refresh_open_managers(cx);
+                    if let Some(report) = maybe_report {
+                        crate::logging::write(&format!("local auto backup created: {} ({} spaces, {} files, pruned {})", report.file_name, report.space_count, report.file_count, report.pruned_files.len()));
+                        refresh_open_managers(cx);
+                    }
                 }
                 Err(err) => {
                     cx.update_global::<LocalBackupGlobal, _>(|g, _| g.backoff_until = fdl_core::time::now() + 300);
@@ -251,6 +274,8 @@ impl Workspace {
                 w.dismiss_progress(busy_toast, cx);
                 match done {
                     Ok(report) => {
+                        ensure_global(cx);
+                        cx.update_global::<LocalBackupGlobal, _>(|g, _| g.last_auto_at = g.last_auto_at.max(report.created_at));
                         w.set_pref(|p| p.local_backup_last_at = report.created_at, cx);
                         let summary = if report.pruned_files.is_empty() {
                             crate::localized_format!("{} 个空间 · {} 个文件 · {}", "{} spaces · {} files · {}", report.space_count, report.file_count, crate::cloud::ui::size(report.archive_bytes))
@@ -619,7 +644,9 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{interval_index, is_auto_backup_due, max_count_index, max_count_option};
+    use super::{effective_last_backup_at, interval_index, is_auto_backup_due, max_count_index, max_count_option};
+    use fdl_core::local_backup::{BackupTrigger, LocalBackupEntry};
+    use std::path::PathBuf;
 
     #[test]
     fn schedule_and_retention_prefs_behave_safely() {
@@ -632,5 +659,26 @@ mod tests {
         let legacy: crate::settings::Preferences = serde_json::from_str(r#"{"language":"zh","vim":true}"#).unwrap();
         assert_eq!((legacy.local_backup_dir.as_str(), legacy.local_backup_interval_hours, legacy.local_backup_max_count, legacy.local_backup_last_at), ("", 0, 0, 0));
         assert_eq!(max_count_option(legacy.local_backup_max_count), None);
+
+        let mk = |created_at: u64, valid: bool| LocalBackupEntry {
+            file_name: format!("b-{created_at}.zip"),
+            path: PathBuf::from(format!("/tmp/b-{created_at}.zip")),
+            archive_bytes: 128,
+            created_at,
+            trigger: valid.then_some(BackupTrigger::Auto),
+            app_version: "0.0.8".into(),
+            platform: "macos".into(),
+            space_count: 1,
+            space_names: vec!["Notes".into()],
+            file_count: 3,
+            total_bytes: 512,
+            has_config: true,
+            valid,
+            error: (!valid).then(|| "corrupt".into()),
+        };
+        let eff = effective_last_backup_at(10_000, &[mk(13_500, true), mk(19_000, false)]);
+        assert_eq!(eff, 13_500);
+        assert!(!is_auto_backup_due("/tmp/backups", 1, eff, 13_800));
+        assert!(is_auto_backup_due("/tmp/backups", 1, eff, 17_100));
     }
 }

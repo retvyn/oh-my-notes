@@ -15,9 +15,6 @@ pub mod query;
 pub mod sample;
 #[cfg(not(target_family = "wasm"))]
 pub mod sqlite;
-#[cfg(target_family = "wasm")]
-#[path = "sqlite_remote.rs"]
-pub mod sqlite;
 pub mod wire;
 
 pub use model::*;

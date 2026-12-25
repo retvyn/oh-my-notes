@@ -43,8 +43,9 @@ export async function deletedLibraries(env: Env, user: string): Promise<DeletedL
 
 export async function deleteLibrary(env: Env, user: string, id: string) {
   const r = await env.DB.prepare("UPDATE libraries SET deleted_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL").bind(now(), id, user).run();
-  if (!r.meta.changes) fail("not_found", "no such library");
-  await releasePending(env, user);
+  if (r.meta.changes) { await releasePending(env, user); return; }
+  const exists = await env.DB.prepare("SELECT 1 FROM libraries WHERE id = ? AND user_id = ?").bind(id, user).first();
+  if (!exists) fail("not_found", "no such library");
 }
 
 async function releasePending(env: Env, user: string) {
@@ -58,10 +59,12 @@ export async function clearPending(env: Env, user: string): Promise<Space> {
 }
 
 export async function undeleteLibrary(env: Env, user: string, id: string): Promise<LibraryBody> {
-  const row = await env.DB.prepare("SELECT * FROM libraries WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL AND deleted_at > ?").bind(id, user, now() - UNDELETE_DAYS * DAY).first<any>();
+  const row = await env.DB.prepare("SELECT * FROM libraries WHERE id = ? AND user_id = ?").bind(id, user).first<any>();
   if (!row) fail("not_found", "no deleted library with that id in the last 30 days");
+  if (row.deleted_at === null) return library(row);
+  if (row.deleted_at <= now() - UNDELETE_DAYS * DAY) fail("not_found", "no deleted library with that id in the last 30 days");
   await env.DB.prepare("UPDATE libraries SET deleted_at = NULL WHERE id = ? AND user_id = ?").bind(id, user).run();
-  return library(row);
+  return library({ ...row, deleted_at: null });
 }
 
 async function librarySpace(env: Env, user: string, l: { id: string; name: string; deleted_at: number | null }): Promise<LibrarySpace> {
@@ -179,13 +182,15 @@ export async function startExport(env: Env, user: string, history: boolean, tz: 
   const t = now();
   const running = await env.DB.prepare("SELECT * FROM exports WHERE user_id = ? AND status = 'running'").bind(user).first<any>();
   if (running) return exportBody(running);
-  const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM exports WHERE user_id = ? AND created_at > ?").bind(user, t - DAY).first<{ n: number }>();
+  const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM exports WHERE user_id = ? AND status != 'failed' AND created_at > ?").bind(user, t - DAY).first<{ n: number }>();
   if ((n?.n ?? 0) >= EXPORTS_PER_DAY) fail("rate_limited", `at most ${EXPORTS_PER_DAY} exports a day`, { retry_after: 3600 });
   const id = newId("x_");
   const row = { id, user_id: user, status: "running", history: history ? 1 : 0, r2_key: `exports/${user}/${id}.zip`, bytes: 0, files: 0, created_at: t };
   await env.DB.prepare("INSERT INTO exports (id, user_id, status, history, r2_key, created_at) VALUES (?, ?, 'running', ?, ?, ?)").bind(id, user, row.history, row.r2_key, t).run();
   if (!(await account(env, user).startExport(user, id, history, tz))) {
-    await env.DB.prepare("UPDATE exports SET status = 'failed' WHERE id = ?").bind(id).run();
+    await env.DB.prepare("DELETE FROM exports WHERE id = ?").bind(id).run();
+    const active = await env.DB.prepare("SELECT * FROM exports WHERE user_id = ? AND status = 'running' ORDER BY created_at DESC LIMIT 1").bind(user).first<any>();
+    if (active) return exportBody(active);
     fail("rate_limited", "an export is already being made", { retry_after: 60 });
   }
   return exportBody(row);

@@ -361,7 +361,6 @@ impl Editor {
 
     pub(super) fn render_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         self.probes.borrow_mut().clear();
-        self.callout_zone.borrow_mut().clear();
         let mut out = vec![];
         if self.read_only {
             if let Some(Menu::Ctx { pos, kind: kind @ CtxKind::ReadOnly { .. }, sub }) = self.menu.clone() {
@@ -889,8 +888,7 @@ impl Editor {
         let sub_el: Option<AnyElement> = match sub {
             Some(BlockSub::Indent) => {
                 let align = b.align;
-                let can_in = self.core.can_indent(block);
-                let can_out = self.core.can_outdent(block);
+                let (inc, dec) = self.indent_menu_rows(block, cx);
                 let align_row = |id: &'static str, ic: &'static str, label: &'static str, keys: Option<&'static str>, a: Align| {
                     let r = row(id, ic, label, false, false)
                         .checked(align == a)
@@ -898,17 +896,6 @@ impl Editor {
                     match keys {
                         Some(k) => r.shortcut(k),
                         None => r,
-                    }
-                };
-                let indent_row = |id: &'static str, ic: &'static str, label: &'static str, keys: Option<&'static str>, enabled: bool, a: BlockAct| {
-                    if enabled {
-                        let r = row(id, ic, label, false, false).on_mouse_down(MouseButton::Left, act(a));
-                        match keys {
-                            Some(k) => r.shortcut(k),
-                            None => r,
-                        }
-                    } else {
-                        row_off(id, ic, label).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     }
                 };
                 Some(crate::design::beside_in(
@@ -928,8 +915,8 @@ impl Editor {
                                 })
                                 .child(separator_h())
                         })
-                        .child(indent_row("in-inc", "indent-increase", crate::settings::text("增加缩进"), None, can_in, BlockAct::Indent))
-                        .child(indent_row("in-dec", "indent-decrease", crate::settings::text("减少缩进"), Some("Shift + Tab"), can_out, BlockAct::Outdent)),
+                        .child(inc)
+                        .child(dec),
                 ))
             }
             Some(BlockSub::Color) if colorable => {
@@ -1204,11 +1191,6 @@ impl Editor {
         self.pick_custom_color(bg, block, &hex, window, cx);
     }
 
-    fn zone_probe(&self) -> impl IntoElement {
-        let zone = self.callout_zone.clone();
-        canvas(move |b, _, _| zone.borrow_mut().push(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
-    }
-
     fn callout_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (block, open) = match &self.menu {
             Some(Menu::CalloutColor { block, .. }) => (*block, true),
@@ -1240,12 +1222,11 @@ impl Editor {
                 .absolute()
                 .top(px(CALLOUT_BAR_H + 4.))
                 .left(px((CALLOUT_BAR_W - CALLOUT_PANEL_W) / 2.))
-                .child(self.callout_panel(block, cx).relative().child(self.zone_probe()))
+                .child(self.callout_panel(block, cx))
         });
         let el = Toolbar::new("callout-bar")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(palette)
-            .overlay(self.zone_probe())
             .overlays(drop);
         Some(at(self.rel(pos), Anchor::TopLeft, el))
     }
@@ -1600,55 +1581,13 @@ impl Editor {
 
         let head_kind = self.core.kind_of(head_block).cloned().unwrap_or(BlockKind::Text);
         let align = self.current_align();
-        let mark_btn = |id: &'static str, ic: &'static str, tip: &'static str, keys: &'static str, md: Option<&'static str>, mark: Mark, get: fn(&Marks) -> bool| {
-            let active = self.mark_active(get);
-            Toggle::new(id).editor_icon(ic).pressed(active)
-                .tip_md(tip, Some(keys), md)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, window, cx| {
-                        cx.stop_propagation();
-                        e.menu = None;
-                        e.toggle_mark(mark, window, cx);
-                    }),
-                )
-        };
-        let open = |m: Menu| {
-            cx.listener(move |e: &mut Editor, _: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                e.menu = Some(m.clone());
-                cx.notify();
-            })
-        };
-        let hover = |m: Menu| cx.listener(move |e: &mut Editor, h: &bool, _, cx| e.tb_drop_over(m.clone(), 0, *h, cx));
-        let turn_below = (window.viewport_size().height - pos.y - px(52.)).max(px(0.));
-        let turn_above = (pos.y - px(8.)).max(px(0.));
-        let turn_up = turn_below < px(338.) && turn_above > turn_below;
-        let turn_height = if turn_up { turn_above } else { turn_below }.min(px(338.));
+        let (turn_up, turn_height) = turn_drop_metrics(pos.y, window.viewport_size().height);
         let more_rows = folded.iter().map(|b| if *b == BarItem::Tool(Tool::Align) { self.align_rows(head_block).len() } else { 1 }).sum::<usize>();
         let more_sep = folded.iter().any(|b| !matches!(b, BarItem::Tool(Tool::Search | Tool::WebSearch))) && folded.iter().any(|b| matches!(b, BarItem::Tool(Tool::Search | Tool::WebSearch)));
         let more_height = px(2. * PAD + more_rows as f32 * ROW_H + if more_sep { SEP_H } else { 0. });
         let more_above = (pos.y - px(10.)).max(px(0.));
         let more_below = (window.viewport_size().height - pos.y - px(52.)).max(px(0.));
         let more_up = more_below < more_height && more_above > more_below;
-        let drop = |m: Menu, x: f32| {
-            div()
-                .id("tb-drop")
-                .absolute()
-                .when(matches!(m, Menu::TurnInto) && turn_up, |d| d.bottom(px(TOOLBAR_H + 4.)))
-                .when(!matches!(m, Menu::TurnInto) || !turn_up, |d| d.top(px(TOOLBAR_H + 4.)))
-                .left(px(x))
-                .on_hover(cx.listener(move |e: &mut Editor, h: &bool, _, cx| e.tb_drop_over(m.clone(), 1, *h, cx)))
-        };
-        let trigger = |id: &'static str, ic: &str, m: Menu| {
-            Button::ghost(id).sized(ButtonSize::Sm).editor_icon(ic.to_string()).icon_end("chevron-down").has_popup().selected(dropdown.as_ref() == Some(&m))
-        };
-        let align_icon = match align {
-            Align::Left => "align-left",
-            Align::Center => "align-center",
-            Align::Right => "align-right",
-            Align::Justify => "align-justify",
-        };
 
         let x_turn = x_of(BarItem::Tool(Tool::Turn));
         let x_align = x_of(BarItem::Tool(Tool::Align));
@@ -1657,15 +1596,15 @@ impl Editor {
         let sep = ButtonGroupSeparator::new;
         let bar = Toolbar::new("toolbar")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(trigger("tb-turn", kind_icon(&head_kind), Menu::TurnInto).on_hover(hover(Menu::TurnInto)).on_mouse_down(MouseButton::Left, open(Menu::TurnInto)))
+            .child(self.toolbar_dropdown_btn("tb-turn", kind_icon(&head_kind), Menu::TurnInto, &dropdown, cx))
             .child(sep())
             .when(on(Tool::Align), |d| d
-                .child(trigger("tb-align", align_icon, Menu::Align).on_hover(hover(Menu::Align)).on_mouse_down(MouseButton::Left, open(Menu::Align)))
+                .child(self.toolbar_dropdown_btn("tb-align", align_icon(align, true), Menu::Align, &dropdown, cx))
                 .child(sep()))
-            .when(on(Tool::Bold), |d| d.child(mark_btn("tb-b", "bold", crate::settings::text("粗体"), crate::shortcuts::hint("editor::Bold", "⌘ + B"), Some(crate::settings::text("**文本** 空格")), Mark::Bold, |m| m.bold)))
-            .when(on(Tool::Strike), |d| d.child(mark_btn("tb-s", "strikethrough", crate::settings::text("删除线"), crate::shortcuts::hint("editor::Strike", "⌘ + Shift + X"), Some(crate::settings::text("~~文本~~ 空格")), Mark::Strike, |m| m.strike)))
-            .when(on(Tool::Italic), |d| d.child(mark_btn("tb-i", "italic", crate::settings::text("斜体"), crate::shortcuts::hint("editor::Italic", "⌘ + I"), Some(crate::settings::text("*文本* 空格")), Mark::Italic, |m| m.italic)))
-            .when(on(Tool::Underline), |d| d.child(mark_btn("tb-u", "underline", crate::settings::text("下划线"), crate::shortcuts::hint("editor::Underline", "⌘ + U"), Some(crate::settings::text("~文本~ 空格")), Mark::Underline, |m| m.underline)))
+            .when(on(Tool::Bold), |d| d.child(self.toolbar_mark_btn("tb-b", Mark::Bold, cx)))
+            .when(on(Tool::Strike), |d| d.child(self.toolbar_mark_btn("tb-s", Mark::Strike, cx)))
+            .when(on(Tool::Italic), |d| d.child(self.toolbar_mark_btn("tb-i", Mark::Italic, cx)))
+            .when(on(Tool::Underline), |d| d.child(self.toolbar_mark_btn("tb-u", Mark::Underline, cx)))
             .when(on(Tool::Link), |d| d.child(
                 Toggle::new("tb-link")
                     .editor_icon("link")
@@ -1678,19 +1617,9 @@ impl Editor {
                         }),
                     ),
             ))
-            .when(on(Tool::Code), |d| d.child(mark_btn("tb-code", "code", crate::settings::text("代码"), crate::shortcuts::hint("editor::InlineCode", "⌘ + Control + C"), Some(crate::settings::text("`代码`")), Mark::Code, |m| m.code)))
+            .when(on(Tool::Code), |d| d.child(self.toolbar_mark_btn("tb-code", Mark::Code, cx)))
             .when(on(Tool::Equation), |d| d.child(
-                Toggle::new("tb-equation")
-                    .editor_icon("sigma")
-                    .tip_md(crate::settings::text("转为公式"), None, Some(crate::settings::text("$$文字$$")))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|e, _, window, cx| {
-                            cx.stop_propagation();
-                            e.menu = None;
-                            e.selection_to_equation(window, cx);
-                        }),
-                    ),
+                self.toolbar_equation_btn("tb-equation", |e, window, cx| e.selection_to_equation(window, cx), cx),
             ))
             .when(on(Tool::Color), |d| d.child(self.color_split("tb-color", matches!(dropdown, Some(Menu::Color)), cx)))
             .when(on_item(BarItem::FormatPainter), |d| d.child(
@@ -1774,7 +1703,6 @@ impl Editor {
                     .sized(ButtonSize::Sm)
                     .editor_icon("layout-grid")
                     .has_popup().selected(matches!(dropdown, Some(Menu::TbMore)))
-                    .on_hover(hover(Menu::TbMore))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|e, _, _, cx| {
@@ -1785,37 +1713,15 @@ impl Editor {
                     ),
             ));
 
-        let drop_el: Option<AnyElement> = match dropdown {
-            Some(Menu::TurnInto) => {
-                let mut list = Popover::new("tb-turn-menu").menu().w(px(crate::design::menu_w::SM)).fit(f32::from(turn_height)).on_scroll(|_, _, cx| cx.stop_propagation());
-                for (i, it) in TURN_ITEMS.iter().enumerate() {
-                    let k = (it.kind)();
-                    if self.markdown && matches!(k, BlockKind::Callout { .. }) {
-                        continue;
-                    }
-                    let active = menus::same_kind(&head_kind, &k);
-                    list = list.child(
-                        row(("tt", i), it.icon, it.label, false, false)
-                            .checked(active)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |e, _, window, cx| {
-                                    cx.stop_propagation();
-                                    e.menu = None;
-                                    e.turn(k.clone(), false, window, cx);
-                                }),
-                            ),
-                    );
-                }
-                Some(drop(Menu::TurnInto, x_turn).child(list).into_any_element())
-            }
-            Some(Menu::Align) => {
+        let drop_el: Option<AnyElement> = dropdown.as_ref().and_then(|m| match m {
+            Menu::TurnInto | Menu::Color | Menu::Annotate => self.shared_toolbar_dropdown(
+                "tb-drop", "tb-turn-menu", "tt", self.markdown, m, &head_kind, turn_up, turn_height, x_turn, x_color, x_annotate, cx,
+            ),
+            Menu::Align => {
                 let list = Popover::new("tb-align-menu").menu().w(px(MENU_W)).children(self.align_rows(head_block).into_iter().map(|a| self.align_row(a, cx)));
-                Some(drop(Menu::Align, x_align).child(list).into_any_element())
+                Some(toolbar_drop_box("tb-drop", false, x_align).child(list).into_any_element())
             }
-            Some(Menu::Color) => Some(drop(Menu::Color, x_color).child(self.color_panel(None, cx)).into_any_element()),
-            Some(Menu::Annotate) => Some(drop(Menu::Annotate, x_annotate).child(self.annotation_panel(None, cx)).into_any_element()),
-            Some(Menu::TbMore) if !folded.is_empty() => {
+            Menu::TbMore if !folded.is_empty() => {
                 let folded_tools: Vec<Tool> = folded.iter().filter_map(|b| match b { BarItem::Tool(t) => Some(*t), _ => None }).collect();
                 let mut more = self.tb_more_menu(&folded_tools, head_block, f32::from(if more_up { more_above } else { more_below }), cx);
                 if folded.contains(&BarItem::FormatPainter) {
@@ -1868,7 +1774,7 @@ impl Editor {
                 Some(div().absolute().when(more_up, |d| d.bottom(px(TOOLBAR_H + 4.))).when(!more_up, |d| d.top(px(TOOLBAR_H + 4.))).right_0().child(more).into_any_element())
             }
             _ => None,
-        };
+        });
         Some(at(self.rel(pos), Anchor::TopLeft, bar.overlays(drop_el)))
     }
 
@@ -1879,11 +1785,15 @@ impl Editor {
     }
 
     pub(super) fn align_row(&self, a: Align, cx: &Context<Self>) -> MenuItem {
-        let (id, ic, label, keys) = match a {
-            Align::Left => ("ta-l", "align-left", crate::settings::text("左对齐"), Some(crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L"))),
-            Align::Center => ("ta-c", "align-center", crate::settings::text("居中对齐"), Some(crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E"))),
-            Align::Right => ("ta-r", "align-right", crate::settings::text("右对齐"), Some(crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R"))),
-            Align::Justify => ("ta-j", "align-justify", crate::settings::text("两端对齐"), None),
+        self.align_row_with(match a { Align::Left => "ta-l", Align::Center => "ta-c", Align::Right => "ta-r", Align::Justify => "ta-j" }, a, cx)
+    }
+
+    fn align_row_with(&self, id: &'static str, a: Align, cx: &Context<Self>) -> MenuItem {
+        let (ic, label, keys) = match a {
+            Align::Left => ("align-left", crate::settings::text("左对齐"), Some(crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L"))),
+            Align::Center => ("align-center", crate::settings::text("居中对齐"), Some(crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E"))),
+            Align::Right => ("align-right", crate::settings::text("右对齐"), Some(crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R"))),
+            Align::Justify => ("align-justify", crate::settings::text("两端对齐"), None),
         };
         let item = row(id, ic, label, false, false).checked(self.current_align() == a).on_mouse_down(
             MouseButton::Left,
@@ -1898,6 +1808,163 @@ impl Editor {
             None => item,
         }
     }
+
+    fn indent_menu_rows(&self, block: BlockId, cx: &Context<Self>) -> (MenuItem, MenuItem) {
+        let make = |id: &'static str, ic: &'static str, label: &'static str, keys: Option<&'static str>, enabled: bool, a: BlockAct| {
+            if enabled {
+                let r = row(id, ic, label, false, false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |e, _, window, cx| {
+                        cx.stop_propagation();
+                        e.block_menu_action(block, a.clone(), window, cx);
+                    }),
+                );
+                match keys {
+                    Some(k) => r.shortcut(k),
+                    None => r,
+                }
+            } else {
+                row_off(id, ic, label).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            }
+        };
+        (
+            make("in-inc", "indent-increase", crate::settings::text("增加缩进"), None, self.core.can_indent(block), BlockAct::Indent),
+            make("in-dec", "indent-decrease", crate::settings::text("减少缩进"), Some("Shift + Tab"), self.core.can_outdent(block), BlockAct::Outdent),
+        )
+    }
+
+    fn toolbar_mark_btn(&self, id: &'static str, mark: Mark, cx: &Context<Self>) -> Toggle {
+        let (ic, tip, action, fallback, md, get): (&str, &str, &str, &str, &str, fn(&Marks) -> bool) = match mark {
+            Mark::Bold => ("bold", "粗体", "editor::Bold", "⌘ + B", "**文本** 空格", |m| m.bold),
+            Mark::Strike => ("strikethrough", "删除线", "editor::Strike", "⌘ + Shift + X", "~~文本~~ 空格", |m| m.strike),
+            Mark::Italic => ("italic", "斜体", "editor::Italic", "⌘ + I", "*文本* 空格", |m| m.italic),
+            Mark::Underline => ("underline", "下划线", "editor::Underline", "⌘ + U", "~文本~ 空格", |m| m.underline),
+            Mark::Code => ("code", "代码", "editor::InlineCode", "⌘ + Control + C", "`代码`", |m| m.code),
+        };
+        Toggle::new(id)
+            .editor_icon(ic)
+            .pressed(self.mark_active(get))
+            .tip_md(crate::settings::text(tip), Some(crate::shortcuts::hint(action, fallback)), Some(crate::settings::text(md)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |e, _, window, cx| {
+                    cx.stop_propagation();
+                    e.menu = None;
+                    e.toggle_mark(mark, window, cx);
+                }),
+            )
+    }
+
+    fn toolbar_equation_btn(
+        &self,
+        id: &'static str,
+        run: fn(&mut Editor, &mut Window, &mut Context<Editor>),
+        cx: &Context<Self>,
+    ) -> Toggle {
+        Toggle::new(id)
+            .editor_icon("sigma")
+            .tip_md(crate::settings::text("转为公式"), None, Some(crate::settings::text("$$文字$$")))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |e, _, window, cx| {
+                    cx.stop_propagation();
+                    e.menu = None;
+                    run(e, window, cx);
+                }),
+            )
+    }
+
+    fn toolbar_dropdown_btn(&self, id: &'static str, ic: &str, m: Menu, dropdown: &Option<Menu>, cx: &Context<Self>) -> Button {
+        let open = m.clone();
+        Button::ghost(id)
+            .sized(ButtonSize::Sm)
+            .editor_icon(ic.to_string())
+            .icon_end("chevron-down")
+            .has_popup()
+            .selected(dropdown.as_ref() == Some(&m))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |e, _, _, cx| {
+                    cx.stop_propagation();
+                    e.menu = Some(open.clone());
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn shared_toolbar_dropdown(
+        &self,
+        drop_id: &'static str,
+        turn_menu_id: &'static str,
+        turn_row_prefix: &'static str,
+        exclude_callout: bool,
+        dropdown: &Menu,
+        head_kind: &BlockKind,
+        turn_up: bool,
+        turn_height: Pixels,
+        x_turn: f32,
+        x_color: f32,
+        x_annotate: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        match dropdown {
+            Menu::TurnInto => {
+                let mut list = Popover::new(turn_menu_id)
+                    .menu()
+                    .w(px(crate::design::menu_w::SM))
+                    .fit(f32::from(turn_height))
+                    .on_scroll(|_, _, cx| cx.stop_propagation());
+                for (i, it) in TURN_ITEMS.iter().enumerate() {
+                    let k = (it.kind)();
+                    if exclude_callout && matches!(k, BlockKind::Callout { .. }) {
+                        continue;
+                    }
+                    let active = menus::same_kind(head_kind, &k);
+                    list = list.child(
+                        row((turn_row_prefix, i), it.icon, it.label, false, false)
+                            .checked(active)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |e, _, window, cx| {
+                                    cx.stop_propagation();
+                                    e.menu = None;
+                                    e.turn(k.clone(), false, window, cx);
+                                }),
+                            ),
+                    );
+                }
+                Some(toolbar_drop_box(drop_id, turn_up, x_turn).child(list).into_any_element())
+            }
+            Menu::Color => Some(toolbar_drop_box(drop_id, false, x_color).child(self.color_panel(None, cx)).into_any_element()),
+            Menu::Annotate => Some(toolbar_drop_box(drop_id, false, x_annotate).child(self.annotation_panel(None, cx)).into_any_element()),
+            _ => None,
+        }
+    }
+}
+
+fn align_icon(align: Align, allow_justify: bool) -> &'static str {
+    match align {
+        Align::Left => "align-left",
+        Align::Center => "align-center",
+        Align::Right => "align-right",
+        Align::Justify => if allow_justify { "align-justify" } else { "align-left" },
+    }
+}
+
+fn turn_drop_metrics(y: Pixels, viewport_h: Pixels) -> (bool, Pixels) {
+    let below = (viewport_h - y - px(52.)).max(px(0.));
+    let above = (y - px(8.)).max(px(0.));
+    let up = below < px(338.) && above > below;
+    (up, if up { above } else { below }.min(px(338.)))
+}
+
+fn toolbar_drop_box(id: &'static str, up: bool, x: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .when(up, |d| d.bottom(px(TOOLBAR_H + 4.)))
+        .when(!up, |d| d.top(px(TOOLBAR_H + 4.)))
+        .left(px(x))
 }
 
 fn table_toolbar_widths(md: bool, whole: bool) -> Vec<f32> {
@@ -1950,7 +2017,6 @@ impl Editor {
                     .sized(ButtonSize::Sm)
                     .icon("chevron-down")
                     .has_popup().selected(open)
-                    .on_hover(cx.listener(|e, h: &bool, _, cx| e.tb_drop_over(Menu::Color, 0, *h, cx)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|e, _, _, cx| {
@@ -2012,7 +2078,6 @@ impl Editor {
                     .icon("chevron-down")
                     .has_popup()
                     .selected(open)
-                    .on_hover(cx.listener(|e, h: &bool, _, cx| e.tb_drop_over(Menu::Annotate, 0, *h, cx)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|e, _, _, cx| {
@@ -2233,43 +2298,7 @@ impl Editor {
                 cx.notify();
             })
         };
-        let open = |m: Menu| {
-            cx.listener(move |e: &mut Editor, _: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                e.menu = Some(m.clone());
-                cx.notify();
-            })
-        };
-        let hover = |m: Menu| cx.listener(move |e: &mut Editor, h: &bool, _, cx| e.tb_drop_over(m.clone(), 0, *h, cx));
-        let turn_below = (window.viewport_size().height - y - px(52.)).max(px(0.));
-        let turn_above = (y - px(8.)).max(px(0.));
-        let turn_up = turn_below < px(338.) && turn_above > turn_below;
-        let turn_height = if turn_up { turn_above } else { turn_below }.min(px(338.));
-        let drop = |m: Menu, x: f32| {
-            div()
-                .id("ttb-drop")
-                .absolute()
-                .when(matches!(m, Menu::TurnInto) && turn_up, |d| d.bottom(px(TOOLBAR_H + 4.)))
-                .when(!matches!(m, Menu::TurnInto) || !turn_up, |d| d.top(px(TOOLBAR_H + 4.)))
-                .left(px(x))
-                .on_hover(cx.listener(move |e: &mut Editor, h: &bool, _, cx| e.tb_drop_over(m.clone(), 1, *h, cx)))
-        };
-        let trigger = |id: &'static str, ic: &str, m: Menu| {
-            Button::ghost(id).sized(ButtonSize::Sm).editor_icon(ic.to_string()).icon_end("chevron-down").has_popup().selected(dropdown.as_ref() == Some(&m))
-        };
-        let mark_btn = |id: &'static str, ic: &'static str, tip: &'static str, keys: &'static str, md: Option<&'static str>, mark: Mark, get: fn(&Marks) -> bool| {
-            let active = self.mark_active(get);
-            Toggle::new(id).editor_icon(ic).pressed(active)
-                .tip_md(tip, Some(keys), md)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, window, cx| {
-                        cx.stop_propagation();
-                        e.menu = None;
-                        e.toggle_mark(mark, window, cx);
-                    }),
-                )
-        };
+        let (turn_up, turn_height) = turn_drop_metrics(y, window.viewport_size().height);
 
         let merge_btn = if merged {
             Button::ghost("ttb-merge").sized(ButtonSize::Sm).editor_icon("split-cells")
@@ -2298,11 +2327,6 @@ impl Editor {
         } else {
             Button::ghost("ttb-merge").sized(ButtonSize::Sm).editor_icon("merge-cells").disabled(true)
         };
-        let align_icon = match align {
-            Align::Left | Align::Justify => "align-left",
-            Align::Center => "align-center",
-            Align::Right => "align-right",
-        };
         let mut bar = Toolbar::new("table-toolbar")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(merge_btn)
@@ -2312,37 +2336,19 @@ impl Editor {
                     .on_mouse_down(MouseButton::Left, toggle(Menu::CellBg)),
             ))
             .child(sep())
-            .child(
-                trigger("ttb-turn", kind_icon(&head_kind), Menu::TurnInto)
-                    .on_hover(hover(Menu::TurnInto))
-                    .on_mouse_down(MouseButton::Left, open(Menu::TurnInto)),
-            )
+            .child(self.toolbar_dropdown_btn("ttb-turn", kind_icon(&head_kind), Menu::TurnInto, &dropdown, cx))
             .child(sep())
-            .child(
-                trigger("ttb-align", align_icon, Menu::Align)
-                    .on_hover(hover(Menu::Align))
-                    .on_mouse_down(MouseButton::Left, open(Menu::Align)),
-            )
+            .child(self.toolbar_dropdown_btn("ttb-align", align_icon(align, false), Menu::Align, &dropdown, cx))
             .child(sep())
-            .child(mark_btn("ttb-b", "bold", crate::settings::text("粗体"), crate::shortcuts::hint("editor::Bold", "⌘ + B"), Some(crate::settings::text("**文本** 空格")), Mark::Bold, |m| m.bold))
-            .child(mark_btn("ttb-s", "strikethrough", crate::settings::text("删除线"), crate::shortcuts::hint("editor::Strike", "⌘ + Shift + X"), Some(crate::settings::text("~~文本~~ 空格")), Mark::Strike, |m| m.strike))
-            .child(mark_btn("ttb-i", "italic", crate::settings::text("斜体"), crate::shortcuts::hint("editor::Italic", "⌘ + I"), Some(crate::settings::text("*文本* 空格")), Mark::Italic, |m| m.italic))
-            .child(mark_btn("ttb-u", "underline", crate::settings::text("下划线"), crate::shortcuts::hint("editor::Underline", "⌘ + U"), Some(crate::settings::text("~文本~ 空格")), Mark::Underline, |m| m.underline))
-            .child(mark_btn("ttb-code", "code", crate::settings::text("代码"), crate::shortcuts::hint("editor::InlineCode", "⌘ + Control + C"), Some(crate::settings::text("`代码`")), Mark::Code, |m| m.code))
-            .child(
-                Toggle::new("ttb-equation")
-                    .editor_icon("sigma")
-                    .tip_md(crate::settings::text("转为公式"), None, Some(crate::settings::text("$$文字$$")))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|e, _, window, cx| {
-                            cx.stop_propagation();
-                            e.menu = None;
-                            if e.core.cells_to_equations() > 0 { e.changed(window, cx) }
-                            else { e.toast_kind(crate::editor_ui::ToastKind::Info, crate::settings::text("单元格里没有能转为公式的文字"), cx) }
-                        }),
-                    ),
-            )
+            .child(self.toolbar_mark_btn("ttb-b", Mark::Bold, cx))
+            .child(self.toolbar_mark_btn("ttb-s", Mark::Strike, cx))
+            .child(self.toolbar_mark_btn("ttb-i", Mark::Italic, cx))
+            .child(self.toolbar_mark_btn("ttb-u", Mark::Underline, cx))
+            .child(self.toolbar_mark_btn("ttb-code", Mark::Code, cx))
+            .child(self.toolbar_equation_btn("ttb-equation", |e, window, cx| {
+                if e.core.cells_to_equations() > 0 { e.changed(window, cx) }
+                else { e.toast_kind(crate::editor_ui::ToastKind::Info, crate::settings::text("单元格里没有能转为公式的文字"), cx) }
+            }, cx))
             .when(!md, |d| d.child(self.color_split("ttb-color", matches!(dropdown, Some(Menu::Color)), cx)))
             .child(self.annotate_split("ttb-annotate", matches!(dropdown, Some(Menu::Annotate)), cx));
         if whole {
@@ -2376,50 +2382,13 @@ impl Editor {
         let x_align = if md { at_x[4] } else { at_x[6] };
         let x_color = if md { 0. } else { f32::min(at_x[14], w - CALLOUT_PANEL_W).max(0.) };
         let x_annotate = f32::min(at_x[if md { 12 } else { 15 }], w - ANNOTATE_PANEL_W).max(0.);
-        let drop_el: Option<AnyElement> = match dropdown {
-            Some(Menu::TurnInto) => {
-                let mut list = Popover::new("ttb-turn-menu").menu().w(px(crate::design::menu_w::SM)).fit(f32::from(turn_height)).on_scroll(|_, _, cx| cx.stop_propagation());
-                for (i, it) in TURN_ITEMS.iter().enumerate() {
-                    let k = (it.kind)();
-                    if matches!(k, BlockKind::Callout { .. }) {
-                        continue;
-                    }
-                    let active = menus::same_kind(&head_kind, &k);
-                    list = list.child(
-                        row(("ttt", i), it.icon, it.label, false, false)
-                            .checked(active)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |e, _, window, cx| {
-                                    cx.stop_propagation();
-                                    e.menu = None;
-                                    e.turn(k.clone(), false, window, cx);
-                                }),
-                            ),
-                    );
-                }
-                Some(drop(Menu::TurnInto, x_turn).child(list).into_any_element())
-            }
-            Some(Menu::Align) => {
-                let item = |id: &'static str, ic: &'static str, label: &'static str, active: bool, keys: Option<&'static str>| {
-                    let r = row(id, ic, label, false, false).checked(active);
-                    match keys {
-                        Some(k) => r.shortcut(k),
-                        None => r,
-                    }
-                };
-                let h = |id, ic, label, keys, a: Align| {
-                    item(id, ic, label, align == a, Some(keys)).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |e, _, window, cx| {
-                            cx.stop_propagation();
-                            e.menu = None;
-                            e.align(a, window, cx);
-                        }),
-                    )
-                };
+        let drop_el: Option<AnyElement> = dropdown.as_ref().and_then(|m| match m {
+            Menu::TurnInto | Menu::Color | Menu::Annotate => self.shared_toolbar_dropdown(
+                "ttb-drop", "ttb-turn-menu", "ttt", true, m, &head_kind, turn_up, turn_height, x_turn, x_color, x_annotate, cx,
+            ),
+            Menu::Align => {
                 let v = |id, ic, label, value: Option<&'static str>| {
-                    item(id, ic, label, valign.as_deref() == value, None).on_mouse_down(
+                    row(id, ic, label, false, false).checked(valign.as_deref() == value).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |e, _, window, cx| {
                             cx.stop_propagation();
@@ -2432,21 +2401,19 @@ impl Editor {
                 let list = Popover::new("ttb-align-menu")
                     .menu()
                     .w(px(MENU_W))
-                    .child(h("tta-l", "align-left", crate::settings::text("左对齐"), crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L"), Align::Left))
-                    .child(h("tta-c", "align-center", crate::settings::text("居中对齐"), crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E"), Align::Center))
-                    .child(h("tta-r", "align-right", crate::settings::text("右对齐"), crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R"), Align::Right))
+                    .child(self.align_row_with("tta-l", Align::Left, cx))
+                    .child(self.align_row_with("tta-c", Align::Center, cx))
+                    .child(self.align_row_with("tta-r", Align::Right, cx))
                     .when(!md, |d| d
                         .child(separator_h())
                         .child(v("tta-t", "valign-top", crate::settings::text("顶部对齐"), None))
                         .child(v("tta-m", "valign-middle", crate::settings::text("垂直居中"), Some("middle")))
                         .child(v("tta-b", "valign-bottom", crate::settings::text("底部对齐"), Some("bottom"))));
-                Some(drop(Menu::Align, x_align).child(list).into_any_element())
+                Some(toolbar_drop_box("ttb-drop", false, x_align).child(list).into_any_element())
             }
-            Some(Menu::Color) => Some(drop(Menu::Color, x_color).child(self.color_panel(None, cx)).into_any_element()),
-            Some(Menu::Annotate) => Some(drop(Menu::Annotate, x_annotate).child(self.annotation_panel(None, cx)).into_any_element()),
-            Some(Menu::CellBg) => Some(div().absolute().top(px(TOOLBAR_H + 4.)).left(px(x_bg)).child(self.cell_bg_panel(cur_bg, cx)).into_any_element()),
+            Menu::CellBg => Some(div().absolute().top(px(TOOLBAR_H + 4.)).left(px(x_bg)).child(self.cell_bg_panel(cur_bg, cx)).into_any_element()),
             _ => None,
-        };
+        });
         Some(at(self.rel(point(x, y)), Anchor::TopLeft, bar.overlays(drop_el)))
     }
 
@@ -2526,23 +2493,13 @@ impl Editor {
             .child(separator_h().on_mouse_move(set_sub(None)))
             .child(add_below_row(matches!(sub, Some(BlockSub::Add(_))), cx));
         let sub_el = (sub == Some(BlockSub::Indent)).then(|| {
-            let indent_row = |id: &'static str, ic: &'static str, label: &'static str, keys: Option<&'static str>, enabled: bool, a: BlockAct| {
-                if enabled {
-                    let r = row(id, ic, label, false, false).on_mouse_down(MouseButton::Left, act(a));
-                    match keys {
-                        Some(k) => r.shortcut(k),
-                        None => r,
-                    }
-                } else {
-                    row_off(id, ic, label).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                }
-            };
+            let (inc, dec) = self.indent_menu_rows(block, cx);
             crate::design::beside_in(MENU_W, 0., 4., Popover::new("bm-indent-sub")
                 .menu()
                 .submenu()
                 .w(px(MENU_W))
-                .child(indent_row("in-inc", "indent-increase", crate::settings::text("增加缩进"), None, self.core.can_indent(block), BlockAct::Indent))
-                .child(indent_row("in-dec", "indent-decrease", crate::settings::text("减少缩进"), Some("Shift + Tab"), self.core.can_outdent(block), BlockAct::Outdent)))
+                .child(inc)
+                .child(dec))
         });
         let el = div()
             .relative()

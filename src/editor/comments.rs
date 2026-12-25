@@ -357,7 +357,7 @@ impl Editor {
             Some(self.core.add_page_comment(&who, self.rich(&text)))
         } else {
             let (sel, bs) = (self.core.sel, self.core.block_sel);
-            self.core.sel = clamp(&self.core, d.sel).unwrap_or(sel);
+            self.core.set_single_sel(clamp(&self.core, d.sel).unwrap_or(sel));
             self.core.block_sel = d.block_sel.filter(|b| self.core.block(b.anchor).is_some() && self.core.block(b.head).is_some());
             let id = self.core.add_comment(&who, self.rich(&text));
             if id.is_none() { (self.core.sel, self.core.block_sel) = (sel, bs); }
@@ -366,7 +366,7 @@ impl Editor {
         self.new_field_reset(cx);
         match id {
             Some(id) => {
-                if self.core.block_sel.is_none() { let (_, e) = self.core.ordered(); self.core.sel = Selection::caret(e); }
+                if self.core.block_sel.is_none() { let (_, e) = self.core.ordered(); self.core.set_single_sel(Selection::caret(e)); }
                 self.cm.active = Some(id);
                 self.cm.sel_seen = Some(self.core.sel);
                 self.comments_saved(window, cx);

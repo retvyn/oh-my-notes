@@ -8,12 +8,11 @@ use fdl_core::remote::proxy;
 use fdl_core::remote::s3::S3Config;
 use fdl_core::remote::storage_sync::{
     self, BackendConfig, BackendState, ConflictStrategy, EncryptionConfig, EncryptionMode,
-    ExportSelection, GlobalSyncSettings, MultiSyncConfig, SECRET_S3_ACCESS_KEY,
-    SECRET_S3_SECRET_KEY, SECRET_WEBDAV_PASSWORD, SecretStore, SyncDirection, SyncProfile,
+    ExportSelection, GlobalSyncSettings, MultiSyncConfig, SecretStore, SyncDirection, SyncProfile,
     SyncRunOptions, SyncSummary,
 };
 use fdl_core::remote::webdav::WebDavConfig;
-use fdl_core::store::{Store, device, set_device_name};
+use fdl_core::store::{self, Store, device, set_device_name};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::{BridgeError, BridgeResult};
@@ -52,9 +51,9 @@ pub struct UpdateCoreSettingsInput {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalSyncSettingsDto {
-    pub direction: String,
-    pub conflict: String,
-    pub encryption_mode: String,
+    pub direction: SyncDirection,
+    pub conflict: ConflictStrategy,
+    pub encryption_mode: EncryptionMode,
     pub encrypt_filenames: bool,
     pub has_passphrase: bool,
     pub protect_modify_percentage: u8,
@@ -196,11 +195,11 @@ fn default_true() -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateGlobalSyncInput {
     #[serde(default)]
-    pub direction: Option<String>,
+    pub direction: Option<SyncDirection>,
     #[serde(default)]
-    pub conflict: Option<String>,
+    pub conflict: Option<ConflictStrategy>,
     #[serde(default)]
-    pub encryption_mode: Option<String>,
+    pub encryption_mode: Option<EncryptionMode>,
     #[serde(default)]
     pub encrypt_filenames: Option<bool>,
     #[serde(default)]
@@ -316,7 +315,7 @@ pub fn load_proxy(app_data_dir: &Path) -> String {
 
 pub fn apply_saved_proxy(app_data_dir: &Path) {
     let p = load_proxy(app_data_dir);
-    proxy::set_override((!p.is_empty()).then_some(p));
+    proxy::set_override((!p.is_empty() && proxy::valid(&p)).then_some(p));
 }
 
 pub fn save_proxy(app_data_dir: &Path, raw: &str) -> BridgeResult<String> {
@@ -330,7 +329,13 @@ pub fn save_proxy(app_data_dir: &Path, raw: &str) -> BridgeResult<String> {
         let _ = std::fs::remove_file(&path);
         proxy::set_override(None);
     } else {
-        std::fs::write(&path, clean.as_bytes())
+        if !proxy::valid(&clean) {
+            return Err(BridgeError::new(
+                "invalid_arg",
+                format!("Invalid proxy URL: {clean}"),
+            ));
+        }
+        store::write_atomic(&path, clean.as_bytes())
             .map_err(|e| BridgeError::new("io_error", e.to_string()))?;
         proxy::set_override(Some(clean.clone()));
     }
@@ -394,7 +399,7 @@ pub fn clear_history(store: &Store, app_data_dir: &Path) -> BridgeResult<CoreSet
     Ok(get_core_settings(store, app_data_dir))
 }
 
-fn sync_paths(app_data_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+fn sync_config_paths(app_data_dir: &Path) -> (PathBuf, PathBuf) {
     let config_path = app_data_dir
         .join("config")
         .join("settings")
@@ -403,66 +408,56 @@ fn sync_paths(app_data_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         .join("local")
         .join("storage-sync")
         .join("secrets.json");
-    let state_root = app_data_dir
-        .join("local")
-        .join("storage-sync")
-        .join("state");
+    (config_path, secrets_path)
+}
+
+fn sync_paths(library_dir: &Path, app_data_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let (config_path, secrets_path) = sync_config_paths(app_data_dir);
+    let state_root = storage_sync::vault_state_dir(library_dir);
     (config_path, secrets_path, state_root)
 }
 
-fn load_sync_cfg(app_data_dir: &Path) -> (MultiSyncConfig, SecretStore, PathBuf, PathBuf) {
-    let (config_path, secrets_path, state_root) = sync_paths(app_data_dir);
+fn load_sync_cfg(app_data_dir: &Path) -> (MultiSyncConfig, SecretStore, PathBuf) {
+    let (config_path, secrets_path) = sync_config_paths(app_data_dir);
+    let secrets = SecretStore::file_only(secrets_path);
+    let cfg = MultiSyncConfig::load_from(&config_path, &secrets);
+    (cfg, secrets, config_path)
+}
+
+fn load_sync_cfg_with_state(
+    library_dir: &Path,
+    app_data_dir: &Path,
+) -> (MultiSyncConfig, SecretStore, PathBuf, PathBuf) {
+    let (config_path, secrets_path, state_root) = sync_paths(library_dir, app_data_dir);
     let secrets = SecretStore::file_only(secrets_path);
     let cfg = MultiSyncConfig::load_from(&config_path, &secrets);
     (cfg, secrets, config_path, state_root)
 }
 
-fn direction_to_str(d: SyncDirection) -> &'static str {
-    match d {
-        SyncDirection::Bidirectional => "bidirectional",
-        SyncDirection::IncrementalPushOnly => "incremental_push_only",
-        SyncDirection::IncrementalPullOnly => "incremental_pull_only",
-        SyncDirection::IncrementalPushAndDelete => "incremental_push_and_delete",
-        SyncDirection::IncrementalPullAndDelete => "incremental_pull_and_delete",
-    }
+fn norm_url(raw: &str) -> &str {
+    raw.trim().trim_end_matches('/')
 }
 
-fn str_to_direction(s: &str) -> SyncDirection {
-    match s {
-        "incremental_push_only" => SyncDirection::IncrementalPushOnly,
-        "incremental_pull_only" => SyncDirection::IncrementalPullOnly,
-        "incremental_push_and_delete" => SyncDirection::IncrementalPushAndDelete,
-        "incremental_pull_and_delete" => SyncDirection::IncrementalPullAndDelete,
-        _ => SyncDirection::Bidirectional,
-    }
+fn norm_rel(raw: &str) -> &str {
+    raw.trim().trim_matches('/')
 }
 
-fn conflict_to_str(c: ConflictStrategy) -> &'static str {
-    match c {
-        ConflictStrategy::SmartMerge => "smart_merge",
-        ConflictStrategy::KeepBoth => "keep_both",
-        ConflictStrategy::KeepNewer => "keep_newer",
-        ConflictStrategy::KeepLarger => "keep_larger",
-        ConflictStrategy::KeepLocal => "keep_local",
-        ConflictStrategy::KeepRemote => "keep_remote",
-    }
-}
-
-fn str_to_conflict(s: &str) -> ConflictStrategy {
-    match s {
-        "keep_both" => ConflictStrategy::KeepBoth,
-        "keep_newer" => ConflictStrategy::KeepNewer,
-        "keep_larger" => ConflictStrategy::KeepLarger,
-        "keep_local" => ConflictStrategy::KeepLocal,
-        "keep_remote" => ConflictStrategy::KeepRemote,
-        _ => ConflictStrategy::SmartMerge,
-    }
-}
-
-fn enc_mode_to_str(m: EncryptionMode) -> &'static str {
-    match m {
-        EncryptionMode::None => "none",
-        EncryptionMode::OmnE2ee => "omn_e2ee",
+fn same_profile_target(p: &SyncProfile, input: &SaveSyncProfileInput) -> bool {
+    match (&p.backend, input.kind.as_str()) {
+        (BackendConfig::WebDav(w), "webdav") => {
+            norm_url(&w.url)
+                .eq_ignore_ascii_case(norm_url(input.url.as_deref().unwrap_or_default()))
+                && norm_rel(&w.remote_path)
+                    == norm_rel(input.remote_path.as_deref().unwrap_or_default())
+                && w.username.trim() == input.username.as_deref().unwrap_or_default().trim()
+        }
+        (BackendConfig::S3(s), "s3") => {
+            norm_url(&s.endpoint)
+                .eq_ignore_ascii_case(norm_url(input.endpoint.as_deref().unwrap_or_default()))
+                && s.bucket.trim() == input.bucket.as_deref().unwrap_or_default().trim()
+                && norm_rel(&s.prefix) == norm_rel(input.prefix.as_deref().unwrap_or_default())
+        }
+        _ => false,
     }
 }
 
@@ -614,13 +609,13 @@ pub fn cloud_status(app_data_dir: &Path) -> CloudSyncStatusDto {
 }
 
 pub fn sync_get_overview(library_dir: &Path, app_data_dir: &Path) -> SyncOverviewDto {
-    let (cfg, secrets, _, state_root) = load_sync_cfg(app_data_dir);
+    let (cfg, secrets, _, state_root) = load_sync_cfg_with_state(library_dir, app_data_dir);
     let states = storage_sync::load_all_backend_states(&state_root, library_dir, &cfg);
     let has_passphrase = secrets.get_global_passphrase().ok().flatten().is_some();
     let settings = GlobalSyncSettingsDto {
-        direction: direction_to_str(cfg.settings.direction).to_string(),
-        conflict: conflict_to_str(cfg.settings.conflict).to_string(),
-        encryption_mode: enc_mode_to_str(cfg.settings.encryption.mode).to_string(),
+        direction: cfg.settings.direction,
+        conflict: cfg.settings.conflict,
+        encryption_mode: cfg.settings.encryption.mode,
         encrypt_filenames: cfg.settings.encryption.encrypt_filenames,
         has_passphrase,
         protect_modify_percentage: cfg.settings.protect_modify_percentage,
@@ -651,16 +646,25 @@ pub fn sync_save_profile(
     app_data_dir: &Path,
     input: SaveSyncProfileInput,
 ) -> BridgeResult<SyncOverviewDto> {
-    let (mut cfg, secrets, config_path, _) = load_sync_cfg(app_data_dir);
+    let (mut cfg, secrets, config_path) = load_sync_cfg(app_data_dir);
     cfg.vault_path = library_dir.to_string_lossy().into_owned();
-    let id = input
+    let explicit_id = input
         .id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let existing = match explicit_id {
+        Some(id) => cfg.profile(id).cloned(),
+        None => cfg
+            .profiles
+            .iter()
+            .find(|p| same_profile_target(p, &input))
+            .cloned(),
+    };
+    let id = explicit_id
         .map(str::to_string)
+        .or_else(|| existing.as_ref().map(|p| p.id.clone()))
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let existing = cfg.profile(&id).cloned();
 
     let name = input.name.trim();
     let profile_name = if name.is_empty() {
@@ -676,7 +680,7 @@ pub fn sync_save_profile(
         "webdav" => {
             let old_pw = existing.as_ref().and_then(|p| match &p.backend {
                 BackendConfig::WebDav(w) if !w.password.is_empty() => Some(w.password.clone()),
-                _ => secrets.get(&id, SECRET_WEBDAV_PASSWORD).ok().flatten(),
+                _ => None,
             });
             let pw_in = input.password.unwrap_or_default();
             let password = if pw_in.is_empty() {
@@ -694,23 +698,12 @@ pub fn sync_save_profile(
         "s3" => {
             let (old_ak, old_sk) = existing
                 .as_ref()
-                .map(|p| match &p.backend {
-                    BackendConfig::S3(s) => (
-                        if s.access_key.is_empty() {
-                            secrets.get(&id, SECRET_S3_ACCESS_KEY).ok().flatten()
-                        } else {
-                            Some(s.access_key.clone())
-                        },
-                        if s.secret_key.is_empty() {
-                            secrets.get(&id, SECRET_S3_SECRET_KEY).ok().flatten()
-                        } else {
-                            Some(s.secret_key.clone())
-                        },
-                    ),
-                    _ => (
-                        secrets.get(&id, SECRET_S3_ACCESS_KEY).ok().flatten(),
-                        secrets.get(&id, SECRET_S3_SECRET_KEY).ok().flatten(),
-                    ),
+                .and_then(|p| match &p.backend {
+                    BackendConfig::S3(s) => Some((
+                        (!s.access_key.is_empty()).then(|| s.access_key.clone()),
+                        (!s.secret_key.is_empty()).then(|| s.secret_key.clone()),
+                    )),
+                    _ => None,
                 })
                 .unwrap_or((None, None));
             let ak_in = input.access_key.unwrap_or_default();
@@ -762,7 +755,7 @@ pub fn sync_toggle_profile(
     id: &str,
     enabled: bool,
 ) -> BridgeResult<SyncOverviewDto> {
-    let (mut cfg, secrets, config_path, _) = load_sync_cfg(app_data_dir);
+    let (mut cfg, secrets, config_path) = load_sync_cfg(app_data_dir);
     let profile = cfg
         .profile_mut(id)
         .ok_or_else(|| BridgeError::new("not_found", format!("Sync profile {id} not found")))?;
@@ -777,7 +770,7 @@ pub fn sync_delete_profile(
     app_data_dir: &Path,
     id: &str,
 ) -> BridgeResult<SyncOverviewDto> {
-    let (mut cfg, secrets, config_path, _) = load_sync_cfg(app_data_dir);
+    let (mut cfg, secrets, config_path) = load_sync_cfg(app_data_dir);
     cfg.remove_profile(id, &secrets)
         .map_err(|e| BridgeError::new("io_error", e))?;
     cfg.save_to(&config_path, &secrets)
@@ -790,22 +783,18 @@ pub fn sync_update_global_settings(
     app_data_dir: &Path,
     input: UpdateGlobalSyncInput,
 ) -> BridgeResult<SyncOverviewDto> {
-    let (mut cfg, secrets, config_path, _) = load_sync_cfg(app_data_dir);
+    let (mut cfg, secrets, config_path) = load_sync_cfg(app_data_dir);
     cfg.vault_path = library_dir.to_string_lossy().into_owned();
     let s: &mut GlobalSyncSettings = &mut cfg.settings;
     if let Some(d) = input.direction {
-        s.direction = str_to_direction(&d);
+        s.direction = d;
     }
     if let Some(c) = input.conflict {
-        s.conflict = str_to_conflict(&c);
+        s.conflict = c;
     }
-    if let Some(m) = input.encryption_mode {
+    if let Some(mode) = input.encryption_mode {
         s.encryption = EncryptionConfig {
-            mode: if m == "omn_e2ee" {
-                EncryptionMode::OmnE2ee
-            } else {
-                EncryptionMode::None
-            },
+            mode,
             encrypt_filenames: input
                 .encrypt_filenames
                 .unwrap_or(s.encryption.encrypt_filenames),
@@ -853,7 +842,7 @@ pub fn sync_update_global_settings(
 }
 
 pub fn sync_test_profile(app_data_dir: &Path, id: &str) -> BridgeResult<TestConnectionDto> {
-    let (cfg, secrets, _, _) = load_sync_cfg(app_data_dir);
+    let (cfg, secrets, _) = load_sync_cfg(app_data_dir);
     let profile = cfg
         .profile(id)
         .ok_or_else(|| BridgeError::new("not_found", format!("Sync profile {id} not found")))?;
@@ -875,7 +864,7 @@ pub fn sync_run_now(
     only_backends: Option<Vec<String>>,
     override_protect: bool,
 ) -> BridgeResult<SyncRunResultDto> {
-    let (cfg, secrets, _, state_root) = load_sync_cfg(app_data_dir);
+    let (cfg, secrets, _, state_root) = load_sync_cfg_with_state(library_dir, app_data_dir);
     if cfg.enabled_profiles().is_empty() {
         return Err(BridgeError::new(
             "invalid_arg",
@@ -936,7 +925,7 @@ pub fn sync_export_bundle(
     include_secrets: bool,
     passphrase: Option<&str>,
 ) -> BridgeResult<ExportBundleDto> {
-    let (cfg, secrets, _, _) = load_sync_cfg(app_data_dir);
+    let (cfg, secrets, _) = load_sync_cfg(app_data_dir);
     let sel = ExportSelection {
         backend_ids: Vec::new(),
         include_backends: true,
@@ -962,7 +951,7 @@ pub fn sync_import_bundle(
     payload: &str,
     passphrase: Option<&str>,
 ) -> BridgeResult<ImportBundleResultDto> {
-    let (mut cfg, secrets, config_path, _) = load_sync_cfg(app_data_dir);
+    let (mut cfg, secrets, config_path) = load_sync_cfg(app_data_dir);
     cfg.vault_path = library_dir.to_string_lossy().into_owned();
     let preview = storage_sync::parse_import_payload(payload, passphrase)
         .map_err(|e| BridgeError::new("invalid_arg", e))?;
@@ -1254,9 +1243,9 @@ mod tests {
             &lib,
             &app,
             UpdateGlobalSyncInput {
-                direction: Some("bidirectional".to_string()),
-                conflict: Some("smart_merge".to_string()),
-                encryption_mode: Some("omn_e2ee".to_string()),
+                direction: Some(SyncDirection::Bidirectional),
+                conflict: Some(ConflictStrategy::SmartMerge),
+                encryption_mode: Some(EncryptionMode::OmnE2ee),
                 encrypt_filenames: Some(true),
                 passphrase: Some("my-vault-pass".to_string()),
                 clear_passphrase: false,
@@ -1270,9 +1259,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(ov2.settings.encryption_mode, "omn_e2ee");
+        assert_eq!(ov2.settings.encryption_mode, EncryptionMode::OmnE2ee);
         assert!(ov2.settings.has_passphrase);
         assert_eq!(ov2.settings.auto_sync_mins, 15);
+        let settings_json = serde_json::to_value(&ov2.settings).unwrap();
+        assert_eq!(settings_json["direction"], "bidirectional");
+        assert_eq!(settings_json["conflict"], "smart_merge");
+        assert_eq!(settings_json["encryptionMode"], "omn_e2ee");
 
         let exported = sync_export_bundle(&app, true, Some("bundle-key")).unwrap();
         assert!(exported.uri.starts_with("ohmynotes://sync-import?"));
@@ -1285,8 +1278,99 @@ mod tests {
         assert!(imported.was_encrypted);
         let ov3 = sync_get_overview(&lib, &app2);
         assert_eq!(ov3.profiles.len(), 1);
-        assert_eq!(ov3.settings.encryption_mode, "omn_e2ee");
+        assert_eq!(ov3.settings.encryption_mode, EncryptionMode::OmnE2ee);
         assert!(ov3.settings.has_passphrase);
+    }
+
+    #[test]
+    fn sync_save_profile_deduplicates_identical_target_without_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("library");
+        let app = dir.path().join("app_data");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+
+        let mk_input = |name: &str, url: &str, pw: Option<&str>| SaveSyncProfileInput {
+            id: None,
+            name: name.to_string(),
+            enabled: true,
+            kind: "webdav".to_string(),
+            endpoint: None,
+            bucket: None,
+            region: None,
+            prefix: None,
+            path_style: None,
+            access_key: None,
+            secret_key: None,
+            url: Some(url.to_string()),
+            remote_path: Some("OhMyNotes".to_string()),
+            username: Some("alice@example.com".to_string()),
+            password: pw.map(str::to_string),
+        };
+
+        let first = sync_save_profile(
+            &lib,
+            &app,
+            mk_input("Nutstore", "https://dav.jianguoyun.com/dav/", Some("pw-1")),
+        )
+        .unwrap();
+        assert_eq!(first.profiles.len(), 1);
+        let first_id = first.profiles[0].id.clone();
+
+        let dup = sync_save_profile(
+            &lib,
+            &app,
+            mk_input("Nutstore Retry", "https://dav.jianguoyun.com/dav", None),
+        )
+        .unwrap();
+        assert_eq!(dup.profiles.len(), 1);
+        assert_eq!(dup.profiles[0].id, first_id);
+        assert_eq!(dup.profiles[0].name, "Nutstore Retry");
+        assert!(dup.profiles[0].webdav.as_ref().unwrap().has_password);
+
+        let distinct = sync_save_profile(
+            &lib,
+            &app,
+            SaveSyncProfileInput {
+                id: None,
+                name: "Backup S3".to_string(),
+                enabled: true,
+                kind: "s3".to_string(),
+                endpoint: Some("https://s3.example.com".to_string()),
+                bucket: Some("notes".to_string()),
+                region: Some("us-east-1".to_string()),
+                prefix: Some("vault".to_string()),
+                path_style: Some(true),
+                access_key: Some("AKIA123456".to_string()),
+                secret_key: Some("SECRET123456".to_string()),
+                url: None,
+                remote_path: None,
+                username: None,
+                password: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(distinct.profiles.len(), 2);
+    }
+
+    #[test]
+    fn save_proxy_validates_url_with_core_proxy_validator() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app_data");
+        std::fs::create_dir_all(&app).unwrap();
+
+        let bad = save_proxy(&app, "not-a-valid-proxy").unwrap_err();
+        assert_eq!(bad.code, "invalid_arg");
+        let bad_scheme = save_proxy(&app, "ftp://127.0.0.1:21").unwrap_err();
+        assert_eq!(bad_scheme.code, "invalid_arg");
+
+        let ok = save_proxy(&app, "http://127.0.0.1:7890").unwrap();
+        assert_eq!(ok, "http://127.0.0.1:7890");
+        assert_eq!(load_proxy(&app), "http://127.0.0.1:7890");
+
+        let cleared = save_proxy(&app, "   ").unwrap();
+        assert!(cleared.is_empty());
+        assert!(load_proxy(&app).is_empty());
     }
 
     #[test]

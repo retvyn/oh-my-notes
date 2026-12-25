@@ -124,8 +124,13 @@ globalThis.lib = {
 };
 
 globalThis.help = (name) => {
-  const g = __guide();
-  const api = g.slice(g.indexOf("## Script API"), g.indexOf("## ", g.indexOf("## Script API") + 3));
+  const api = typeof __script_api === "function" ? __script_api() : (() => {
+    const g = __guide();
+    const start = g.indexOf("## Script API");
+    if (start < 0) return "";
+    const end = g.indexOf("## ", start + 3);
+    return end < 0 ? g.slice(start) : g.slice(start, end);
+  })();
   if (!name) return __print(api.trim());
   const lines = api.split("\n").filter((l) => l.includes(name));
   __print(lines.length ? lines.join("\n") : `no API entry mentions ${name}; help() lists them all`);

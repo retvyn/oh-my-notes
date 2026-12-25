@@ -213,7 +213,7 @@ build_rust_abi() {
     "RANLIB_${target_under}=$ranlib" \
     "CFLAGS_${target_under}=$cflags" \
     "CXXFLAGS_${target_under}=$cflags" \
-    cargo build --target "$rust_target" ${cargo_profile_args[@]+"${cargo_profile_args[@]}"} -p oh_my_notes_android
+    cargo build --locked --target "$rust_target" ${cargo_profile_args[@]+"${cargo_profile_args[@]}"} -p oh_my_notes_android
 
   local built_so="${CARGO_TARGET_DIR:-target}/$rust_target/$rust_out_dir/liboh_my_notes_android.so"
   if [ ! -f "$built_so" ]; then

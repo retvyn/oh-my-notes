@@ -82,7 +82,7 @@ pub fn resolve(doc: &Document, anchor: &str) -> R<BlockId> {
     let all = items(doc);
     if let Some(n) = a.strip_prefix('b').and_then(|n| n.parse::<u64>().ok()) {
         return all.iter().find(|it| it.block.id.0 == n).map(|it| it.block.id)
-            .ok_or_else(|| fail("stale_ref", format!("block {a} is not in this document (ids last only for one `omn run`)")).hint("look the block up again with blocks() or outline()"));
+            .ok_or_else(|| fail("stale_ref", format!("block {a} is not in this document (ids last only for one `omn run`)")).hint("re-read the document with `omn outline` or `omn blocks` (or blocks()/outline() in `omn run`) for current refs, then re-apply the edit"));
     }
     let bare = a.trim_start_matches('#');
     let (at, fp) = match bare.split_once('~') { Some((p, f)) => (p, Some(f)), None => (bare, None) };
@@ -93,7 +93,7 @@ pub fn resolve(doc: &Document, anchor: &str) -> R<BlockId> {
         let here = all.iter().find(|it| it.path == path);
         let Some(fp) = fp else {
             return here.map(|it| it.block.id)
-                .ok_or_else(|| fail("stale_ref", format!("no block at {a} ({} top-level blocks)", doc.blocks.len())).hint("the document may have changed; run `omn outline` (or blocks()) for current refs"));
+                .ok_or_else(|| fail("stale_ref", format!("no block at {a} ({} top-level blocks)", doc.blocks.len())).hint("the document may have changed; re-read it with `omn outline` or `omn blocks` for current refs, then re-apply the edit"));
         };
         if let Some(it) = here.filter(|it| fingerprint(it.block) == fp) { return Ok(it.block.id); }
         let same: Vec<&Item> = all.iter().filter(|it| fingerprint(it.block) == fp).collect();
@@ -103,7 +103,7 @@ pub fn resolve(doc: &Document, anchor: &str) -> R<BlockId> {
             (0, None) => format!("no block at #{at} any more, and none like the one you read"),
             (n, _) => format!("{n} blocks match {a}, none at #{at}"),
         });
-        return Err(stale.hint("the document changed since you read it: run `omn outline` or `omn blocks` again for current refs"));
+        return Err(stale.hint("the document changed since you read it: re-read it with `omn outline` or `omn blocks` for current refs, then re-apply the edit"));
     }
     let heads: Vec<&Item> = all.iter().filter(|it| heading_level(it.block).is_some()).collect();
     if let Some(it) = heads.iter().find(|it| text_of(it.block).trim() == bare) { return Ok(it.block.id); }
