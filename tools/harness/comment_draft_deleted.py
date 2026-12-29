@@ -18,7 +18,7 @@ source = work / "source"
 script = work / "script.txt"
 # the first paragraph's line sits at window y 213 (1100 × 800)
 script.write_text("\n".join([
-    "resize 1100 800", "wait 1500", "row 草稿", "wait 800",
+    "resize 1100 800", "wait 1500", "row Inbox", "wait 400", "row 草稿", "wait 800",
     "dclick 430 213", "wait 300", "key cmd-alt-m", "wait 500", "type 看看", "wait 300",
     "click 400 213", "wait 300", "key cmd-right", "key shift-cmd-left", "wait 200", "key backspace", "wait 800",
     "shot deleted", "quit", ""]))

@@ -2065,6 +2065,45 @@ fn sync_items_state(
     (splice, None)
 }
 
+fn sync_list_scroll(
+    list: &ListState,
+    list_splice: Option<(std::ops::Range<usize>, usize)>,
+    item_count: usize,
+    restore_top: &mut Option<(usize, f32)>,
+    loading_more: bool,
+) {
+    if let Some((range, count)) = list_splice {
+        let old_count = list.item_count();
+        if old_count == 0 {
+            list.reset(item_count);
+        } else if count == range.len() && range.end <= old_count {
+            list.remeasure_items(range);
+        } else {
+            let top = list.logical_scroll_top();
+            let trailing_append = range.is_empty() && range.start + 1 == old_count && top.item_ix == range.start;
+            list.splice(range.clone(), count);
+            if range.contains(&top.item_ix) {
+                list.scroll_to(match count {
+                    0 => ListOffset { item_ix: range.start, offset_in_item: px(0.) },
+                    _ => ListOffset { item_ix: top.item_ix.min(range.start + count - 1), offset_in_item: top.offset_in_item },
+                });
+            } else if trailing_append {
+                list.scroll_to(ListOffset { item_ix: range.start, offset_in_item: top.offset_in_item });
+            }
+        }
+    }
+    if let Some((ix, y)) = *restore_top {
+        let y = if y.is_finite() { y.max(0.) } else { 0. };
+        if ix < item_count {
+            *restore_top = None;
+            list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(y) });
+        } else if !loading_more {
+            *restore_top = None;
+            list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        }
+    }
+}
+
 impl Editor {
     fn sync_items(&mut self, focused: bool, cover_h: f32) {
         let mut h = FxHasher::default();
@@ -2090,7 +2129,9 @@ impl Editor {
         let mut fh = FxHasher::default();
         (self.core.display_gen, self.core.struct_gen, seed, header_key, links, &nonces).hash(&mut fh);
         let frame_key = fh.finish();
+        self.cancel_pending_restore_if_scrolled();
         if self.items_key == Some(frame_key) {
+            sync_list_scroll(&self.list, None, self.item_keys.len(), &mut self.restore_top, self.loading_more);
             return;
         }
         self.items_key = Some(frame_key);
@@ -2112,21 +2153,7 @@ impl Editor {
         } else if prev_struct != Some(self.core.struct_gen) {
             self.sync_catalogue_items_from_map();
         }
-        if let Some((range, count)) = list_splice {
-            let top = self.list.logical_scroll_top();
-            self.list.splice(range.clone(), count);
-            if range.contains(&top.item_ix) {
-                self.list.scroll_to(match count {
-                    0 => ListOffset { item_ix: range.start, offset_in_item: px(0.) },
-                    _ => ListOffset { item_ix: top.item_ix.min(range.start + count - 1), offset_in_item: top.offset_in_item },
-                });
-            }
-        }
-        if let Some((ix, y)) = self.restore_top.take()
-            && ix < self.item_keys.len()
-        {
-            self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(y) });
-        }
+        sync_list_scroll(&self.list, list_splice, self.item_keys.len(), &mut self.restore_top, self.loading_more);
     }
 
     pub(super) fn title_hidden(&self) -> bool {
@@ -2655,6 +2682,7 @@ impl Editor {
         self.which_key.2 = active;
         self.below_h = self.below_height();
         self.sync_items(focused, super::cover::cover_height(window));
+        self.note_scroll_changed(cx);
         self.sync_lit(window);
         let sgen = self.core.struct_gen;
         let eqgen = self.core.eq_gen;
@@ -3627,5 +3655,65 @@ mod rtl_tests {
         assert_eq!(super::code_hscroll_reveal_x(-100., -98., 100., 500., -200., 800.), Some(0.));
         assert_eq!(super::code_hscroll_reveal_x(700., 702., 100., 500., 0., 0.), None);
         assert_eq!(super::code_hscroll_reveal_x(700., 702., 100., 100., 0., 800.), None);
+    }
+
+    #[test]
+    fn sync_list_scroll_starts_at_top_restores_progressively_and_never_jumps_to_bottom() {
+        use gpui::{ListAlignment, ListOffset, ListState, px};
+
+        let list = ListState::new(0, ListAlignment::Top, px(600.));
+        list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        let mut restore = None;
+        super::sync_list_scroll(&list, Some((0..0, 80)), 80, &mut restore, false);
+        assert_eq!(list.logical_scroll_top(), ListOffset { item_ix: 0, offset_in_item: px(0.) });
+
+        let list = ListState::new(0, ListAlignment::Top, px(600.));
+        let mut restore = Some((120, 14.5));
+        super::sync_list_scroll(&list, Some((0..0, 52)), 52, &mut restore, true);
+        assert_eq!(restore, Some((120, 14.5)));
+        assert_eq!(list.logical_scroll_top(), ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        super::sync_list_scroll(&list, Some((51..51, 200)), 252, &mut restore, false);
+        assert_eq!(restore, None);
+        assert_eq!(list.logical_scroll_top(), ListOffset { item_ix: 120, offset_in_item: px(14.5) });
+
+        let list = ListState::new(0, ListAlignment::Top, px(600.));
+        let mut restore = None;
+        super::sync_list_scroll(&list, Some((0..0, 52)), 52, &mut restore, true);
+        list.scroll_to(ListOffset { item_ix: 51, offset_in_item: px(0.) });
+        super::sync_list_scroll(&list, Some((51..51, 200)), 252, &mut restore, false);
+        assert_eq!(list.logical_scroll_top(), ListOffset { item_ix: 51, offset_in_item: px(0.) });
+
+        let list = ListState::new(0, ListAlignment::Top, px(600.));
+        let mut restore = Some((999, f32::NAN));
+        super::sync_list_scroll(&list, Some((0..0, 20)), 20, &mut restore, false);
+        assert_eq!(restore, None);
+        assert_eq!(list.logical_scroll_top(), ListOffset { item_ix: 0, offset_in_item: px(0.) });
+
+        let list = ListState::new(100, ListAlignment::Top, px(600.));
+        list.scroll_by(px(240.));
+        let after = list.logical_scroll_top();
+        assert!(after.item_ix > 0 && after.item_ix < 30, "scroll_by on unmeasured list must not jump to bottom: {after:?}");
+        list.scroll_by(px(-480.));
+        assert_eq!(list.logical_scroll_top().item_ix, 0);
+
+        let gapped = ListState::new(200, ListAlignment::Top, px(600.)).with_uniform_item_height(px(30.));
+        gapped.splice(20..180, 160);
+        gapped.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        gapped.scroll_by(px(750.));
+        let down = gapped.logical_scroll_top();
+        assert!((23..=27).contains(&down.item_ix), "scroll_by down must not teleport across unmeasured gap: {down:?}");
+        gapped.scroll_to(ListOffset { item_ix: 185, offset_in_item: px(0.) });
+        gapped.scroll_by(px(-750.));
+        let up = gapped.logical_scroll_top();
+        assert!((158..=162).contains(&up.item_ix), "scroll_by up must not teleport across unmeasured gap: {up:?}");
+
+        let list = ListState::new(0, ListAlignment::Top, px(600.));
+        let mut restore = Some((120, 14.5));
+        super::sync_list_scroll(&list, Some((0..0, 52)), 52, &mut restore, true);
+        assert_eq!(restore, Some((120, 14.5)));
+        list.scroll_to(ListOffset { item_ix: 18, offset_in_item: px(4.) });
+        restore = None;
+        super::sync_list_scroll(&list, Some((51..51, 200)), 252, &mut restore, false);
+        assert_eq!(list.logical_scroll_top(), ListOffset { item_ix: 18, offset_in_item: px(4.) });
     }
 }

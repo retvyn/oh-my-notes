@@ -21,6 +21,8 @@ pub struct Manifest {
     pub size: u64,
     pub signature: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub asset_name: String,
@@ -30,10 +32,30 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn release_link(version: String, url: String, release_url: String, asset_name: String, notes: String) -> Self {
-        Self { version, url, size: 0, signature: String::new(), release_url, asset_name, notes }
+        Self { version, url, size: 0, signature: String::new(), sha256: String::new(), release_url, asset_name, notes }
     }
-    pub fn is_release_link(&self) -> bool { self.signature.is_empty() && self.size == 0 }
-    pub fn has_direct_asset(&self) -> bool { self.is_release_link() && !self.asset_name.is_empty() && !self.url.is_empty() }
+    pub fn github_package(version: String, url: String, size: u64, sha256: String, release_url: String, asset_name: String, notes: String) -> Self {
+        Self { version, url, size, signature: String::new(), sha256, release_url, asset_name, notes }
+    }
+    pub fn is_signed_manifest(&self) -> bool { !self.signature.is_empty() }
+    pub fn is_github_release(&self) -> bool { self.signature.is_empty() }
+    pub fn can_self_update_for(&self, platform: Option<&str>) -> bool {
+        if self.is_signed_manifest() { return platform.is_some() && self.size > 0 && !self.url.is_empty() }
+        let Some(platform) = platform else { return false };
+        !self.url.is_empty()
+            && !self.asset_name.is_empty()
+            && normalize_sha256(&self.sha256).is_some()
+            && self.size <= MAX_PACKAGE_BYTES
+            && is_self_update_asset_for(&self.asset_name, platform)
+    }
+    pub fn can_self_update(&self) -> bool { self.can_self_update_for(platform()) }
+    #[cfg(test)]
+    pub fn is_release_link(&self) -> bool { self.signature.is_empty() && !self.can_self_update() }
+    pub fn has_direct_asset(&self) -> bool { !self.is_signed_manifest() && !self.asset_name.is_empty() && !self.url.is_empty() }
+    pub(crate) fn download_file_name(&self, platform: &str) -> String {
+        if !self.is_signed_manifest() && is_safe_filename(&self.asset_name) { self.asset_name.clone() }
+        else { package_name(&self.version, platform) }
+    }
     pub fn release_page_url(&self) -> &str {
         if !self.release_url.is_empty() { &self.release_url }
         else if !self.url.is_empty() { &self.url }
@@ -44,6 +66,8 @@ impl Manifest {
         (!s.is_empty()).then_some(s)
     }
 }
+
+const MAX_PACKAGE_BYTES: u64 = 1 << 30;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
@@ -112,14 +136,16 @@ fn can_start_check(state: &State, checking: bool, busy: bool, manual: bool) -> b
 pub fn init(cx: &mut App) {
     cx.set_global(Updater { state: State::Idle, last: None, next: None, failures: 0, checking: false, busy: false, forced: None, policy_last: None, policy_busy: false });
     if !background_enabled(GITHUB_LATEST_API, BASE, override_url().is_some(), crate::selftest::active(), crate::devtools::scripted()) { return }
-    if signed_updates_enabled() {
-        let staged = cx.background_executor().spawn(async { if !supported() { return None } tidy(); staged() });
+    if platform().is_some() {
+        let staged = cx.background_executor().spawn(async { tidy(); staged() });
         cx.spawn(async move |cx| {
             let Some((m, path)) = staged.await else { return };
-            cx.update(|cx| if matches!(state(cx), State::Idle | State::Current) && !cx.global::<Updater>().busy { set(State::Ready(m.clone(), path), cx); offer(&m, cx) });
+            cx.update(|cx| if matches!(state(cx), State::Idle | State::Current | State::Available(_)) && !cx.global::<Updater>().busy { set(State::Ready(m.clone(), path), cx); offer(&m, false, cx) });
         }).detach();
         #[cfg(target_os = "windows")]
         std::thread::spawn(tidy_moved_aside);
+    }
+    if signed_updates_enabled() {
         cx.spawn(async |cx| {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             loop {
@@ -178,6 +204,14 @@ pub fn check_if_stale(cx: &mut App) {
     check(false, cx);
 }
 
+fn should_auto_download(outcome: &CheckOutcome, _manual: bool, auto_update: bool, platform: Option<&str>) -> bool {
+    match outcome {
+        CheckOutcome::Manifest(_) => auto_update,
+        CheckOutcome::Release(m) => m.can_self_update_for(platform) && auto_update,
+        CheckOutcome::Current => false,
+    }
+}
+
 pub fn check(manual: bool, cx: &mut App) {
     let u = cx.global::<Updater>();
     if !can_start_check(&u.state, u.checking, u.busy, manual) { return }
@@ -194,14 +228,24 @@ pub fn check(manual: bool, cx: &mut App) {
         cx.update(|cx| {
             cx.global_mut::<Updater>().checking = false;
             match result {
-                Ok(Ok(CheckOutcome::Manifest(m))) => fetch(m, manual, cx),
-                Ok(Ok(CheckOutcome::Release(m))) => {
-                    { let u = cx.global_mut::<Updater>(); u.failures = 0; u.next = None; }
-                    if !matches!(state(cx), State::Ready(..)) { set(State::Available(m), cx) }
-                }
-                Ok(Ok(CheckOutcome::Current)) => {
-                    { let u = cx.global_mut::<Updater>(); u.failures = 0; u.next = None; }
-                    if !matches!(state(cx), State::Ready(..)) { set(State::Current, cx) }
+                Ok(Ok(outcome)) => {
+                    let auto_dl = should_auto_download(&outcome, manual, crate::settings::prefs().auto_update, platform());
+                    match outcome {
+                        CheckOutcome::Manifest(m) => {
+                            { let u = cx.global_mut::<Updater>(); u.failures = 0; u.next = None; }
+                            if auto_dl { fetch(m, manual, cx) }
+                            else if !matches!(state(cx), State::Ready(..)) { set(State::Available(m), cx) }
+                        }
+                        CheckOutcome::Release(m) => {
+                            { let u = cx.global_mut::<Updater>(); u.failures = 0; u.next = None; }
+                            if auto_dl { fetch(m, manual, cx) }
+                            else if !matches!(state(cx), State::Ready(..)) { set(State::Available(m), cx) }
+                        }
+                        CheckOutcome::Current => {
+                            { let u = cx.global_mut::<Updater>(); u.failures = 0; u.next = None; }
+                            if !matches!(state(cx), State::Ready(..)) { set(State::Current, cx) }
+                        }
+                    }
                 }
                 Ok(Err(net)) => {
                     crate::logging::write(&format!("update check skipped: {net:?} connection"));
@@ -226,15 +270,15 @@ fn failed(cx: &mut App) {
 
 pub fn progress(m: &Manifest) -> f32 {
     let Some(platform) = platform() else { return 0. };
-    let part = updates_dir().join(&m.version).join(part_name(&package_name(&m.version, platform)));
+    let part = updates_dir().join(&m.version).join(part_name(&m.download_file_name(platform)));
     let got = std::fs::metadata(part).map_or(0, |d| d.len());
     if m.size == 0 { 0. } else { (got as f32 / m.size as f32).clamp(0., 1.) }
 }
 
 pub fn download(cx: &mut App) {
     let State::Available(m) = state(cx) else { return };
-    if m.is_release_link() { crate::editor::open_link(cx, &m.url); return }
-    fetch(m, true, cx);
+    if m.can_self_update() { fetch(m, true, cx); return }
+    crate::editor::open_link(cx, m.release_page_url());
 }
 
 fn fetch(m: Manifest, manual: bool, cx: &mut App) {
@@ -255,8 +299,13 @@ fn fetch(m: Manifest, manual: bool, cx: &mut App) {
             let downloading = matches!(state(cx), State::Downloading(_));
             match result {
                 Ok(path) => {
-                    { let u = cx.global_mut::<Updater>(); u.failures = 0; u.next = None; }
-                    if !matches!(state(cx), State::Installing(_)) { set(State::Ready(m.clone(), path), cx); offer(&m, cx) }
+                    {
+                        let u = cx.global_mut::<Updater>();
+                        u.failures = 0;
+                        u.next = None;
+                        if let Some(f) = u.forced.as_mut() { f.error = None; }
+                    }
+                    if !matches!(state(cx), State::Installing(_)) { set(State::Ready(m.clone(), path), cx); offer(&m, manual, cx) }
                 }
                 Err(e) => {
                     crate::logging::write(&format!("update {}: {e}", m.version));
@@ -271,32 +320,113 @@ fn fetch(m: Manifest, manual: bool, cx: &mut App) {
 static RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn restarting() -> bool { RESTARTING.load(std::sync::atomic::Ordering::Relaxed) }
 
-pub fn install(cx: &mut App) {
-    let State::Ready(m, path) = state(cx) else { return };
-    let started = start_installer(&path);
-    crate::devtools::mark("helper-started");
-    match started {
-        Ok(()) => { RESTARTING.store(true, std::sync::atomic::Ordering::Relaxed); set(State::Installing(m), cx); cx.defer(crate::app::quit); }
-        Err(e) if cx.global::<Updater>().forced.is_some() => {
-            if let Some(f) = cx.global_mut::<Updater>().forced.as_mut() { f.error = Some(e) }
-            cx.refresh_windows();
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InstallStartError {
+    MissingPayload(String),
+    Other(String),
+}
+
+impl InstallStartError {
+    fn message(&self) -> &str {
+        match self {
+            Self::MissingPayload(msg) | Self::Other(msg) => msg,
         }
-        Err(e) => {
-            crate::logging::write(&format!("update {} could not start: {e}", m.version));
-            set(State::Failed(e.clone()), cx);
-            install_failed(&e, cx);
+    }
+
+    fn is_missing_payload(&self) -> bool {
+        matches!(self, Self::MissingPayload(_))
+    }
+}
+
+fn apply_install_start_failure(state: &mut State, forced: Option<&mut Forced>, err: &InstallStartError) -> bool {
+    let msg = err.message().to_string();
+    match forced {
+        Some(f) => {
+            f.error = Some(msg.clone());
+            if err.is_missing_payload() {
+                *state = State::Failed(msg);
+                return true;
+            }
+            false
+        }
+        None => {
+            *state = State::Failed(msg);
+            true
         }
     }
 }
 
-fn offer(m: &Manifest, cx: &mut App) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForcedRetryAction {
+    Install,
+    RecheckAndDownload,
+}
+
+fn decide_forced_retry(state: &State, payload_ready: bool) -> ForcedRetryAction {
+    if matches!(state, State::Ready(..)) && payload_ready {
+        ForcedRetryAction::Install
+    } else {
+        ForcedRetryAction::RecheckAndDownload
+    }
+}
+
+fn staged_payload_ready(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    { validate_macos_staged_bundle(path).is_ok() }
+    #[cfg(target_os = "windows")]
+    { validate_windows_staged_payload(path).is_ok() }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    { path.exists() }
+}
+
+pub fn install(cx: &mut App) {
+    if !matches!(state(cx), State::Ready(..)) { return }
+    cx.defer(finish_install);
+}
+
+fn finish_install(cx: &mut App) {
+    let State::Ready(m, path) = state(cx) else { return };
+    crate::app::quit_for_update(cx, move |cx| {
+        match start_installer(&path) {
+            Ok(()) => {
+                crate::devtools::mark("helper-started");
+                if let Some(f) = cx.global_mut::<Updater>().forced.as_mut() { f.error = None; }
+                RESTARTING.store(true, std::sync::atomic::Ordering::Relaxed);
+                set(State::Installing(m), cx);
+                true
+            }
+            Err(err) => {
+                crate::logging::write(&format!("update {} could not start: {}", m.version, err.message()));
+                let (is_forced, cleared_ready) = {
+                    let u = cx.global_mut::<Updater>();
+                    let is_forced = u.forced.is_some();
+                    let cleared_ready = apply_install_start_failure(&mut u.state, u.forced.as_mut(), &err);
+                    (is_forced, cleared_ready)
+                };
+                if cleared_ready {
+                    crate::tray::update_ready(false);
+                }
+                cx.refresh_windows();
+                if !is_forced {
+                    install_failed(&err, cx);
+                }
+                false
+            }
+        }
+    });
+}
+
+fn offer(m: &Manifest, manual: bool, cx: &mut App) {
     use crate::settings::tr;
     let mut p = crate::settings::prefs();
-    if !toast_due(&p.update_offered, &m.version, cx.global::<Updater>().forced.is_some()) { return }
+    let forced = cx.global::<Updater>().forced.is_some();
+    if forced || (!manual && !toast_due(&p.update_offered, &m.version, false)) { return }
     let w = cx.active_window().or_else(|| cx.windows().first().copied()).and_then(|w| w.downcast::<crate::app::Workspace>());
     if w.is_none() && !crate::tray::keeps_running() { return }
-    p.update_offered = m.version.clone();
-    if let Err(e) = crate::settings::save(&p) { crate::logging::write(&format!("update offer: {e}")); }
+    if p.update_offered != m.version {
+        p.update_offered = m.version.clone();
+        if let Err(e) = crate::settings::save(&p) { crate::logging::write(&format!("update offer: {e}")); }
+    }
     let Some(w) = w else {
         return crate::tray::notify(&crate::localized_format!("Oh My Notes {} 已准备好", "Oh My Notes {} is ready", m.version), tr("重启即可更新：在托盘菜单中选「重启以更新」。", "Choose Restart to Update in the tray menu."), cx);
     };
@@ -305,10 +435,16 @@ fn offer(m: &Manifest, cx: &mut App) {
     let _ = w.update(cx, |ws, _, cx| ws.show_toast_with(t, cx));
 }
 
-fn install_failed(e: &str, cx: &mut App) {
+fn install_failed(err: &InstallStartError, cx: &mut App) {
     use crate::settings::tr;
-    let t = crate::design::Toast::new(crate::ui::ToastKind::Error, tr("无法完成更新", "Couldn't finish the update")).description(e.to_string())
-        .action(tr("下载新版本", "Download"), |_, cx| { crate::editor::open_link(cx, RELEASES_LATEST_URL); }).close_button();
+    let t = crate::design::Toast::new(crate::ui::ToastKind::Error, tr("无法完成更新", "Couldn't finish the update"))
+        .description(err.message().to_string());
+    let t = if err.is_missing_payload() {
+        t.action(tr("检查更新", "Check Now"), |_, cx| check(true, cx))
+    } else {
+        t.action(tr("下载新版本", "Download"), |_, cx| { crate::editor::open_link(cx, RELEASES_LATEST_URL); })
+    }
+    .close_button();
     let window = cx.active_window().or_else(|| cx.windows().first().copied()).and_then(|w| w.downcast::<crate::app::Workspace>());
     if let Some(w) = window { let _ = w.update(cx, |ws, _, cx| ws.show_toast_with(t, cx)); }
 }
@@ -358,6 +494,17 @@ pub fn on_auto_update_disabled(cx: &mut App) {
     }
 }
 
+pub fn on_auto_update_enabled(cx: &mut App) {
+    if !background_enabled(GITHUB_LATEST_API, BASE, override_url().is_some(), crate::selftest::active(), crate::devtools::scripted()) { return }
+    let Some(u) = cx.try_global::<Updater>() else { return };
+    if u.busy || u.checking { return }
+    match u.state.clone() {
+        State::Available(m) if m.can_self_update() => fetch(m, false, cx),
+        State::Idle | State::Failed(_) | State::Current => check(false, cx),
+        _ => {}
+    }
+}
+
 fn should_check_policy(auto_update: bool, policy_busy: bool, policy_last: Option<web_time::Instant>, waiting: bool) -> bool {
     auto_update && !policy_busy && policy_last.is_none_or(|t| t.elapsed() >= if waiting { POLICY_RETRY } else { POLICY_EVERY })
 }
@@ -369,8 +516,27 @@ fn policy_due(cx: &App) -> bool {
 }
 
 pub fn retry_forced(cx: &mut App) {
-    if let State::Ready(..) = state(cx) { return install(cx) }
-    if cx.try_global::<Updater>().is_some_and(|u| !u.policy_busy) { check_policy(true, cx) }
+    let cur = state(cx);
+    let payload_ready = match &cur {
+        State::Ready(_, path) => staged_payload_ready(path),
+        _ => false,
+    };
+    match decide_forced_retry(&cur, payload_ready) {
+        ForcedRetryAction::Install => install(cx),
+        ForcedRetryAction::RecheckAndDownload => {
+            if cx.has_global::<Updater>()
+                && let Some(f) = cx.global_mut::<Updater>().forced.as_mut()
+            {
+                f.error = None;
+            }
+            if matches!(cur, State::Ready(..)) {
+                set(State::Idle, cx);
+            } else {
+                cx.refresh_windows();
+            }
+            if cx.try_global::<Updater>().is_some_and(|u| !u.policy_busy) { check_policy(true, cx) }
+        }
+    }
 }
 
 enum Required {
@@ -485,7 +651,7 @@ pub fn prompt(window: &mut Window, cx: &mut Context<crate::app::Workspace>) -> O
     }
     let (text, retry): (String, bool) = match (&state, &f.error) {
         (State::Installing(_), _) => return None,
-        (State::Ready(..), Some(e)) => (crate::localized_format!("无法完成必需的更新：{}", "Couldn't finish a required update: {}", e), true),
+        (State::Ready(..) | State::Failed(_), Some(e)) => (crate::localized_format!("无法完成必需的更新：{}", "Couldn't finish a required update: {}", e), true),
         (State::Downloading(m), _) => (crate::localized_format!("正在下载必需的更新 {}… {:.0}%", "Downloading a required update ({})… {:.0}%", m.version, progress(m) * 100.), false),
         _ => (crate::localized_format!("这个版本需要更新到 {} 或更高。暂时无法下载，联网后会自动重试。", "This version must be updated to {} or later. The download retries automatically once you're online.", f.min), true),
     };
@@ -519,6 +685,10 @@ struct GitHubAsset {
     name: String,
     #[serde(default)]
     browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -566,18 +736,124 @@ fn public_key() -> Option<minisign_verify::PublicKey> {
     minisign_verify::PublicKey::decode(raw).ok().or_else(|| minisign_verify::PublicKey::from_base64(raw).ok())
 }
 
+fn version_parts(v: &str) -> Option<(Vec<u64>, bool)> {
+    let v = v.split_once('+').map_or(v, |(head, _)| head);
+    let (numbers, suffix) = v.split_once('-').unwrap_or((v, ""));
+    let numbers = numbers.split('.').map(|p| p.parse().ok()).collect::<Option<Vec<u64>>>()?;
+    Some((numbers, suffix.is_empty()))
+}
+
 pub(crate) fn newer(a: &str, b: &str) -> bool {
-    let parts = |v: &str| -> Option<(Vec<u64>, bool)> {
-        let v = v.split_once('+').map_or(v, |(head, _)| head);
-        let (numbers, suffix) = v.split_once('-').unwrap_or((v, ""));
-        let numbers = numbers.split('.').map(|p| p.parse().ok()).collect::<Option<Vec<u64>>>()?;
-        Some((numbers, suffix.is_empty()))
-    };
-    let (Some((mut a, a_released)), Some((mut b, b_released))) = (parts(a), parts(b)) else { return false };
+    let (Some((mut a, a_released)), Some((mut b, b_released))) = (version_parts(a), version_parts(b)) else { return false };
     let n = a.len().max(b.len());
     a.resize(n, 0);
     b.resize(n, 0);
     (a, a_released) > (b, b_released)
+}
+
+fn is_safe_version(version: &str) -> bool {
+    !version.is_empty()
+        && !version.contains('/')
+        && !version.contains('\\')
+        && !version.contains("..")
+        && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        && version_parts(version).is_some()
+}
+
+fn is_safe_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+        && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+}
+
+fn normalize_sha256(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let hex = s.get(..7).filter(|p| p.eq_ignore_ascii_case("sha256:")).map_or(s, |_| &s[7..]).trim();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+}
+
+fn sha256_file(path: &Path) -> Result<(u64, String), String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 { break }
+        total = total.saturating_add(n as u64);
+        if total > MAX_PACKAGE_BYTES { return Err("size".into()) }
+        hasher.update(&buf[..n]);
+    }
+    let hex = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((total, hex))
+}
+
+fn parse_sha256sums(body: &[u8]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let text = String::from_utf8_lossy(body);
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') { continue }
+        let Some(split) = t.find(char::is_whitespace) else { continue };
+        let Some(hash) = normalize_sha256(&t[..split]) else { continue };
+        let rest = t[split..].trim_start();
+        let name = rest.strip_prefix('*').unwrap_or(rest).trim();
+        let name = name.strip_prefix("./").unwrap_or(name);
+        if is_safe_filename(name) {
+            out.insert(name.to_string(), hash);
+        }
+    }
+    out
+}
+
+fn lookup_sha256(sums: &HashMap<String, String>, name: &str) -> Option<String> {
+    sums.get(name).cloned().or_else(|| sums.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()))
+}
+
+fn is_test_loopback_url(url: &str) -> bool {
+    !url.chars().any(char::is_whitespace)
+        && ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+            .iter()
+            .any(|p| url.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)))
+}
+
+fn is_valid_github_asset_url(url: &str, testing: bool) -> bool {
+    is_repo_asset_url(url) || (testing && is_test_loopback_url(url))
+}
+
+fn is_self_update_asset_for(name: &str, platform: &str) -> bool {
+    if !is_safe_filename(name) { return false }
+    let lower = name.to_ascii_lowercase();
+    let plat_lower = platform.to_ascii_lowercase();
+    if lower.starts_with("dsym-") || lower.contains(".pdb") || !lower.contains(&plat_lower) { return false }
+    if plat_lower.starts_with("macos") {
+        lower.ends_with(".zip")
+    } else if plat_lower.starts_with("windows") {
+        lower.ends_with("-setup.exe") || lower.ends_with("-portable.zip") || lower.ends_with(".exe")
+    } else {
+        false
+    }
+}
+
+fn is_windows_portable_runtime() -> bool {
+    #[cfg(target_os = "windows")]
+    { !std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("unins000.exe").is_file())).unwrap_or(false) }
+    #[cfg(not(target_os = "windows"))]
+    { false }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_team_allowed(mine: Option<&str>, new_team: Option<&str>, signed_manifest: bool, has_override: bool) -> bool {
+    match mine {
+        Some(m) => new_team == Some(m),
+        None => !signed_manifest || has_override,
+    }
 }
 
 fn is_github_release_endpoint(url: &str) -> bool {
@@ -663,7 +939,42 @@ fn fetch_github_release_from(endpoint: &str, platform: Option<&str>, current: &s
     if status == 404 {
         crate::logging::write("update check: no published GitHub releases yet (404)");
     }
-    parse_github_release(status, &body, current, platform)
+    let mut outcome = parse_github_release_with(status, &body, current, platform, is_windows_portable_runtime(), testing)?;
+    if let CheckOutcome::Release(ref mut m) = outcome
+        && m.sha256.is_empty()
+        && let Some(plat) = platform
+        && is_self_update_asset_for(&m.asset_name, plat)
+        && let Ok(rel) = serde_json::from_slice::<GitHubRelease>(&body)
+    {
+        if let Some(sums) = rel.assets.iter().find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt") && is_valid_github_asset_url(&a.browser_download_url, testing)) {
+            match curl_status_for(&["-H", &ua, "--max-time", "20", &sums.browser_download_url], testing) {
+                Ok((200, sums_body)) => {
+                    let table = parse_sha256sums(&sums_body);
+                    if let Some(hash) = lookup_sha256(&table, &m.asset_name) {
+                        m.sha256 = hash;
+                    }
+                }
+                Ok((code, _)) => crate::logging::write(&format!("update check: SHA256SUMS.txt returned HTTP {code}")),
+                Err(e) => crate::logging::write(&format!("update check: could not fetch SHA256SUMS.txt: {e}")),
+            }
+        }
+        let sidecar = format!("{}.sha256", m.asset_name);
+        if m.sha256.is_empty()
+            && let Some(sum) = rel.assets.iter().find(|a| a.name.eq_ignore_ascii_case(&sidecar) && is_valid_github_asset_url(&a.browser_download_url, testing))
+        {
+            match curl_status_for(&["-H", &ua, "--max-time", "20", &sum.browser_download_url], testing) {
+                Ok((200, sum_body)) => {
+                    let table = parse_sha256sums(&sum_body);
+                    if let Some(hash) = lookup_sha256(&table, &m.asset_name).or_else(|| normalize_sha256(&String::from_utf8_lossy(&sum_body))) {
+                        m.sha256 = hash;
+                    }
+                }
+                Ok((code, _)) => crate::logging::write(&format!("update check: {sidecar} returned HTTP {code}")),
+                Err(e) => crate::logging::write(&format!("update check: could not fetch {sidecar}: {e}")),
+            }
+        }
+    }
+    Ok(outcome)
 }
 
 fn is_repo_release_url(url: &str) -> bool {
@@ -678,20 +989,29 @@ fn is_repo_asset_url(url: &str) -> bool {
         && url.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
 }
 
-fn select_github_asset<'a>(assets: &'a [GitHubAsset], version: &str, platform: Option<&str>) -> Option<(&'a str, &'a str)> {
+fn select_github_asset_for<'a>(assets: &'a [GitHubAsset], version: &str, platform: Option<&str>, windows_portable: bool, testing: bool) -> Option<&'a GitHubAsset> {
     let platform = platform?;
-    let valid = |a: &&GitHubAsset| is_repo_asset_url(&a.browser_download_url) && !a.name.is_empty();
+    let valid = |a: &&GitHubAsset| is_valid_github_asset_url(&a.browser_download_url, testing) && is_safe_filename(&a.name);
     let exact: [String; 2] = if platform.starts_with("windows") {
-        [format!("oh-my-notes-{version}-{platform}-setup.exe"), format!("oh-my-notes-{version}-{platform}-portable.zip")]
+        if windows_portable {
+            [format!("oh-my-notes-{version}-{platform}-portable.zip"), format!("oh-my-notes-{version}-{platform}-setup.exe")]
+        } else {
+            [format!("oh-my-notes-{version}-{platform}-setup.exe"), format!("oh-my-notes-{version}-{platform}-portable.zip")]
+        }
     } else {
-        [format!("oh-my-notes-{version}-{platform}.dmg"), format!("oh-my-notes-{version}-{platform}.zip")]
+        [format!("oh-my-notes-{version}-{platform}.zip"), format!("oh-my-notes-{version}-{platform}.dmg")]
     };
     for want in &exact {
         if let Some(a) = assets.iter().find(|a| valid(a) && a.name.eq_ignore_ascii_case(want)) {
-            return Some((a.name.as_str(), a.browser_download_url.as_str()));
+            return Some(a);
         }
     }
-    let suffixes: &[&str] = if platform.starts_with("windows") { &["-setup.exe", ".exe", ".zip"] } else { &[".dmg", ".zip"] };
+    let suffixes: &[&str] = if platform.starts_with("windows") {
+        if windows_portable { &["-portable.zip", ".zip", "-setup.exe", ".exe"] }
+        else { &["-setup.exe", ".exe", "-portable.zip", ".zip"] }
+    } else {
+        &[".zip", ".dmg"]
+    };
     let plat_lower = platform.to_ascii_lowercase();
     for suffix in suffixes {
         if let Some(a) = assets.iter().find(|a| {
@@ -699,7 +1019,7 @@ fn select_github_asset<'a>(assets: &'a [GitHubAsset], version: &str, platform: O
             let lower = a.name.to_ascii_lowercase();
             !lower.starts_with("dsym-") && !lower.contains(".pdb") && lower.contains(&plat_lower) && lower.ends_with(suffix)
         }) {
-            return Some((a.name.as_str(), a.browser_download_url.as_str()));
+            return Some(a);
         }
     }
     None
@@ -730,7 +1050,12 @@ fn extract_release_notes(body: Option<&str>) -> String {
     out
 }
 
+#[cfg(test)]
 fn parse_github_release(status: u16, body: &[u8], current: &str, platform: Option<&str>) -> Result<CheckOutcome, Error> {
+    parse_github_release_with(status, body, current, platform, false, false)
+}
+
+fn parse_github_release_with(status: u16, body: &[u8], current: &str, platform: Option<&str>, windows_portable: bool, testing: bool) -> Result<CheckOutcome, Error> {
     if status == 404 { return Ok(CheckOutcome::Current) }
     if matches!(status, 403 | 429) {
         return Err(Error::Failed(crate::settings::tr(
@@ -746,14 +1071,40 @@ fn parse_github_release(status: u16, body: &[u8], current: &str, platform: Optio
     if rel.draft || rel.prerelease { return Ok(CheckOutcome::Current) }
     let tag = rel.tag_name.trim();
     let version = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
-    if version.is_empty() || !newer(version, current) { return Ok(CheckOutcome::Current) }
+    if !is_safe_version(version) || !newer(version, current) { return Ok(CheckOutcome::Current) }
     let release_url = if is_repo_release_url(&rel.html_url) { rel.html_url } else { RELEASES_LATEST_URL.to_string() };
-    let (asset_name, download_url) = match select_github_asset(&rel.assets, version, platform) {
-        Some((name, url)) => (name.to_string(), url.to_string()),
-        None => (String::new(), release_url.clone()),
-    };
     let notes = extract_release_notes(rel.body.as_deref());
-    Ok(CheckOutcome::Release(Manifest::release_link(version.to_string(), download_url, release_url, asset_name, notes)))
+    match select_github_asset_for(&rel.assets, version, platform, windows_portable, testing) {
+        Some(asset) => {
+            let sha256 = asset.digest.as_deref().and_then(normalize_sha256).unwrap_or_default();
+            Ok(CheckOutcome::Release(Manifest::github_package(
+                version.to_string(),
+                asset.browser_download_url.clone(),
+                asset.size,
+                sha256,
+                release_url,
+                asset.name.clone(),
+                notes,
+            )))
+        }
+        None => Ok(CheckOutcome::Release(Manifest::release_link(
+            version.to_string(),
+            release_url.clone(),
+            release_url,
+            String::new(),
+            notes,
+        ))),
+    }
+}
+
+fn validate_github_package(m: &Manifest, platform: &str, testing: bool) -> Result<(), String> {
+    let bad = |what: &str| Err(format!("{}: {what}", crate::settings::tr("更新信息无效", "Invalid update information")));
+    if !is_safe_version(&m.version) { return bad("version") }
+    if !is_safe_filename(&m.asset_name) || !is_self_update_asset_for(&m.asset_name, platform) { return bad("asset") }
+    if !is_valid_github_asset_url(&m.url, testing) { return bad("url") }
+    if m.size > MAX_PACKAGE_BYTES { return bad("size") }
+    if normalize_sha256(&m.sha256).is_none() { return bad("sha256") }
+    Ok(())
 }
 
 fn read_manifest(platform: &str) -> Result<Manifest, String> {
@@ -817,16 +1168,29 @@ fn verified(file: &Path, m: &Manifest, name: &str, key: &minisign_verify::Public
     std::fs::metadata(file).is_ok_and(|d| d.len() == m.size) && std::fs::read(file).is_ok_and(|b| signed(&b, &m.signature, name, key))
 }
 
+fn verified_github(file: &Path, m: &Manifest) -> bool {
+    let Some(want) = normalize_sha256(&m.sha256) else { return false };
+    let Ok((len, got)) = sha256_file(file) else { return false };
+    len > 0 && len <= MAX_PACKAGE_BYTES && (m.size == 0 || len == m.size) && got == want
+}
+
 fn fetch_package(m: &Manifest) -> Result<PathBuf, String> { stage(m, true) }
 
 fn stage(m: &Manifest, download: bool) -> Result<PathBuf, String> {
     let platform = platform().ok_or("platform")?;
-    let name = package_name(&m.version, platform);
+    let testing = override_url().is_some() || cfg!(test);
+    let name = m.download_file_name(platform);
     let dir = updates_dir().join(&m.version);
     private_dir(&updates_dir())?;
     let failed = |what: &str| format!("{}: {what}", crate::settings::tr("更新包校验失败", "The update package failed verification"));
-    let key = public_key().ok_or_else(|| failed("key"))?;
-    let file = stage_package(m, &dir, &name, &key, download)?;
+    let file = if m.is_signed_manifest() {
+        validate(m, platform, testing)?;
+        let key = public_key().ok_or_else(|| failed("key"))?;
+        stage_package(m, &dir, &name, &key, download)?
+    } else {
+        validate_github_package(m, platform, testing)?;
+        stage_github_package(m, &dir, &name, download)?
+    };
     let discard = || { let _ = std::fs::remove_file(&file); let _ = std::fs::remove_file(dir.join("manifest.json")); };
     #[cfg(target_os = "macos")]
     {
@@ -834,10 +1198,15 @@ fn stage(m: &Manifest, download: bool) -> Result<PathBuf, String> {
         let _ = std::fs::remove_dir_all(&unpacked);
         let app = (|| {
             run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&file).arg(&unpacked)).map_err(|e| failed(&e))?;
-            let app = [unpacked.join("Oh My Notes.app"), unpacked.join("Oh My Note.app")].into_iter().find(|p| p.is_dir()).ok_or_else(|| failed("bundle"))?;
+            let app = [unpacked.join("Oh My Notes.app"), unpacked.join("Oh My Note.app")]
+                .into_iter()
+                .find(|p| is_valid_macos_bundle(p))
+                .ok_or_else(|| failed("bundle"))?;
             run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&app)).map_err(|_| failed("codesign"))?;
             let mine = app_bundle().and_then(|a| team(&a));
-            if team(&app) != mine || mine.is_none() && override_url().is_none() { return Err(failed("team")) }
+            if !macos_team_allowed(mine.as_deref(), team(&app).as_deref(), m.is_signed_manifest(), override_url().is_some()) {
+                return Err(failed("team"));
+            }
             warm(&app.join("Contents/MacOS/oh_my_notes"));
             Ok(app)
         })();
@@ -845,7 +1214,62 @@ fn stage(m: &Manifest, download: bool) -> Result<PathBuf, String> {
         app
     }
     #[cfg(target_os = "windows")]
-    { let _ = discard; unpack_setup(&file, &dir, &m.version); Ok(file) }
+    {
+        if name.to_ascii_lowercase().ends_with(".zip") {
+            let unpacked = unpack_portable_zip(&file, &dir);
+            if unpacked.is_err() { discard(); }
+            unpacked
+        } else {
+            let _ = discard;
+            unpack_setup(&file, &dir, &m.version);
+            Ok(file)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    { let _ = discard; Ok(file) }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system_tar() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root).join("System32").join("tar.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("tar.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn unpack_portable_zip(zip: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let failed = |what: &str| format!("{}: {what}", crate::settings::tr("更新包校验失败", "The update package failed verification"));
+    let dest = dir.join(format!("portable-{}", fdl_core::vfs::process_id()));
+    let _ = std::fs::remove_dir_all(&dest);
+    std::fs::create_dir_all(&dest).map_err(|e| failed(&e.to_string()))?;
+    let tar_ok = command(windows_system_tar())
+        .arg("-xf").arg(zip).arg("-C").arg(&dest)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
+        .output()
+        .is_ok_and(|o| o.status.success())
+        && dest.join("oh_my_notes.exe").is_file();
+    if !tar_ok {
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).map_err(|e| failed(&e.to_string()))?;
+        let ps_ok = command("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Expand-Archive -LiteralPath $env:OMN_UPDATE_ZIP -DestinationPath $env:OMN_UPDATE_DEST -Force"])
+            .env("OMN_UPDATE_ZIP", zip)
+            .env("OMN_UPDATE_DEST", &dest)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
+            .output()
+            .is_ok_and(|o| o.status.success())
+            && dest.join("oh_my_notes.exe").is_file();
+        if !ps_ok {
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(failed("portable"));
+        }
+    }
+    warm(&dest.join("oh_my_notes.exe"));
+    Ok(dest)
 }
 
 #[cfg(target_os = "windows")]
@@ -903,10 +1327,34 @@ fn stage_package(m: &Manifest, dir: &Path, name: &str, key: &minisign_verify::Pu
     Ok(file)
 }
 
+fn stage_github_package(m: &Manifest, dir: &Path, name: &str, download: bool) -> Result<PathBuf, String> {
+    private_dir(dir)?;
+    let file = dir.join(name);
+    if !verified_github(&file, m) {
+        let _ = std::fs::remove_file(&file);
+        if !download {
+            let _ = std::fs::remove_file(dir.join("manifest.json"));
+            return Err(format!("{}: staged", crate::settings::tr("更新包校验失败", "The update package failed verification")));
+        }
+        let part = dir.join(part_name(name));
+        let got = download_verified_github(m, &part);
+        if got.is_err() { let _ = std::fs::remove_file(&part); }
+        got?;
+        if let Err(e) = std::fs::rename(&part, &file) {
+            let _ = std::fs::remove_file(&part);
+            if !verified_github(&file, m) { return Err(e.to_string()) }
+        }
+    }
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec(m).unwrap_or_default()).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 fn staged() -> Option<(Manifest, PathBuf)> {
     let platform = platform()?;
     let m = newest_staged(&updates_dir(), env!("CARGO_PKG_VERSION"))?;
-    validate(&m, platform, override_url().is_some()).ok()?;
+    let testing = override_url().is_some() || cfg!(test);
+    if m.is_signed_manifest() { validate(&m, platform, testing).ok()?; }
+    else { validate_github_package(&m, platform, testing).ok()?; }
     stage(&m, false).ok().map(|path| (m, path))
 }
 
@@ -929,7 +1377,7 @@ fn tidy_in(root: &Path, current: &str, alive: impl Fn(u32) -> bool) {
         let Ok(files) = std::fs::read_dir(&path) else { continue };
         for f in files.flatten() {
             let n = f.file_name().to_string_lossy().into_owned();
-            let owner = n.rsplit_once("-").and_then(|(head, pid)| (head == "app" || head.ends_with(".part")).then(|| pid.parse::<u32>().ok()).flatten());
+            let owner = n.rsplit_once("-").and_then(|(head, pid)| (head == "app" || head == "portable" || head.ends_with(".part")).then(|| pid.parse::<u32>().ok()).flatten());
             let gone = match owner { Some(pid) => !alive(pid), None => !stays };
             if gone { let _ = if f.path().is_dir() { std::fs::remove_dir_all(f.path()) } else { std::fs::remove_file(f.path()) }; }
         }
@@ -956,6 +1404,28 @@ fn download_verified(m: &Manifest, name: &str, key: &minisign_verify::PublicKey,
         curl_to(&args, &|| std::fs::File::create(part).map(Stdio::from).map_err(|e| e.to_string()))?;
         let bytes = std::fs::read(part).map_err(|e| e.to_string())?;
         match wrong(&bytes) { None => return Ok(()), Some(w) => what = w }
+    }
+    Err(format!("{} ({what})", crate::settings::tr("下载到的安装包和预期不一致，可能是网络缓存造成的。可以到官网下载最新版直接安装。", "The downloaded update doesn't match what was expected, possibly because of a network cache. You can download the latest version from the website and install it directly.")))
+}
+
+fn download_verified_github(m: &Manifest, part: &Path) -> Result<(), String> {
+    let want = normalize_sha256(&m.sha256).ok_or_else(|| format!("{}: sha256", crate::settings::tr("更新信息无效", "Invalid update information")))?;
+    let ua = format!("User-Agent: Oh-My-Notes/{}", env!("CARGO_PKG_VERSION"));
+    let mut what = "";
+    for fresh in [false, true] {
+        let url = if fresh { uncached(&m.url) } else { m.url.clone() };
+        let mut args = vec!["-H", ua.as_str()];
+        if fresh { args.extend_from_slice(NO_CACHE); }
+        args.extend_from_slice(&["--max-time", "900", &url]);
+        curl_to(&args, &|| std::fs::File::create(part).map(Stdio::from).map_err(|e| e.to_string()))?;
+        match sha256_file(part) {
+            Ok((len, got)) => {
+                if len == 0 || len > MAX_PACKAGE_BYTES || (m.size > 0 && len != m.size) { what = "size"; }
+                else if got != want { what = "sha256"; }
+                else { return Ok(()) }
+            }
+            Err(_) => what = "size",
+        }
     }
     Err(format!("{} ({what})", crate::settings::tr("下载到的安装包和预期不一致，可能是网络缓存造成的。可以到官网下载最新版直接安装。", "The downloaded update doesn't match what was expected, possibly because of a network cache. You can download the latest version from the website and install it directly.")))
 }
@@ -1130,8 +1600,8 @@ const SWAP: &str = r#"pid=$1 app=$2 new=$3 old=$4 dest=$5
 shift 5
 read -r _
 while kill -0 "$pid" 2>/dev/null; do sleep 0.01; done
-if mv "$app" "$old"; then
-  if mv "$new" "$dest"; then rm -rf "$old"; else mv "$old" "$app"; dest=$app; fi
+if [ -d "$new" ] && mv "$app" "$old"; then
+  if mv "$new" "$dest"; then rm -rf "$old"; else rm -rf "$dest"; mv "$old" "$app"; dest=$app; fi
 else dest=$app; fi
 /usr/bin/open -n "$@" "$dest""#;
 
@@ -1155,41 +1625,115 @@ fn relaunch_args() -> Vec<String> {
     args
 }
 
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+fn missing_staged_payload_error() -> String {
+    crate::settings::tr(
+        "已下载的更新文件不存在或已失效，请重新检查更新",
+        "The downloaded update files are missing or no longer valid. Check for updates again.",
+    ).into()
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(m) = std::fs::metadata(path) else { return false };
+    if !m.is_file() || m.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn is_valid_macos_bundle(path: &Path) -> bool {
+    path.is_dir()
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        && is_executable_file(&path.join("Contents/MacOS/oh_my_notes"))
+        && is_non_empty_file(&path.join("Contents/Info.plist"))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn validate_macos_staged_bundle(new: &Path) -> Result<(), InstallStartError> {
+    if is_valid_macos_bundle(new) {
+        return Ok(());
+    }
+    Err(InstallStartError::MissingPayload(missing_staged_payload_error()))
+}
+
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsStagedPayload {
+    Installer,
+    PortableDir,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn validate_windows_staged_payload(path: &Path) -> Result<WindowsStagedPayload, InstallStartError> {
+    if path.is_dir() {
+        if std::fs::metadata(path.join("oh_my_notes.exe")).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Ok(WindowsStagedPayload::PortableDir);
+        }
+    } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return Ok(WindowsStagedPayload::Installer);
+    }
+    Err(InstallStartError::MissingPayload(missing_staged_payload_error()))
+}
+
 #[cfg(target_os = "macos")]
-fn start_installer(new: &Path) -> Result<(), String> {
+fn start_installer(new: &Path) -> Result<(), InstallStartError> {
     use std::os::unix::process::CommandExt;
-    let app = app_bundle().ok_or_else(|| crate::settings::tr("找不到正在运行的应用", "Could not find the running app").to_string())?;
-    let parent = app.parent().ok_or("parent")?;
+    validate_macos_staged_bundle(new)?;
+    let app = app_bundle().ok_or_else(|| InstallStartError::Other(crate::settings::tr("找不到正在运行的应用", "Could not find the running app").to_string()))?;
+    let parent = app.parent().ok_or_else(|| InstallStartError::Other("parent".into()))?;
     if app.to_string_lossy().contains("/AppTranslocation/") {
-        return Err(crate::settings::tr("请先把 Oh My Notes 移到「应用程序」文件夹，再更新", "Move Oh My Notes to the Applications folder first, then update").into());
+        return Err(InstallStartError::Other(crate::settings::tr("请先把 Oh My Notes 移到「应用程序」文件夹，再更新", "Move Oh My Notes to the Applications folder first, then update").into()));
     }
     let probe = parent.join(format!(".oh-my-notes-update-{}", fdl_core::vfs::process_id()));
     if let Err(e) = std::fs::create_dir(&probe) {
         if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem {
-            return Err(crate::settings::tr("Oh My Notes 正在安装盘里运行。请先把它拖到「应用程序」文件夹，从那里打开后再更新", "Oh My Notes is running from the installer disk image. Drag it to the Applications folder, open it from there, then update").into());
+            return Err(InstallStartError::Other(crate::settings::tr("Oh My Notes 正在安装盘里运行。请先把它拖到「应用程序」文件夹，从那里打开后再更新", "Oh My Notes is running from the installer disk image. Drag it to the Applications folder, open it from there, then update").into()));
         }
-        return Err(crate::localized_format!("没有写入 {} 的权限，请从网站下载新版本", "No permission to write to {}. Download the new version from the website instead.", parent.display()));
+        return Err(InstallStartError::Other(crate::localized_format!("没有写入 {} 的权限，请从网站下载新版本", "No permission to write to {}. Download the new version from the website instead.", parent.display())));
     }
     let _ = std::fs::remove_dir(&probe);
     let old = parent.join(format!(".oh-my-notes-old-{}.app", fdl_core::vfs::process_id()));
     let env = relaunch_args();
     Command::new("/bin/sh").arg("-c").arg(SWAP).arg("sh")
         .arg(fdl_core::vfs::process_id().to_string()).arg(&app).arg(new).arg(&old).arg(&app).args(env)
-        .stdin(exit_pipe()?).stdout(Stdio::null()).stderr(Stdio::null())
-        .process_group(0).spawn().map(drop).map_err(|e| e.to_string())
+        .stdin(exit_pipe().map_err(InstallStartError::Other)?).stdout(Stdio::null()).stderr(Stdio::null())
+        .process_group(0).spawn().map(drop).map_err(|e| InstallStartError::Other(e.to_string()))
 }
 
 #[cfg(target_os = "windows")]
-fn start_installer(setup: &Path) -> Result<(), String> {
-    let dir = setup.parent().ok_or("parent")?;
+fn start_installer(path: &Path) -> Result<(), InstallStartError> {
+    let kind = validate_windows_staged_payload(path)?;
+    let dir = path.parent().ok_or_else(|| InstallStartError::Other("parent".into()))?;
     let version = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let exe = std::env::current_exe().map_err(|e| InstallStartError::Other(e.to_string()))?;
+    let app = exe.parent().ok_or_else(|| InstallStartError::Other("app".into()))?;
+    if kind == WindowsStagedPayload::PortableDir {
+        return command(&exe).arg("--update-swap").arg(fdl_core::vfs::process_id().to_string()).arg("").arg(path).arg(app).arg(&version)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().map(drop).map_err(|e| InstallStartError::Other(e.to_string()));
+    }
     let swap = fdl_core::app_dirs::env_var("OH_MY_NOTES_UPDATE_SWAP", "OH_MY_NOTE_UPDATE_SWAP").is_none_or(|v| v != "0");
     let files = if swap && dir.join("files.ok").is_file() && dir.join("files").is_dir() { dir.join("files") } else { PathBuf::new() };
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let app = exe.parent().ok_or("app")?;
-    command(&exe).arg("--update-swap").arg(fdl_core::vfs::process_id().to_string()).arg(setup).arg(&files).arg(app).arg(&version)
+    command(&exe).arg("--update-swap").arg(fdl_core::vfs::process_id().to_string()).arg(path).arg(&files).arg(app).arg(&version)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().map(drop).map_err(|e| e.to_string())
+        .spawn().map(drop).map_err(|e| InstallStartError::Other(e.to_string()))
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -1226,25 +1770,197 @@ fn swap_files_with_rollback(files: &Path, app: &Path, old: &Path, names: &[std::
     Ok(())
 }
 
+#[cfg(any(test, target_os = "windows"))]
+fn validate_portable_swap_inputs(files: &Path, app: &Path) -> Result<Vec<std::ffi::OsString>, String> {
+    if files.as_os_str().is_empty() || !files.join("oh_my_notes.exe").is_file() {
+        return Err("missing portable executable".into());
+    }
+    let keep_portable_marker = app.join("portable.txt").exists();
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(files).map_err(|e| e.to_string())?.flatten() {
+        let name = entry.file_name();
+        let lossy = name.to_string_lossy();
+        if lossy.starts_with(".update-old-") || lossy.starts_with(".update-stage-") {
+            return Err("unexpected staging entry".into());
+        }
+        if !keep_portable_marker && lossy.eq_ignore_ascii_case("portable.txt") {
+            continue;
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn copy_entry_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_entry_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(src, dst)?;
+        Ok(())
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn swap_portable_files_with_rollback_mode(
+    files: &Path,
+    app: &Path,
+    old: &Path,
+    names: &[std::ffi::OsString],
+    force_copy: bool,
+) -> std::io::Result<()> {
+    let suffix = old
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(".update-old-"))
+        .unwrap_or("tmp");
+    let stage = app.join(format!(".update-stage-{suffix}"));
+    let (mut moved, mut placed): (Vec<&std::ffi::OsString>, Vec<(&std::ffi::OsString, bool)>) = (vec![], vec![]);
+    let result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(old)?;
+        for n in names {
+            let src = files.join(n);
+            let dst = app.join(n);
+            if dst.exists() {
+                std::fs::rename(&dst, old.join(n))?;
+                moved.push(n);
+            }
+            let copied = if force_copy {
+                std::fs::create_dir_all(&stage)?;
+                let staged = stage.join(n);
+                copy_entry_recursive(&src, &staged)?;
+                std::fs::rename(&staged, &dst)?;
+                true
+            } else {
+                match std::fs::rename(&src, &dst) {
+                    Ok(()) => false,
+                    Err(_) if src.exists() => {
+                        std::fs::create_dir_all(&stage)?;
+                        let staged = stage.join(n);
+                        copy_entry_recursive(&src, &staged)?;
+                        std::fs::rename(&staged, &dst)?;
+                        true
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            placed.push((n, copied));
+        }
+        let _ = std::fs::remove_dir_all(&stage);
+        Ok(())
+    })();
+    if let Err(e) = result {
+        for (n, copied) in placed.into_iter().rev() {
+            if copied {
+                let _ = remove_entry(&app.join(n));
+            } else {
+                let _ = std::fs::rename(app.join(n), files.join(n));
+            }
+        }
+        for n in moved.into_iter().rev() {
+            let _ = std::fs::rename(old.join(n), app.join(n));
+        }
+        let _ = std::fs::remove_dir_all(&stage);
+        let _ = std::fs::remove_dir_all(old);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn swap_portable_files_with_rollback(files: &Path, app: &Path, old: &Path, names: &[std::ffi::OsString]) -> std::io::Result<()> {
+    swap_portable_files_with_rollback_mode(files, app, old, names, false)
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn run_installer_or_relaunch(
+    spawn_installer: impl FnOnce() -> std::io::Result<()>,
+    relaunch_existing: impl FnOnce() -> std::io::Result<()>,
+    mut log: impl FnMut(&str),
+) -> i32 {
+    match spawn_installer() {
+        Ok(()) => 0,
+        Err(e) => {
+            log(&format!("the installer did not start: {e}"));
+            if let Err(re) = relaunch_existing() {
+                log(&format!("the existing version did not restart: {re}"));
+            }
+            1
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn swap_main(args: &[std::ffi::OsString]) -> i32 {
     let [pid, setup, files, app, version] = args else { return 2 };
     let pid: u32 = pid.to_string_lossy().parse().unwrap_or(0);
     let (setup, files, app, version) = (PathBuf::from(setup), PathBuf::from(files), PathBuf::from(app), version.to_string_lossy().into_owned());
     let note = |m: &str| crate::logging::append(&format!("update: {m}"));
-    let installer = || { if let Err(e) = command(&setup).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/UPDATE=1"]).spawn() { note(&format!("the installer did not start: {e}")) } };
+    if setup.as_os_str().is_empty() {
+        let names = validate_portable_swap_inputs(&files, &app);
+        wait_exit(pid);
+        let names = match names {
+            Ok(names) => names,
+            Err(why) => {
+                note(&format!("portable swap skipped ({why})"));
+                if let Err(re) = Command::new(app.join("oh_my_notes.exe")).current_dir(&app).spawn() {
+                    note(&format!("the existing version did not restart: {re}"));
+                }
+                return 1;
+            }
+        };
+        let t = std::time::Instant::now();
+        let old = app.join(format!(".update-old-{pid}"));
+        if let Err(e) = swap_portable_files_with_rollback(&files, &app, &old, &names) {
+            note(&format!("portable swap failed ({e})"));
+            if let Err(re) = Command::new(app.join("oh_my_notes.exe")).current_dir(&app).spawn() {
+                note(&format!("the existing version did not restart: {re}"));
+            }
+            return 1;
+        }
+        if let Err(e) = Command::new(app.join("oh_my_notes.exe")).current_dir(&app).spawn() { note(&format!("the new version did not start: {e}")) }
+        let swapped = t.elapsed().as_millis();
+        let _ = std::fs::remove_dir_all(&files);
+        note(&format!("portable {version} moved in and started in {swapped} ms"));
+        return 0;
+    }
+    let installer = || {
+        run_installer_or_relaunch(
+            || command(&setup).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/UPDATE=1"]).spawn().map(drop),
+            || Command::new(app.join("oh_my_notes.exe")).current_dir(&app).spawn().map(drop),
+            note,
+        )
+    };
     let names = validate_swap_inputs(&files, &app);
     wait_exit(pid);
     let names = match names {
         Ok(names) => names,
-        Err(why) => { if !why.is_empty() { note(&format!("not moving the new files in ({why}); running the installer")) } installer(); return 0 }
+        Err(why) => {
+            if !why.is_empty() { note(&format!("not moving the new files in ({why}); running the installer")) }
+            return installer();
+        }
     };
     let t = std::time::Instant::now();
     let old = app.join(format!(".update-old-{pid}"));
     if let Err(e) = swap_files_with_rollback(&files, &app, &old, &names) {
         note(&format!("moving the new files in failed ({e}); running the installer"));
-        installer();
-        return 0
+        return installer();
     }
     if let Err(e) = Command::new(app.join("oh_my_notes.exe")).current_dir(&app).spawn() { note(&format!("the new version did not start: {e}")) }
     let swapped = t.elapsed().as_millis();
@@ -1295,7 +2011,8 @@ fn tidy_moved_aside() {
     let Some(app) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else { return };
     let Ok(entries) = std::fs::read_dir(&app) else { return };
     for e in entries.flatten() {
-        if !e.file_name().to_string_lossy().starts_with(".update-old-") { continue }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(".update-old-") && !name.starts_with(".update-stage-") { continue }
         for _ in 0..120 {
             if std::fs::remove_dir_all(e.path()).is_ok() || !e.path().exists() { break }
             std::thread::sleep(Duration::from_millis(500));
@@ -1317,7 +2034,7 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
 
     fn manifest(version: &str, url: &str, comment: &str) -> Manifest {
         let signature = TEST_SIG.replace("trusted comment: oh-my-notes-0.2.0-macos-arm64.zip", &format!("trusted comment: {comment}"));
-        Manifest { version: version.into(), url: url.into(), size: 11, signature, release_url: String::new(), asset_name: String::new(), notes: String::new() }
+        Manifest { version: version.into(), url: url.into(), size: 11, signature, sha256: String::new(), release_url: String::new(), asset_name: String::new(), notes: String::new() }
     }
 
     #[test]
@@ -1550,8 +2267,8 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
             ]
         }).to_string();
         for (plat, expected_name) in [
-            ("macos-arm64", "oh-my-notes-0.0.2-macos-arm64.dmg"),
-            ("macos-x86_64", "oh-my-notes-0.0.2-macos-x86_64.dmg"),
+            ("macos-arm64", "oh-my-notes-0.0.2-macos-arm64.zip"),
+            ("macos-x86_64", "oh-my-notes-0.0.2-macos-x86_64.zip"),
             ("windows-x64", "oh-my-notes-0.0.2-windows-x64-setup.exe"),
             ("windows-arm64", "oh-my-notes-0.0.2-windows-arm64-setup.exe"),
         ] {
@@ -1566,6 +2283,19 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
             assert!(m.is_release_link());
             assert!(m.has_direct_asset());
         }
+
+        let dmg_only = serde_json::json!({
+            "tag_name": "v0.0.2",
+            "html_url": "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.2",
+            "assets": [
+                { "name": "oh-my-notes-0.0.2-macos-arm64.dmg", "browser_download_url": "https://github.com/retvyn/oh-my-notes/releases/download/v0.0.2/oh-my-notes-0.0.2-macos-arm64.dmg" }
+            ]
+        }).to_string();
+        let Ok(CheckOutcome::Release(mac_dmg)) = parse_github_release(200, dmg_only.as_bytes(), "0.0.1", Some("macos-arm64")) else {
+            panic!("expected mac dmg fallback");
+        };
+        assert_eq!(mac_dmg.asset_name, "oh-my-notes-0.0.2-macos-arm64.dmg");
+        assert!(mac_dmg.is_release_link() && !mac_dmg.can_self_update_for(Some("macos-arm64")));
 
         let archive_fallback = serde_json::json!({
             "tag_name": "v0.0.2",
@@ -1634,8 +2364,237 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
         let rel_manifest = Manifest::release_link("0.0.2".into(), RELEASES_LATEST_URL.into(), RELEASES_LATEST_URL.into(), String::new(), String::new());
         assert!(rel_manifest.is_release_link());
         assert_eq!(rel_manifest.release_page_url(), RELEASES_LATEST_URL);
-        let signed_manifest = Manifest { version: "0.0.2".into(), url: RELEASES_URL.into(), size: 100, signature: "sig".into(), release_url: String::new(), asset_name: String::new(), notes: String::new() };
+        let signed_manifest = Manifest { version: "0.0.2".into(), url: RELEASES_URL.into(), size: 100, signature: "sig".into(), sha256: String::new(), release_url: String::new(), asset_name: String::new(), notes: String::new() };
         assert!(!signed_manifest.is_release_link());
+    }
+
+    #[test]
+    fn github_self_update_checksums_auto_download_policy_and_portable_swap() {
+        use sha2::Digest;
+        use std::io::{BufRead, Write};
+        use super::{
+            CheckOutcome, fetch_github_release_from, lookup_sha256, macos_team_allowed, normalize_sha256,
+            parse_github_release_with, parse_sha256sums, should_auto_download, stage_github_package,
+            swap_portable_files_with_rollback, swap_portable_files_with_rollback_mode, validate_github_package,
+            validate_portable_swap_inputs, verified_github,
+        };
+
+        let payload = b"oh-my-notes-github-package-payload";
+        let hash: String = sha2::Sha256::digest(payload).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(normalize_sha256(&format!("SHA256:{}", hash.to_ascii_uppercase())), Some(hash.clone()));
+        assert_eq!(normalize_sha256("sha256:short"), None);
+        assert_eq!(normalize_sha256(&"z".repeat(64)), None);
+
+        let sums_text = format!(
+            "# release checksums\n{}  oh-my-notes-0.0.10-macos-arm64.zip\r\n{} *./oh-my-notes-0.0.10-windows-x64-portable.zip\n{}  ../evil.zip\n",
+            hash.to_ascii_uppercase(),
+            hash,
+            hash
+        );
+        let sums = parse_sha256sums(sums_text.as_bytes());
+        assert_eq!(lookup_sha256(&sums, "oh-my-notes-0.0.10-macos-arm64.zip"), Some(hash.clone()));
+        assert_eq!(lookup_sha256(&sums, "OH-MY-NOTES-0.0.10-WINDOWS-X64-PORTABLE.ZIP"), Some(hash.clone()));
+        assert_eq!(lookup_sha256(&sums, "../evil.zip"), None);
+
+        assert!(macos_team_allowed(Some("TEAM1"), Some("TEAM1"), true, false));
+        assert!(!macos_team_allowed(Some("TEAM1"), Some("TEAM2"), false, false));
+        assert!(!macos_team_allowed(Some("TEAM1"), None, false, false));
+        assert!(!macos_team_allowed(None, None, true, false));
+        assert!(macos_team_allowed(None, None, true, true));
+        assert!(macos_team_allowed(None, None, false, false));
+        assert!(macos_team_allowed(None, Some("TEAM1"), false, false));
+
+        let pkg_manifest = Manifest::github_package(
+            "0.0.10".into(),
+            "https://github.com/retvyn/oh-my-notes/releases/download/v0.0.10/oh-my-notes-0.0.10-macos-arm64.zip".into(),
+            payload.len() as u64,
+            hash.clone(),
+            "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.10".into(),
+            "oh-my-notes-0.0.10-macos-arm64.zip".into(),
+            "Bug fixes".into(),
+        );
+        assert!(pkg_manifest.can_self_update_for(Some("macos-arm64")));
+        assert!(!pkg_manifest.can_self_update_for(Some("windows-x64")));
+        assert!(!pkg_manifest.is_release_link() && pkg_manifest.has_direct_asset());
+        assert!(should_auto_download(&CheckOutcome::Release(pkg_manifest.clone()), false, true, Some("macos-arm64")));
+        assert!(!should_auto_download(&CheckOutcome::Release(pkg_manifest.clone()), false, false, Some("macos-arm64")));
+        assert!(should_auto_download(&CheckOutcome::Release(pkg_manifest.clone()), true, true, Some("macos-arm64")));
+        assert!(!should_auto_download(&CheckOutcome::Release(pkg_manifest.clone()), true, false, Some("macos-arm64")));
+        let signed_m = manifest("0.2.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "oh-my-notes-0.2.0-macos-arm64.zip");
+        assert!(should_auto_download(&CheckOutcome::Manifest(signed_m.clone()), false, true, Some("macos-arm64")));
+        assert!(!should_auto_download(&CheckOutcome::Manifest(signed_m.clone()), false, false, Some("macos-arm64")));
+        assert!(should_auto_download(&CheckOutcome::Manifest(signed_m.clone()), true, true, Some("macos-arm64")));
+        assert!(!should_auto_download(&CheckOutcome::Manifest(signed_m), true, false, Some("macos-arm64")));
+        let dmg_manifest = Manifest::github_package(
+            "0.0.10".into(),
+            "https://github.com/retvyn/oh-my-notes/releases/download/v0.0.10/oh-my-notes-0.0.10-macos-arm64.dmg".into(),
+            payload.len() as u64,
+            hash.clone(),
+            "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.10".into(),
+            "oh-my-notes-0.0.10-macos-arm64.dmg".into(),
+            String::new(),
+        );
+        assert!(!dmg_manifest.can_self_update_for(Some("macos-arm64")));
+        assert!(!should_auto_download(&CheckOutcome::Release(dmg_manifest), false, true, Some("macos-arm64")));
+
+        let win_release = serde_json::json!({
+            "tag_name": "v0.0.10",
+            "html_url": "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.10",
+            "assets": [
+                { "name": "oh-my-notes-0.0.10-windows-x64-setup.exe", "size": 100, "digest": format!("sha256:{hash}"), "browser_download_url": "https://github.com/retvyn/oh-my-notes/releases/download/v0.0.10/oh-my-notes-0.0.10-windows-x64-setup.exe" },
+                { "name": "oh-my-notes-0.0.10-windows-x64-portable.zip", "size": 90, "digest": format!("sha256:{hash}"), "browser_download_url": "https://github.com/retvyn/oh-my-notes/releases/download/v0.0.10/oh-my-notes-0.0.10-windows-x64-portable.zip" }
+            ]
+        }).to_string();
+        let Ok(CheckOutcome::Release(win_inst)) = parse_github_release_with(200, win_release.as_bytes(), "0.0.9", Some("windows-x64"), false, false) else { panic!("win installed") };
+        let Ok(CheckOutcome::Release(win_port)) = parse_github_release_with(200, win_release.as_bytes(), "0.0.9", Some("windows-x64"), true, false) else { panic!("win portable") };
+        assert_eq!(win_inst.asset_name, "oh-my-notes-0.0.10-windows-x64-setup.exe");
+        assert_eq!(win_port.asset_name, "oh-my-notes-0.0.10-windows-x64-portable.zip");
+        assert!(win_inst.can_self_update_for(Some("windows-x64")) && win_port.can_self_update_for(Some("windows-x64")));
+        assert_eq!(win_port.download_file_name("windows-x64"), "oh-my-notes-0.0.10-windows-x64-portable.zip");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asset_url = format!("{base}/oh-my-notes-0.0.10-macos-arm64.zip");
+        let sums_url = format!("{base}/SHA256SUMS.txt");
+        let release_json = serde_json::json!({
+            "tag_name": "v0.0.10",
+            "html_url": "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.10",
+            "body": "In-app self update",
+            "assets": [
+                { "name": "SHA256SUMS.txt", "size": 120, "browser_download_url": sums_url },
+                { "name": "oh-my-notes-0.0.10-macos-arm64.zip", "size": payload.len(), "browser_download_url": asset_url }
+            ]
+        }).to_string();
+        let sums_body = format!("{hash}  oh-my-notes-0.0.10-macos-arm64.zip\n");
+        let server = std::thread::spawn(move || {
+            let responses: Vec<Vec<u8>> = vec![
+                release_json.into_bytes(),
+                sums_body.into_bytes(),
+                b"stale-bad-payload".to_vec(),
+                payload.to_vec(),
+                b"still-corrupt-12345678901234567890".to_vec(),
+                b"still-corrupt-12345678901234567890".to_vec(),
+            ];
+            for body in responses {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break }
+                }
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                conn.write_all(&body).unwrap();
+            }
+        });
+        let got = fetch_github_release_from(&format!("{base}/releases/latest"), Some("macos-arm64"), "0.0.9", true).unwrap();
+        let CheckOutcome::Release(fetched) = got else { panic!("expected github release") };
+        assert_eq!(fetched.sha256, hash);
+        assert!(fetched.can_self_update_for(Some("macos-arm64")));
+        assert_eq!(validate_github_package(&fetched, "macos-arm64", true), Ok(()));
+        assert!(validate_github_package(&fetched, "macos-arm64", false).is_err());
+
+        let root = temp();
+        let dir = root.join(&fetched.version);
+        let staged_file = stage_github_package(&fetched, &dir, &fetched.asset_name, true).unwrap();
+        assert!(verified_github(&staged_file, &fetched));
+        assert_eq!(newest_staged(&root, "0.0.9"), Some(fetched.clone()));
+        assert_eq!(stage_github_package(&fetched, &dir, &fetched.asset_name, false), Ok(staged_file.clone()));
+        std::fs::write(&staged_file, b"tampered").unwrap();
+        assert!(stage_github_package(&fetched, &dir, &fetched.asset_name, false).is_err());
+        assert!(!staged_file.exists() && !dir.join("manifest.json").exists());
+
+        let corrupt_err = stage_github_package(&fetched, &dir, &fetched.asset_name, true).unwrap_err();
+        assert!(corrupt_err.ends_with("(sha256)"), "got {corrupt_err}");
+        server.join().unwrap();
+
+        let bad_ver = Manifest::github_package("../0.0.10".into(), pkg_manifest.url.clone(), 10, hash.clone(), String::new(), pkg_manifest.asset_name.clone(), String::new());
+        assert!(validate_github_package(&bad_ver, "macos-arm64", true).is_err());
+        let bad_name = Manifest::github_package("0.0.10".into(), pkg_manifest.url.clone(), 10, hash.clone(), String::new(), "../oh-my-notes-0.0.10-macos-arm64.zip".into(), String::new());
+        assert!(validate_github_package(&bad_name, "macos-arm64", true).is_err());
+
+        let sidecar_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sidecar_base = format!("http://{}", sidecar_listener.local_addr().unwrap());
+        let sidecar_rel = serde_json::json!({
+            "tag_name": "v0.0.10",
+            "html_url": "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.10",
+            "assets": [
+                { "name": "oh-my-notes-0.0.10-macos-arm64.zip", "size": payload.len(), "browser_download_url": format!("{sidecar_base}/oh-my-notes-0.0.10-macos-arm64.zip") },
+                { "name": "oh-my-notes-0.0.10-macos-arm64.zip.sha256", "size": 100, "browser_download_url": format!("{sidecar_base}/oh-my-notes-0.0.10-macos-arm64.zip.sha256") }
+            ]
+        }).to_string();
+        let sidecar_sum = format!("{hash}  oh-my-notes-0.0.10-macos-arm64.zip\n");
+        let sidecar_server = std::thread::spawn(move || {
+            for body in [sidecar_rel.into_bytes(), sidecar_sum.into_bytes()] {
+                let (mut conn, _) = sidecar_listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break }
+                }
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                conn.write_all(&body).unwrap();
+            }
+        });
+        let CheckOutcome::Release(sidecar_fetched) = fetch_github_release_from(&format!("{sidecar_base}/releases/latest"), Some("macos-arm64"), "0.0.9", true).unwrap() else { panic!("expected sidecar release") };
+        assert_eq!(sidecar_fetched.sha256, hash);
+        assert!(sidecar_fetched.can_self_update_for(Some("macos-arm64")));
+        sidecar_server.join().unwrap();
+
+        let proot = temp();
+        let (papp, pfiles) = (proot.join("portable-app"), proot.join("portable-new"));
+        std::fs::create_dir_all(papp.join("user-notes")).unwrap();
+        std::fs::write(papp.join("user-notes/keep.md"), b"important").unwrap();
+        std::fs::write(papp.join("oh_my_notes.exe"), b"old-portable").unwrap();
+        std::fs::create_dir_all(&pfiles).unwrap();
+        assert!(validate_portable_swap_inputs(&pfiles, &papp).is_err());
+        std::fs::write(pfiles.join("oh_my_notes.exe"), b"new-portable").unwrap();
+        std::fs::write(pfiles.join("new.dll"), b"added-dll").unwrap();
+        std::fs::write(pfiles.join("portable.txt"), b"marker").unwrap();
+        let pnames = validate_portable_swap_inputs(&pfiles, &papp).unwrap();
+        assert!(pnames.iter().all(|n| !n.to_string_lossy().eq_ignore_ascii_case("portable.txt")));
+        let mut bad_pnames = pnames.clone();
+        bad_pnames.push(std::ffi::OsString::from("does-not-exist.dll"));
+        let pold = papp.join(".update-old-99");
+        assert!(swap_portable_files_with_rollback(&pfiles, &papp, &pold, &bad_pnames).is_err());
+        assert_eq!(std::fs::read(papp.join("oh_my_notes.exe")).unwrap(), b"old-portable");
+        assert!(!papp.join("new.dll").exists() && !pold.exists());
+        swap_portable_files_with_rollback(&pfiles, &papp, &pold, &pnames).unwrap();
+        assert_eq!(std::fs::read(papp.join("oh_my_notes.exe")).unwrap(), b"new-portable");
+        assert_eq!(std::fs::read(papp.join("new.dll")).unwrap(), b"added-dll");
+        assert!(!papp.join("portable.txt").exists());
+        assert_eq!(std::fs::read(papp.join("user-notes/keep.md")).unwrap(), b"important");
+        assert_eq!(std::fs::read(pold.join("oh_my_notes.exe")).unwrap(), b"old-portable");
+
+        let xroot = temp();
+        let (xapp, xfiles) = (xroot.join("portable-xapp"), xroot.join("portable-xnew"));
+        std::fs::create_dir_all(&xapp).unwrap();
+        std::fs::create_dir_all(&xfiles).unwrap();
+        std::fs::write(xapp.join("oh_my_notes.exe"), b"old-x").unwrap();
+        std::fs::write(xapp.join("portable.txt"), b"old-marker").unwrap();
+        std::fs::write(xfiles.join("oh_my_notes.exe"), b"new-x").unwrap();
+        std::fs::write(xfiles.join("portable.txt"), b"new-marker").unwrap();
+        let xnames = validate_portable_swap_inputs(&xfiles, &xapp).unwrap();
+        assert!(xnames.iter().any(|n| n.to_string_lossy().eq_ignore_ascii_case("portable.txt")));
+        let mut bad_xnames = xnames.clone();
+        bad_xnames.push(std::ffi::OsString::from("missing-x.dll"));
+        let xold = xapp.join(".update-old-100");
+        assert!(swap_portable_files_with_rollback_mode(&xfiles, &xapp, &xold, &bad_xnames, true).is_err());
+        assert_eq!(std::fs::read(xapp.join("oh_my_notes.exe")).unwrap(), b"old-x");
+        assert_eq!(std::fs::read(xfiles.join("oh_my_notes.exe")).unwrap(), b"new-x");
+        assert!(!xold.exists() && !xapp.join(".update-stage-100").exists());
+        swap_portable_files_with_rollback_mode(&xfiles, &xapp, &xold, &xnames, true).unwrap();
+        assert_eq!(std::fs::read(xapp.join("oh_my_notes.exe")).unwrap(), b"new-x");
+        assert_eq!(std::fs::read(xapp.join("portable.txt")).unwrap(), b"new-marker");
+        assert_eq!(std::fs::read(xold.join("oh_my_notes.exe")).unwrap(), b"old-x");
+        assert!(!xapp.join(".update-stage-100").exists());
+
+        let ptidy = temp();
+        std::fs::create_dir_all(ptidy.join("0.0.10/portable-55")).unwrap();
+        std::fs::write(ptidy.join("0.0.10/portable-55/oh_my_notes.exe"), b"dead").unwrap();
+        std::fs::create_dir_all(ptidy.join("0.0.10/portable-56")).unwrap();
+        std::fs::write(ptidy.join("0.0.10/portable-56/oh_my_notes.exe"), b"live").unwrap();
+        tidy_in(&ptidy, "0.0.9", |pid| pid == 56);
+        assert!(!ptidy.join("0.0.10/portable-55").exists() && ptidy.join("0.0.10/portable-56/oh_my_notes.exe").is_file());
     }
 
     #[test]
@@ -1692,5 +2651,162 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
         let dead_url = format!("http://{}/repos/retvyn/oh-my-notes/releases/latest", closed.local_addr().unwrap());
         drop(closed);
         assert!(matches!(fetch_github_release_from(&dead_url, Some("macos-arm64"), "0.0.1", true), Err(Error::Failed(_))));
+    }
+
+    #[test]
+    fn staged_payload_validation_and_windows_installer_relaunch_guard() {
+        use super::{
+            Forced, ForcedRetryAction, InstallStartError, WindowsStagedPayload,
+            apply_install_start_failure, decide_forced_retry, run_installer_or_relaunch,
+            validate_macos_staged_bundle, validate_windows_staged_payload,
+        };
+
+        let root = temp();
+        let make_exec = |p: &std::path::Path| {
+            let _ = p;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+
+        let missing_app = root.join("missing.app");
+        assert!(matches!(validate_macos_staged_bundle(&missing_app), Err(InstallStartError::MissingPayload(_))));
+
+        let file_not_bundle = root.join("not-a-dir.app");
+        std::fs::write(&file_not_bundle, b"x").unwrap();
+        assert!(matches!(validate_macos_staged_bundle(&file_not_bundle), Err(InstallStartError::MissingPayload(_))));
+
+        let non_app_dir = root.join("Oh My Notes");
+        std::fs::create_dir_all(non_app_dir.join("Contents/MacOS")).unwrap();
+        std::fs::write(non_app_dir.join("Contents/MacOS/oh_my_notes"), b"bin").unwrap();
+        make_exec(&non_app_dir.join("Contents/MacOS/oh_my_notes"));
+        std::fs::write(non_app_dir.join("Contents/Info.plist"), b"plist").unwrap();
+        assert!(matches!(validate_macos_staged_bundle(&non_app_dir), Err(InstallStartError::MissingPayload(_))));
+
+        let app = root.join("Oh My Notes.app");
+        let app_exe = app.join("Contents/MacOS/oh_my_notes");
+        let app_plist = app.join("Contents/Info.plist");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        assert!(validate_macos_staged_bundle(&app).is_err());
+        std::fs::write(&app_plist, b"plist").unwrap();
+        assert!(validate_macos_staged_bundle(&app).is_err());
+        std::fs::create_dir_all(&app_exe).unwrap();
+        assert!(validate_macos_staged_bundle(&app).is_err());
+        std::fs::remove_dir_all(&app_exe).unwrap();
+        std::fs::write(&app_exe, b"").unwrap();
+        make_exec(&app_exe);
+        assert!(validate_macos_staged_bundle(&app).is_err());
+        std::fs::write(&app_exe, b"bin").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&app_exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(validate_macos_staged_bundle(&app).is_err());
+        }
+        make_exec(&app_exe);
+        assert_eq!(validate_macos_staged_bundle(&app), Ok(()));
+        std::fs::write(&app_plist, b"").unwrap();
+        assert!(validate_macos_staged_bundle(&app).is_err());
+        std::fs::remove_file(&app_plist).unwrap();
+        assert!(validate_macos_staged_bundle(&app).is_err());
+        std::fs::write(&app_plist, b"plist").unwrap();
+        assert_eq!(validate_macos_staged_bundle(&app), Ok(()));
+        #[cfg(target_os = "macos")]
+        {
+            let err = super::start_installer(&app).unwrap_err();
+            assert!(!err.is_missing_payload());
+        }
+        std::fs::remove_dir_all(&app).unwrap();
+        assert!(validate_macos_staged_bundle(&app).is_err());
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(super::start_installer(&app), Err(InstallStartError::MissingPayload(super::missing_staged_payload_error())));
+        }
+
+        let missing_win = root.join("oh-my-notes-0.0.10-windows-x64-setup.exe");
+        assert!(validate_windows_staged_payload(&missing_win).is_err());
+        let non_exe = root.join("oh-my-notes-0.0.10-windows-x64-portable.zip");
+        std::fs::write(&non_exe, b"zip").unwrap();
+        assert!(validate_windows_staged_payload(&non_exe).is_err());
+        std::fs::write(&missing_win, b"").unwrap();
+        assert!(validate_windows_staged_payload(&missing_win).is_err());
+        std::fs::write(&missing_win, b"setup").unwrap();
+        assert_eq!(validate_windows_staged_payload(&missing_win), Ok(WindowsStagedPayload::Installer));
+        let upper_exe = root.join("SETUP.EXE");
+        std::fs::write(&upper_exe, b"setup").unwrap();
+        assert_eq!(validate_windows_staged_payload(&upper_exe), Ok(WindowsStagedPayload::Installer));
+        std::fs::remove_file(&missing_win).unwrap();
+        assert!(validate_windows_staged_payload(&missing_win).is_err());
+
+        let portable = root.join("portable-123");
+        std::fs::create_dir_all(&portable).unwrap();
+        assert!(validate_windows_staged_payload(&portable).is_err());
+        std::fs::create_dir_all(portable.join("oh_my_notes.exe")).unwrap();
+        assert!(validate_windows_staged_payload(&portable).is_err());
+        std::fs::remove_dir_all(portable.join("oh_my_notes.exe")).unwrap();
+        std::fs::write(portable.join("oh_my_notes.exe"), b"").unwrap();
+        assert!(validate_windows_staged_payload(&portable).is_err());
+        std::fs::write(portable.join("oh_my_notes.exe"), b"exe").unwrap();
+        assert_eq!(validate_windows_staged_payload(&portable), Ok(WindowsStagedPayload::PortableDir));
+        std::fs::remove_dir_all(&portable).unwrap();
+        assert!(validate_windows_staged_payload(&portable).is_err());
+
+        let m = manifest("0.2.0", "https://downloads.ohmynotes.example/v0.2.0/oh-my-notes-0.2.0-macos-arm64.zip", "oh-my-notes-0.2.0-macos-arm64.zip");
+        let missing_err = InstallStartError::MissingPayload("missing".into());
+        let perm_err = InstallStartError::Other("no permission".into());
+
+        let mut st = State::Ready(m.clone(), root.join("gone.app"));
+        let mut forced = Forced { min: "0.2.0".into(), message_zh: String::new(), message_en: String::new(), error: None };
+        assert!(apply_install_start_failure(&mut st, Some(&mut forced), &missing_err));
+        assert_eq!(st, State::Failed("missing".into()));
+        assert_eq!(forced.error.as_deref(), Some("missing"));
+        assert_eq!(decide_forced_retry(&st, false), ForcedRetryAction::RecheckAndDownload);
+
+        let mut st_perm = State::Ready(m.clone(), root.join("ok.app"));
+        let mut forced_perm = Forced { min: "0.2.0".into(), message_zh: String::new(), message_en: String::new(), error: None };
+        assert!(!apply_install_start_failure(&mut st_perm, Some(&mut forced_perm), &perm_err));
+        assert!(matches!(st_perm, State::Ready(..)));
+        assert_eq!(forced_perm.error.as_deref(), Some("no permission"));
+        assert_eq!(decide_forced_retry(&st_perm, true), ForcedRetryAction::Install);
+        assert_eq!(decide_forced_retry(&st_perm, false), ForcedRetryAction::RecheckAndDownload);
+
+        let mut st_normal = State::Ready(m, root.join("gone.app"));
+        assert!(apply_install_start_failure(&mut st_normal, None, &missing_err));
+        assert_eq!(st_normal, State::Failed("missing".into()));
+
+        let mut logs = Vec::new();
+        let mut relaunched = false;
+        let rc = run_installer_or_relaunch(
+            || Ok(()),
+            || { relaunched = true; Ok(()) },
+            |m| logs.push(m.to_string()),
+        );
+        assert_eq!(rc, 0);
+        assert!(!relaunched && logs.is_empty());
+
+        let mut logs = Vec::new();
+        let mut relaunched = false;
+        let rc = run_installer_or_relaunch(
+            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing setup")),
+            || { relaunched = true; Ok(()) },
+            |m| logs.push(m.to_string()),
+        );
+        assert_eq!(rc, 1);
+        assert!(relaunched);
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("the installer did not start"));
+
+        let mut logs = Vec::new();
+        let rc = run_installer_or_relaunch(
+            || Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "blocked")),
+            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing exe")),
+            |m| logs.push(m.to_string()),
+        );
+        assert_eq!(rc, 1);
+        assert_eq!(logs.len(), 2);
+        assert!(logs[0].contains("the installer did not start"));
+        assert!(logs[1].contains("the existing version did not restart"));
     }
 }

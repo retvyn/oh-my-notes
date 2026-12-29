@@ -158,19 +158,18 @@ impl Workspace {
     }
 
     pub fn toggle_outline(&mut self, cx: &mut Context<Self>) {
-        if self.view != crate::app::View::Doc { return }
+        let Some(ed) = self.editor.clone() else { return };
+        if !can_workspace_toggle_outline(self.view, self.focus_mode.on(), ed.read(cx).outline_toggleable()) {
+            return;
+        }
         self.land_markdown_rest(cx);
-        let (Some(id), Some(ed)) = (self.current.clone(), self.editor.clone()) else { return };
         let next = !ed.read(cx).cat_pinned;
         ed.update(cx, |e, cx| {
             e.cat_pinned = next;
             e.hover = None;
             cx.notify();
         });
-        if let Some(e) = self.entries.edit().iter_mut().find(|e| e.id == id) {
-            e.meta.catalogue_closed = !next;
-        }
-        let _ = self.store.update_meta(&id, |m| m.catalogue_closed = !next);
+        self.record_outline_pinned(next);
         cx.notify();
     }
 
@@ -270,4 +269,24 @@ impl Workspace {
         )
     }
 
+}
+
+fn can_workspace_toggle_outline(view: crate::app::View, focus_mode: bool, editor_toggleable: bool) -> bool {
+    view == crate::app::View::Doc && !focus_mode && editor_toggleable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_workspace_toggle_outline;
+    use crate::app::View;
+
+    #[test]
+    fn workspace_toggle_outline_requires_doc_view_unfocused_and_toggleable_editor() {
+        assert!(can_workspace_toggle_outline(View::Doc, false, true));
+        assert!(!can_workspace_toggle_outline(View::Doc, false, false));
+        assert!(!can_workspace_toggle_outline(View::Doc, true, true));
+        for view in [View::Default, View::Folder, View::Trash, View::Settings] {
+            assert!(!can_workspace_toggle_outline(view, false, true), "{view:?}");
+        }
+    }
 }

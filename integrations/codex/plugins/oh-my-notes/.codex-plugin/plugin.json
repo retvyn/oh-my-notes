@@ -1,6 +1,6 @@
 {
   "name": "oh-my-notes",
-  "version": "0.0.9",
+  "version": "0.0.10",
   "description": "Read, search, and edit your local Oh My Notes library (documents, databases, and boards) via the omn and omn_run MCP tools.",
   "mcpServers": "./.mcp.json",
   "interface": {

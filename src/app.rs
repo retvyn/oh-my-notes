@@ -271,14 +271,22 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 pub fn quit(cx: &mut App) {
+    quit_after(cx, quit, |_| true);
+}
+
+pub fn quit_for_update(cx: &mut App, before_quit: impl FnOnce(&mut App) -> bool) {
+    quit_after(cx, crate::update::install, before_quit);
+}
+
+fn quit_after(cx: &mut App, retry: fn(&mut App), before_quit: impl FnOnce(&mut App) -> bool) {
     crate::devtools::mark("quit");
     let ready = cx
         .windows()
         .into_iter()
         .filter_map(|w| w.downcast::<Workspace>())
-        .map(|w| w.update(cx, |ws, window, cx| { ws.save_tabs(); ws.save_all_before(window, cx, |_, _, cx| cx.defer(quit)) }).unwrap_or(false))
+        .map(|w| w.update(cx, |ws, window, cx| { ws.save_tabs(); ws.save_all_before(window, cx, move |_, _, cx| cx.defer(retry)) }).unwrap_or(false))
         .fold(true, |ready, saved| ready & saved);
-    if ready {
+    if ready && before_quit(cx) {
         if let Some(store) = cx.try_global::<SharedStore>() {
             store.key_cache().lock_all();
         }
@@ -725,7 +733,7 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             crate::quick_note::persist(cx);
             this.update(cx, |w, cx| {
-                w.cancel_shortcut_recording(cx); w.remember_scrolls(cx); w.flush_view_state(); w.save_place(cx);
+                w.prepare_window_close(cx);
                 let saved = w.save_all_before(window, cx, |w, window, cx| { w.drop_blank_quick_note(cx); w.forget_on_close(window, cx); window.remove_window() });
                 if saved { w.drop_blank_quick_note(cx); w.forget_on_close(window, cx); }
                 saved
@@ -1204,24 +1212,28 @@ impl Workspace {
         let meta = self.entries.iter().find(|e| e.id == id).map(|e| e.meta.clone());
         let modified = meta.as_ref().map_or_else(crate::time::now, |m| m.modified);
         let width = meta.as_ref().and_then(|m| m.width);
-        let pinned = meta.as_ref().is_some_and(|m| !m.catalogue_closed);
+        let pinned = crate::settings::outline_initial_pinned();
         let doc_path = self.store.file_path(id);
         let html_path = meta.as_ref().filter(|m| m.html()).and_then(|_| doc_path.clone());
         let embed_self_path = doc_path.clone();
         let doc_dir = doc_path.and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        let has_md_rest = md_rest.is_some();
+        let board_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Board);
+        let table_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Table || m.obsidian_base());
         let editor = cx.new(|cx| {
             let mut e = Editor::new(doc, modified, width, window, cx);
-            e.cat_pinned = pinned;
+            e.cat_pinned = pinned && !board_file && !table_file;
+            e.loading_more = has_md_rest;
             e.markdown = meta.as_ref().is_some_and(|m| m.markdown);
             e.core.markdown = e.markdown;
-            e.board_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Board);
+            e.board_file = board_file;
             e.doc_id = id.to_string();
             e.doc_dir = doc_dir;
             e.set_embed_self_path(embed_self_path);
             if e.markdown {
                 e.tight_blocks = crate::editor::tight_markdown_blocks(&e.core.doc.blocks, &md_gaps);
             }
-            e.table_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Table || m.obsidian_base());
+            e.table_file = table_file;
             e.html_file = html_path;
             e.locked = locked;
             if let Some(m) = &meta {
@@ -1248,9 +1260,33 @@ impl Workspace {
         }
         let top = self.store.scroll_top(id);
         let caret = self.saved_caret(id);
-        editor.update(cx, |e, _| { e.restore_top = top; if let Some(c) = caret { e.put_caret(c) } });
+        editor.update(cx, |e, _| { e.set_restore_top(top); if let Some(c) = caret { e.put_caret(c) } });
         self.editor_sub = Some(cx.subscribe_in(&editor, window, |this, ed, ev: &EditorEvent, window, cx| match ev {
             EditorEvent::LibraryChanged | EditorEvent::NoteSaved(_) => this.library_event(ev, cx),
+            EditorEvent::Catalogue(pinned) => {
+                let doc_id = if this.editor.as_ref() == Some(ed) {
+                    this.current.clone()
+                } else {
+                    let id = ed.read(cx).doc_id.clone();
+                    (!id.is_empty()).then_some(id)
+                };
+                this.record_outline_pinned_for(doc_id.as_deref(), *pinned);
+            }
+            EditorEvent::ScrollSettled => {
+                if this.editor.as_ref() == Some(ed) {
+                    this.remember_scroll(cx);
+                    this.note_place(cx);
+                } else {
+                    let (id, top) = {
+                        let e = ed.read(cx);
+                        (e.doc_id.clone(), e.scroll_top())
+                    };
+                    if !id.is_empty() {
+                        this.store.remember_scroll(&id, top);
+                        this.schedule_view_state(cx);
+                    }
+                }
+            }
             _ if this.editor.as_ref() != Some(ed) => {}
             EditorEvent::Changed => {
                 let rejected = this.editor.clone().is_some_and(|ed| ed.update(cx, |e, cx| e.reject_read_only_edit(cx)));
@@ -1295,14 +1331,6 @@ impl Workspace {
             }
             EditorEvent::CloudPick(record, keep) => { let (r, k) = (record.clone(), *keep); cx.defer_in(window, move |w, _, cx| w.resolve_conflict(r, k, cx)); }
             EditorEvent::Leave | EditorEvent::Dismiss => cx.defer_in(window, |this, window, cx| { this.dismiss_active_view(window, cx); }),
-            EditorEvent::Catalogue(pinned) => {
-                if let Some(id) = this.current.clone() {
-                    if let Some(e) = this.entries.edit().iter_mut().find(|e| e.id == id) {
-                        e.meta.catalogue_closed = !pinned;
-                    }
-                    let _ = this.store.set_catalogue(&id, *pinned);
-                }
-            }
             EditorEvent::OpenAiSettings => this.open_settings(crate::settings::Page::Agents, cx),
             EditorEvent::LockedEdit => {
                 if let Some(id) = this.current.clone()
@@ -1382,8 +1410,16 @@ impl Workspace {
         self.quick_made = self.current.clone().map(|id| (id, title));
     }
 
+    fn prepare_window_close(&mut self, cx: &mut Context<Self>) {
+        self.cancel_shortcut_recording(cx);
+        self.remember_scrolls(cx);
+        self.flush_view_state();
+        self.save_place(cx);
+    }
+
     pub(crate) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::quick_note::persist(cx);
+        self.prepare_window_close(cx);
         if self.save_all_before(window, cx, |w, window, cx| { w.drop_blank_quick_note(cx); w.forget_on_close(window, cx); window.remove_window() }) { self.drop_blank_quick_note(cx); self.forget_on_close(window, cx); window.remove_window(); }
     }
 
@@ -2145,6 +2181,21 @@ impl Workspace {
         });
     }
 
+    pub(crate) fn record_outline_pinned(&mut self, pinned: bool) {
+        let id = self.current.clone();
+        self.record_outline_pinned_for(id.as_deref(), pinned);
+    }
+
+    fn record_outline_pinned_for(&mut self, doc_id: Option<&str>, pinned: bool) {
+        crate::settings::remember_outline_open(pinned);
+        if let Some(id) = doc_id {
+            if let Some(e) = self.entries.edit().iter_mut().find(|e| e.id == id) {
+                e.meta.catalogue_closed = !pinned;
+            }
+            let _ = self.store.set_catalogue(id, pinned);
+        }
+    }
+
     pub(crate) fn remember_scroll(&mut self, cx: &mut Context<Self>) {
         let (Some(id), Some(editor)) = (self.current.clone(), self.editor.clone()) else { return };
         let top = editor.read(cx).scroll_top();
@@ -2307,15 +2358,19 @@ impl Workspace {
         Some(map)
     }
 
-    fn adopt_external(&mut self, id: &str, doc: crate::model::Document, cx: &mut Context<Self>) {
-        if self.markdown_rest.as_ref().is_some_and(|p| self.store.same_file(&p.id, id)) {
-            self.markdown_rest = None;
+    fn drop_markdown_rest(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.markdown_rest.as_ref().is_some_and(|p| self.store.same_file(&p.id, id))
+            && let Some(p) = self.markdown_rest.take()
+        {
+            p.editor.update(cx, |e, _| e.loading_more = false);
         }
+    }
+
+    fn adopt_external(&mut self, id: &str, doc: crate::model::Document, cx: &mut Context<Self>) {
+        self.drop_markdown_rest(id, cx);
         let core = crate::editor::core::Core::new(doc);
         let install = |w: &mut Self, cx: &mut Context<Self>| {
-            if w.markdown_rest.as_ref().is_some_and(|p| w.store.same_file(&p.id, id)) {
-                w.markdown_rest = None;
-            }
+            w.drop_markdown_rest(id, cx);
             if let Some(p) = &mut w.preview { p.core = core.clone(); }
             else if let Some(ed) = &w.editor { ed.update(cx, |e, cx| e.receive_markdown(&core, cx)); }
             w.save_task = None;
@@ -2358,7 +2413,7 @@ impl Workspace {
             if peer.read(cx).current.as_deref().is_some_and(|c| self.store.same_file(c, id)) {
                 peer.update(cx, install);
             } else if peer.read(cx).markdown_rest.as_ref().is_some_and(|p| self.store.same_file(&p.id, id)) {
-                peer.update(cx, |w, _| { w.markdown_rest = None; });
+                peer.update(cx, |w, cx| w.drop_markdown_rest(id, cx));
             }
         }
         let mut parked = self.parked_editors(id);
@@ -3873,6 +3928,14 @@ impl Workspace {
 
     fn land_markdown_rest_in(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(pending) = self.markdown_rest.take() else { return };
+        let clear_loading = |ed: &Entity<Editor>, cx: &mut Context<Self>| {
+            ed.update(cx, |e, cx| {
+                if e.loading_more {
+                    e.loading_more = false;
+                    cx.notify();
+                }
+            });
+        };
         let taken = {
             let (lock, cvar) = &*pending.slot;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3881,9 +3944,10 @@ impl Workspace {
             }
             guard.take().flatten()
         };
-        let Some((whole_doc, whole_gaps)) = taken else { return };
-        let Ok(whole_doc) = self.store.finish_markdown_rest(&pending.id, whole_doc) else { return };
+        let Some((whole_doc, whole_gaps)) = taken else { clear_loading(&pending.editor, cx); return };
+        let Ok(whole_doc) = self.store.finish_markdown_rest(&pending.id, whole_doc) else { clear_loading(&pending.editor, cx); return };
         if self.current.as_deref() != Some(pending.id.as_str()) || self.editor.as_ref() != Some(&pending.editor) {
+            clear_loading(&pending.editor, cx);
             return;
         }
         match plan_markdown_rest(whole_doc.blocks.len(), pending.first_blocks, self.unsaved) {
@@ -3891,6 +3955,7 @@ impl Workspace {
                 let tail: Vec<_> = whole_doc.blocks.into_iter().skip(pending.first_blocks).collect();
                 let tail_gaps: Vec<usize> = whole_gaps.into_iter().skip(pending.first_blocks).collect();
                 pending.editor.update(cx, |e, cx| {
+                    e.loading_more = false;
                     let prefix_len = e.core.doc.blocks.len();
                     e.append_loaded_blocks(tail);
                     if e.markdown {
@@ -3908,12 +3973,15 @@ impl Workspace {
                 let mut core = crate::editor::core::Core::new(whole_doc);
                 core.markdown = true;
                 pending.editor.update(cx, |e, cx| {
+                    e.loading_more = false;
                     e.tight_blocks = crate::editor::tight_markdown_blocks(&core.doc.blocks, &whole_gaps);
                     e.receive_markdown(&core, cx);
                 });
             }
             MarkdownRestPlan::KeepEdited => {
                 pending.editor.update(cx, |e, cx| {
+                    e.loading_more = false;
+                    e.restore_top = None;
                     e.refresh_find(false, cx);
                     cx.notify();
                 });
@@ -3924,10 +3992,8 @@ impl Workspace {
             ed.update(cx, |e, cx| e.receive_markdown(&core, cx));
         }
         for pw in Self::other_workspaces(cx) {
-            let (cur_ed, parked) = pw.update(cx, |w, _| {
-                if w.markdown_rest.as_ref().is_some_and(|p| w.store.same_file(&p.id, &pending.id)) {
-                    w.markdown_rest = None;
-                }
+            let (cur_ed, parked) = pw.update(cx, |w, cx| {
+                w.drop_markdown_rest(&pending.id, cx);
                 let cur = w.editor.clone().filter(|_| w.preview.is_none() && w.current.as_deref().is_some_and(|c| w.store.same_file(c, &pending.id)));
                 (cur, w.parked_editors(&pending.id))
             });

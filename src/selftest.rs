@@ -608,7 +608,7 @@ impl Run {
         }).await.map_err(|e| format!("local github release probe failed: {e}"))?;
         let _ = gh_handle.join();
         let Some(rel) = probed else { return Err("local github release probe did not return newer release".into()) };
-        if rel.version != UPDATE_VERSION || !rel.has_direct_asset() || !rel.asset_name.contains(platform) {
+        if rel.version != UPDATE_VERSION || !rel.has_direct_asset() || !rel.can_self_update_for(Some(platform)) || !rel.asset_name.contains(platform) {
             return Err(format!("unexpected local github release probe result: {rel:?}"));
         }
 
@@ -726,6 +726,7 @@ fn serve_github_release(requests: usize) -> std::io::Result<(String, std::thread
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/repos/retvyn/oh-my-notes/releases/latest", listener.local_addr()?);
+    let digest = format!("sha256:{}", "a".repeat(64));
     let body = serde_json::json!({
         "tag_name": format!("v{UPDATE_VERSION}"),
         "html_url": format!("{}/tag/v{UPDATE_VERSION}", crate::update::RELEASES_URL),
@@ -733,14 +734,14 @@ fn serve_github_release(requests: usize) -> std::io::Result<(String, std::thread
         "draft": false,
         "prerelease": false,
         "assets": [
-            { "name": format!("oh-my-notes-{UPDATE_VERSION}-macos-arm64.dmg"), "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-macos-arm64.dmg", crate::update::RELEASES_URL) },
-            { "name": format!("oh-my-notes-{UPDATE_VERSION}-macos-arm64.zip"), "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-macos-arm64.zip", crate::update::RELEASES_URL) },
-            { "name": format!("oh-my-notes-{UPDATE_VERSION}-macos-x86_64.dmg"), "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-macos-x86_64.dmg", crate::update::RELEASES_URL) },
-            { "name": format!("oh-my-notes-{UPDATE_VERSION}-macos-x86_64.zip"), "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-macos-x86_64.zip", crate::update::RELEASES_URL) },
-            { "name": format!("oh-my-notes-{UPDATE_VERSION}-windows-x64-setup.exe"), "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-windows-x64-setup.exe", crate::update::RELEASES_URL) },
-            { "name": format!("oh-my-notes-{UPDATE_VERSION}-windows-x64-portable.zip"), "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-windows-x64-portable.zip", crate::update::RELEASES_URL) },
-            { "name": format!("oh-my-notes-{UPDATE_VERSION}-windows-arm64-setup.exe"), "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-windows-arm64-setup.exe", crate::update::RELEASES_URL) },
-            { "name": format!("oh-my-notes-{UPDATE_VERSION}-windows-arm64-portable.zip"), "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-windows-arm64-portable.zip", crate::update::RELEASES_URL) }
+            { "name": format!("oh-my-notes-{UPDATE_VERSION}-macos-arm64.dmg"), "size": 12345, "digest": digest, "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-macos-arm64.dmg", crate::update::RELEASES_URL) },
+            { "name": format!("oh-my-notes-{UPDATE_VERSION}-macos-arm64.zip"), "size": 12345, "digest": digest, "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-macos-arm64.zip", crate::update::RELEASES_URL) },
+            { "name": format!("oh-my-notes-{UPDATE_VERSION}-macos-x86_64.dmg"), "size": 12345, "digest": digest, "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-macos-x86_64.dmg", crate::update::RELEASES_URL) },
+            { "name": format!("oh-my-notes-{UPDATE_VERSION}-macos-x86_64.zip"), "size": 12345, "digest": digest, "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-macos-x86_64.zip", crate::update::RELEASES_URL) },
+            { "name": format!("oh-my-notes-{UPDATE_VERSION}-windows-x64-setup.exe"), "size": 12345, "digest": digest, "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-windows-x64-setup.exe", crate::update::RELEASES_URL) },
+            { "name": format!("oh-my-notes-{UPDATE_VERSION}-windows-x64-portable.zip"), "size": 12345, "digest": digest, "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-windows-x64-portable.zip", crate::update::RELEASES_URL) },
+            { "name": format!("oh-my-notes-{UPDATE_VERSION}-windows-arm64-setup.exe"), "size": 12345, "digest": digest, "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-windows-arm64-setup.exe", crate::update::RELEASES_URL) },
+            { "name": format!("oh-my-notes-{UPDATE_VERSION}-windows-arm64-portable.zip"), "size": 12345, "digest": digest, "browser_download_url": format!("{}/download/v{UPDATE_VERSION}/oh-my-notes-{UPDATE_VERSION}-windows-arm64-portable.zip", crate::update::RELEASES_URL) }
         ]
     }).to_string().into_bytes();
     let handle = std::thread::spawn(move || {
@@ -783,8 +784,8 @@ mod tests {
         assert_eq!(crate::update::RELEASES_LATEST_URL, "https://github.com/retvyn/oh-my-notes/releases/latest");
         let (url, handle) = serve_github_release(5).unwrap();
         for (plat, expected_asset) in [
-            ("macos-arm64", format!("oh-my-notes-{UPDATE_VERSION}-macos-arm64.dmg")),
-            ("macos-x86_64", format!("oh-my-notes-{UPDATE_VERSION}-macos-x86_64.dmg")),
+            ("macos-arm64", format!("oh-my-notes-{UPDATE_VERSION}-macos-arm64.zip")),
+            ("macos-x86_64", format!("oh-my-notes-{UPDATE_VERSION}-macos-x86_64.zip")),
             ("windows-x64", format!("oh-my-notes-{UPDATE_VERSION}-windows-x64-setup.exe")),
             ("windows-arm64", format!("oh-my-notes-{UPDATE_VERSION}-windows-arm64-setup.exe")),
         ] {
@@ -792,6 +793,7 @@ mod tests {
             assert_eq!(m.version, UPDATE_VERSION);
             assert_eq!(m.asset_name, expected_asset);
             assert!(m.has_direct_asset());
+            assert!(m.can_self_update_for(Some(plat)));
             assert_eq!(m.notes, "Highlights\n- Local self-test release notes");
         }
         assert_eq!(crate::update::probe_github_release(&url, Some("macos-arm64"), UPDATE_VERSION).unwrap(), None);

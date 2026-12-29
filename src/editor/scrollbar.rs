@@ -59,6 +59,7 @@ impl Editor {
         let sb = self.scrollbar.clone();
         let sb2 = sb.clone();
         let list2 = list.clone();
+        let scrolled = self.user_scrolled.clone();
         canvas(
             move |bounds, window, _| {
                 let (offset, content, view) = list.estimated_scroll_metrics();
@@ -100,9 +101,10 @@ impl Editor {
                 if a > 0. { window.paint_quad(fill(thumb, thumb_tone(tone, a)).corner_radii(px(W / 2.))); }
 
                 window.on_mouse_event({
-                    let (sb, hitbox, list) = (sb.clone(), hitbox.clone(), list2.clone());
+                    let (sb, hitbox, list, scrolled) = (sb.clone(), hitbox.clone(), list2.clone(), scrolled.clone());
                     move |ev: &MouseDownEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left && hitbox.is_hovered(window) {
+                            scrolled.set(true);
                             sb.held.set(Some(Grab { dy: ev.position.y - top, h, f, tries: TRIES, moved: Instant::now(), down: true }));
                             list.set_overdraw(px(0.));
                             cx.stop_propagation();
@@ -111,13 +113,14 @@ impl Editor {
                     }
                 });
                 window.on_mouse_event({
-                    let (sb, hitbox, list) = (sb.clone(), hitbox.clone(), list2.clone());
+                    let (sb, hitbox, list, scrolled) = (sb.clone(), hitbox.clone(), list2.clone(), scrolled.clone());
                     move |ev: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Bubble {
                             return;
                         }
                         match sb.held.get().filter(|g| g.down) {
                             Some(g) if ev.pressed_button == Some(MouseButton::Left) => {
+                                scrolled.set(true);
                                 let travel = (bounds.size.height - px(INSET + ends_for(WINDOW_R)) - g.h).max(px(1.));
                                 let f = ((ev.position.y - g.dy - bounds.top() - px(INSET)) / travel).clamp(0., 1.);
                                 sb.held.set(Some(Grab { f, tries: TRIES, moved: Instant::now(), ..g }));

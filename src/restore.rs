@@ -69,6 +69,15 @@ impl Workspace {
         }));
     }
 
+    pub(crate) fn save_caret_for(&mut self, id: &str, at: Option<[u32; 4]>) {
+        if self.starting() { return }
+        let mut s = self.store.settings();
+        let before = s.carets.clone();
+        remember_caret(&mut s.carets, id, at);
+        if s.carets == before { return }
+        if let Err(e) = self.store.save_settings(&s) { crate::logging::write(&format!("Could not save the window's place: {e:#}")); }
+    }
+
     pub(crate) fn save_place(&mut self, cx: &mut Context<Self>) {
         self.place_task = None;
         if self.starting() { return }

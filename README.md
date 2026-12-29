@@ -49,7 +49,7 @@
 
 - **Plain files, zero lock-in.** Every folder is a real directory on disk (`.md`, `.mdz`, `.xml`, `.excalidraw`, `.sqlite`) — open existing folders in place alongside Obsidian, VS Code, or Git.
 - **Native 120 Hz GPU speed.** Built directly on Rust and [GPUI](https://www.gpui.rs/) with no Electron or WebView — `5.06 ms` P50 typing in a 1M-character note (120 Hz budget: `8.3 ms`).
-- **Private by default.** No account, no hosted cloud, local-only crash logs, optional XChaCha20-Poly1305 document/folder encryption, and zero telemetry — updates, self-hosted sync, AI rewrite, and font downloads stay off until you opt in.
+- **Private by default.** No account, no hosted cloud, local-only crash logs, optional XChaCha20-Poly1305 document/folder encryption, and zero telemetry — self-hosted sync, AI rewrite, and font downloads stay off until you opt in, while in-app GitHub Releases updates can be toggled in Settings and never restart without your confirmation.
 
 ## Features
 
@@ -85,7 +85,7 @@ Embed Excalidraw-compatible whiteboards in any note or save standalone `.excalid
 
 ### Spaces, appearance, and library tools
 
-- **Spaces, tabs & splits:** Color-coded **Spaces** (`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`) with **Global Favorites**, pinned tabs (`⌘T` / `⌘⇧T`), draggable horizontal/vertical splits, multi-window, Always-on-Top, and macOS Quick Notes (`⌥ Space`).
+- **Spaces, tabs, outline & reading position:** Color-coded **Spaces** (`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`) with **Global Favorites**, pinned tabs (`⌘T` / `⌘⇧T`), draggable horizontal/vertical splits, multi-window, Always-on-Top, macOS Quick Notes (`⌥ Space`), **per-document reading position restore** (or clean top-start on first open, including progressive-loaded large Markdown files), and a **document outline** that opens expanded by default with remembered state and a global default setting (**Last used** / **Expanded** / **Collapsed**).
 - **Real folders, search & protection:** Stacked card decks or sortable lists, nested folders with undoable drag-and-drop, in-place `.md` and `.mdz` editing, active-space full-text search (`⌘J`) with sidebar reveal, regex find/replace, **document & folder locking** (OS read-only protection), **XChaCha20-Poly1305 document & folder encryption** (excluded from search/previews while locked, with idle auto-lock), and configurable Trash retention.
 - **Native glass, atmospheres, themes & 10 languages:** macOS Liquid Glass / Vibrancy & Windows DWM translucency, 6 **Workbench Atmospheres** (**Sunlit Meadow**, **Celadon Mist**, **Warm Paper**, **Crisp Studio**, **Obsidian Night**, **Nocturne Ridge**) with photorealistic backdrops synchronized across desktop and Android, 4 document themes (**Feishu**, **Craft**, **Notion**, **Obsidian**), 5 **Paper Tones**, adaptive Dark Mode (`⌃⌘D`), live custom CSS ([docs/THEMES.md](docs/THEMES.md)), 10 UI languages (including RTL Arabic), and rebindable shortcuts (`⌘ /`).
 - **Import, export & history:** Non-destructive import from **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan**, or any Markdown folder; export to **Word (`.docx`)**, **EPUB (`.epub`)**, self-contained **`.mdz`** archives, Markdown, HTML, SVG, PDF, or Print; automatic local snapshots with configurable retention (kept indefinitely by default), inline diff/restore, and `omn assets clean`.
@@ -106,7 +106,7 @@ Embed Excalidraw-compatible whiteboards in any note or save standalone `.excalid
 - **Windows portable (`-portable.zip`):** Extract and run `oh_my_notes.exe`; settings and caches live beside it in `data/`.
 - **Android (`.apk`):** Install `android-arm64-v8a.apk` (~8.7 MB) on modern 64-bit ARM phones and tablets, or `android-universal.apk` (~21 MB) for 32-bit ARM / `x86_64` devices and emulators. Shares the same `fdl_core` engine with automatic phone/tablet orientation layout, rich docs, whiteboards, SQLite databases, WebDAV/S3/Cloudflare sync, and local Zip64 backup.
 
-Binaries and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases). First launch opens an **Oh My Notes** folder in Documents with an interactive **Getting started** guide without touching existing files.
+Binaries and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases). Desktop builds (macOS `.app`, Windows installer & portable) support SHA-256-verified **in-app self-updates** directly from GitHub Releases with an **Automatic updates** toggle in Settings (`Settings › About` & `Settings › Network & Privacy`), and always wait for you to click **Restart to Update** (saving open documents first, never auto-restarting). First launch opens an **Oh My Notes** folder in Documents with an interactive **Getting started** guide without touching existing files.
 
 ## Sync and backup
 

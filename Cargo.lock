@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "fdl_core"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5004,7 +5004,7 @@ dependencies = [
 
 [[package]]
 name = "oh_my_notes"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
  "async-lock",
@@ -5054,7 +5054,7 @@ dependencies = [
 
 [[package]]
 name = "oh_my_notes_android"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5070,7 +5070,7 @@ dependencies = [
 
 [[package]]
 name = "oh_my_notes_cli"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
  "fdl_core",

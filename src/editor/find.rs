@@ -450,6 +450,7 @@ impl Editor {
 
     fn scroll_to_current(&mut self, window: &mut Window) {
         let Some((id, r)) = self.find.as_ref().and_then(|f| f.matches.get(f.current?).cloned()) else { return };
+        self.restore_top = None;
         self.reveal = Some((super::render::Reveal::Find(Pos::new(id, r.start)), 0));
         window.refresh();
     }

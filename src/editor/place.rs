@@ -46,6 +46,7 @@ impl Editor {
 
     pub(super) fn return_to_place(&mut self, cx: &mut Context<Self>) {
         let Some(p) = PLACES.with(|p| p.borrow().get(&self.doc_id).cloned()) else { return };
+        self.restore_top = None;
         let ix = find(&p, &self.place_rows());
         self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(p.y) });
         cx.notify();

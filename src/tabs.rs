@@ -548,6 +548,15 @@ impl Workspace {
     }
 
     fn drop_tab(&mut self, st: TabState, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(id), Some(ed)) = (st.current.as_deref(), st.editor.as_ref()) {
+            let (top, caret) = {
+                let e = ed.read(cx);
+                (e.scroll_top(), e.caret_place())
+            };
+            self.store.remember_scroll(id, top);
+            self.schedule_view_state(cx);
+            self.save_caret_for(id, caret);
+        }
         let id = st.current.clone();
         drop(st);
         if let Some(id) = id && self.document_peers(&id, window, cx).is_empty() && self.current.as_deref() != Some(id.as_str()) {

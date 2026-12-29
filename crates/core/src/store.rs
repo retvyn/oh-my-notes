@@ -4802,10 +4802,13 @@ impl Store {
     pub fn scroll_top(&self, id: &str) -> Option<(usize, f32)> {
         if let Some(top) = self.view.borrow().scroll.get(id) { return *top }
         let v: [f32; 2] = if self.v5 { serde_json::from_value(self.merged.borrow().get(id, "scroll")?.clone()).ok()? } else { self.settings().scroll_top.get(id).copied()? };
-        Some((v[0] as usize, v[1]))
+        if !v[0].is_finite() || !v[1].is_finite() || v[0] < 0. || v[1] < 0. { return None }
+        let (ix, y) = (v[0] as usize, v[1]);
+        (ix > 0 || y > 0.).then_some((ix, y))
     }
 
     pub fn remember_scroll(&self, id: &str, top: Option<(usize, f32)>) {
+        let top = top.and_then(|(ix, y)| (y.is_finite() && y >= 0. && (ix > 0 || y > 0.)).then_some((ix, y)));
         self.view.borrow_mut().scroll.insert(id.to_string(), top);
     }
 

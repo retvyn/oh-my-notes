@@ -52,6 +52,19 @@ pub fn doc_info() -> bool { DOC_INFO.load(Ordering::Relaxed) }
 pub fn doc_props() -> bool { DOC_PROPS.load(Ordering::Relaxed) }
 pub fn paragraph_focus() -> bool { PARAGRAPH_FOCUS.load(Ordering::Relaxed) }
 pub fn insert_tiles() -> bool { INSERT_TILES.load(Ordering::Relaxed) }
+fn outline_open_default() -> bool { true }
+pub fn outline_mode_of(pref: &str) -> u8 { match pref { "open" => 1, "closed" => 2, _ => 0 } }
+pub fn outline_initial_pinned_of(p: &Preferences) -> bool {
+    match p.outline_mode.as_str() { "open" => true, "closed" => false, _ => p.outline_open }
+}
+pub fn outline_initial_pinned() -> bool { outline_initial_pinned_of(&prefs()) }
+pub fn remember_outline_open(open: bool) {
+    if cfg!(test) { return }
+    let mut p = prefs();
+    if p.outline_open == open { return }
+    p.outline_open = open;
+    let _ = save(&p);
+}
 pub fn tr(zh: &'static str, en: &'static str) -> &'static str { match lang() { Lang::Zh => zh, Lang::En => en, l => crate::l10n::get(l, zh).unwrap_or(en) } }
 pub fn localized(lang: Lang, template: &str, zh: impl FnOnce() -> String, en: impl FnOnce() -> String) -> String {
     match lang { Lang::Zh => zh(), Lang::En => en(), l => crate::l10n::refill(l, template, &zh()).unwrap_or_else(en) }
@@ -125,6 +138,10 @@ pub struct Preferences {
     pub hide_outline: bool,
     #[serde(default)]
     pub outline_right: bool,
+    #[serde(default)]
+    pub outline_mode: String,
+    #[serde(default = "outline_open_default")]
+    pub outline_open: bool,
     #[serde(default, alias = "comment_author")]
     pub profile_name: String,
     #[serde(default)]
@@ -317,7 +334,7 @@ fn system_lang() -> Lang {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), update_offered: String::new(), close_to_tray: true, tray_hinted: false, motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, folder_name_unfolds: true, browser: String::new(), opaque_window: false, glass_opacity: None, glass_whole_app: false, paper_preset: String::new(), workbench_atmosphere: String::new(), sidebar_density: String::new(), emoji_style: String::new(), hide_outline: false, outline_right: false, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), line_height: String::new(), para_gap: String::new(), title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), local_backup_dir: String::new(), local_backup_interval_hours: 0, local_backup_max_count: 0, local_backup_last_at: 0, typewriter: false, paragraph_focus: false, insert_menu: String::new(), link_schemes: vec![], vim: false, vim_ime: true, spell_check: false, grammar_check: false, spell_lang: String::new(), doc_info: false, doc_props: false, smooth_caret: false, page_numbers: false, image_width: String::new(), image_align: String::new(), code_wrap: false, last_code_lang: String::new(), last_code_wrap: None, code_indent: String::new(), md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, paste_plain: false, custom_colors: vec![], last_colors: None, color_presets: vec![], board_top_picks: Default::default(), board: Default::default() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), update_offered: String::new(), close_to_tray: true, tray_hinted: false, motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, folder_name_unfolds: true, browser: String::new(), opaque_window: false, glass_opacity: None, glass_whole_app: false, paper_preset: String::new(), workbench_atmosphere: String::new(), sidebar_density: String::new(), emoji_style: String::new(), hide_outline: false, outline_right: false, outline_mode: String::new(), outline_open: true, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), line_height: String::new(), para_gap: String::new(), title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), local_backup_dir: String::new(), local_backup_interval_hours: 0, local_backup_max_count: 0, local_backup_last_at: 0, typewriter: false, paragraph_focus: false, insert_menu: String::new(), link_schemes: vec![], vim: false, vim_ime: true, spell_check: false, grammar_check: false, spell_lang: String::new(), doc_info: false, doc_props: false, smooth_caret: false, page_numbers: false, image_width: String::new(), image_align: String::new(), code_wrap: false, last_code_lang: String::new(), last_code_wrap: None, code_indent: String::new(), md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, paste_plain: false, custom_colors: vec![], last_colors: None, color_presets: vec![], board_top_picks: Default::default(), board: Default::default() }
     }
 }
 
@@ -593,6 +610,12 @@ pub(crate) fn apply_reloaded(this: &mut Workspace, old: &Preferences, cx: &mut C
     if (p.vim, p.vim_ime) != (old.vim, old.vim_ime) { for_each_editor(this, cx, |e, cx| e.vim_pref_changed(cx)); }
     if (p.spell_check, p.grammar_check, &p.spell_lang) != (old.spell_check, old.grammar_check, &old.spell_lang) { crate::spelling::bump(); }
     if p.typewriter != old.typewriter { for_each_editor(this, cx, |e, cx| e.typewriter_changed(cx)); }
+    if old.auto_update && !p.auto_update { crate::update::on_auto_update_disabled(cx); }
+    if !old.auto_update && p.auto_update { crate::update::on_auto_update_enabled(cx); }
+    if p.outline_mode != old.outline_mode || (p.outline_mode.is_empty() && p.outline_open != old.outline_open) {
+        let pinned = outline_initial_pinned_of(&p);
+        for_each_editor(this, cx, |e, cx| if !e.board_file && !e.table_file && !e.embedded { e.cat_pinned = pinned; cx.notify(); });
+    }
     refresh_all(this, cx);
 }
 
@@ -1956,6 +1979,11 @@ impl Workspace {
             return;
         }
         if old.auto_update && !p.auto_update { crate::update::on_auto_update_disabled(cx); }
+        if !old.auto_update && p.auto_update { crate::update::on_auto_update_enabled(cx); }
+        if p.outline_mode != old.outline_mode {
+            let pinned = outline_initial_pinned_of(&p);
+            for_each_editor(self, cx, |e, cx| if !e.board_file && !e.table_file && !e.embedded { e.cat_pinned = pinned; cx.notify(); });
+        }
         if p.appearance != old.appearance { apply_appearance(&p.appearance); }
         if p.close_to_tray != old.close_to_tray { crate::tray::sync(); }
         if p.doc_family != old.doc_family { crate::fonts::probe(&p.doc_family, cx); }
@@ -1965,7 +1993,7 @@ impl Workspace {
         if p.emoji_style != old.emoji_style { themes::touch(); }
         let spelling_changed = (p.spell_check, p.grammar_check, &p.spell_lang) != (old.spell_check, old.grammar_check, &old.spell_lang);
         if spelling_changed { crate::spelling::bump(); }
-        if p.theme_id() != old.theme_id() || p.paper_preset != old.paper_preset || p.workbench_atmosphere != old.workbench_atmosphere || p.sidebar_density != old.sidebar_density || (p.effective_glass_opacity() - old.effective_glass_opacity()).abs() > 1e-4 || p.glass_whole_app != old.glass_whole_app || p.lang() != old.lang() || p.ui_font != old.ui_font || p.doc_family != old.doc_family || p.doc_size != old.doc_size || p.line_height != old.line_height || p.para_gap != old.para_gap || p.title_size != old.title_size || p.page_width != old.page_width || p.code_family != old.code_family || p.ui_family != old.ui_family || p.doc_info != old.doc_info || p.doc_props != old.doc_props || p.hide_outline != old.hide_outline || p.outline_right != old.outline_right || p.remote_images != old.remote_images || p.comment_pane != old.comment_pane || p.emoji_style != old.emoji_style || p.smooth_caret != old.smooth_caret || spelling_changed || sync_dark(cx) {
+        if p.theme_id() != old.theme_id() || p.paper_preset != old.paper_preset || p.workbench_atmosphere != old.workbench_atmosphere || p.sidebar_density != old.sidebar_density || (p.effective_glass_opacity() - old.effective_glass_opacity()).abs() > 1e-4 || p.glass_whole_app != old.glass_whole_app || p.lang() != old.lang() || p.ui_font != old.ui_font || p.doc_family != old.doc_family || p.doc_size != old.doc_size || p.line_height != old.line_height || p.para_gap != old.para_gap || p.title_size != old.title_size || p.page_width != old.page_width || p.code_family != old.code_family || p.ui_family != old.ui_family || p.doc_info != old.doc_info || p.doc_props != old.doc_props || p.hide_outline != old.hide_outline || p.outline_right != old.outline_right || p.outline_mode != old.outline_mode || p.remote_images != old.remote_images || p.comment_pane != old.comment_pane || p.emoji_style != old.emoji_style || p.smooth_caret != old.smooth_caret || spelling_changed || sync_dark(cx) {
             refresh_all(self, cx);
         }
         cx.notify();
@@ -2144,7 +2172,7 @@ impl Workspace {
                 switch("pref-remote", p.remote_images).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.remote_images = !p.remote_images, cx)))).into_any_element(),
         ];
         if crate::update::background_enabled_runtime() {
-            rows.push(row(tr("自动检查更新", "Check for updates automatically"), desc(tr("只读取一份版本信息，不发送任何数据；新版本由你决定何时下载安装。", "Reads a version file and sends nothing about you; you decide when to download and install.")),
+            rows.push(row(tr("自动更新", "Automatic updates"), desc(tr("自动在后台检查并下载新版本；更新完成后不会自动重启，需你手动点击重启。", "Automatically checks for and downloads new versions in the background; never restarts automatically until you click Restart.")),
                 switch("pref-update", p.auto_update).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.auto_update = !p.auto_update, cx)))).into_any_element());
         }
         div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
@@ -2313,7 +2341,9 @@ impl Workspace {
                             |w, i, cx| w.set_pref(|p| p.sidebar_density = ["compact", "", "comfortable"][i].into(), cx), cx)
                     }).into_any_element(),
                 ]))
-                .child(group("group-document", Some(tr("文档", "Document")), vec![
+                .child(group("group-document", Some(tr("文档", "Document")), {
+                    let p_outline = prefs();
+                    let mut rows = vec![
                     self.font_row(FontTarget::Doc, tr("文档字体", "Document font"),
                         tr("正文和标题用这个字体；代码用下面的「代码字体」。", "Body text and headings use it; code has its own below."), cx).into_any_element(),
                     self.font_row(FontTarget::Code, tr("代码字体", "Code font"),
@@ -2402,15 +2432,25 @@ impl Workspace {
                     row(tr("文档属性", "Document properties"), desc(tr("在标题下方显示文档的属性，可以从标题的「添加属性」添加。关闭后属性仍保留在文件里。", "Shows a note's properties under its title; add them from Add property by the title. Off, they stay in the file.")),
                         switch("pref-doc-props", prefs().doc_props).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.doc_props = !p.doc_props, cx)))).into_any_element(),
                     row(tr("文档大纲", "Outline"), desc(tr("在正文旁显示标题目录。", "Shows the headings beside the text.")), {
-                        let p = prefs();
-                        let sel = if p.hide_outline { 2 } else { usize::from(p.outline_right) };
+                        let sel = if p_outline.hide_outline { 2 } else { usize::from(p_outline.outline_right) };
                         segmented("pref-outline", &[tr("左侧", "Left"), tr("右侧", "Right"), tr("关闭", "Off")], sel,
                             |w, i, cx| w.set_pref(|p| { p.hide_outline = i == 2; if i < 2 { p.outline_right = i == 1 } }, cx), cx)
                     }).into_any_element(),
+                    ];
+                    if !p_outline.hide_outline {
+                        rows.push(row(tr("大纲默认状态", "Default outline state"), desc(tr("打开文档时目录大纲的默认展开状态；「记住上次」会沿用你上次展开或收起的设置。", "Whether the outline opens expanded or collapsed; “Last used” remembers your last choice.")), {
+                            let sel = outline_mode_of(&p_outline.outline_mode) as usize;
+                            segmented("pref-outline-mode", &[tr("记住上次", "Last used"), tr("默认展开", "Expanded"), tr("默认收起", "Collapsed")], sel,
+                                |w, i, cx| w.set_pref(|p| p.outline_mode = ["", "open", "closed"][i].into(), cx), cx)
+                        }).into_any_element());
+                    }
+                    rows.extend([
                     row(tr("文档主题", "Document theme"), None, picker).into_any_element(),
                     self.paper_preset_row(cx).into_any_element(),
                     sample.into_any_element(),
-                ]))
+                    ]);
+                    rows
+                }))
                 .children(errors.into_iter().chain(warnings.into_iter().take(8).map(|w| format!("{}：{w}", tr("未生效", "Ignored")))).map(|e| div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 6.)).text_color(Theme::danger()).child(e)))
                 )
             .into_any_element()
@@ -2529,11 +2569,20 @@ impl Workspace {
 
     fn about_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let app_sz = (theme::ui_font() * 1.54).round();
+        let mut update_rows = vec![update_row(cx).into_any_element()];
+        if crate::update::background_enabled_runtime() {
+            update_rows.push(row(
+                tr("自动更新", "Automatic updates"),
+                desc(tr("自动在后台检查并下载新版本；更新完成后不会自动重启，需你手动点击重启。", "Automatically checks for and downloads new versions in the background; never restarts automatically until you click Restart.")),
+                switch("pref-about-auto-update", prefs().auto_update)
+                    .on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.auto_update = !p.auto_update, cx))),
+            ).into_any_element());
+        }
         div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap)).child(div().w_full().pt(px(24.)).flex().flex_col().items_center().gap(px(10.))
             .child(img(about_icon()).size(px(88.)))
             .child(div().text_size(px(app_sz)).line_height(px(app_sz + 6.)).font_weight(FontWeight::SEMIBOLD).child("Oh My Notes"))
             .child(div().text_size(px(settings_primary_px())).line_height(px(settings_primary_lh())).text_color(Theme::text_caption()).child(format!("{} {}", tr("版本", "Version"), env!("CARGO_PKG_VERSION")))))
-            .child(group("group-update", None, vec![update_row(cx).into_any_element()]))
+            .child(group("group-update", None, update_rows))
             .child(group("group-guide", None, vec![row(tr("开始指南", "Getting started"), desc(tr("把这个版本的开始指南放进一个新文件夹，已有的指南和文档不变。", "Puts this version’s guide in a new folder; your existing guides and documents stay as they are.")),
                 button("import-guide", tr("重新导入", "Re-import")).on_click(cx.listener(|w, _, window, cx| w.import_guides(window, cx)))).into_any_element()]))
             .child(group("group-repo", None, vec![
@@ -2576,7 +2625,7 @@ pub(crate) fn update_pill(cx: &mut Context<Workspace>) -> Option<AnyElement> {
 }
 
 fn update_available_detail(m: &crate::update::Manifest) -> Option<SharedString> {
-    if !m.is_release_link() { return None }
+    if !m.is_github_release() { return None }
     match (m.asset_name.trim(), m.release_notes_preview()) {
         ("", None) => Some(m.url.trim_start_matches("https://").to_string().into()),
         (asset, None) => Some(asset.to_string().into()),
@@ -2595,7 +2644,7 @@ fn update_row(cx: &mut Context<Workspace>) -> Div {
         State::Current => (tr("已是最新版本", "Oh My Notes is up to date").into(), None),
         State::Available(m) => (crate::localized_format!("新版本 {} 可用", "Version {} is available", m.version).into(), update_available_detail(m)),
         State::Downloading(m) => (crate::localized_format!("正在后台下载 {}（{:.0}%）", "Downloading {} in the background ({:.0}%)", m.version, crate::update::progress(m) * 100.).into(), desc(tr("下载完成后会提示你重启。", "Oh My Notes asks you to restart once it has downloaded."))),
-        State::Ready(m, _) => (crate::localized_format!("{} 已准备好", "{} is ready to install", m.version).into(), desc(tr("重启后完成更新，打开的文档会先保存。", "Oh My Notes restarts to finish; open documents are saved first."))),
+        State::Ready(m, _) => (crate::localized_format!("{} 已准备好", "{} is ready to install", m.version).into(), desc(tr("更新已下载完成，不会自动重启；点击「重启以更新」后会先保存文档并完成更新。", "The update is ready and will not restart automatically; click Restart to Update to save open documents and finish."))),
         State::Installing(m) => (crate::localized_format!("{} 将在退出后安装", "{} installs when Oh My Notes quits", m.version).into(), None),
         State::Failed(e) => (tr("更新失败", "Update failed").into(), Some(e.clone().into())),
     };
@@ -2607,7 +2656,8 @@ fn update_row(cx: &mut Context<Workspace>) -> Div {
                 let page = m.release_page_url().to_string();
                 actions = actions.child(button("update-release-page", tr("版本发布", "Releases")).on_click(move |_, _, cx| { crate::editor::open_link(cx, &page); }));
             }
-            actions = actions.child(button("update-download", tr("下载更新", "Download")).on_click(|_, _, cx| crate::update::download(cx)));
+            let dl_label = if m.can_self_update() { tr("下载更新", "Download") } else { tr("前往下载", "Open Releases") };
+            actions = actions.child(button("update-download", dl_label).on_click(|_, _, cx| crate::update::download(cx)));
             Some(actions.into_any_element())
         }
         State::Ready(..) => Some(button("update-install", tr("重启以更新", "Restart to Update")).on_click(|_, _, cx| crate::update::install(cx)).into_any_element()),
@@ -3575,6 +3625,12 @@ mod tests {
 
         assert_eq!(["", "wide", "full"].map(super::page_width_of), [0, 1, 2]);
         assert_eq!(["", "small", "hidden", "huge"].map(super::title_mode_of), [0, 1, 2, 0]);
+        assert_eq!(["", "open", "closed", "other"].map(super::outline_mode_of), [0, 1, 2, 0]);
+        let empty_prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(empty_prefs.outline_open && empty_prefs.outline_mode.is_empty() && super::outline_initial_pinned_of(&empty_prefs));
+        assert!(!super::outline_initial_pinned_of(&Preferences { outline_mode: String::new(), outline_open: false, ..Preferences::default() }));
+        assert!(super::outline_initial_pinned_of(&Preferences { outline_mode: "open".into(), outline_open: false, ..Preferences::default() }));
+        assert!(!super::outline_initial_pinned_of(&Preferences { outline_mode: "closed".into(), outline_open: true, ..Preferences::default() }));
         assert_eq!([0, 1, 7, 365].map(super::history_retention_label), ["Keep forever", "1 day", "7 days", "365 days"]);
         assert_eq!(["compact", "", "comfortable"].map(super::sidebar_density_px_of), [28., 32., 38.]);
         let none = Meta::default();
@@ -3634,7 +3690,9 @@ mod tests {
         assert_eq!(super::update_available_detail(&with_asset).as_deref(), Some("oh-my-notes-0.0.2-macos-arm64.dmg\nBug fixes"));
         let link_only = Manifest::release_link("0.0.2".into(), "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.2".into(), "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.2".into(), String::new(), String::new());
         assert_eq!(super::update_available_detail(&link_only).as_deref(), Some("github.com/retvyn/oh-my-notes/releases/tag/v0.0.2"));
-        let signed = Manifest { version: "0.0.2".into(), url: "https://example.com/pkg.zip".into(), size: 1024, signature: "sig".into(), release_url: String::new(), asset_name: String::new(), notes: String::new() };
+        let github_pkg = Manifest::github_package("0.0.2".into(), "https://github.com/retvyn/oh-my-notes/releases/download/v0.0.2/oh-my-notes-0.0.2-macos-arm64.zip".into(), 2048, "a".repeat(64), "https://github.com/retvyn/oh-my-notes/releases/tag/v0.0.2".into(), "oh-my-notes-0.0.2-macos-arm64.zip".into(), "Self-update".into());
+        assert_eq!(super::update_available_detail(&github_pkg).as_deref(), Some("oh-my-notes-0.0.2-macos-arm64.zip\nSelf-update"));
+        let signed = Manifest { version: "0.0.2".into(), url: "https://example.com/pkg.zip".into(), size: 1024, signature: "sig".into(), sha256: String::new(), release_url: String::new(), asset_name: String::new(), notes: String::new() };
         assert_eq!(super::update_available_detail(&signed), None);
     }
 

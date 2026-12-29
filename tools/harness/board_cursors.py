@@ -35,10 +35,6 @@ steps = f"""resize 1040 760
 wait 500
 move 700 700
 wait 1500
-row lib
-wait 800
-anchor create-folder
-wait 300
 row Board
 wait 1200
 key cmd-\\
@@ -77,7 +73,9 @@ out = work / "run"
 out.mkdir(exist_ok=True)
 shutil.rmtree(lib, ignore_errors=True)
 shutil.copytree(here / "lib_clean", lib)
-(lib / "preferences.json").write_text(json.dumps({"appearance": "light", "english": True, "seen_version": "9.9.9"}))
+(lib / ".ohmynote").mkdir(parents=True, exist_ok=True)
+(lib / ".ohmynote" / "preferences.json").write_text(json.dumps({"appearance": "light", "english": True, "language": "en", "seen_version": "9.9.9", "auto_update": False, "quick_hotkey": False}))
+(lib / "Board.excalidraw").write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "oh-my-notes", "elements": [], "appState": {}}))
 (work / "script.txt").write_text(steps)
 subprocess.run([sys.executable, str(here / "run.py"), str(work / "script.txt"), str(lib), str(out)], check=True, timeout=180)
 log = (out / "log").read_text(errors="replace")

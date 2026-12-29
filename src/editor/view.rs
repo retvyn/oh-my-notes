@@ -41,6 +41,7 @@ pub enum EditorEvent {
     CloudPick(std::path::PathBuf, crate::cloud::Keep),
     OpenAiSettings,
     LockedEdit,
+    ScrollSettled,
 }
 
 #[derive(Clone, Debug, PartialEq, Hash)]
@@ -317,6 +318,10 @@ pub struct Editor {
     pub info: crate::store::InfoRow,
     pub(super) info_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub restore_top: Option<(usize, f32)>,
+    pub loading_more: bool,
+    pub(super) user_scrolled: Rc<Cell<bool>>,
+    scroll_seen: Option<(usize, u32)>,
+    scroll_settle_task: Option<Task<()>>,
     pub(super) vim: fdl_core::editor::vim::VimState,
     pub(super) spell: super::proof::SpellState,
     pub(super) which_key: (bool, Option<Task<()>>, bool),
@@ -542,6 +547,10 @@ impl Editor {
         subs.extend(rm_subs);
         let (cm, cm_subs) = super::comments::CommentUi::new(window, cx);
         subs.extend(cm_subs);
+        let user_scrolled = Rc::new(Cell::new(false));
+        let list = ListState::new(0, ListAlignment::Top, px(super::scrollbar::OVERDRAW));
+        let scrolled_flag = user_scrolled.clone();
+        list.set_scroll_handler(move |_, _, _| scrolled_flag.set(true));
         let mut e = Editor {
             core: Core::new(doc),
             focus: focus.clone(),
@@ -549,7 +558,7 @@ impl Editor {
             block_bounds: Default::default(),
             caret_glide: Default::default(),
             grids_across: Default::default(),
-            list: ListState::new(0, ListAlignment::Top, px(super::scrollbar::OVERDRAW)),
+            list,
             items: vec![],
             item_keys: vec![],
             item_base_keys: vec![],
@@ -694,6 +703,10 @@ impl Editor {
             info: Default::default(),
             info_bounds: Default::default(),
             restore_top: None,
+            loading_more: false,
+            user_scrolled,
+            scroll_seen: None,
+            scroll_settle_task: None,
             cd,
             boards: Default::default(),
             datatables: Default::default(),
@@ -714,10 +727,54 @@ impl Editor {
         e
     }
 
+    pub fn set_restore_top(&mut self, top: Option<(usize, f32)>) {
+        self.restore_top = top;
+        self.user_scrolled.set(false);
+    }
+
+    pub(super) fn cancel_pending_restore_if_scrolled(&mut self) {
+        if self.user_scrolled.get() {
+            self.restore_top = None;
+        }
+    }
+
     pub fn scroll_top(&self) -> Option<(usize, f32)> {
-        if self.restore_top.is_some() { return self.restore_top }
+        if !self.user_scrolled.get()
+            && let Some((ix, y)) = self.restore_top
+        {
+            let y = if y.is_finite() { y.max(0.) } else { 0. };
+            return (ix > 0 || y > 0.).then_some((ix, y));
+        }
+        let count = self.list.item_count();
+        if count == 0 {
+            return None;
+        }
         let top = self.list.logical_scroll_top();
-        (top.item_ix > 0 || top.offset_in_item > px(0.)).then(|| (top.item_ix, f32::from(top.offset_in_item)))
+        if top.item_ix >= count {
+            return None;
+        }
+        let y = f32::from(top.offset_in_item);
+        let y = if y.is_finite() { y.max(0.) } else { 0. };
+        (top.item_ix > 0 || y > 0.).then_some((top.item_ix, y))
+    }
+
+    pub(super) fn note_scroll_changed(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pending_restore_if_scrolled();
+        if self.embedded || self.preview || self.board_file || self.table_file || self.restore_top.is_some() {
+            return;
+        }
+        let cur = self.scroll_top().map_or((0, 0), |(ix, y)| (ix, y.to_bits()));
+        let was = self.scroll_seen.replace(cur);
+        if was.is_none() || was == Some(cur) {
+            return;
+        }
+        self.scroll_settle_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(800)).await;
+            let _ = this.update(cx, |e, cx| {
+                e.scroll_settle_task = None;
+                cx.emit(EditorEvent::ScrollSettled);
+            });
+        }));
     }
 
     pub fn caret_place(&self) -> Option<[u32; 4]> {
@@ -790,7 +847,8 @@ impl Editor {
         let anchor = if self.core.sel.is_collapsed() { head } else { remap(self.core.sel.anchor) };
         let scope = |p: Pos| new_units.iter().find(|u| u.id == p.block).and_then(|u| u.scope);
         self.core.set_single_sel(if scope(anchor) == scope(head) { Selection { anchor, head } } else { Selection::caret(head) });
-        self.restore_top = self.scroll_top();
+        let top = self.scroll_top();
+        self.set_restore_top(top);
         self.receive_document(next, cx);
     }
 
@@ -798,7 +856,8 @@ impl Editor {
         let mut core = self.core.clone();
         core.take_revision(next.clone());
         let sel = core.sel;
-        self.restore_top = self.scroll_top();
+        let top = self.scroll_top();
+        self.set_restore_top(top);
         self.receive_document(&core, cx);
         self.core.sel = sel;
         self.core.fix_selection();
@@ -909,6 +968,7 @@ impl Editor {
             self.keep_read_only_fold();
         }
         if self.core.dirty {
+            self.restore_top = None;
             self.caret_row_end = None;
             self.core.dirty = false;
             self.typing = true;
@@ -916,6 +976,9 @@ impl Editor {
             self.hide_link_card(cx);
             cx.emit(EditorEvent::Changed);
             self.refresh_find(false, cx);
+        }
+        if reveal {
+            self.restore_top = None;
         }
         self.sync_slash();
         self.sync_mention();
@@ -932,6 +995,7 @@ impl Editor {
     }
 
     pub(super) fn wheel_stops_glide(&mut self) {
+        self.restore_top = None;
         self.tw_centred = false;
         if self.glide.take().is_some() && matches!(self.reveal, Some((super::render::Reveal::Caret, _))) {
             self.reveal = None;
@@ -2266,6 +2330,7 @@ impl Editor {
         let at = point(x, caret.map_or(if down { vp.top() + px(8.) } else { vp.bottom() - px(8.) }, |p| p.y));
         let before = self.list.scroll_px_offset_for_scrollbar().y;
         let step = (vp.size.height - px(48.)).max(px(48.));
+        self.restore_top = None;
         self.list.scroll_by(if down { step } else { -step });
         cx.notify();
         cx.on_next_frame(window, move |_, window, cx| cx.on_next_frame(window, move |e, window, cx| e.page_land(down, extend, at, before, window, cx)));
@@ -4367,6 +4432,7 @@ impl Editor {
     }
 
     pub fn scroll_to_block(&mut self, id: BlockId, cx: &mut Context<Self>) {
+        self.restore_top = None;
         self.reveal = Some((super::render::Reveal::Block(id), 0));
         if let Some(u) = self.core.units().iter().find(|u| u.id == id) {
             self.core.set_single_sel(Selection::caret(Pos::new(u.id, 0)));

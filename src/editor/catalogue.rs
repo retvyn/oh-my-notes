@@ -76,6 +76,10 @@ pub fn page_layout(o: f32, max: Option<f32>, cat: Option<f32>, pinned: bool, rig
     }
 }
 
+pub(crate) fn can_toggle_outline(board_or_table: bool, embedded: bool, focus_mode: bool, hide_outline: bool) -> bool {
+    !board_or_table && !embedded && !focus_mode && !hide_outline
+}
+
 pub(super) fn outline_contains_pointer(outline: Option<Bounds<Pixels>>, p: Point<Pixels>) -> bool {
     outline.is_some_and(|r| r.dilate(px(4.)).contains(&p))
 }
@@ -478,8 +482,19 @@ impl Editor {
         self.item_of(id).unwrap_or(0)
     }
 
-    pub(super) fn set_cat_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
+    pub fn outline_toggleable(&self) -> bool {
+        can_toggle_outline(
+            self.board_file || self.table_file || self.board_open() || self.table_open(),
+            self.embedded,
+            self.focus_mode,
+            crate::settings::prefs().hide_outline,
+        )
+    }
 
+    pub(super) fn set_cat_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        if !self.outline_toggleable() {
+            return;
+        }
         self.cat_pinned = pinned;
         self.hover = None;
         cx.emit(EditorEvent::Catalogue(pinned));
@@ -487,6 +502,7 @@ impl Editor {
     }
 
     fn jump_to_heading(&mut self, id: BlockId, cx: &mut Context<Self>) {
+        self.restore_top = None;
         self.cat_active = Some(id);
         self.cat_jump = Some(id);
         if id == TITLE {
@@ -948,5 +964,16 @@ mod tests {
         let wide = page_layout(1380., Some(820.), Some(140.), false, false);
         let wide_handle = Bounds::new(point(px(280. + wide.ml - 48.), px(110.)), size(px(42.), px(26.)));
         assert!(!wide_handle.intersects(&btn));
+    }
+
+    #[test]
+    fn outline_toggle_guard_blocks_board_table_embedded_focus_and_hidden_outline() {
+        use super::can_toggle_outline;
+        assert!(can_toggle_outline(false, false, false, false));
+        assert!(!can_toggle_outline(true, false, false, false));
+        assert!(!can_toggle_outline(false, true, false, false));
+        assert!(!can_toggle_outline(false, false, true, false));
+        assert!(!can_toggle_outline(false, false, false, true));
+        assert!(!can_toggle_outline(true, true, true, true));
     }
 }
