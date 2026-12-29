@@ -76,6 +76,37 @@ pub fn page_layout(o: f32, max: Option<f32>, cat: Option<f32>, pinned: bool, rig
     }
 }
 
+pub(crate) fn resolve_cat_layout(o: f32, max: Option<f32>, cat: Option<f32>, pinned: bool, float: bool, right: bool) -> (PageLayout, bool) {
+    let mut layout = page_layout(o, max, cat, pinned, right);
+    match layout.cat {
+        CatMode::None | CatMode::Pinned(_) => (layout, false),
+        CatMode::Forced => {
+            if !float {
+                layout.cat = CatMode::Unpinned;
+            }
+            (layout, float)
+        }
+        CatMode::Unpinned => {
+            if float && page_layout(o, max, cat, true, right).cat == CatMode::Forced {
+                layout.cat = CatMode::Forced;
+                (layout, true)
+            } else {
+                (layout, false)
+            }
+        }
+    }
+}
+
+pub(crate) fn outline_toggle_transition(mode: CatMode, would_float: bool, pinned: bool) -> (bool, bool, Option<bool>) {
+    match mode {
+        CatMode::Forced => (pinned, false, None),
+        CatMode::Pinned(_) => (false, false, Some(false)),
+        CatMode::Unpinned if would_float => (pinned, true, None),
+        CatMode::Unpinned => (true, false, Some(true)),
+        CatMode::None => (!pinned, false, Some(!pinned)),
+    }
+}
+
 pub(crate) fn can_toggle_outline(board_or_table: bool, embedded: bool, focus_mode: bool, hide_outline: bool) -> bool {
     !board_or_table && !embedded && !focus_mode && !hide_outline
 }
@@ -404,7 +435,9 @@ impl Editor {
         let o = f32::from(self.pane_size().width) - column;
         let p = crate::settings::prefs();
         let shown = !p.hide_outline && !self.focus_mode && !self.cat_entries.is_empty();
-        self.layout = page_layout(o, self.column_max(), shown.then_some(self.cat_width.1), self.cat_pinned, p.outline_right && column == 0.);
+        let (layout, next_float) = resolve_cat_layout(o, self.column_max(), shown.then_some(self.cat_width.1), self.cat_pinned, self.cat_float, p.outline_right && column == 0.);
+        self.cat_float = next_float;
+        self.layout = layout;
         self.layout.mr += column;
         self.layout.column = column;
     }
@@ -491,14 +524,33 @@ impl Editor {
         )
     }
 
-    pub(super) fn set_cat_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
-        if !self.outline_toggleable() {
-            return;
+    fn outline_would_float(&self) -> bool {
+        if self.cat_entries.is_empty() {
+            return false;
         }
-        self.cat_pinned = pinned;
+        let column = if self.comment_column() { super::comments::COLUMN } else { 0. };
+        let o = f32::from(self.pane_size().width) - column;
+        let p = crate::settings::prefs();
+        page_layout(o, self.column_max(), Some(self.cat_width.1.max(CAT_MIN)), true, p.outline_right && column == 0.).cat == CatMode::Forced
+    }
+
+    pub fn toggle_outline_state(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        if !self.outline_toggleable() {
+            return None;
+        }
+        let would_float = self.layout.cat == CatMode::Unpinned && self.outline_would_float();
+        let (next_pinned, next_float, persist) = outline_toggle_transition(self.layout.cat, would_float, self.cat_pinned);
+        self.cat_pinned = next_pinned;
+        self.cat_float = next_float;
         self.hover = None;
-        cx.emit(EditorEvent::Catalogue(pinned));
         cx.notify();
+        persist
+    }
+
+    pub(super) fn toggle_outline(&mut self, cx: &mut Context<Self>) {
+        if let Some(pinned) = self.toggle_outline_state(cx) {
+            cx.emit(EditorEvent::Catalogue(pinned));
+        }
     }
 
     fn jump_to_heading(&mut self, id: BlockId, cx: &mut Context<Self>) {
@@ -546,10 +598,10 @@ impl Editor {
                 self.handle_rect(hb, self.is_empty_line(hb)).is_some_and(|hr| hr.intersects(&pr))
             });
         let floating = mode == CatMode::Forced;
-        let pinned = self.cat_pinned;
+        let expanded = matches!(mode, CatMode::Pinned(_) | CatMode::Forced);
         let right = self.layout.right;
         let pin_x = px(if floating { 14. - FLOAT_X } else { 14. });
-        let pin = crate::design::Button::ghost(SharedString::from(format!("cat-pin-{pinned}")))
+        let pin = crate::design::Button::ghost(SharedString::from(format!("cat-pin-{expanded}")))
             .sized(crate::design::ButtonSize::Xs)
             .absolute()
             .map(|b| if right { b.right(pin_x) } else { b.left(pin_x) })
@@ -559,9 +611,9 @@ impl Editor {
             .when(mode == CatMode::Unpinned, |b| b.on_mouse_move(cx.listener(|ed, _, _, cx| {
                 if ed.hover.take().is_some() { cx.notify(); }
             })))
-            .child(icon(if pinned { "catalogue-collapse" } else { "catalogue-list" }, 16., crate::design::color::muted_foreground()))
-            .tip_label(if pinned { crate::settings::text("收起目录") } else { crate::settings::text("展开目录") }.into(), TipSide::Above)
-            .on_click(cx.listener(move |ed, _, _, cx| ed.set_cat_pinned(!pinned, cx)));
+            .child(icon(if expanded { "catalogue-collapse" } else { "catalogue-list" }, 16., crate::design::color::muted_foreground()))
+            .tip_label(if expanded { crate::settings::text("收起目录") } else { crate::settings::text("展开目录") }.into(), TipSide::Above)
+            .on_click(cx.listener(move |ed, _, _, cx| ed.toggle_outline(cx)));
         let pin: AnyElement = if mode == CatMode::Unpinned {
             deferred(pin).with_priority(2).into_any_element()
         } else {
@@ -968,12 +1020,31 @@ mod tests {
 
     #[test]
     fn outline_toggle_guard_blocks_board_table_embedded_focus_and_hidden_outline() {
-        use super::can_toggle_outline;
+        use super::{can_toggle_outline, outline_toggle_transition, resolve_cat_layout};
         assert!(can_toggle_outline(false, false, false, false));
         assert!(!can_toggle_outline(true, false, false, false));
         assert!(!can_toggle_outline(false, true, false, false));
         assert!(!can_toggle_outline(false, false, true, false));
         assert!(!can_toggle_outline(false, false, false, true));
         assert!(!can_toggle_outline(true, true, true, true));
+
+        let (narrow_auto, f) = resolve_cat_layout(700., Some(820.), Some(180.), true, false, false);
+        assert_eq!((narrow_auto.cat, f), (CatMode::Unpinned, false));
+        let (narrow_float, f) = resolve_cat_layout(700., Some(820.), Some(180.), true, true, false);
+        assert_eq!((narrow_float.cat, f), (CatMode::Forced, true));
+        let (narrow_closed_float, f) = resolve_cat_layout(700., Some(820.), Some(180.), false, true, false);
+        assert_eq!((narrow_closed_float.cat, f), (CatMode::Forced, true));
+        let (wide_docked, f) = resolve_cat_layout(1200., Some(820.), Some(180.), true, true, false);
+        assert_eq!((wide_docked.cat, f), (CatMode::Pinned(180.), false));
+        let (wide_closed, f) = resolve_cat_layout(1200., Some(820.), Some(180.), false, true, false);
+        assert_eq!((wide_closed.cat, f), (CatMode::Unpinned, false));
+
+        assert_eq!(outline_toggle_transition(CatMode::Pinned(180.), false, true), (false, false, Some(false)));
+        assert_eq!(outline_toggle_transition(CatMode::Unpinned, false, false), (true, false, Some(true)));
+        assert_eq!(outline_toggle_transition(CatMode::Unpinned, true, true), (true, true, None));
+        assert_eq!(outline_toggle_transition(CatMode::Forced, true, true), (true, false, None));
+        assert_eq!(outline_toggle_transition(CatMode::Unpinned, true, false), (false, true, None));
+        assert_eq!(outline_toggle_transition(CatMode::Forced, true, false), (false, false, None));
+        assert_eq!(outline_toggle_transition(CatMode::None, false, true), (false, false, Some(false)));
     }
 }

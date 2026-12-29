@@ -614,7 +614,7 @@ pub(crate) fn apply_reloaded(this: &mut Workspace, old: &Preferences, cx: &mut C
     if !old.auto_update && p.auto_update { crate::update::on_auto_update_enabled(cx); }
     if p.outline_mode != old.outline_mode || (p.outline_mode.is_empty() && p.outline_open != old.outline_open) {
         let pinned = outline_initial_pinned_of(&p);
-        for_each_editor(this, cx, |e, cx| if !e.board_file && !e.table_file && !e.embedded { e.cat_pinned = pinned; cx.notify(); });
+        for_each_editor(this, cx, |e, cx| if !e.board_file && !e.table_file && !e.embedded { e.cat_pinned = pinned; e.cat_float = false; cx.notify(); });
     }
     refresh_all(this, cx);
 }
@@ -1982,7 +1982,7 @@ impl Workspace {
         if !old.auto_update && p.auto_update { crate::update::on_auto_update_enabled(cx); }
         if p.outline_mode != old.outline_mode {
             let pinned = outline_initial_pinned_of(&p);
-            for_each_editor(self, cx, |e, cx| if !e.board_file && !e.table_file && !e.embedded { e.cat_pinned = pinned; cx.notify(); });
+            for_each_editor(self, cx, |e, cx| if !e.board_file && !e.table_file && !e.embedded { e.cat_pinned = pinned; e.cat_float = false; cx.notify(); });
         }
         if p.appearance != old.appearance { apply_appearance(&p.appearance); }
         if p.close_to_tray != old.close_to_tray { crate::tray::sync(); }

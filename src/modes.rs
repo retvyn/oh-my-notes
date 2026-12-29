@@ -163,13 +163,9 @@ impl Workspace {
             return;
         }
         self.land_markdown_rest(cx);
-        let next = !ed.read(cx).cat_pinned;
-        ed.update(cx, |e, cx| {
-            e.cat_pinned = next;
-            e.hover = None;
-            cx.notify();
-        });
-        self.record_outline_pinned(next);
+        if let Some(next) = ed.update(cx, |e, cx| e.toggle_outline_state(cx)) {
+            self.record_outline_pinned(next);
+        }
         cx.notify();
     }
 

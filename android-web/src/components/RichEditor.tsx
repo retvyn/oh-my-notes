@@ -286,6 +286,53 @@ export interface RichEditorProps {
   registerCancelPending: (fn: () => void) => void;
 }
 
+const SCROLL_STORAGE_KEY = 'omn_android_doc_scroll';
+const SCROLL_STORAGE_MAX = 200;
+
+function loadScrollMap(): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(SCROLL_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function readSavedScroll(docId: string): number {
+  const map = loadScrollMap();
+  const top = map[docId];
+  return typeof top === 'number' && Number.isFinite(top) && top > 0 ? top : 0;
+}
+
+function writeSavedScroll(docId: string, top: number): void {
+  if (!docId) return;
+  try {
+    const map = loadScrollMap();
+    delete map[docId];
+    if (Number.isFinite(top) && top > 1) {
+      map[docId] = Math.round(top);
+    }
+    const keys = Object.keys(map);
+    if (keys.length > SCROLL_STORAGE_MAX) {
+      for (const oldKey of keys.slice(0, keys.length - SCROLL_STORAGE_MAX)) {
+        delete map[oldKey];
+      }
+    }
+    window.localStorage.setItem(SCROLL_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota / privacy errors
+  }
+}
+
 export const RichEditor: React.FC<RichEditorProps> = ({
   doc,
   docSyncNonce,
@@ -329,6 +376,10 @@ export const RichEditor: React.FC<RichEditorProps> = ({
   const dirtyRef = useRef(false);
   const mountedRef = useRef(true);
   const saveTimerRef = useRef<number | null>(null);
+  const scrollTimerRef = useRef<number | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const prevDocIdRef = useRef<string | null>(null);
+  const restoringScrollRef = useRef(false);
   const latestRef = useRef({ id: doc.id, title, icon, cover, blocks, sourceMode, sourceText, markdown: doc.markdown });
   const editableRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const titleRef = useRef<HTMLTextAreaElement | null>(null);
@@ -339,10 +390,22 @@ export const RichEditor: React.FC<RichEditorProps> = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (scrollTimerRef.current) {
+        window.clearTimeout(scrollTimerRef.current);
+        scrollTimerRef.current = null;
+      }
+      if (scrollRef.current && latestRef.current.id) {
+        writeSavedScroll(latestRef.current.id, scrollRef.current.scrollTop);
+      }
     };
   }, []);
 
   useEffect(() => {
+    const switchedDoc = prevDocIdRef.current !== doc.id;
+    if (switchedDoc && prevDocIdRef.current && scrollRef.current) {
+      writeSavedScroll(prevDocIdRef.current, scrollRef.current.scrollTop);
+    }
+    prevDocIdRef.current = doc.id;
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -356,10 +419,53 @@ export const RichEditor: React.FC<RichEditorProps> = ({
     setUndoStack([]);
     setRedoStack([]);
     setFocusedBlockId(null);
+    if (switchedDoc) {
+      setShowCoverPicker(false);
+      setShowIconPicker(false);
+      setShowInsertSheet(false);
+      setShowTurnInto(false);
+      setShowColorSheet(false);
+      setShowFindBar(false);
+      setFindQuery('');
+      setLightboxUrl(null);
+      setRepositioningCover(false);
+    }
     setDomSyncVersion((v) => v + 1);
     dirtyRef.current = false;
     onSaveStatus('saved');
+    if (switchedDoc) {
+      const targetTop = readSavedScroll(doc.id);
+      restoringScrollRef.current = true;
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = targetTop;
+      }
+      const raf = window.requestAnimationFrame(() => {
+        if (scrollRef.current && latestRef.current.id === doc.id) {
+          scrollRef.current.scrollTop = targetTop;
+        }
+        restoringScrollRef.current = false;
+      });
+      return () => {
+        window.cancelAnimationFrame(raf);
+        restoringScrollRef.current = false;
+      };
+    }
   }, [doc.id, docSyncNonce]);
+
+  const handleWorkspaceScroll = useCallback(() => {
+    if (restoringScrollRef.current) return;
+    const id = latestRef.current.id;
+    const top = scrollRef.current?.scrollTop ?? 0;
+    if (scrollTimerRef.current) {
+      window.clearTimeout(scrollTimerRef.current);
+    }
+    scrollTimerRef.current = window.setTimeout(() => {
+      scrollTimerRef.current = null;
+      if (latestRef.current.id === id) {
+        writeSavedScroll(id, top);
+      }
+    }, 250);
+  }, []);
 
   useEffect(() => {
     const el = titleRef.current;
@@ -1253,7 +1359,7 @@ export const RichEditor: React.FC<RichEditorProps> = ({
 
   return (
     <>
-      <div className="workspace-scroll">
+      <div className="workspace-scroll" ref={scrollRef} onScroll={handleWorkspaceScroll}>
         {showFindBar && (
           <div
             style={{

@@ -458,7 +458,10 @@ impl Editor {
         self.cm.hidden = false;
         self.cm.sheet = false;
         self.cm.history = false;
-        if let Some(s) = self.cm.spans.iter().find(|s| s.id == id) && self.block_rect(s.block).is_none() { self.reveal = Some((super::render::Reveal::Block(s.block), 0)); }
+        if let Some(s) = self.cm.spans.iter().find(|s| s.id == id) && self.block_rect(s.block).is_none() {
+            self.restore_top = None;
+            self.reveal = Some((super::render::Reveal::Block(s.block), 0));
+        }
         cx.notify();
     }
 

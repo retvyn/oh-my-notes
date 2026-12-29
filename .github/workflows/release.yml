@@ -159,7 +159,7 @@ jobs:
       - name: Ensure Rosetta 2 (for x86_64 self-test on arm64 hosts)
         run: |
           if [ "$(uname -m)" = "arm64" ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-            sudo softwareupdate --install-rosetta --agree-to-license
+            sudo softwareupdate --install-rosetta --agree-to-license || true
           fi
 
       - name: Build & package macOS arm64 & x86_64 (DMG + ZIP)

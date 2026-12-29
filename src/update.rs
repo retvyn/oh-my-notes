@@ -82,7 +82,7 @@ pub enum State {
     Failed(String),
 }
 
-pub struct Updater { pub state: State, last: Option<web_time::Instant>, next: Option<web_time::Instant>, failures: u32, checking: bool, busy: bool, forced: Option<Forced>, policy_last: Option<web_time::Instant>, policy_busy: bool }
+pub struct Updater { pub state: State, last: Option<web_time::Instant>, next: Option<web_time::Instant>, failures: u32, checking: bool, busy: bool, install_pending: bool, forced: Option<Forced>, policy_last: Option<web_time::Instant>, policy_busy: bool }
 impl Global for Updater {}
 
 pub fn state(cx: &App) -> State { cx.try_global::<Updater>().map_or(State::Idle, |u| u.state.clone()) }
@@ -134,7 +134,7 @@ fn can_start_check(state: &State, checking: bool, busy: bool, manual: bool) -> b
 }
 
 pub fn init(cx: &mut App) {
-    cx.set_global(Updater { state: State::Idle, last: None, next: None, failures: 0, checking: false, busy: false, forced: None, policy_last: None, policy_busy: false });
+    cx.set_global(Updater { state: State::Idle, last: None, next: None, failures: 0, checking: false, busy: false, install_pending: false, forced: None, policy_last: None, policy_busy: false });
     if !background_enabled(GITHUB_LATEST_API, BASE, override_url().is_some(), crate::selftest::active(), crate::devtools::scripted()) { return }
     if platform().is_some() {
         let staged = cx.background_executor().spawn(async { tidy(); staged() });
@@ -268,11 +268,20 @@ fn failed(cx: &mut App) {
     u.next = Some(web_time::Instant::now() + backoff(u.failures));
 }
 
+fn progress_in(root: &Path, m: &Manifest, platform: &str) -> f32 {
+    if m.size == 0 { return 0. }
+    let dir = root.join(&m.version);
+    let name = m.download_file_name(platform);
+    let part = dir.join(part_name(&name));
+    let got = std::fs::metadata(&part)
+        .or_else(|_| std::fs::metadata(dir.join(&name)))
+        .map_or(0, |d| d.len());
+    (got as f32 / m.size as f32).clamp(0., 1.)
+}
+
 pub fn progress(m: &Manifest) -> f32 {
     let Some(platform) = platform() else { return 0. };
-    let part = updates_dir().join(&m.version).join(part_name(&m.download_file_name(platform)));
-    let got = std::fs::metadata(part).map_or(0, |d| d.len());
-    if m.size == 0 { 0. } else { (got as f32 / m.size as f32).clamp(0., 1.) }
+    progress_in(&updates_dir(), m, platform)
 }
 
 pub fn download(cx: &mut App) {
@@ -379,12 +388,20 @@ fn staged_payload_ready(path: &Path) -> bool {
     { path.exists() }
 }
 
+fn can_queue_install(state: &State, install_pending: bool) -> bool {
+    !install_pending && matches!(state, State::Ready(..))
+}
+
 pub fn install(cx: &mut App) {
-    if !matches!(state(cx), State::Ready(..)) { return }
+    if !cx.has_global::<Updater>() { return }
+    let u = cx.global_mut::<Updater>();
+    if !can_queue_install(&u.state, u.install_pending) { return }
+    u.install_pending = true;
     cx.defer(finish_install);
 }
 
 fn finish_install(cx: &mut App) {
+    if cx.has_global::<Updater>() { cx.global_mut::<Updater>().install_pending = false; }
     let State::Ready(m, path) = state(cx) else { return };
     crate::app::quit_for_update(cx, move |cx| {
         match start_installer(&path) {
@@ -446,7 +463,11 @@ fn install_failed(err: &InstallStartError, cx: &mut App) {
     }
     .close_button();
     let window = cx.active_window().or_else(|| cx.windows().first().copied()).and_then(|w| w.downcast::<crate::app::Workspace>());
-    if let Some(w) = window { let _ = w.update(cx, |ws, _, cx| ws.show_toast_with(t, cx)); }
+    if let Some(w) = window {
+        let _ = w.update(cx, |ws, _, cx| ws.show_toast_with(t, cx));
+    } else if crate::tray::keeps_running() {
+        crate::tray::notify(tr("无法完成更新", "Couldn't finish the update"), err.message(), cx);
+    }
 }
 
 #[derive(Deserialize)]
@@ -2595,6 +2616,24 @@ trusted comment: oh-my-notes-0.2.0-macos-arm64.zip
         std::fs::write(ptidy.join("0.0.10/portable-56/oh_my_notes.exe"), b"live").unwrap();
         tidy_in(&ptidy, "0.0.9", |pid| pid == 56);
         assert!(!ptidy.join("0.0.10/portable-55").exists() && ptidy.join("0.0.10/portable-56/oh_my_notes.exe").is_file());
+
+        let prog_root = temp();
+        let prog_dir = prog_root.join(&pkg_manifest.version);
+        std::fs::create_dir_all(&prog_dir).unwrap();
+        let part_path = prog_dir.join(part_name(&pkg_manifest.asset_name));
+        let final_path = prog_dir.join(&pkg_manifest.asset_name);
+        assert_eq!(super::progress_in(&prog_root, &pkg_manifest, "macos-arm64"), 0.);
+        std::fs::write(&part_path, &payload[..10]).unwrap();
+        let mid = super::progress_in(&prog_root, &pkg_manifest, "macos-arm64");
+        assert!(mid > 0.25 && mid < 0.35, "mid={mid}");
+        std::fs::rename(&part_path, &final_path).unwrap();
+        std::fs::write(&final_path, payload).unwrap();
+        assert_eq!(super::progress_in(&prog_root, &pkg_manifest, "macos-arm64"), 1.);
+
+        let ready_state = State::Ready(pkg_manifest, final_path);
+        assert!(super::can_queue_install(&ready_state, false));
+        assert!(!super::can_queue_install(&ready_state, true));
+        assert!(!super::can_queue_install(&State::Idle, false));
     }
 
     #[test]
