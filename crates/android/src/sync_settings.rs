@@ -63,6 +63,8 @@ pub struct GlobalSyncSettingsDto {
     pub sync_on_save: bool,
     pub sync_on_save_delay_secs: u64,
     pub show_status_bar: bool,
+    pub prefer_remote_history: bool,
+    pub local_history_keep_count: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -220,6 +222,10 @@ pub struct UpdateGlobalSyncInput {
     pub sync_on_save_delay_secs: Option<u64>,
     #[serde(default)]
     pub show_status_bar: Option<bool>,
+    #[serde(default)]
+    pub prefer_remote_history: Option<bool>,
+    #[serde(default)]
+    pub local_history_keep_count: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -625,6 +631,8 @@ pub fn sync_get_overview(library_dir: &Path, app_data_dir: &Path) -> SyncOvervie
         sync_on_save: cfg.settings.sync_on_save,
         sync_on_save_delay_secs: cfg.settings.sync_on_save_delay_secs,
         show_status_bar: cfg.settings.show_status_bar,
+        prefer_remote_history: cfg.settings.prefer_remote_history,
+        local_history_keep_count: cfg.settings.local_history_keep_count,
     };
     let profiles = cfg
         .profiles
@@ -834,6 +842,15 @@ pub fn sync_update_global_settings(
     if let Some(v) = input.show_status_bar {
         s.show_status_bar = v;
     }
+    if let Some(v) = input.prefer_remote_history {
+        s.prefer_remote_history = v;
+    }
+    if let Some(v) = input.local_history_keep_count {
+        s.local_history_keep_count = v.max(1);
+    }
+    if s.prefer_remote_history && s.local_history_keep_count == 0 {
+        s.local_history_keep_count = storage_sync::DEFAULT_LOCAL_HISTORY_KEEP_COUNT;
+    }
     s.validate()
         .map_err(|e| BridgeError::new("invalid_arg", e))?;
     cfg.save_to(&config_path, &secrets)
@@ -875,6 +892,7 @@ pub fn sync_run_now(
         override_protect,
         only_backends,
         max_passes: 2,
+        ..Default::default()
     };
     let report = storage_sync::sync_multi(library_dir, &state_root, &cfg, &secrets, &opts);
     let all_ok = report.all_ok();
@@ -1256,12 +1274,16 @@ mod tests {
                 sync_on_save: Some(true),
                 sync_on_save_delay_secs: Some(5),
                 show_status_bar: Some(true),
+                prefer_remote_history: Some(true),
+                local_history_keep_count: Some(5),
             },
         )
         .unwrap();
         assert_eq!(ov2.settings.encryption_mode, EncryptionMode::OmnE2ee);
         assert!(ov2.settings.has_passphrase);
         assert_eq!(ov2.settings.auto_sync_mins, 15);
+        assert!(ov2.settings.prefer_remote_history);
+        assert_eq!(ov2.settings.local_history_keep_count, 5);
         let settings_json = serde_json::to_value(&ov2.settings).unwrap();
         assert_eq!(settings_json["direction"], "bidirectional");
         assert_eq!(settings_json["conflict"], "smart_merge");

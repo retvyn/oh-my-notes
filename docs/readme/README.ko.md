@@ -88,7 +88,7 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 - **Space, 탭, 개요 및 읽기 위치:** 색상으로 구분되는 **Space**(`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`)와 **전역 즐겨찾기**, 고정 탭(`⌘T` / `⌘⇧T`), 드래그로 조절하는 가로/세로 분할, 다중 창, 항상 위 고정, macOS 빠른 노트(`⌥ Space`), 데스크톱과 Android에서의 **문서별 마지막 읽기 위치 자동 복원**(처음 열 때는 항상 맨 위에서 시작하며, 점진 로딩되는 대용량 Markdown에서도 정확히 복원), 넓은 화면에서는 본문 옆에 기본 펼침으로 표시되고 좁은 창·분할 창에서는 본문을 가리지 않도록 자동 접힘(필요 시 플로팅 열기)과 마지막 상태 기억을 지원하는 **문서 개요**(설정에서 `마지막 선택` / `펼친 상태` / `접힌 상태` 전역 지정 가능).
 - **실제 폴더, 검색 및 보호:** 카드 묶음 보기 또는 정렬 가능한 목록 보기, 실행 취소 가능한 중첩 폴더 드래그 이동, 단독 `.md`/`.mdz` 제자리 편집, 현재 Space 범위 전체 검색(`⌘J`) 및 사이드바 자동 이동, 정규식 찾기/바꾸기, **문서·폴더 잠금**(OS 읽기 전용 보호 포함), **XChaCha20-Poly1305 문서·폴더 비밀번호 암호화**(잠금 시 검색·미리보기에서 제외, 유휴 자동 잠금 지원), 보관 기간 설정 가능한 휴지통.
 - **네이티브 글래스, 워크스페이스 분위기, 테마, 10개 언어:** macOS Liquid Glass / Vibrancy 및 Windows DWM 반투명, 데스크톱과 Android 공통 6가지 **워크스페이스 분위기**(**햇살 초원**, **청람 아침 안개**, **따뜻한 한지**, **클린 스튜디오**, **옵시디언 나이트**, **별밤 산등성이**, 실사 풍경 배경 포함), 4개 문서 테마(**Feishu**, **Craft**, **Notion**, **Obsidian**), 5가지 **용지 색조**, 적응형 다크 모드(`⌃⌘D`), 실시간 리로드 커스텀 CSS([docs/THEMES.md](../../docs/THEMES.md)), 10개 UI 언어(RTL 아랍어 포함), 재지정 가능한 단축키(`⌘ /`).
-- **가져오기, 내보내기, 버전 기록:** **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** 및 일반 Markdown 폴더 비파괴 가져오기; **Word(`.docx`)**, **EPUB(`.epub`)**, 독립형 **`.mdz`** 아카이브, Markdown, HTML, SVG, PDF 내보내기 및 인쇄; 보관 기간을 설정할 수 있는 자동 로컬 스냅샷(기본값 무기한 보관)의 인라인 비교/복원과 `omn assets clean`.
+- **가져오기, 내보내기, 버전 기록:** **Obsidian**, **Logseq**, **iA Writer**, **Typora**, **SiYuan** 및 일반 Markdown 폴더 비파괴 가져오기; **Word(`.docx`)**, **EPUB(`.epub`)**, 독립형 **`.mdz`** 아카이브, Markdown, HTML, SVG, PDF 내보내기 및 인쇄; 보관 기간을 설정할 수 있는 자동 로컬 스냅샷(기본값 무기한 보관), 선택적 **저장소 백엔드 우선 버전 기록**(오프라인용 로컬 보관 개수 설정·업로드 후 자동 정리·인라인 비교/복원/이름 변경)과 `omn assets clean`.
 
 ## 다운로드
 
@@ -112,7 +112,7 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 
 원하는 방식으로 동기화하고 백업하세요(공식 호스팅 클라우드 없음):
 
-1. **내장 클라우드 동기화(설정 › 동기화 및 백업):** 자체 **S3 호환 버킷**(S3, R2, MinIO, Aliyun OSS, B2), **WebDAV**(Nextcloud, Nutstore, NAS), **Google Drive**(내 드라이브, 공유 드라이브, 숨김 `appDataFolder` 지원; 원격 폴더 탐색·생성 및 공유 드라이브/폴더 링크·ID 바로 붙여넣기 가능), **OneDrive**, **Dropbox**를 연결하며 클라이언트 측 암호화, 충돌 정책, 대량 삭제 보호, 자동 동기화, QR 설정 전송을 제공합니다.
+1. **내장 클라우드 동기화(설정 › 동기화 및 백업):** 자체 **S3 호환 버킷**(S3, R2, MinIO, Aliyun OSS, B2), **WebDAV**(Nextcloud, Nutstore, NAS), **Google Drive**(내 드라이브, 공유 드라이브, 숨김 `appDataFolder` 지원; 원격 폴더 탐색·생성 및 공유 드라이브/폴더 링크·ID 바로 붙여넣기 가능), **OneDrive**, **Dropbox**를 연결하며 비차단 백그라운드 동기화(즉시 취소 및 실시간 진행률), 업로드 무결성 검증, 중단된 업로드의 2단계 무충돌 복구 및 SmartMerge 보호, 대상 변경 시 로컬 원본 보호, 저장소 백엔드 우선 버전 기록(업로드 후 로컬 자동 정리 및 오프라인 폴백), 클라이언트 측 암호화, 충돌 정책, 대량 삭제 보호, 자동 동기화, QR 설정 전송을 제공합니다.
 2. **로컬 전체 백업(설정 › 동기화 및 백업):** 모든 노트 Space와 비민감 앱 설정을 원자적 Zip64 스냅샷으로 원하는 로컬 폴더에 보관합니다(원격 백엔드 설정 없이 iCloud Drive, 로컬 마운트된 OneDrive, NAS에 적합). 예약 자동 백업, 최대 백업 수 설정(기본값 제한 없음, 초과 시 가장 오래된 아카이브 자동 정리), 복원 전 안전 스냅샷과 기기 간 경로 재매핑을 지원하는 **백업 파일 관리**로 안전하게 복원·삭제할 수 있습니다.
 3. **셀프호스트 Cloudflare Worker:** 내 Cloudflare 계정(D1 + Durable Objects + 선택 R2)에서 E2EE와 블록 단위 이력(`omn log`, `omn diff`, `omn blame`, `omn revert`)을 지원하는 프라이빗 실시간 동기화를 운영합니다. **설정 › 동기화 및 백업**, `omn sync deploy`, 또는 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost)로 배포하세요 — 안내: [cloud/selfhost/README.md](../../cloud/selfhost/README.md).
 4. **Git 미러 및 폴더 동기화:** `omn sync mirror`로 폴더를 Git에 미러링하거나 iCloud Drive, Syncthing, Git으로 일반 파일을 직접 동기화할 수 있습니다.

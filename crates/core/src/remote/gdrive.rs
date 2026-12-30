@@ -1,7 +1,7 @@
 use super::oauth::{OAuthAppConfig, OAuthProvider, TokenManager, send_authed};
 use super::storage_sync::{
     GoogleDriveConfig, HttpPool, HttpResp, RemoteBackend, RemoteObject, SECRET_OAUTH_CLIENT_SECRET, SecretStore,
-    encode_uri_segment, form_encode, format_rfc3339_ms, hex_lower, normalize_etag, parse_rfc3339_ms, percent_decode,
+    encode_uri_segment, form_encode, format_rfc3339_ms, hex_lower, is_hex_len, md5_hex, normalize_etag, parse_rfc3339_ms, percent_decode,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -585,6 +585,25 @@ impl GoogleDriveClient {
             },
             None => self.upload_bytes(None, &parent_id, name, bytes, mtime_ms).map_err(UploadErr::into_string)?,
         };
+        if let Some(ref md5) = uploaded.md5_checksum {
+            let norm = normalize_etag(md5);
+            if is_hex_len(&norm, 32) {
+                let expected = md5_hex(bytes);
+                if !norm.eq_ignore_ascii_case(&expected) {
+                    return Err(format!(
+                        "Google Drive upload '{clean}' integrity check failed: remote MD5 {norm} != expected {expected}"
+                    ));
+                }
+            }
+        }
+        if let Some(sz) = uploaded.size.as_deref().and_then(|s| s.trim().parse::<u64>().ok())
+            && sz != bytes.len() as u64
+        {
+            return Err(format!(
+                "Google Drive upload '{clean}' integrity check failed: remote size {sz} != expected {}",
+                bytes.len()
+            ));
+        }
         if !uploaded.id.is_empty() {
             let mut guard = self.cache();
             let entry = guard.file_ids.entry(clean.to_string()).or_default();
@@ -597,7 +616,7 @@ impl GoogleDriveClient {
     }
 
     fn upload_target(&self, existing_id: Option<&str>, upload_type: &'static str) -> (&'static str, String) {
-        let mut params = vec![("uploadType", upload_type), ("fields", "id,md5Checksum,headRevisionId,modifiedTime")];
+        let mut params = vec![("uploadType", upload_type), ("fields", "id,size,md5Checksum,headRevisionId,modifiedTime")];
         self.append_drive_params(&mut params, false);
         match existing_id {
             Some(fid) => ("PATCH", Self::build_url(&self.upload_base, &format!("/upload/drive/v3/files/{}", encode_uri_segment(fid)), &params)),
@@ -706,6 +725,16 @@ impl RemoteBackend for GoogleDriveClient {
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { GoogleDriveClient::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { GoogleDriveClient::delete_object(self, rel_path) }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { GoogleDriveClient::head_mtime(self, rel_path) }
+    fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], _local_sha256: &str) -> Option<bool> {
+        if obj.size != local_bytes.len() as u64 {
+            return Some(false);
+        }
+        let etag = normalize_etag(&obj.etag);
+        if is_hex_len(&etag, 32) {
+            return Some(etag.eq_ignore_ascii_case(&md5_hex(local_bytes)));
+        }
+        None
+    }
 }
 
 enum UploadErr { NotFound, Other(String) }

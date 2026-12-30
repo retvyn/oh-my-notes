@@ -1,6 +1,7 @@
 use super::storage_sync::{
-    HttpPool, RemoteBackend, RemoteObject, encode_uri_path, encode_uri_segment, hex_lower, normalize_etag, parse_http_date_ms, parse_rfc3339_ms, parse_url_origin, sha256_hex, utc_parts,
+    HttpPool, RemoteBackend, RemoteObject, encode_uri_path, encode_uri_segment, hex_lower, is_hex_len, md5_bytes, md5_hex, normalize_etag, parse_http_date_ms, parse_rfc3339_ms, parse_url_origin, sha256_hex, utc_parts,
 };
+use base64::Engine;
 use hmac::{Hmac, Mac};
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -140,10 +141,13 @@ impl S3Client {
         let host = self.host();
         let payload = body.unwrap_or(&[]);
         let now = crate::time::now();
-        let amz_extras: Vec<(&str, &str)> = extra_headers
+        let signed_extras: Vec<(&str, &str)> = extra_headers
             .iter()
             .copied()
-            .filter(|(k, _)| k.to_ascii_lowercase().starts_with("x-amz-"))
+            .filter(|(k, _)| {
+                let lk = k.to_ascii_lowercase();
+                lk.starts_with("x-amz-") || lk == "content-md5"
+            })
             .collect();
         let sig = sign_v4_with_headers(
             method,
@@ -151,7 +155,7 @@ impl S3Client {
             canonical_uri,
             query,
             payload,
-            &amz_extras,
+            &signed_extras,
             self.config.access_key.trim(),
             self.config.secret_key.trim(),
             &self.region,
@@ -257,12 +261,27 @@ impl S3Client {
     pub fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
         let uri = self.object_uri(rel_path)?;
         let mtime_str = mtime_ms.map(|ms| ms.to_string());
-        let mut extra: Vec<(&str, &str)> = vec![("Content-Type", "application/octet-stream")];
+        let content_md5 = base64::engine::general_purpose::STANDARD.encode(md5_bytes(bytes));
+        let mut extra: Vec<(&str, &str)> = vec![
+            ("Content-Type", "application/octet-stream"),
+            ("Content-MD5", content_md5.as_str()),
+        ];
         if let Some(ref v) = mtime_str {
             extra.push(("x-amz-meta-mtime", v.as_str()));
         }
         let resp = self.signed_send("PUT", &uri, &[], Some(bytes), &extra)?;
         if (200..300).contains(&resp.status) {
+            if !is_non_md5_sse(&resp)
+                && let Some(ref etag) = resp.etag
+                && is_hex_len(etag, 32)
+            {
+                let expected = md5_hex(bytes);
+                if !etag.eq_ignore_ascii_case(&expected) {
+                    return Err(format!(
+                        "S3 upload '{rel_path}' integrity check failed: remote ETag {etag} != expected MD5 {expected}"
+                    ));
+                }
+            }
             Ok(resp.etag)
         } else {
             Err(s3_error(&format!("S3 upload '{rel_path}' failed"), resp.status, &resp.body))
@@ -305,6 +324,29 @@ impl RemoteBackend for S3Client {
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { S3Client::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { S3Client::delete_object(self, rel_path) }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { S3Client::head_mtime(self, rel_path) }
+    fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], local_sha256: &str) -> Option<bool> {
+        if obj.size != local_bytes.len() as u64 {
+            return Some(false);
+        }
+        let etag = normalize_etag(&obj.etag);
+        if is_hex_len(&etag, 32) {
+            return etag.eq_ignore_ascii_case(&md5_hex(local_bytes)).then_some(true);
+        }
+        if is_hex_len(&etag, 64) {
+            return etag.eq_ignore_ascii_case(local_sha256).then_some(true);
+        }
+        None
+    }
+}
+
+fn is_non_md5_sse(resp: &super::storage_sync::HttpResp) -> bool {
+    let kms = resp
+        .header("x-amz-server-side-encryption")
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("aws:kms"));
+    let sse_c = resp
+        .header("x-amz-server-side-encryption-customer-algorithm")
+        .is_some_and(|v| !v.trim().is_empty());
+    kms || sse_c
 }
 
 struct SigV4Output {

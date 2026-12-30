@@ -88,7 +88,7 @@
 - **空間、分頁、大綱目錄與閱讀位置：** 為頂層資料夾自訂多彩**空間**（`⌃⌘1`–`⌃⌘9` / `Alt+1`–`Alt+9`）與跨空間**全域收藏**；支援釘選分頁（`⌘T` / `⌘⇧T`）、可拖曳水平/垂直分割窗格、多視窗、視窗置頂、macOS 全域快速筆記（`⌥ Space`）、桌面與 Android 端**逐篇記憶與還原閱讀位置**（首次開啟穩定從頂部開始，超長漸進載入 Markdown 亦能準確定位），以及寬視窗預設側欄展開、窄窗與分割窗格自動收合不遮擋內文（按需浮層展開）、記住上次狀態並支援全域設定的**文件大綱**（「記住上次 / 預設展開 / 預設收合」）。
 - **真實資料夾、搜尋與保護：** 堆疊卡片或可排序清單檢視、多層巢狀與可復原拖放、原地編輯獨立 `.md` 與 `.mdz` 檔案、`⌘J` 目前空間全文檢索並連動定位側欄、正規表示式尋找取代、**文件與資料夾鎖定**（含系統唯讀保護）、**XChaCha20-Poly1305 文件/資料夾密碼加密**（鎖定時排除於搜尋與預覽並支援閒置自動上鎖），以及可自訂保留天數的垃圾桶。
 - **原生液態玻璃、工作區氛圍、主題與 10 種語言：** macOS Liquid Glass / Vibrancy 與 Windows DWM 視窗材質，桌面版與 Android 同步提供 6 套**工作區氛圍**（**日光草甸**、**青嵐晨霧**、**暖白宣紙**、**純淨畫室**、**黑曜夜讀**、**星夜林嵐**，含寫實風景底圖），4 套文件主題（**飛書**、**Craft**、**Notion**、**Obsidian**）、5 種**紙張色調**、自適應深色模式（`⌃⌘D`）、即時重載自訂 CSS（[docs/THEMES.md](../../docs/THEMES.md)）、10 種介面語言（含阿拉伯文 RTL）與可改綁快捷鍵（`⌘ /`）。
-- **匯入、匯出與版本歷史：** 無損匯入 **Obsidian**、**Logseq**、**iA Writer**、**Typora**、**思源筆記**或任意 Markdown 資料夾；匯出 **Word（`.docx`）**、**EPUB（`.epub`）**、自包含 **`.mdz`** 封存、Markdown、HTML、SVG、PDF 或列印；自動本機快照（預設永久保留，可依天數自訂保留期）支援原地差異比對與還原，並可用 `omn assets clean` 清理未使用附件。
+- **匯入、匯出與版本歷史：** 無損匯入 **Obsidian**、**Logseq**、**iA Writer**、**Typora**、**思源筆記**或任意 Markdown 資料夾；匯出 **Word（`.docx`）**、**EPUB（`.epub`）**、自包含 **`.mdz`** 封存、Markdown、HTML、SVG、PDF 或列印；自動本機快照（預設永久保留，可依天數自訂保留期），可選**歷史版本優先使用儲存後端**（依份數保留本機離線副本、上傳後自動裁剪並支援原地差異比對、還原與重新命名），並可用 `omn assets clean` 清理未使用附件。
 
 ## 下載
 
@@ -112,7 +112,7 @@
 
 自由選擇同步與備份方式，沒有官方託管雲端：
 
-1. **內建雲端儲存同步（設定 › 同步與備份）：** 支援自有的 **S3 相容儲存桶**（S3、R2、MinIO、阿里雲 OSS、B2）、**WebDAV**（Nextcloud、堅果雲、NAS）、**Google Drive**（支援我的雲端硬碟、共用雲端硬碟與隱藏應用程式區 `appDataFolder`，可瀏覽/新增雲端資料夾或直接貼上共用雲端硬碟/資料夾連結與 ID）、**OneDrive** 或 **Dropbox**，提供用戶端加密、衝突策略、大量刪除防護、自動同步與 QR Code 設定移轉。
+1. **內建雲端儲存同步（設定 › 同步與備份）：** 支援自有的 **S3 相容儲存桶**（S3、R2、MinIO、阿里雲 OSS、B2）、**WebDAV**（Nextcloud、堅果雲、NAS）、**Google Drive**（支援我的雲端硬碟、共用雲端硬碟與隱藏應用程式區 `appDataFolder`，可瀏覽/新增雲端資料夾或直接貼上共用雲端硬碟/資料夾連結與 ID）、**OneDrive** 或 **Dropbox**，提供背景非阻塞同步與即時取消、即時進度顯示、全後端上傳完整性校驗、中斷續傳兩階段無假衝突對帳、目標變更保護本機原稿、歷史版本優先儲存後端與離線回退、用戶端加密、衝突策略、大量刪除防護、自動同步與 QR Code 設定移轉。
 2. **本機完整備份（設定 › 同步與備份）：** 將所有筆記空間與非敏感應用設定封裝為原子 Zip64 快照備份至任意本機資料夾（無需設定遠端後端，適合 iCloud Drive、本機掛載 OneDrive 或 NAS），支援排程自動備份、自訂最大備份數（預設無限制，超過上限時自動清除最舊備份），並提供**備份檔案管理**進行刪除或還原（還原前自動建立安全快照並支援跨裝置路徑重定位）。
 3. **自建 Cloudflare Worker：** 在自己的 Cloudflare 帳號部署私有即時同步服務（D1 + Durable Objects + 可選 R2），支援端對端加密（E2EE）與區塊層級歷史紀錄（`omn log`、`omn diff`、`omn blame`、`omn revert`）。可透過 **設定 › 同步與備份**、`omn sync deploy` 或 [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/retvyn/oh-my-notes/tree/main/cloud/selfhost) 部署——詳見 [docs/selfhost/README.md](../../docs/selfhost/README.md) 與 [cloud/selfhost/README.md](../../cloud/selfhost/README.md)。
 4. **Git 鏡像與資料夾同步：** 透過 `omn sync mirror` 將資料夾鏡像至 Git，或配合 iCloud Drive、Syncthing、Git 直接同步磁碟檔案。

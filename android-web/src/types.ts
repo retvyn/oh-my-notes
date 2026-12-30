@@ -107,6 +107,8 @@ export interface GlobalSyncSettingsDto {
   syncOnSave: boolean;
   syncOnSaveDelaySecs: number;
   showStatusBar: boolean;
+  preferRemoteHistory: boolean;
+  localHistoryKeepCount: number;
 }
 
 export interface S3ProfileViewDto {

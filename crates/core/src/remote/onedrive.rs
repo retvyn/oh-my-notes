@@ -1,6 +1,6 @@
 use super::oauth::{OAuthAppConfig, OAuthProvider, TokenManager, retry_transient, send_authed};
 use super::storage_sync::{
-    HttpPool, OneDriveConfig, RemoteBackend, RemoteObject, SecretStore, encode_uri_path, format_rfc3339_ms, normalize_etag, parse_rfc3339_ms,
+    HttpPool, OneDriveConfig, RemoteBackend, RemoteObject, SecretStore, encode_uri_path, format_rfc3339_ms, is_hex_len, normalize_etag, parse_rfc3339_ms, sha1_hex, sha256_hex,
 };
 use serde::Deserialize;
 use std::collections::{HashSet, VecDeque};
@@ -290,8 +290,11 @@ impl OneDriveClient {
         if !(200..300).contains(&resp.status) {
             return Err(onedrive_error(&format!("OneDrive upload '{clean}' failed"), resp.status, &resp.body));
         }
-        let mut etag = serde_json::from_slice::<DriveItem>(&resp.body)
-            .ok()
+        let parsed_item = serde_json::from_slice::<DriveItem>(&resp.body).ok();
+        if let Some(ref item) = parsed_item {
+            verify_onedrive_item(clean, item, bytes)?;
+        }
+        let mut etag = parsed_item
             .and_then(|item| item_etag_opt(&item))
             .or(resp.etag);
 
@@ -385,8 +388,11 @@ impl OneDriveClient {
                 continue;
             }
             if (200..300).contains(&resp.status) {
-                let etag = serde_json::from_slice::<DriveItem>(&resp.body)
-                    .ok()
+                let parsed_item = serde_json::from_slice::<DriveItem>(&resp.body).ok();
+                if let Some(ref item) = parsed_item {
+                    verify_onedrive_item(clean, item, bytes)?;
+                }
+                let etag = parsed_item
                     .and_then(|item| item_etag_opt(&item))
                     .or(resp.etag);
                 return Ok(etag);
@@ -443,6 +449,53 @@ impl RemoteBackend for OneDriveClient {
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { OneDriveClient::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { OneDriveClient::delete_object(self, rel_path) }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { OneDriveClient::head_mtime(self, rel_path) }
+    fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], local_sha256: &str) -> Option<bool> {
+        if obj.size != local_bytes.len() as u64 {
+            return Some(false);
+        }
+        let etag = normalize_etag(&obj.etag);
+        if is_hex_len(&etag, 64) {
+            return Some(etag.eq_ignore_ascii_case(local_sha256));
+        }
+        if is_hex_len(&etag, 40) {
+            return Some(etag.eq_ignore_ascii_case(&sha1_hex(local_bytes)));
+        }
+        None
+    }
+}
+
+fn verify_onedrive_item(clean: &str, item: &DriveItem, bytes: &[u8]) -> Result<(), String> {
+    if let Some(sz) = item.size && sz != bytes.len() as u64 {
+        return Err(format!(
+            "OneDrive upload '{clean}' integrity check failed: remote size {sz} != expected {}",
+            bytes.len()
+        ));
+    }
+    if let Some(hashes) = item.file.as_ref().and_then(|f| f.hashes.as_ref()) {
+        if let Some(ref sha256) = hashes.sha256_hash {
+            let norm = normalize_etag(sha256);
+            if is_hex_len(&norm, 64) {
+                let expected = sha256_hex(bytes);
+                if !norm.eq_ignore_ascii_case(&expected) {
+                    return Err(format!(
+                        "OneDrive upload '{clean}' integrity check failed: remote SHA256 {norm} != expected {expected}"
+                    ));
+                }
+            }
+        }
+        if let Some(ref sha1) = hashes.sha1_hash {
+            let norm = normalize_etag(sha1);
+            if is_hex_len(&norm, 40) {
+                let expected = sha1_hex(bytes);
+                if !norm.eq_ignore_ascii_case(&expected) {
+                    return Err(format!(
+                        "OneDrive upload '{clean}' integrity check failed: remote SHA1 {norm} != expected {expected}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn item_mtime_ms(item: &DriveItem) -> Option<u64> {

@@ -318,9 +318,46 @@ impl HttpResp {
     }
 }
 
+pub(crate) const HTTP_CANCELLED: &str = "sync cancelled";
+
+thread_local! {
+    static HTTP_CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn with_http_cancel<R>(cancel: Option<Arc<AtomicBool>>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Arc<AtomicBool>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HTTP_CANCEL.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = HTTP_CANCEL.with(|c| c.borrow_mut().replace_with_opt(cancel));
+    let _reset = Reset(prev);
+    f()
+}
+
+trait OptReplace<T> {
+    fn replace_with_opt(&mut self, next: Option<T>) -> Option<T>;
+}
+
+impl<T> OptReplace<T> for Option<T> {
+    fn replace_with_opt(&mut self, next: Option<T>) -> Option<T> {
+        std::mem::replace(self, next)
+    }
+}
+
+pub(crate) fn current_http_cancel() -> Option<Arc<AtomicBool>> {
+    HTTP_CANCEL.with(|c| c.borrow().clone())
+}
+
+pub(crate) fn is_http_cancelled() -> bool {
+    HTTP_CANCEL.with(|c| c.borrow().as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)))
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct HttpPool {
     agents: Arc<Mutex<HashMap<(Option<String>, bool), ureq::Agent>>>,
+    good: Arc<Mutex<Option<Option<String>>>>,
 }
 
 impl HttpPool {
@@ -340,9 +377,9 @@ impl HttpPool {
                 https_only: false,
                 allow_non_standard_methods: true,
                 follow_redirects,
-                timeout_connect: Some(Duration::from_secs(15)),
-                timeout_rw: Some(Duration::from_secs(60)),
-                timeout_global: Some(Duration::from_secs(300)),
+                timeout_connect: Some(Duration::from_secs(10)),
+                timeout_rw: Some(Duration::from_secs(30)),
+                timeout_global: Some(Duration::from_secs(120)),
                 max_idle_age: Some(Duration::from_secs(55)),
                 with_ua: true,
             },
@@ -360,11 +397,16 @@ impl HttpPool {
     }
 
     fn send_inner(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, follow_redirects: bool) -> std::result::Result<HttpResp, String> {
+        let cancel = current_http_cancel();
+        let stop = cancel.as_deref();
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            return Err(HTTP_CANCELLED.to_string());
+        }
         let host = url
             .split_once("://")
             .map_or("", |(_, rest)| rest.split(['/', '?']).next().unwrap_or(rest));
         let host_only = extract_host_from_authority(host);
-        let ways = if should_bypass_proxy(host_only, "") {
+        let mut ways = if should_bypass_proxy(host_only, "") {
             vec![None]
         } else {
             let route = proxy::route();
@@ -374,9 +416,18 @@ impl HttpPool {
                 route.ways()
             }
         };
+        if let Some(g) = self.good.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            && let Some(i) = ways.iter().position(|w| *w == g)
+        {
+            let w = ways.remove(i);
+            ways.insert(0, w);
+        }
 
         let mut errs: Vec<String> = Vec::new();
         for way in ways {
+            if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                return Err(HTTP_CANCELLED.to_string());
+            }
             let agent = match self.agent(&way, follow_redirects) {
                 Ok(a) => a,
                 Err(e) => {
@@ -384,13 +435,22 @@ impl HttpPool {
                     continue;
                 }
             };
-            let mut res = send_pool_once(&agent, method, url, headers, body);
+            let mut res = send_pool_once(&agent, method, url, headers, body, stop);
             for _ in 0..2 {
+                if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    return Err(HTTP_CANCELLED.to_string());
+                }
                 if !matches!(&res, Err((m, _)) if is_stale_msg(m)) { break; }
-                res = send_pool_once(&agent, method, url, headers, body);
+                res = send_pool_once(&agent, method, url, headers, body, stop);
             }
             match res {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    *self.good.lock().unwrap_or_else(|e| e.into_inner()) = Some(way);
+                    return Ok(resp);
+                }
+                Err((msg, _)) if msg == HTTP_CANCELLED || stop.is_some_and(|s| s.load(Ordering::SeqCst)) => {
+                    return Err(HTTP_CANCELLED.to_string());
+                }
                 Err((msg, true)) => {
                     errs.push(match &way {
                         Some(p) => format!("{p}: {msg}"),
@@ -404,7 +464,31 @@ impl HttpPool {
     }
 }
 
-fn send_pool_once(agent: &ureq::Agent, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> std::result::Result<HttpResp, (String, bool)> {
+struct SliceCounted<'a> {
+    body: std::io::Cursor<&'a [u8]>,
+    stop: Option<&'a AtomicBool>,
+}
+
+impl Read for SliceCounted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            return Err(std::io::Error::other(HTTP_CANCELLED));
+        }
+        self.body.read(buf)
+    }
+}
+
+fn send_pool_once(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    stop: Option<&AtomicBool>,
+) -> std::result::Result<HttpResp, (String, bool)> {
+    if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        return Err((HTTP_CANCELLED.to_string(), false));
+    }
     let m = ureq::http::Method::from_bytes(method.as_bytes()).map_err(|e| (format!("invalid method {method}: {e}"), false))?;
     let mut b = ureq::http::Request::builder().method(m).uri(url);
     let mut has_len = false;
@@ -417,8 +501,8 @@ fn send_pool_once(agent: &ureq::Agent, method: &str, url: &str, headers: &[(&str
             if !has_len {
                 b = b.header("Content-Length", bytes.len().to_string());
             }
-            let mut cursor = std::io::Cursor::new(bytes);
-            let req = b.body(ureq::SendBody::from_reader(&mut cursor)).map_err(|e| (e.to_string(), false))?;
+            let mut reader = SliceCounted { body: std::io::Cursor::new(bytes), stop };
+            let req = b.body(ureq::SendBody::from_reader(&mut reader)).map_err(|e| (e.to_string(), false))?;
             agent.run(req)
         }
         None => {
@@ -426,7 +510,13 @@ fn send_pool_once(agent: &ureq::Agent, method: &str, url: &str, headers: &[(&str
             agent.run(req)
         }
     };
-    let mut resp = call_res.map_err(|e| (e.to_string(), connecting(&e)))?;
+    let mut resp = call_res.map_err(|e| {
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            (HTTP_CANCELLED.to_string(), false)
+        } else {
+            (e.to_string(), connecting(&e))
+        }
+    })?;
     let status = resp.status().as_u16();
     let resp_headers: Vec<(String, String)> = resp
         .headers()
@@ -438,7 +528,13 @@ fn send_pool_once(agent: &ureq::Agent, method: &str, url: &str, headers: &[(&str
         .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
         .map(|(_, v)| normalize_etag(v))
         .filter(|s| !s.is_empty());
-    let body = read_response_body(&mut resp, MAX_HTTP_BODY, &|_| {}, None, None).map_err(|e| (e.to_string(), false))?;
+    let body = read_response_body(&mut resp, MAX_HTTP_BODY, &|_| {}, stop, None).map_err(|e| {
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            (HTTP_CANCELLED.to_string(), false)
+        } else {
+            (e.to_string(), false)
+        }
+    })?;
     Ok(HttpResp { status, etag, headers: resp_headers, body })
 }
 

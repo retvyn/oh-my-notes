@@ -1,11 +1,12 @@
 use super::storage_sync::{
-    HttpPool, HttpResp, RemoteBackend, RemoteObject, encode_uri_segment, normalize_etag, parse_http_date_ms, parse_rfc3339_ms, parse_url_origin, percent_decode,
+    HttpPool, HttpResp, RemoteBackend, RemoteObject, encode_uri_segment, normalize_etag, parse_http_date_ms, parse_rfc3339_ms, parse_url_origin, percent_decode, should_skip_dir_with,
 };
 use base64::Engine;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 const PROPFIND_TEST_BODY: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>";
 const PROPFIND_LIST_BODY: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>";
@@ -52,6 +53,7 @@ pub struct WebDavClient {
     base_decoded_segments: Vec<String>,
     auth_header: Option<String>,
     http: HttpPool,
+    ensured_dirs: Arc<Mutex<HashSet<String>>>,
 }
 
 impl WebDavClient {
@@ -89,6 +91,7 @@ impl WebDavClient {
             base_decoded_segments,
             auth_header,
             http: HttpPool::new(),
+            ensured_dirs: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -180,9 +183,14 @@ impl WebDavClient {
             return Ok(());
         }
         for i in 1..=segments.len() {
+            let key = segments[..i].join("/");
+            if self.ensured_dirs.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+                continue;
+            }
             let url = self.url_for_segments(&segments[..i], true);
             let resp = self.send("MKCOL", &url, &[], None)?;
             if matches!(resp.status, 200 | 201 | 204 | 301 | 302 | 405) {
+                self.ensured_dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
                 continue;
             }
             if matches!(resp.status, 403 | 409) {
@@ -193,11 +201,12 @@ impl WebDavClient {
                     Some(PROPFIND_TEST_BODY),
                 )?;
                 if matches!(probe.status, 200 | 207) {
+                    self.ensured_dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
                     continue;
                 }
             }
             return Err(webdav_error(
-                &format!("WebDAV create directory '{}' failed", segments[..i].join("/")),
+                &format!("WebDAV create directory '{key}' failed"),
                 resp.status,
             ));
         }
@@ -233,7 +242,7 @@ impl WebDavClient {
                 if rel == dir { continue; }
                 let is_dir = entry.is_collection || entry.href.ends_with('/');
                 if is_dir {
-                    if !rel.is_empty() && visited.insert(rel.clone()) {
+                    if !rel.is_empty() && !should_skip_dir_with(&rel, true) && visited.insert(rel.clone()) {
                         queue.push_back(rel);
                     }
                 } else if !rel.is_empty() && seen_keys.insert(rel.clone()) {
@@ -291,19 +300,95 @@ impl WebDavClient {
             headers.push(("X-OC-Mtime", secs.as_str()));
         }
         let resp = self.send("PUT", &url, &headers, Some(bytes))?;
-        if (200..300).contains(&resp.status) {
-            return Ok(resp.etag);
-        }
-        if resp.status == 404 || resp.status == 409 {
+        let put_resp = if (200..300).contains(&resp.status) {
+            resp
+        } else if resp.status == 404 || resp.status == 409 {
             let parent = clean.rsplit_once('/').map_or("", |(d, _)| d);
+            self.ensured_dirs.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.ensure_dir(parent)?;
             let retry = self.send("PUT", &url, &headers, Some(bytes))?;
             if (200..300).contains(&retry.status) {
-                return Ok(retry.etag);
+                retry
+            } else {
+                return Err(webdav_error(&format!("WebDAV upload '{clean}' failed"), retry.status));
             }
-            return Err(webdav_error(&format!("WebDAV upload '{clean}' failed"), retry.status));
+        } else {
+            return Err(webdav_error(&format!("WebDAV upload '{clean}' failed"), resp.status));
+        };
+        self.verify_put_result(clean, &url, bytes.len() as u64, put_resp.etag)
+    }
+
+    fn verify_put_result(&self, clean: &str, url: &str, expected_len: u64, put_etag: Option<String>) -> Result<Option<String>, String> {
+        let mut head_verified_size = false;
+        let mut resolved_etag = put_etag;
+        match self.send("HEAD", url, &[], None) {
+            Ok(h) if (200..300).contains(&h.status) => {
+                if let Some(cl) = h.header("content-length").and_then(|v| v.trim().parse::<u64>().ok()) {
+                    if cl != expected_len {
+                        return Err(format!(
+                            "WebDAV upload '{clean}' integrity check failed: remote size {cl} != expected {expected_len}"
+                        ));
+                    }
+                    head_verified_size = true;
+                }
+                if h.etag.is_some() {
+                    resolved_etag = h.etag;
+                }
+                if head_verified_size && resolved_etag.is_some() {
+                    return Ok(resolved_etag);
+                }
+            }
+            Ok(h) if h.status == 404 => {
+                return Err(format!(
+                    "WebDAV upload '{clean}' integrity check failed: uploaded object missing on remote (HTTP 404)"
+                ));
+            }
+            Err(e) if e == super::storage_sync::HTTP_CANCELLED || super::storage_sync::is_http_cancelled() => {
+                return Err(super::storage_sync::HTTP_CANCELLED.to_string());
+            }
+            _ => {}
         }
-        Err(webdav_error(&format!("WebDAV upload '{clean}' failed"), resp.status))
+        match self.send(
+            "PROPFIND",
+            url,
+            &[("Depth", "0"), ("Content-Type", "application/xml; charset=utf-8")],
+            Some(PROPFIND_LIST_BODY),
+        ) {
+            Ok(pf) if matches!(pf.status, 200 | 207) => {
+                if let Ok(entries) = parse_multistatus(&pf.body)
+                    && let Some(entry) = entries.into_iter().find(|e| !e.is_collection)
+                {
+                    if entry.has_size && entry.size != expected_len {
+                        return Err(format!(
+                            "WebDAV upload '{clean}' integrity check failed: remote size {} != expected {expected_len}",
+                            entry.size
+                        ));
+                    }
+                    let mut etag = normalize_etag(&entry.etag);
+                    if etag.is_empty() {
+                        if let Some(existing) = resolved_etag.clone() {
+                            return Ok(Some(existing));
+                        }
+                        if !entry.last_modified.trim().is_empty() {
+                            etag = format!("lm:{}:{}", entry.last_modified.trim(), entry.size);
+                        } else {
+                            etag = format!("sz:{}", entry.size);
+                        }
+                    }
+                    return Ok(Some(etag));
+                }
+            }
+            Ok(pf) if pf.status == 404 => {
+                return Err(format!(
+                    "WebDAV upload '{clean}' integrity check failed: uploaded object missing on remote (HTTP 404)"
+                ));
+            }
+            Err(e) if e == super::storage_sync::HTTP_CANCELLED || super::storage_sync::is_http_cancelled() => {
+                return Err(super::storage_sync::HTTP_CANCELLED.to_string());
+            }
+            _ => {}
+        }
+        Ok(resolved_etag)
     }
 
     pub fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> {
@@ -393,6 +478,7 @@ struct DavEntry {
     etag: String,
     last_modified: String,
     size: u64,
+    has_size: bool,
     is_collection: bool,
 }
 
@@ -488,7 +574,10 @@ fn parse_multistatus(xml: &[u8]) -> Result<Vec<DavEntry>, String> {
                         {
                             if !ps.etag.is_empty() { entry.etag = ps.etag; }
                             if !ps.last_modified.is_empty() { entry.last_modified = ps.last_modified; }
-                            if let Some(sz) = ps.size { entry.size = sz; }
+                            if let Some(sz) = ps.size {
+                                entry.size = sz;
+                                entry.has_size = true;
+                            }
                             if ps.is_collection { entry.is_collection = true; }
                         }
                         in_resourcetype = false;

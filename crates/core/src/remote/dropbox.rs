@@ -1,6 +1,6 @@
 use super::oauth::{OAuthAppConfig, OAuthProvider, TokenManager, send_authed};
 use super::storage_sync::{
-    DropboxConfig, HttpPool, RemoteBackend, RemoteObject, SECRET_OAUTH_CLIENT_SECRET, SecretStore, format_rfc3339_secs, json_escape_ascii, normalize_etag, parse_rfc3339_ms,
+    DropboxConfig, HttpPool, RemoteBackend, RemoteObject, SECRET_OAUTH_CLIENT_SECRET, SecretStore, dropbox_content_hash, format_rfc3339_secs, is_hex_len, json_escape_ascii, normalize_etag, parse_rfc3339_ms,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -244,6 +244,7 @@ impl DropboxClient {
             }
             let meta: FileEntry = serde_json::from_slice(&resp.body)
                 .map_err(|e| format!("parse Dropbox upload response: {e}"))?;
+            verify_dropbox_entry(rel_path, &meta, bytes)?;
             Ok(dropbox_etag_opt(&meta))
         } else {
             self.put_upload_session(rel_path, bytes, commit)
@@ -334,6 +335,7 @@ impl DropboxClient {
         }
         let meta: FileEntry = serde_json::from_slice(&finish_resp.body)
             .map_err(|e| format!("parse Dropbox upload_session/finish response: {e}"))?;
+        verify_dropbox_entry(rel_path, &meta, bytes)?;
         Ok(dropbox_etag_opt(&meta))
     }
 
@@ -398,6 +400,37 @@ impl RemoteBackend for DropboxClient {
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { DropboxClient::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { DropboxClient::delete_object(self, rel_path) }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { DropboxClient::head_mtime(self, rel_path) }
+    fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], _local_sha256: &str) -> Option<bool> {
+        if obj.size != local_bytes.len() as u64 {
+            return Some(false);
+        }
+        let etag = normalize_etag(&obj.etag);
+        if is_hex_len(&etag, 64) {
+            return Some(etag.eq_ignore_ascii_case(&dropbox_content_hash(local_bytes)));
+        }
+        None
+    }
+}
+
+fn verify_dropbox_entry(rel_path: &str, meta: &FileEntry, bytes: &[u8]) -> Result<(), String> {
+    if let Some(sz) = meta.size && sz != bytes.len() as u64 {
+        return Err(format!(
+            "Dropbox upload '{rel_path}' integrity check failed: remote size {sz} != expected {}",
+            bytes.len()
+        ));
+    }
+    if let Some(ref ch) = meta.content_hash {
+        let norm = normalize_etag(ch);
+        if is_hex_len(&norm, 64) {
+            let expected = dropbox_content_hash(bytes);
+            if !norm.eq_ignore_ascii_case(&expected) {
+                return Err(format!(
+                    "Dropbox upload '{rel_path}' integrity check failed: remote content_hash {norm} != expected {expected}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn encode_dropbox_arg(val: &serde_json::Value) -> Result<String, String> {

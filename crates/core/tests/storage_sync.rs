@@ -295,6 +295,8 @@ struct MockS3State {
     access_key: String,
     secret_key: String,
     page_size: usize,
+    corrupt_put_md5_etag: bool,
+    sse_kms: bool,
     objects: BTreeMap<String, Vec<u8>>,
 }
 
@@ -367,6 +369,8 @@ fn spawn_mock_s3(bucket: &str, region: &str, access_key: &str, secret_key: &str,
         access_key: access_key.to_string(),
         secret_key: secret_key.to_string(),
         page_size,
+        corrupt_put_md5_etag: false,
+        sse_kms: false,
         objects: BTreeMap::new(),
     }));
     let st = state.clone();
@@ -426,9 +430,19 @@ fn spawn_mock_s3(bucket: &str, region: &str, access_key: &str, secret_key: &str,
         let key = percent_decode(rest);
         match req.method.as_str() {
             "PUT" => {
-                let etag = format!("\"{}\"", sha256_hex(&req.body));
+                let etag = if guard.corrupt_put_md5_etag || guard.sse_kms {
+                    "\"00000000000000000000000000000000\"".to_string()
+                } else {
+                    format!("\"{}\"", sha256_hex(&req.body))
+                };
+                let sse_kms = guard.sse_kms;
                 guard.objects.insert(key, req.body);
-                HttpOut::new(200, "OK", vec![]).header("ETag", etag)
+                let out = HttpOut::new(200, "OK", vec![]).header("ETag", etag);
+                if sse_kms {
+                    out.header("x-amz-server-side-encryption", "aws:kms")
+                } else {
+                    out
+                }
             }
             "GET" => match guard.objects.get(&key) {
                 Some(bytes) => {
@@ -451,8 +465,11 @@ struct MockDavState {
     base_prefix: String,
     omit_etag: bool,
     omit_last_modified: bool,
+    omit_content_length: bool,
     forbid_existing_mkcol: bool,
     emit_owner_href: bool,
+    truncate_put: bool,
+    truncate_to_zero: bool,
     version: u64,
     dirs: BTreeSet<String>,
     files: BTreeMap<String, (Vec<u8>, u64)>,
@@ -476,8 +493,11 @@ fn spawn_mock_webdav(base_prefix: &str, username: &str, password: &str, omit_eta
         base_prefix: base_prefix.trim_matches('/').to_string(),
         omit_etag,
         omit_last_modified: false,
+        omit_content_length: false,
         forbid_existing_mkcol: false,
         emit_owner_href: false,
+        truncate_put: false,
+        truncate_to_zero: false,
         version: 0,
         dirs,
         files: BTreeMap::new(),
@@ -594,8 +614,13 @@ fn spawn_mock_webdav(base_prefix: &str, username: &str, password: &str, omit_eta
                             } else {
                                 ""
                             };
+                            let cl_tag = if guard.omit_content_length {
+                                String::new()
+                            } else {
+                                format!("<d:getcontentlength>{sz}</d:getcontentlength>")
+                            };
                             xml.push_str(&format!(
-                                "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/>{etag_tag}{lm_tag}<d:getcontentlength>{sz}</d:getcontentlength>{owner_tag}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                                "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/>{etag_tag}{lm_tag}{cl_tag}{owner_tag}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
                                 xml_escape(&encode_href(&f, false))
                             ));
                         }
@@ -606,10 +631,19 @@ fn spawn_mock_webdav(base_prefix: &str, username: &str, password: &str, omit_eta
                     } else {
                         format!("<lp1:getetag>&quot;v{ver}-{}&quot;</lp1:getetag>", bytes.len())
                     };
+                    let lm_tag = if guard.omit_last_modified {
+                        String::new()
+                    } else {
+                        format!("<d:getlastmodified>Wed, 16 Dec 2026 15:00:{:02} GMT</d:getlastmodified>", ver % 60)
+                    };
+                    let cl_tag = if guard.omit_content_length {
+                        String::new()
+                    } else {
+                        format!("<d:getcontentlength>{}</d:getcontentlength>", bytes.len())
+                    };
                     xml.push_str(&format!(
-                        "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/>{etag_tag}<d:getcontentlength>{}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                        "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/>{etag_tag}{lm_tag}{cl_tag}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
                         xml_escape(&encode_href(&rel, false)),
-                        bytes.len()
                     ));
                 }
                 xml.push_str("</d:multistatus>");
@@ -622,8 +656,15 @@ fn spawn_mock_webdav(base_prefix: &str, username: &str, password: &str, omit_eta
                 }
                 guard.version += 1;
                 let ver = guard.version;
-                let sz = req.body.len();
-                guard.files.insert(rel, (req.body, ver));
+                let stored = if guard.truncate_to_zero {
+                    Vec::new()
+                } else if guard.truncate_put && req.body.len() > 2 {
+                    req.body[..req.body.len() - 2].to_vec()
+                } else {
+                    req.body
+                };
+                let sz = stored.len();
+                guard.files.insert(rel, (stored, ver));
                 let out = HttpOut::new(201, "Created", vec![]);
                 if guard.omit_etag {
                     out
@@ -1247,6 +1288,7 @@ fn multi_backend_applies_global_settings_and_shared_e2ee_passphrase_across_s3_an
             sync_on_save: false,
             sync_on_save_delay_secs: 5,
             show_status_bar: true,
+            ..Default::default()
         },
         profiles: vec![s3_profile.clone(), dav_profile.clone()],
     };
@@ -1286,4 +1328,83 @@ fn multi_backend_applies_global_settings_and_shared_e2ee_passphrase_across_s3_an
     assert!(rep_b.all_ok(), "{:?}", rep_b.results);
     assert_eq!(dev_b.read("public.md"), b"hello global sync");
     assert!(!dev_b.exists("_private.md"));
+}
+
+#[test]
+fn s3_and_webdav_upload_integrity_and_interrupted_upload_recovery() {
+    let (s3_srv, s3_state) = spawn_mock_s3("verify-bucket", "us-east-1", "AK_V", "SK_V", 10);
+    let s3_client = S3Client::new(S3Config {
+        endpoint: s3_srv.url(),
+        bucket: "verify-bucket".into(),
+        region: "us-east-1".into(),
+        prefix: "v".into(),
+        access_key: "AK_V".into(),
+        secret_key: "SK_V".into(),
+        path_style: true,
+    })
+    .unwrap();
+    s3_state.lock().unwrap().corrupt_put_md5_etag = true;
+    let err = s3_client.put_object("bad.md", b"hello integrity").unwrap_err();
+    assert!(err.contains("integrity check failed"), "expected ETag integrity failure, got: {err}");
+    {
+        let mut st = s3_state.lock().unwrap();
+        st.corrupt_put_md5_etag = false;
+        st.sse_kms = true;
+    }
+    let kms_etag = s3_client.put_object("kms.md", b"sse-kms payload").unwrap();
+    assert_eq!(kms_etag.as_deref(), Some("00000000000000000000000000000000"));
+    {
+        let mut st = s3_state.lock().unwrap();
+        st.sse_kms = false;
+        st.objects.clear();
+    }
+
+    let dev = TestDir::new("s3-int-dev");
+    let st = TestDir::new("s3-int-st");
+    for i in 0..12 {
+        dev.write(&format!("n{i:02}.md"), format!("unchanged content {i}").as_bytes());
+    }
+    let s1 = sync_v3(dev.path(), st.path(), &s3_client).unwrap();
+    assert_eq!(s1.uploaded, 12);
+    let _ = std::fs::remove_file(backend_state_path(st.path(), "test"));
+    let profile = SyncProfile { id: "test".into(), name: "S3".into(), enabled: true, backend: BackendConfig::default() };
+    let strict = GlobalSyncSettings { conflict: ConflictStrategy::SmartMerge, protect_modify_percentage: 20, ..Default::default() };
+    let out = sync_profile_with_backend(dev.path(), st.path(), &profile, &strict, &s3_client, false).unwrap();
+    assert_eq!((out.summary.unchanged, out.summary.conflicts, out.summary.uploaded), (12, 0, 0));
+
+    let (dav_srv, dav_state) = spawn_mock_webdav("/dav", "alice", "pw", false);
+    dav_state.lock().unwrap().truncate_put = true;
+    let dav_client = WebDavClient::new(WebDavConfig {
+        url: format!("{}/dav/", dav_srv.url()),
+        remote_path: "/Notes".into(),
+        username: "alice".into(),
+        password: "pw".into(),
+    })
+    .unwrap();
+    let dav_err = dav_client.put_object("trunc.md", b"complete payload bytes").unwrap_err();
+    assert!(dav_err.contains("integrity check failed"), "expected WebDAV size verification failure, got: {dav_err}");
+    {
+        let mut st = dav_state.lock().unwrap();
+        st.truncate_put = false;
+        st.truncate_to_zero = true;
+    }
+    let zero_err = dav_client.put_object("zero.md", b"must not truncate to zero").unwrap_err();
+    assert!(zero_err.contains("integrity check failed"), "expected WebDAV 0-byte truncation failure, got: {zero_err}");
+
+    let (dav_nocl_srv, dav_nocl_state) = spawn_mock_webdav("/dav", "alice", "pw", true);
+    dav_nocl_state.lock().unwrap().omit_content_length = true;
+    let dav_nocl = WebDavClient::new(WebDavConfig {
+        url: format!("{}/dav/", dav_nocl_srv.url()),
+        remote_path: "/Notes".into(),
+        username: "alice".into(),
+        password: "pw".into(),
+    })
+    .unwrap();
+    let d_nocl = TestDir::new("dav-nocl-dev");
+    let s_nocl = TestDir::new("dav-nocl-st");
+    d_nocl.write("note.md", b"hello without content-length");
+    let sum1 = sync_v3(d_nocl.path(), s_nocl.path(), &dav_nocl).unwrap();
+    assert_eq!(sum1.uploaded, 1);
+    let sum2 = sync_v3(d_nocl.path(), s_nocl.path(), &dav_nocl).unwrap();
+    assert_eq!((sum2.unchanged, sum2.downloaded, sum2.conflicts, sum2.uploaded), (1, 0, 0, 0));
 }

@@ -6,15 +6,17 @@ use super::s3::{S3Client, S3Config};
 use super::webdav::{WebDavClient, WebDavConfig};
 use super::safe_path;
 use super::ureq_http::extract_host_from_authority;
-pub(crate) use super::ureq_http::{HttpPool, HttpResp};
+pub(crate) use super::ureq_http::{HTTP_CANCELLED, HttpPool, HttpResp, is_http_cancelled, with_http_cancel};
 use crate::merge_file::{FileMerge, Kind, merge_file};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 const CONFIG_FILE: &str = "storage-sync.json";
 const STATE_FILE: &str = "storage-sync-state.json";
@@ -300,6 +302,12 @@ impl BackendConfig {
 }
 
 pub const MULTI_CONFIG_VERSION: u32 = 3;
+pub const DEFAULT_LOCAL_HISTORY_KEEP_COUNT: u32 = 10;
+pub const LOCAL_HISTORY_KEEP_COUNTS: [u32; 6] = [1, 3, 5, 10, 20, 50];
+
+fn default_local_history_keep_count() -> u32 {
+    DEFAULT_LOCAL_HISTORY_KEEP_COUNT
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -314,6 +322,10 @@ pub struct GlobalSyncSettings {
     pub sync_on_save: bool,
     pub sync_on_save_delay_secs: u64,
     pub show_status_bar: bool,
+    #[serde(default)]
+    pub prefer_remote_history: bool,
+    #[serde(default = "default_local_history_keep_count")]
+    pub local_history_keep_count: u32,
 }
 
 impl Default for GlobalSyncSettings {
@@ -329,6 +341,8 @@ impl Default for GlobalSyncSettings {
             sync_on_save: false,
             sync_on_save_delay_secs: 5,
             show_status_bar: true,
+            prefer_remote_history: false,
+            local_history_keep_count: DEFAULT_LOCAL_HISTORY_KEEP_COUNT,
         }
     }
 }
@@ -337,6 +351,9 @@ impl GlobalSyncSettings {
     pub fn validate(&self) -> Result<(), String> {
         if self.protect_modify_percentage == 0 || self.protect_modify_percentage > 100 {
             return Err("protect_modify_percentage must be between 1 and 100".to_string());
+        }
+        if self.prefer_remote_history && self.local_history_keep_count == 0 {
+            return Err("local_history_keep_count must be at least 1 when remote history is enabled".to_string());
         }
         Ok(())
     }
@@ -697,6 +714,9 @@ pub trait RemoteBackend {
     fn head_mtime(&self, _rel_path: &str) -> Result<Option<u64>, String> {
         Ok(None)
     }
+    fn remote_content_matches(&self, _obj: &RemoteObject, _local_bytes: &[u8], _local_sha256: &str) -> Option<bool> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -742,6 +762,10 @@ pub struct BackendState {
     pub last_error_at: Option<u64>,
     pub last_summary: Option<SyncSummary>,
     pub remote_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub offloaded_history: BTreeSet<String>,
 }
 
 pub fn state_path(library_dir: &Path) -> PathBuf {
@@ -1136,11 +1160,74 @@ pub struct SyncPlan {
     pub prev_count: usize,
 }
 
+pub fn is_history_rel(rel: &str) -> bool {
+    let prefix = format!("{}/", crate::store::INTERNAL);
+    let Some(rest) = rel.strip_prefix(&prefix) else { return false };
+    rest.starts_with("objects/") || rest.starts_with("history/")
+}
+
+fn is_immutable_object_rel(rel: &str) -> bool {
+    let prefix = format!("{}/objects/", crate::store::INTERNAL);
+    let Some(rest) = rel.strip_prefix(&prefix) else { return false };
+    let Some((dir, name)) = rest.split_once('/') else { return false };
+    !name.contains('/') && is_hex_len(dir, 2) && is_hex_len(name, 38)
+}
+
+pub fn profile_target_fingerprint(profile: &SyncProfile) -> String {
+    let raw = match &profile.backend {
+        BackendConfig::S3(c) => format!(
+            "s3|{}|{}|{}|{}",
+            c.endpoint.trim().trim_end_matches('/'),
+            c.bucket.trim(),
+            c.normalized_prefix(),
+            c.path_style
+        ),
+        BackendConfig::WebDav(c) => format!(
+            "webdav|{}|{}|{}",
+            c.url.trim().trim_end_matches('/'),
+            c.username.trim(),
+            c.normalized_remote_segments().join("/")
+        ),
+        BackendConfig::GoogleDrive(c) => format!(
+            "gdrive|{}|{}|{}|{}|{}",
+            c.account_email.trim(),
+            c.use_app_data,
+            c.drive_id.trim(),
+            c.root_folder_id.trim(),
+            c.normalized_remote_path()
+        ),
+        BackendConfig::OneDrive(c) => format!(
+            "onedrive|{}|{}|{}|{}",
+            c.account_email.trim(),
+            c.effective_tenant(),
+            c.use_app_folder,
+            c.normalized_remote_path()
+        ),
+        BackendConfig::Dropbox(c) => format!(
+            "dropbox|{}|{}",
+            c.account_email.trim(),
+            c.normalized_remote_path()
+        ),
+    };
+    sha256_hex(raw.as_bytes())
+}
+
 pub fn plan_sync(
     local_files: &BTreeMap<String, LocalEntry>,
     remote_files: &BTreeMap<String, RemoteObject>,
     prev_state: &BTreeMap<String, SyncedFile>,
     direction: SyncDirection,
+) -> SyncPlan {
+    plan_sync_with_options(local_files, remote_files, prev_state, direction, false, &BTreeSet::new())
+}
+
+pub fn plan_sync_with_options(
+    local_files: &BTreeMap<String, LocalEntry>,
+    remote_files: &BTreeMap<String, RemoteObject>,
+    prev_state: &BTreeMap<String, SyncedFile>,
+    direction: SyncDirection,
+    prefer_remote_history: bool,
+    offloaded_history: &BTreeSet<String>,
 ) -> SyncPlan {
     let mut all_keys: BTreeSet<&String> = BTreeSet::new();
     all_keys.extend(local_files.keys());
@@ -1152,56 +1239,69 @@ pub fn plan_sync(
         let local = local_files.get(rel);
         let remote = remote_files.get(rel);
         let prev = prev_state.get(rel);
+        let is_hist = is_history_rel(rel);
+        let is_offloaded = is_hist && offloaded_history.contains(rel);
 
-        let kind = match direction {
-            SyncDirection::Bidirectional => match (local, remote, prev) {
-                (Some(_), None, None) => SyncOpKind::Upload { overwrite: false },
-                (None, Some(_), None) => SyncOpKind::Download { overwrite: false },
-                (None, None, Some(_)) | (None, None, None) => SyncOpKind::Skip,
-                (Some(l), None, Some(p)) => {
-                    if l.sha256 == p.local_sha256 {
-                        SyncOpKind::DeleteLocal
-                    } else {
-                        SyncOpKind::Upload { overwrite: false }
-                    }
-                }
-                (None, Some(r), Some(p)) => {
-                    if etag_matches(&r.etag, &p.remote_etag) {
-                        SyncOpKind::DeleteRemote
-                    } else {
-                        SyncOpKind::Download { overwrite: false }
-                    }
-                }
-                (Some(l), Some(r), Some(p)) => {
-                    let lc = l.sha256 != p.local_sha256;
-                    let rc = !etag_matches(&r.etag, &p.remote_etag);
-                    match (lc, rc) {
-                        (false, false) => SyncOpKind::Unchanged,
-                        (true, false) => SyncOpKind::Upload { overwrite: true },
-                        (false, true) => SyncOpKind::Download { overwrite: true },
-                        (true, true) => SyncOpKind::Conflict,
-                    }
-                }
-                (Some(_), Some(_), None) => SyncOpKind::Conflict,
-            },
-            SyncDirection::IncrementalPushOnly | SyncDirection::IncrementalPushAndDelete => {
-                let delete = direction == SyncDirection::IncrementalPushAndDelete;
-                match (local, remote, prev) {
-                    (Some(_), None, _) => SyncOpKind::Upload { overwrite: false },
-                    (None, Some(_), _) if delete => SyncOpKind::DeleteRemote,
-                    (Some(l), Some(r), Some(p)) if l.sha256 == p.local_sha256 && etag_matches(&r.etag, &p.remote_etag) => SyncOpKind::Unchanged,
-                    (Some(_), Some(_), _) => SyncOpKind::Upload { overwrite: true },
-                    _ => SyncOpKind::Skip,
-                }
+        let kind = if is_hist && local.is_none() && remote.is_some() && (prefer_remote_history || is_offloaded) {
+            let push_only = matches!(direction, SyncDirection::IncrementalPushOnly | SyncDirection::IncrementalPushAndDelete);
+            if push_only || (prefer_remote_history && (prev.is_some() || is_offloaded)) {
+                SyncOpKind::Skip
+            } else {
+                SyncOpKind::Download { overwrite: false }
             }
-            SyncDirection::IncrementalPullOnly | SyncDirection::IncrementalPullAndDelete => {
-                let delete = direction == SyncDirection::IncrementalPullAndDelete;
-                match (local, remote, prev) {
-                    (None, Some(_), _) => SyncOpKind::Download { overwrite: false },
-                    (Some(_), None, _) if delete => SyncOpKind::DeleteLocal,
-                    (Some(l), Some(r), Some(p)) if l.sha256 == p.local_sha256 && etag_matches(&r.etag, &p.remote_etag) => SyncOpKind::Unchanged,
-                    (Some(_), Some(_), _) => SyncOpKind::Download { overwrite: true },
-                    _ => SyncOpKind::Skip,
+        } else if is_immutable_object_rel(rel) && local.is_some() && remote.is_some() {
+            SyncOpKind::Unchanged
+        } else {
+            match direction {
+                SyncDirection::Bidirectional => match (local, remote, prev) {
+                    (Some(_), None, None) => SyncOpKind::Upload { overwrite: false },
+                    (None, Some(_), None) => SyncOpKind::Download { overwrite: false },
+                    (None, None, Some(_)) | (None, None, None) => SyncOpKind::Skip,
+                    (Some(l), None, Some(p)) => {
+                        if l.sha256 == p.local_sha256 {
+                            SyncOpKind::DeleteLocal
+                        } else {
+                            SyncOpKind::Upload { overwrite: false }
+                        }
+                    }
+                    (None, Some(r), Some(p)) => {
+                        if etag_matches(&r.etag, &p.remote_etag) {
+                            SyncOpKind::DeleteRemote
+                        } else {
+                            SyncOpKind::Download { overwrite: false }
+                        }
+                    }
+                    (Some(l), Some(r), Some(p)) => {
+                        let lc = l.sha256 != p.local_sha256;
+                        let rc = !etag_matches(&r.etag, &p.remote_etag);
+                        match (lc, rc) {
+                            (false, false) => SyncOpKind::Unchanged,
+                            (true, false) => SyncOpKind::Upload { overwrite: true },
+                            (false, true) => SyncOpKind::Download { overwrite: true },
+                            (true, true) => SyncOpKind::Conflict,
+                        }
+                    }
+                    (Some(_), Some(_), None) => SyncOpKind::Conflict,
+                },
+                SyncDirection::IncrementalPushOnly | SyncDirection::IncrementalPushAndDelete => {
+                    let delete = direction == SyncDirection::IncrementalPushAndDelete;
+                    match (local, remote, prev) {
+                        (Some(_), None, _) => SyncOpKind::Upload { overwrite: false },
+                        (None, Some(_), _) if delete => SyncOpKind::DeleteRemote,
+                        (Some(l), Some(r), Some(p)) if l.sha256 == p.local_sha256 && etag_matches(&r.etag, &p.remote_etag) => SyncOpKind::Unchanged,
+                        (Some(_), Some(_), _) => SyncOpKind::Upload { overwrite: true },
+                        _ => SyncOpKind::Skip,
+                    }
+                }
+                SyncDirection::IncrementalPullOnly | SyncDirection::IncrementalPullAndDelete => {
+                    let delete = direction == SyncDirection::IncrementalPullAndDelete;
+                    match (local, remote, prev) {
+                        (None, Some(_), _) => SyncOpKind::Download { overwrite: false },
+                        (Some(_), None, _) if delete => SyncOpKind::DeleteLocal,
+                        (Some(l), Some(r), Some(p)) if l.sha256 == p.local_sha256 && etag_matches(&r.etag, &p.remote_etag) => SyncOpKind::Unchanged,
+                        (Some(_), Some(_), _) => SyncOpKind::Download { overwrite: true },
+                        _ => SyncOpKind::Skip,
+                    }
                 }
             }
         };
@@ -1371,6 +1471,12 @@ struct SyncLockGuard {
 
 impl SyncLockGuard {
     fn acquire(state_root: &Path) -> Result<Self, SyncError> {
+        Self::acquire_cancellable(state_root, None)
+    }
+
+    fn acquire_cancellable(state_root: &Path, cancel: Option<&AtomicBool>) -> Result<Self, SyncError> {
+        const LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+        let deadline = Instant::now() + LOCK_TIMEOUT;
         std::fs::create_dir_all(state_root)
             .map_err(|e| SyncError::Local(format!("create sync state dir {}: {e}", state_root.display())))?;
         let key = crate::vault::canonical(state_root);
@@ -1378,26 +1484,55 @@ impl SyncLockGuard {
             let (lock, cvar) = &*IN_PROC_SYNC_LOCKS;
             let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !held.insert(key.clone()) {
-                held = cvar.wait(held).unwrap_or_else(|e| e.into_inner());
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Err(SyncError::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(SyncError::Local("timed out waiting for another sync to finish".to_string()));
+                }
+                let (next, _) = cvar.wait_timeout(held, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+                held = next;
             }
         }
+        let release_mem = || {
+            let (lock, cvar) = &*IN_PROC_SYNC_LOCKS;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            cvar.notify_all();
+        };
         let lock_path = state_root.join("storage-sync.lock");
-        let file = std::fs::OpenOptions::new()
+        let file = match std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&lock_path)
-            .and_then(|f| {
-                f.lock()?;
-                Ok(f)
-            });
-        match file {
-            Ok(f) => Ok(Self { key, file: Some(f) }),
+        {
+            Ok(f) => f,
             Err(e) => {
-                let (lock, cvar) = &*IN_PROC_SYNC_LOCKS;
-                lock.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-                cvar.notify_all();
-                Err(SyncError::Local(format!("acquire sync lock {}: {e}", lock_path.display())))
+                release_mem();
+                return Err(SyncError::Local(format!("acquire sync lock {}: {e}", lock_path.display())));
+            }
+        };
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { key, file: Some(file) }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        release_mem();
+                        return Err(SyncError::Cancelled);
+                    }
+                    if Instant::now() >= deadline {
+                        release_mem();
+                        return Err(SyncError::Local(format!(
+                            "timed out waiting for sync lock {}",
+                            lock_path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    release_mem();
+                    return Err(SyncError::Local(format!("acquire sync lock {}: {e}", lock_path.display())));
+                }
             }
         }
     }
@@ -1421,6 +1556,29 @@ fn outcome_had_changes(o: &SyncOutcome) -> bool {
         || o.merged > 0
 }
 
+fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), SyncError> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) || is_http_cancelled() {
+        Err(SyncError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
 pub fn sync_profile_with_backend(
     library_dir: &Path,
     state_root: &Path,
@@ -1430,9 +1588,19 @@ pub fn sync_profile_with_backend(
     override_protect: bool,
 ) -> Result<SyncOutcome, SyncError> {
     let _lock = SyncLockGuard::acquire(state_root)?;
-    sync_profile_with_backend_unlocked(library_dir, state_root, profile, settings, backend, override_protect)
+    sync_profile_with_backend_unlocked(
+        library_dir,
+        state_root,
+        profile,
+        settings,
+        backend,
+        override_protect,
+        None,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_profile_with_backend_unlocked(
     library_dir: &Path,
     state_root: &Path,
@@ -1440,7 +1608,10 @@ fn sync_profile_with_backend_unlocked(
     settings: &GlobalSyncSettings,
     backend: &dyn RemoteBackend,
     override_protect: bool,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(SyncProgress) + Send + Sync)>,
 ) -> Result<SyncOutcome, SyncError> {
+    check_cancelled(cancel)?;
     if !library_dir.is_dir() {
         return Err(SyncError::Local(format!("library directory does not exist: {}", library_dir.display())));
     }
@@ -1449,22 +1620,39 @@ fn sync_profile_with_backend_unlocked(
     crate::table::sqlite::checkpoint_wal_dir(library_dir);
 
     let mut bstate = load_backend_state(state_root, library_dir, &profile.id);
+    let cur_fp = profile_target_fingerprint(profile);
+    let mut target_changed = false;
+    if let Some(ref prev_fp) = bstate.target_fingerprint && prev_fp != &cur_fp {
+        bstate.files.clear();
+        bstate.offloaded_history.clear();
+        target_changed = true;
+    }
     let prev_state = bstate.files.clone();
+    let mut offloaded_history = bstate.offloaded_history.clone();
     let sync_underscore = settings.sync_underscore_items;
-    let record_err = |bstate: &mut BackendState, e: SyncError| -> SyncError {
+    let record_err = |bstate: &mut BackendState, e: SyncError, save_progress: bool| -> SyncError {
+        bstate.target_fingerprint = Some(cur_fp.clone());
+        if matches!(e, SyncError::Cancelled) {
+            if save_progress {
+                let _ = save_backend_state(state_root, &profile.id, bstate);
+            }
+            return e;
+        }
         bstate.last_error = Some(e.to_string());
         bstate.last_error_at = Some(crate::time::now());
         let _ = save_backend_state(state_root, &profile.id, bstate);
         e
     };
-    let local_files = match scan_local_files_fast(library_dir, &prev_state, sync_underscore) {
+    let mut local_files = match scan_local_files_fast(library_dir, &prev_state, sync_underscore) {
         Ok(f) => f,
-        Err(e) => return Err(record_err(&mut bstate, SyncError::Local(e))),
+        Err(e) => return Err(record_err(&mut bstate, SyncError::Local(e), target_changed)),
     };
+    check_cancelled(cancel)?;
     let remote_list = match backend.list_objects() {
         Ok(list) => list,
-        Err(e) => return Err(record_err(&mut bstate, classify_backend_error(e))),
+        Err(e) => return Err(record_err(&mut bstate, classify_backend_error(e), target_changed)),
     };
+    check_cancelled(cancel)?;
     let mut remote_files: BTreeMap<String, RemoteObject> = BTreeMap::new();
     for obj in remote_list {
         let key = obj.key.trim_start_matches('/').to_string();
@@ -1475,20 +1663,145 @@ fn sync_profile_with_backend_unlocked(
         }
         remote_files.insert(key.clone(), RemoteObject { key, etag, size: obj.size, mtime_ms: obj.mtime_ms });
     }
-
-    let plan = plan_sync(&local_files, &remote_files, &prev_state, settings.direction);
-    if let Err(e) = check_protect_threshold(&plan, settings.protect_modify_percentage, override_protect) {
-        return Err(record_err(&mut bstate, e));
+    let offloaded_before = offloaded_history.len();
+    offloaded_history.retain(|k| remote_files.contains_key(k) && !local_files.contains_key(k));
+    if offloaded_history.len() != offloaded_before {
+        bstate.offloaded_history = offloaded_history.clone();
     }
+    let mut state_dirty = target_changed || offloaded_history.len() != offloaded_before;
 
-    let mut outcome = SyncOutcome::default();
     let mut next_files: BTreeMap<String, SyncedFile> = prev_state
         .iter()
         .filter(|(k, _)| is_syncable_rel_with(k, sync_underscore))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let mut state_dirty = next_files.len() != prev_state.len();
+    state_dirty |= next_files.len() != prev_state.len();
+
+    let mut plan = plan_sync_with_options(
+        &local_files,
+        &remote_files,
+        &prev_state,
+        settings.direction,
+        settings.prefer_remote_history,
+        &offloaded_history,
+    );
+
+    for op in &mut plan.ops {
+        if check_cancelled(cancel).is_err() {
+            if state_dirty {
+                bstate.files = next_files;
+                bstate.offloaded_history = offloaded_history;
+            }
+            return Err(record_err(&mut bstate, SyncError::Cancelled, state_dirty));
+        }
+        let candidate = matches!(op.kind, SyncOpKind::Conflict)
+            || (matches!(op.kind, SyncOpKind::Download { overwrite: true })
+                && prev_state.get(&op.rel).is_some_and(|p| p.remote_etag.starts_with("sz:")));
+        if !candidate { continue; }
+        let (Some(_), Some(r)) = (local_files.get(&op.rel), remote_files.get(&op.rel)) else { continue };
+        if let Ok(path) = rel_to_path(library_dir, &op.rel)
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            let actual_sha = sha256_hex(&bytes);
+            if backend.remote_content_matches(r, &bytes, &actual_sha) == Some(true) {
+                op.kind = SyncOpKind::Unchanged;
+                let actual_mtime = crate::vfs::modified_ms(&path).unwrap_or_else(|| local_files[&op.rel].mtime_ms);
+                let actual_size = bytes.len() as u64;
+                local_files.insert(op.rel.clone(), LocalEntry {
+                    sha256: actual_sha.clone(),
+                    size: actual_size,
+                    mtime_ms: actual_mtime,
+                });
+                next_files.insert(op.rel.clone(), SyncedFile {
+                    local_sha256: actual_sha.clone(),
+                    remote_etag: r.etag.clone(),
+                    local_size: actual_size,
+                    local_mtime_ms: actual_mtime,
+                    remote_mtime_ms: r.mtime_ms.or_else(|| prev_state.get(&op.rel).and_then(|p| p.remote_mtime_ms)),
+                });
+                save_base(state_root, &op.rel, &actual_sha, &bytes);
+                state_dirty = true;
+            }
+        }
+    }
+
+    let mut prefetched_remote: HashMap<String, Vec<u8>> = HashMap::new();
+    if check_protect_threshold(&plan, settings.protect_modify_percentage, override_protect).is_err() {
+        for op in &mut plan.ops {
+            if check_cancelled(cancel).is_err() {
+                if state_dirty {
+                    bstate.files = next_files;
+                    bstate.offloaded_history = offloaded_history;
+                }
+                return Err(record_err(&mut bstate, SyncError::Cancelled, state_dirty));
+            }
+            let phase2_candidate = (op.kind == SyncOpKind::Conflict && !prev_state.contains_key(&op.rel))
+                || (matches!(op.kind, SyncOpKind::Download { overwrite: true })
+                    && prev_state.get(&op.rel).is_some_and(|p| p.remote_etag.starts_with("sz:")));
+            if !phase2_candidate {
+                continue;
+            }
+            let (Some(l), Some(r)) = (local_files.get(&op.rel).cloned(), remote_files.get(&op.rel)) else { continue };
+            let remote_bytes = match backend.get_object(&op.rel) {
+                Ok(b) => b,
+                Err(e) => {
+                    if state_dirty {
+                        bstate.files = next_files;
+                        bstate.offloaded_history = offloaded_history;
+                    }
+                    return Err(record_err(&mut bstate, classify_backend_error(e), state_dirty));
+                }
+            };
+            let remote_sha = sha256_hex(&remote_bytes);
+            let disk_info = rel_to_path(library_dir, &op.rel)
+                .ok()
+                .and_then(|p| {
+                    let b = std::fs::read(&p).ok()?;
+                    let m = crate::vfs::modified_ms(&p).unwrap_or(l.mtime_ms);
+                    Some((sha256_hex(&b), b.len() as u64, m))
+                });
+            let (local_sha, local_size, local_mtime) = disk_info
+                .clone()
+                .unwrap_or_else(|| (l.sha256.clone(), l.size, l.mtime_ms));
+            if remote_sha == local_sha {
+                op.kind = SyncOpKind::Unchanged;
+                if let Some((sha, size, mtime_ms)) = disk_info {
+                    local_files.insert(op.rel.clone(), LocalEntry { sha256: sha, size, mtime_ms });
+                }
+                next_files.insert(op.rel.clone(), SyncedFile {
+                    local_sha256: local_sha,
+                    remote_etag: r.etag.clone(),
+                    local_size,
+                    local_mtime_ms: local_mtime,
+                    remote_mtime_ms: r.mtime_ms.or_else(|| prev_state.get(&op.rel).and_then(|p| p.remote_mtime_ms)),
+                });
+                save_base(state_root, &op.rel, &remote_sha, &remote_bytes);
+                state_dirty = true;
+            } else {
+                prefetched_remote.insert(op.rel.clone(), remote_bytes);
+            }
+        }
+        if let Err(e) = check_protect_threshold(&plan, settings.protect_modify_percentage, override_protect) {
+            if state_dirty {
+                bstate.files = next_files;
+                bstate.offloaded_history = offloaded_history;
+            }
+            return Err(record_err(&mut bstate, e, state_dirty));
+        }
+    }
+
+    let mut outcome = SyncOutcome::default();
     let mut missing_etag_uploads: Vec<(String, String, u64, u64, Option<u64>)> = Vec::new();
+
+    let total_work = plan
+        .ops
+        .iter()
+        .filter(|op| !matches!(op.kind, SyncOpKind::Unchanged | SyncOpKind::Skip))
+        .count();
+    let mut done_work = 0usize;
+    if let Some(cb) = progress {
+        cb(SyncProgress { backend_id: profile.id.clone(), done: 0, total: total_work });
+    }
 
     let record_upload = |rel: String,
                          sha: String,
@@ -1519,7 +1832,8 @@ fn sync_profile_with_backend_unlocked(
     };
 
     let apply_keep_both = |rel: &str,
-                           local: &LocalEntry,
+                           local_sha: &str,
+                           local_mtime: u64,
                            local_bytes: &[u8],
                            r: &RemoteObject,
                            remote_bytes: &[u8],
@@ -1529,19 +1843,20 @@ fn sync_profile_with_backend_unlocked(
                            next_files: &mut BTreeMap<String, SyncedFile>,
                            missing: &mut Vec<(String, String, u64, u64, Option<u64>)>|
      -> Result<(), SyncError> {
-        let (primary_bytes, primary_sha, primary_mtime) = match write_primary {
-            Some(pb) if pb != local_bytes => {
-                let m = write_local_file_timed(library_dir, rel, pb, None, false).map_err(SyncError::Local)?;
-                outcome.local_mutated = true;
-                (pb.to_vec(), sha256_hex(pb), m)
-            }
-            _ => (local_bytes.to_vec(), local.sha256.clone(), local.mtime_ms),
-        };
         let crel = write_conflict_copy(library_dir, rel, remote_bytes).map_err(SyncError::Local)?;
         let cmtime = rel_to_path(library_dir, &crel)
             .ok()
             .and_then(|p| crate::vfs::modified_ms(&p))
             .unwrap_or_else(crate::time::now_ms);
+        let (primary_bytes, primary_sha, primary_mtime) = match write_primary {
+            Some(pb) if pb != local_bytes => {
+                snapshot_before_overwrite(library_dir, rel, local_bytes);
+                let m = write_local_file_timed(library_dir, rel, pb, None, false).map_err(SyncError::Local)?;
+                outcome.local_mutated = true;
+                (pb.to_vec(), sha256_hex(pb), m)
+            }
+            _ => (local_bytes.to_vec(), local_sha.to_string(), local_mtime),
+        };
         outcome.summary.conflicts += 1;
         outcome.local_mutated = true;
         let conflict_uploaded = match upload_bytes_timed(backend, &crel, remote_bytes, cmtime, settings.accurate_mtime) {
@@ -1561,7 +1876,12 @@ fn sync_profile_with_backend_unlocked(
                 );
                 true
             }
-            Err(_) => false,
+            Err(e) => {
+                if matches!(classify_backend_error(e), SyncError::Cancelled) {
+                    return Err(SyncError::Cancelled);
+                }
+                false
+            }
         };
         let restore_prev = |next_files: &mut BTreeMap<String, SyncedFile>| {
             match prev_state.get(rel) {
@@ -1586,7 +1906,12 @@ fn sync_profile_with_backend_unlocked(
                         missing,
                     );
                 }
-                Err(_) => restore_prev(next_files),
+                Err(e) => {
+                    restore_prev(next_files);
+                    if matches!(classify_backend_error(e), SyncError::Cancelled) {
+                        return Err(SyncError::Cancelled);
+                    }
+                }
             }
         } else {
             restore_prev(next_files);
@@ -1594,12 +1919,159 @@ fn sync_profile_with_backend_unlocked(
         Ok(())
     };
 
+    let resolve_conflict = |rel: &str,
+                            local_bytes: &[u8],
+                            local_sha: &str,
+                            local_size: u64,
+                            local_mtime: u64,
+                            r: &RemoteObject,
+                            remote_bytes: &[u8],
+                            remote_sha: &str,
+                            prev: Option<&SyncedFile>,
+                            outcome: &mut SyncOutcome,
+                            next_files: &mut BTreeMap<String, SyncedFile>,
+                            missing: &mut Vec<(String, String, u64, u64, Option<u64>)>|
+     -> Result<(), SyncError> {
+        if remote_sha == local_sha {
+            outcome.summary.unchanged += 1;
+            save_base(state_root, rel, remote_sha, remote_bytes);
+            next_files.insert(rel.to_string(), SyncedFile {
+                local_sha256: local_sha.to_string(),
+                remote_etag: r.etag.clone(),
+                local_size,
+                local_mtime_ms: local_mtime,
+                remote_mtime_ms: r.mtime_ms,
+            });
+            return Ok(());
+        }
+        let push_local_win = |outcome: &mut SyncOutcome, next_files: &mut BTreeMap<String, SyncedFile>, missing: &mut Vec<(String, String, u64, u64, Option<u64>)>| -> Result<(), SyncError> {
+            let etag = upload_bytes_timed(backend, rel, local_bytes, local_mtime, settings.accurate_mtime).map_err(classify_backend_error)?;
+            save_base(state_root, rel, local_sha, local_bytes);
+            outcome.summary.uploaded += 1;
+            outcome.remote_mutated = true;
+            record_upload(rel.to_string(), local_sha.to_string(), local_size, local_mtime, Some(local_mtime), etag, next_files, missing);
+            Ok(())
+        };
+        let pull_remote_win = |rmtime: Option<u64>, outcome: &mut SyncOutcome, next_files: &mut BTreeMap<String, SyncedFile>| -> Result<(), SyncError> {
+            snapshot_before_overwrite(library_dir, rel, local_bytes);
+            let lmtime = write_local_file_timed(library_dir, rel, remote_bytes, rmtime, settings.accurate_mtime).map_err(SyncError::Local)?;
+            save_base(state_root, rel, remote_sha, remote_bytes);
+            outcome.summary.downloaded += 1;
+            outcome.local_mutated = true;
+            next_files.insert(rel.to_string(), SyncedFile {
+                local_sha256: remote_sha.to_string(),
+                remote_etag: r.etag.clone(),
+                local_size: remote_bytes.len() as u64,
+                local_mtime_ms: lmtime,
+                remote_mtime_ms: rmtime,
+            });
+            Ok(())
+        };
+        let is_vault_manifest = rel == crate::doc_crypto::FOLDER_MANIFEST_FILE
+            || rel.ends_with(&format!("/{}", crate::doc_crypto::FOLDER_MANIFEST_FILE));
+        if is_vault_manifest {
+            return apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing);
+        }
+        match settings.conflict {
+            ConflictStrategy::SmartMerge => {
+                let kind = Kind::of_name(rel);
+                if kind != Kind::Other {
+                    if !crate::doc_crypto::is_encrypted_bytes(local_bytes)
+                        && !crate::doc_crypto::is_encrypted_bytes(remote_bytes)
+                        && normalize_lf(local_bytes) == normalize_lf(remote_bytes)
+                    {
+                        let etag = upload_bytes_timed(backend, rel, local_bytes, local_mtime, settings.accurate_mtime).map_err(classify_backend_error)?;
+                        save_base(state_root, rel, local_sha, local_bytes);
+                        outcome.remote_mutated = true;
+                        record_upload(rel.to_string(), local_sha.to_string(), local_size, local_mtime, Some(local_mtime), etag, next_files, missing);
+                        outcome.merged += 1;
+                        return Ok(());
+                    }
+                    let base_bytes = prev.and_then(|p| load_base(state_root, &p.local_sha256));
+                    match merge_file(base_bytes.as_deref(), local_bytes, remote_bytes, kind) {
+                        FileMerge::Clean(merged) => {
+                            let msha = sha256_hex(&merged);
+                            let lmtime = if merged != local_bytes {
+                                snapshot_before_overwrite(library_dir, rel, local_bytes);
+                                outcome.local_mutated = true;
+                                write_local_file_timed(library_dir, rel, &merged, None, false).map_err(SyncError::Local)?
+                            } else {
+                                local_mtime
+                            };
+                            save_base(state_root, rel, &msha, &merged);
+                            if merged != remote_bytes {
+                                let etag = upload_bytes_timed(backend, rel, &merged, lmtime, settings.accurate_mtime).map_err(classify_backend_error)?;
+                                outcome.remote_mutated = true;
+                                record_upload(rel.to_string(), msha, merged.len() as u64, lmtime, Some(lmtime), etag, next_files, missing);
+                            } else {
+                                next_files.insert(rel.to_string(), SyncedFile {
+                                    local_sha256: msha,
+                                    remote_etag: r.etag.clone(),
+                                    local_size: merged.len() as u64,
+                                    local_mtime_ms: lmtime,
+                                    remote_mtime_ms: r.mtime_ms,
+                                });
+                            }
+                            outcome.merged += 1;
+                            Ok(())
+                        }
+                        FileMerge::Conflicts { merged, regions, .. } => {
+                            let write_primary = (!regions.is_empty()).then_some(merged.as_slice());
+                            apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, write_primary, outcome, next_files, missing)
+                        }
+                    }
+                } else {
+                    apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing)
+                }
+            }
+            ConflictStrategy::KeepBoth => {
+                apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing)
+            }
+            ConflictStrategy::KeepNewer => {
+                let rm = resolve_remote_mtime(backend, rel, r, settings.accurate_mtime);
+                match rm {
+                    Some(rt) if rt > local_mtime => pull_remote_win(Some(rt), outcome, next_files),
+                    Some(rt) if local_mtime > rt => push_local_win(outcome, next_files, missing),
+                    _ => apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing),
+                }
+            }
+            ConflictStrategy::KeepLarger => {
+                if local_bytes.len() > remote_bytes.len() {
+                    push_local_win(outcome, next_files, missing)
+                } else if remote_bytes.len() > local_bytes.len() {
+                    pull_remote_win(r.mtime_ms, outcome, next_files)
+                } else {
+                    let rm = resolve_remote_mtime(backend, rel, r, settings.accurate_mtime);
+                    match rm {
+                        Some(rt) if rt > local_mtime => pull_remote_win(rm, outcome, next_files),
+                        Some(rt) if local_mtime > rt => push_local_win(outcome, next_files, missing),
+                        _ => apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing),
+                    }
+                }
+            }
+            ConflictStrategy::KeepLocal => push_local_win(outcome, next_files, missing),
+            ConflictStrategy::KeepRemote => pull_remote_win(r.mtime_ms, outcome, next_files),
+        }
+    };
+
+    let mut mutated_since_ckpt = 0usize;
+    let mut last_ckpt = Instant::now();
+    let checkpoint_state = |next: &BTreeMap<String, SyncedFile>, offloaded: &BTreeSet<String>| {
+        let mut snap = bstate.clone();
+        snap.files = next.clone();
+        snap.target_fingerprint = Some(cur_fp.clone());
+        snap.offloaded_history = offloaded.clone();
+        let _ = save_backend_state(state_root, &profile.id, &snap);
+    };
+
     let loop_res: Result<(), SyncError> = (|| {
         for op in &plan.ops {
+            check_cancelled(cancel)?;
             let rel = &op.rel;
             let local = local_files.get(rel);
             let remote = remote_files.get(rel);
             let prev = prev_state.get(rel);
+            let is_work = !matches!(op.kind, SyncOpKind::Unchanged | SyncOpKind::Skip);
             match op.kind {
                 SyncOpKind::Skip => {
                     if local.is_none() && remote.is_none() && next_files.remove(rel).is_some() {
@@ -1622,43 +2094,99 @@ fn sync_profile_with_backend_unlocked(
                 SyncOpKind::Upload { .. } => {
                     let Some(l) = local else { continue };
                     let path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
-                    let bytes = std::fs::read(&path).map_err(|e| SyncError::Local(format!("read {rel}: {e}")))?;
-                    let etag = upload_bytes_timed(backend, rel, &bytes, l.mtime_ms, settings.accurate_mtime)
+                    let bytes = match std::fs::read(&path) {
+                        Ok(b) => b,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            outcome.skipped += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(SyncError::Local(format!("read {rel}: {e}"))),
+                    };
+                    let actual_sha = sha256_hex(&bytes);
+                    let actual_size = bytes.len() as u64;
+                    let actual_mtime = crate::vfs::modified_ms(&path).unwrap_or(l.mtime_ms);
+                    let etag = upload_bytes_timed(backend, rel, &bytes, actual_mtime, settings.accurate_mtime)
                         .map_err(classify_backend_error)?;
-                    save_base(state_root, rel, &l.sha256, &bytes);
+                    save_base(state_root, rel, &actual_sha, &bytes);
                     outcome.summary.uploaded += 1;
                     outcome.remote_mutated = true;
                     record_upload(
                         rel.clone(),
-                        l.sha256.clone(),
-                        l.size,
-                        l.mtime_ms,
-                        settings.accurate_mtime.then_some(l.mtime_ms),
+                        actual_sha,
+                        actual_size,
+                        actual_mtime,
+                        settings.accurate_mtime.then_some(actual_mtime),
                         etag,
                         &mut next_files,
                         &mut missing_etag_uploads,
                     );
+                    offloaded_history.remove(rel);
                     state_dirty = true;
+                    mutated_since_ckpt += 1;
                 }
                 SyncOpKind::Download { overwrite } => {
                     let Some(r) = remote else { continue };
-                    let bytes = backend.get_object(rel).map_err(classify_backend_error)?;
+                    let bytes = match prefetched_remote.remove(rel) {
+                        Some(b) => b,
+                        None => backend.get_object(rel).map_err(classify_backend_error)?,
+                    };
                     let remote_sha = sha256_hex(&bytes);
-                    if let Some(l) = local && l.sha256 == remote_sha {
-                        outcome.summary.unchanged += 1;
-                        save_base(state_root, rel, &remote_sha, &bytes);
-                        next_files.insert(rel.clone(), SyncedFile {
-                            local_sha256: remote_sha,
-                            remote_etag: r.etag.clone(),
-                            local_size: l.size,
-                            local_mtime_ms: l.mtime_ms,
-                            remote_mtime_ms: r.mtime_ms,
-                        });
-                        state_dirty = true;
-                        continue;
-                    }
-                    if overwrite && let Ok(path) = rel_to_path(library_dir, rel) && let Ok(old) = std::fs::read(&path) {
-                        snapshot_before_overwrite(library_dir, rel, &old);
+                    let path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
+                    if let Ok(disk_bytes) = std::fs::read(&path) {
+                        let disk_sha = sha256_hex(&disk_bytes);
+                        if disk_sha == remote_sha {
+                            let disk_mtime = crate::vfs::modified_ms(&path).unwrap_or_else(|| local.map_or(0, |l| l.mtime_ms));
+                            outcome.summary.unchanged += 1;
+                            save_base(state_root, rel, &remote_sha, &bytes);
+                            next_files.insert(rel.clone(), SyncedFile {
+                                local_sha256: remote_sha,
+                                remote_etag: r.etag.clone(),
+                                local_size: disk_bytes.len() as u64,
+                                local_mtime_ms: disk_mtime,
+                                remote_mtime_ms: r.mtime_ms,
+                            });
+                            offloaded_history.remove(rel);
+                            state_dirty = true;
+                            mutated_since_ckpt += 1;
+                            if is_work {
+                                done_work += 1;
+                                if let Some(cb) = progress {
+                                    cb(SyncProgress { backend_id: profile.id.clone(), done: done_work, total: total_work });
+                                }
+                            }
+                            continue;
+                        }
+                        let edited_mid_sync = local.is_none_or(|l| disk_sha != l.sha256);
+                        if edited_mid_sync {
+                            let disk_mtime = crate::vfs::modified_ms(&path).unwrap_or_else(crate::time::now_ms);
+                            resolve_conflict(
+                                rel,
+                                &disk_bytes,
+                                &disk_sha,
+                                disk_bytes.len() as u64,
+                                disk_mtime,
+                                r,
+                                &bytes,
+                                &remote_sha,
+                                prev,
+                                &mut outcome,
+                                &mut next_files,
+                                &mut missing_etag_uploads,
+                            )?;
+                            offloaded_history.remove(rel);
+                            state_dirty = true;
+                            mutated_since_ckpt += 1;
+                            if is_work {
+                                done_work += 1;
+                                if let Some(cb) = progress {
+                                    cb(SyncProgress { backend_id: profile.id.clone(), done: done_work, total: total_work });
+                                }
+                            }
+                            continue;
+                        }
+                        if overwrite {
+                            snapshot_before_overwrite(library_dir, rel, &disk_bytes);
+                        }
                     }
                     let lmtime = write_local_file_timed(library_dir, rel, &bytes, r.mtime_ms, settings.accurate_mtime)
                         .map_err(SyncError::Local)?;
@@ -1672,10 +2200,25 @@ fn sync_profile_with_backend_unlocked(
                         local_mtime_ms: lmtime,
                         remote_mtime_ms: r.mtime_ms,
                     });
+                    offloaded_history.remove(rel);
                     state_dirty = true;
+                    mutated_since_ckpt += 1;
                 }
                 SyncOpKind::DeleteLocal => {
                     if let Ok(path) = rel_to_path(library_dir, rel) && let Ok(old) = std::fs::read(&path) {
+                        let old_sha = sha256_hex(&old);
+                        let modified_locally = prev.is_some_and(|p| old_sha != p.local_sha256)
+                            || local.is_some_and(|l| old_sha != l.sha256);
+                        if modified_locally {
+                            outcome.skipped += 1;
+                            if is_work {
+                                done_work += 1;
+                                if let Some(cb) = progress {
+                                    cb(SyncProgress { backend_id: profile.id.clone(), done: done_work, total: total_work });
+                                }
+                            }
+                            continue;
+                        }
                         snapshot_before_overwrite(library_dir, rel, &old);
                     }
                     delete_local_file(library_dir, rel).map_err(SyncError::Local)?;
@@ -1683,6 +2226,7 @@ fn sync_profile_with_backend_unlocked(
                     outcome.local_mutated = true;
                     next_files.remove(rel);
                     state_dirty = true;
+                    mutated_since_ckpt += 1;
                 }
                 SyncOpKind::DeleteRemote => {
                     backend.delete_object(rel).map_err(classify_backend_error)?;
@@ -1690,124 +2234,49 @@ fn sync_profile_with_backend_unlocked(
                     outcome.remote_mutated = true;
                     next_files.remove(rel);
                     state_dirty = true;
+                    mutated_since_ckpt += 1;
                 }
                 SyncOpKind::Conflict => {
                     let (Some(l), Some(r)) = (local, remote) else { continue };
-                    let remote_bytes = backend.get_object(rel).map_err(classify_backend_error)?;
-                    let remote_sha = sha256_hex(&remote_bytes);
-                    if remote_sha == l.sha256 {
-                        outcome.summary.unchanged += 1;
-                        save_base(state_root, rel, &remote_sha, &remote_bytes);
-                        next_files.insert(rel.clone(), SyncedFile {
-                            local_sha256: l.sha256.clone(),
-                            remote_etag: r.etag.clone(),
-                            local_size: l.size,
-                            local_mtime_ms: l.mtime_ms,
-                            remote_mtime_ms: r.mtime_ms,
-                        });
-                        state_dirty = true;
-                        continue;
-                    }
                     let path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
                     let local_bytes = std::fs::read(&path).map_err(|e| SyncError::Local(format!("read {rel}: {e}")))?;
-                    let push_local_win = |outcome: &mut SyncOutcome, next_files: &mut BTreeMap<String, SyncedFile>, missing: &mut Vec<(String, String, u64, u64, Option<u64>)>| -> Result<(), SyncError> {
-                        let etag = upload_bytes_timed(backend, rel, &local_bytes, l.mtime_ms, settings.accurate_mtime).map_err(classify_backend_error)?;
-                        save_base(state_root, rel, &l.sha256, &local_bytes);
-                        outcome.summary.uploaded += 1;
-                        outcome.remote_mutated = true;
-                        record_upload(rel.clone(), l.sha256.clone(), l.size, l.mtime_ms, Some(l.mtime_ms), etag, next_files, missing);
-                        Ok(())
+                    let actual_local_sha = sha256_hex(&local_bytes);
+                    let actual_local_size = local_bytes.len() as u64;
+                    let actual_local_mtime = crate::vfs::modified_ms(&path).unwrap_or(l.mtime_ms);
+                    let remote_bytes = match prefetched_remote.remove(rel) {
+                        Some(b) => b,
+                        None => backend.get_object(rel).map_err(classify_backend_error)?,
                     };
-                    let pull_remote_win = |rmtime: Option<u64>, outcome: &mut SyncOutcome, next_files: &mut BTreeMap<String, SyncedFile>| -> Result<(), SyncError> {
-                        snapshot_before_overwrite(library_dir, rel, &local_bytes);
-                        let lmtime = write_local_file_timed(library_dir, rel, &remote_bytes, rmtime, settings.accurate_mtime).map_err(SyncError::Local)?;
-                        save_base(state_root, rel, &remote_sha, &remote_bytes);
-                        outcome.summary.downloaded += 1;
-                        outcome.local_mutated = true;
-                        next_files.insert(rel.clone(), SyncedFile {
-                            local_sha256: remote_sha.clone(),
-                            remote_etag: r.etag.clone(),
-                            local_size: remote_bytes.len() as u64,
-                            local_mtime_ms: lmtime,
-                            remote_mtime_ms: rmtime,
-                        });
-                        Ok(())
-                    };
-                    let is_vault_manifest = rel == crate::doc_crypto::FOLDER_MANIFEST_FILE
-                        || rel.ends_with(&format!("/{}", crate::doc_crypto::FOLDER_MANIFEST_FILE));
-                    if is_vault_manifest {
-                        apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, None, &mut outcome, &mut next_files, &mut missing_etag_uploads)?;
-                    } else {
-                    match settings.conflict {
-                        ConflictStrategy::SmartMerge => {
-                            let kind = Kind::of_name(rel);
-                            let base_bytes = (kind != Kind::Other).then(|| prev.and_then(|p| load_base(state_root, &p.local_sha256))).flatten();
-                            if kind != Kind::Other {
-                                match merge_file(base_bytes.as_deref(), &local_bytes, &remote_bytes, kind) {
-                                    FileMerge::Clean(merged) => {
-                                        let msha = sha256_hex(&merged);
-                                        let lmtime = if merged != local_bytes {
-                                            snapshot_before_overwrite(library_dir, rel, &local_bytes);
-                                            outcome.local_mutated = true;
-                                            write_local_file_timed(library_dir, rel, &merged, None, false).map_err(SyncError::Local)?
-                                        } else {
-                                            l.mtime_ms
-                                        };
-                                        save_base(state_root, rel, &msha, &merged);
-                                        if merged != remote_bytes {
-                                            let etag = upload_bytes_timed(backend, rel, &merged, lmtime, settings.accurate_mtime).map_err(classify_backend_error)?;
-                                            outcome.remote_mutated = true;
-                                            record_upload(rel.clone(), msha, merged.len() as u64, lmtime, Some(lmtime), etag, &mut next_files, &mut missing_etag_uploads);
-                                        } else {
-                                            next_files.insert(rel.clone(), SyncedFile {
-                                                local_sha256: msha,
-                                                remote_etag: r.etag.clone(),
-                                                local_size: merged.len() as u64,
-                                                local_mtime_ms: lmtime,
-                                                remote_mtime_ms: r.mtime_ms,
-                                            });
-                                        }
-                                        outcome.merged += 1;
-                                    }
-                                    FileMerge::Conflicts { merged, .. } => {
-                                        apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, Some(&merged), &mut outcome, &mut next_files, &mut missing_etag_uploads)?;
-                                    }
-                                }
-                            } else {
-                                apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, None, &mut outcome, &mut next_files, &mut missing_etag_uploads)?;
-                            }
-                        }
-                        ConflictStrategy::KeepBoth => {
-                            apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, None, &mut outcome, &mut next_files, &mut missing_etag_uploads)?;
-                        }
-                        ConflictStrategy::KeepNewer => {
-                            let rm = resolve_remote_mtime(backend, rel, r, settings.accurate_mtime);
-                            match rm {
-                                Some(rt) if rt > l.mtime_ms => pull_remote_win(Some(rt), &mut outcome, &mut next_files)?,
-                                Some(rt) if l.mtime_ms > rt => push_local_win(&mut outcome, &mut next_files, &mut missing_etag_uploads)?,
-                                _ => apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, None, &mut outcome, &mut next_files, &mut missing_etag_uploads)?,
-                            }
-                        }
-                        ConflictStrategy::KeepLarger => {
-                            if local_bytes.len() > remote_bytes.len() {
-                                push_local_win(&mut outcome, &mut next_files, &mut missing_etag_uploads)?;
-                            } else if remote_bytes.len() > local_bytes.len() {
-                                pull_remote_win(r.mtime_ms, &mut outcome, &mut next_files)?;
-                            } else {
-                                let rm = resolve_remote_mtime(backend, rel, r, settings.accurate_mtime);
-                                match rm {
-                                    Some(rt) if rt > l.mtime_ms => pull_remote_win(rm, &mut outcome, &mut next_files)?,
-                                    Some(rt) if l.mtime_ms > rt => push_local_win(&mut outcome, &mut next_files, &mut missing_etag_uploads)?,
-                                    _ => apply_keep_both(rel, l, &local_bytes, r, &remote_bytes, &remote_sha, None, &mut outcome, &mut next_files, &mut missing_etag_uploads)?,
-                                }
-                            }
-                        }
-                        ConflictStrategy::KeepLocal => push_local_win(&mut outcome, &mut next_files, &mut missing_etag_uploads)?,
-                        ConflictStrategy::KeepRemote => pull_remote_win(r.mtime_ms, &mut outcome, &mut next_files)?,
-                    }
-                    }
+                    let remote_sha = sha256_hex(&remote_bytes);
+                    resolve_conflict(
+                        rel,
+                        &local_bytes,
+                        &actual_local_sha,
+                        actual_local_size,
+                        actual_local_mtime,
+                        r,
+                        &remote_bytes,
+                        &remote_sha,
+                        prev,
+                        &mut outcome,
+                        &mut next_files,
+                        &mut missing_etag_uploads,
+                    )?;
+                    offloaded_history.remove(rel);
                     state_dirty = true;
+                    mutated_since_ckpt += 1;
                 }
+            }
+            if is_work {
+                done_work += 1;
+                if let Some(cb) = progress {
+                    cb(SyncProgress { backend_id: profile.id.clone(), done: done_work, total: total_work });
+                }
+            }
+            if state_dirty && (mutated_since_ckpt >= 5 || last_ckpt.elapsed() >= Duration::from_secs(2)) {
+                checkpoint_state(&next_files, &offloaded_history);
+                mutated_since_ckpt = 0;
+                last_ckpt = Instant::now();
             }
         }
         Ok(())
@@ -1851,15 +2320,19 @@ fn sync_profile_with_backend_unlocked(
                 if state_dirty {
                     bstate.files = next_files;
                 }
-                return Err(record_err(&mut bstate, err));
+                return Err(record_err(&mut bstate, err, state_dirty));
             }
             let needs_save = outcome_had_changes(&outcome)
                 || state_dirty
                 || bstate.files != next_files
+                || bstate.target_fingerprint.as_deref() != Some(cur_fp.as_str())
+                || bstate.offloaded_history != offloaded_history
                 || bstate.last_error.is_some()
                 || bstate.last_success_at.is_none();
             if needs_save {
                 bstate.files = next_files;
+                bstate.target_fingerprint = Some(cur_fp);
+                bstate.offloaded_history = offloaded_history;
                 bstate.last_success_at = Some(now_secs);
                 bstate.last_error = None;
                 bstate.last_error_at = None;
@@ -1869,20 +2342,23 @@ fn sync_profile_with_backend_unlocked(
             Ok(outcome)
         }
         Err(e) => {
-            if !missing_etag_uploads.is_empty() {
+            if !missing_etag_uploads.is_empty() && !matches!(e, SyncError::Cancelled) {
                 let _ = refresh_missing(&missing_etag_uploads, &mut next_files);
             }
             if state_dirty {
                 bstate.files = next_files;
+                bstate.offloaded_history = offloaded_history;
             }
-            Err(record_err(&mut bstate, e))
+            Err(record_err(&mut bstate, e, state_dirty))
         }
     }
 }
 
 fn classify_backend_error(msg: String) -> SyncError {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("encryption mismatch") || lower.contains("wrong passphrase") || lower.contains("decryption failed") {
+    if lower == HTTP_CANCELLED || lower.contains(HTTP_CANCELLED) {
+        SyncError::Cancelled
+    } else if lower.contains("encryption mismatch") || lower.contains("wrong passphrase") || lower.contains("decryption failed") {
         SyncError::EncryptionMismatch(msg)
     } else if lower.contains("http 401")
         || lower.contains("authentication")
@@ -1959,6 +2435,9 @@ impl RemoteBackend for BoxedBackend {
     }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { self.0.delete_object(rel_path) }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { self.0.head_mtime(rel_path) }
+    fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], local_sha256: &str) -> Option<bool> {
+        self.0.remote_content_matches(obj, local_bytes, local_sha256)
+    }
 }
 
 pub fn test_profile(profile: &SyncProfile, settings: &GlobalSyncSettings, secrets: &SecretStore) -> Result<(), String> {
@@ -1976,18 +2455,48 @@ pub fn sync_profile(
 ) -> Result<SyncOutcome, SyncError> {
     let backend = build_concrete_backend(profile, settings, secrets)?;
     let _lock = SyncLockGuard::acquire(state_root)?;
-    let res = sync_profile_with_backend_unlocked(library_dir, state_root, profile, settings, &*backend, override_protect);
+    let res = sync_profile_with_backend_unlocked(
+        library_dir,
+        state_root,
+        profile,
+        settings,
+        &*backend,
+        override_protect,
+        None,
+        None,
+    );
     if res.as_ref().is_ok_and(outcome_had_changes) {
         gc_bases(state_root);
     }
     res
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncProgress {
+    pub backend_id: BackendId,
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Clone)]
 pub struct SyncRunOptions {
     pub override_protect: bool,
     pub only_backends: Option<Vec<BackendId>>,
     pub max_passes: usize,
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub progress: Option<Arc<dyn Fn(SyncProgress) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for SyncRunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncRunOptions")
+            .field("override_protect", &self.override_protect)
+            .field("only_backends", &self.only_backends)
+            .field("max_passes", &self.max_passes)
+            .field("has_cancel", &self.cancel.is_some())
+            .field("has_progress", &self.progress.is_some())
+            .finish()
+    }
 }
 
 impl Default for SyncRunOptions {
@@ -1996,6 +2505,8 @@ impl Default for SyncRunOptions {
             override_protect: false,
             only_backends: None,
             max_passes: 2,
+            cancel: None,
+            progress: None,
         }
     }
 }
@@ -2058,7 +2569,9 @@ where
         return MultiSyncReport::default();
     }
 
-    let _lock = match SyncLockGuard::acquire(state_root) {
+    let cancel_ref = opts.cancel.as_deref();
+    let progress_ref = opts.progress.as_deref();
+    let _lock = match SyncLockGuard::acquire_cancellable(state_root, cancel_ref) {
         Ok(g) => g,
         Err(e) => {
             return MultiSyncReport {
@@ -2075,49 +2588,20 @@ where
         }
     };
 
-    let mut report = MultiSyncReport { results: Vec::with_capacity(targets.len()), passes: 1 };
-    let mut last_mutator: Option<usize> = None;
+    with_http_cancel(opts.cancel.clone(), || {
+        let mut report = MultiSyncReport { results: Vec::with_capacity(targets.len()), passes: 1 };
+        let mut last_mutator: Option<usize> = None;
 
-    for (idx, profile) in targets.iter().enumerate() {
-        let res = match factory(profile) {
-            Ok(backend) => sync_profile_with_backend_unlocked(
-                library_dir,
-                state_root,
-                profile,
-                &config.settings,
-                &*backend,
-                opts.override_protect,
-            ),
-            Err(e) => {
-                let mut st = load_backend_state(state_root, library_dir, &profile.id);
-                st.last_error = Some(e.to_string());
-                st.last_error_at = Some(crate::time::now());
-                let _ = save_backend_state(state_root, &profile.id, &st);
-                Err(e)
+        for (idx, profile) in targets.iter().enumerate() {
+            if check_cancelled(cancel_ref).is_err() {
+                report.results.push(BackendSyncResult {
+                    backend_id: profile.id.clone(),
+                    backend_name: profile.name.clone(),
+                    outcome: Err(SyncError::Cancelled),
+                });
+                continue;
             }
-        };
-        if res.as_ref().is_ok_and(|o| o.local_mutated) {
-            last_mutator = Some(idx);
-        }
-        report.results.push(BackendSyncResult {
-            backend_id: profile.id.clone(),
-            backend_name: profile.name.clone(),
-            outcome: res,
-        });
-    }
-
-    let max_passes = opts.max_passes.max(1);
-    if max_passes >= 2
-        && !matches!(config.settings.direction, SyncDirection::IncrementalPullOnly | SyncDirection::IncrementalPullAndDelete)
-        && let Some(mut_idx) = last_mutator
-        && mut_idx > 0
-    {
-        let mut ran_second = false;
-        for idx in 0..mut_idx {
-            if report.results[idx].outcome.is_err() { continue; }
-            let profile = targets[idx];
-            ran_second = true;
-            let res2 = match factory(profile) {
+            let res = match factory(profile) {
                 Ok(backend) => sync_profile_with_backend_unlocked(
                     library_dir,
                     state_root,
@@ -2125,24 +2609,468 @@ where
                     &config.settings,
                     &*backend,
                     opts.override_protect,
+                    cancel_ref,
+                    progress_ref,
                 ),
-                Err(e) => Err(e),
+                Err(e) => {
+                    if !matches!(e, SyncError::Cancelled) {
+                        let mut st = load_backend_state(state_root, library_dir, &profile.id);
+                        st.last_error = Some(e.to_string());
+                        st.last_error_at = Some(crate::time::now());
+                        let _ = save_backend_state(state_root, &profile.id, &st);
+                    }
+                    Err(e)
+                }
             };
-            match (&mut report.results[idx].outcome, res2) {
-                (Ok(first), Ok(second)) => merge_outcomes(first, &second),
-                (slot, Err(e)) => *slot = Err(e),
-                _ => {}
+            if res.as_ref().is_ok_and(|o| o.local_mutated) {
+                last_mutator = Some(idx);
+            }
+            report.results.push(BackendSyncResult {
+                backend_id: profile.id.clone(),
+                backend_name: profile.name.clone(),
+                outcome: res,
+            });
+        }
+
+        let max_passes = opts.max_passes.max(1);
+        if max_passes >= 2
+            && check_cancelled(cancel_ref).is_ok()
+            && !matches!(config.settings.direction, SyncDirection::IncrementalPullOnly | SyncDirection::IncrementalPullAndDelete)
+            && let Some(mut_idx) = last_mutator
+            && mut_idx > 0
+        {
+            let mut ran_second = false;
+            for idx in 0..mut_idx {
+                if check_cancelled(cancel_ref).is_err() { break; }
+                if report.results[idx].outcome.is_err() { continue; }
+                let profile = targets[idx];
+                ran_second = true;
+                let res2 = match factory(profile) {
+                    Ok(backend) => sync_profile_with_backend_unlocked(
+                        library_dir,
+                        state_root,
+                        profile,
+                        &config.settings,
+                        &*backend,
+                        opts.override_protect,
+                        cancel_ref,
+                        progress_ref,
+                    ),
+                    Err(e) => Err(e),
+                };
+                match (&mut report.results[idx].outcome, res2) {
+                    (Ok(first), Ok(second)) => merge_outcomes(first, &second),
+                    (slot, Err(e)) => *slot = Err(e),
+                    _ => {}
+                }
+            }
+            if ran_second {
+                report.passes = 2;
             }
         }
-        if ran_second {
-            report.passes = 2;
+
+        if config.settings.prefer_remote_history
+            && report.all_ok()
+            && check_cancelled(cancel_ref).is_ok()
+            && !matches!(config.settings.direction, SyncDirection::IncrementalPullOnly | SyncDirection::IncrementalPullAndDelete)
+        {
+            let all_enabled: Vec<&SyncProfile> = config.enabled_profiles();
+            if !all_enabled.is_empty() {
+                let mut confirmed: Option<BTreeSet<String>> = None;
+                let mut states_by_id: Vec<(BackendId, BackendState)> = Vec::with_capacity(all_enabled.len());
+                let mut all_targets_current = true;
+                for p in &all_enabled {
+                    let st = load_backend_state(state_root, library_dir, &p.id);
+                    let expected_fp = profile_target_fingerprint(p);
+                    if st.target_fingerprint.as_deref() != Some(expected_fp.as_str()) {
+                        all_targets_current = false;
+                        break;
+                    }
+                    let mut keys: BTreeSet<String> = st.files.keys().filter(|k| is_history_rel(k)).cloned().collect();
+                    keys.extend(st.offloaded_history.iter().cloned());
+                    confirmed = Some(match confirmed {
+                        None => keys,
+                        Some(prev) => prev.intersection(&keys).cloned().collect(),
+                    });
+                    states_by_id.push((p.id.clone(), st));
+                }
+                if all_targets_current && let Some(confirmed_set) = confirmed && !confirmed_set.is_empty() {
+                    let keep = config.settings.local_history_keep_count.max(1) as usize;
+                    let newly_offloaded = trim_local_history_after_upload(library_dir, keep, &confirmed_set);
+                    if !newly_offloaded.is_empty() {
+                        for (pid, mut st) in states_by_id {
+                            st.offloaded_history.extend(newly_offloaded.iter().cloned());
+                            let _ = save_backend_state(state_root, &pid, &st);
+                        }
+                    }
+                }
+            }
+        }
+
+        if report.results.iter().any(|r| r.outcome.as_ref().is_ok_and(outcome_had_changes)) {
+            gc_bases(state_root);
+        }
+        report
+    })
+}
+
+pub fn trim_local_history_after_upload(
+    library_dir: &Path,
+    keep_count: usize,
+    confirmed_remote: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut offloaded = BTreeSet::new();
+    let keep = keep_count.max(1);
+    let omn_dir = library_dir.join(crate::store::INTERNAL);
+    if !omn_dir.is_dir() {
+        return offloaded;
+    }
+
+    let objects_dir = omn_dir.join(crate::objects::DIR);
+    if objects_dir.is_dir() {
+        let d = crate::store::device();
+        let o = crate::objects::Objects::at(library_dir, &omn_dir, &d.id, &d.label());
+        let fetch = |s: &str| o.tree(s).map_err(|e| crate::remote::Error::Other(e.to_string()));
+        let mut protected: HashSet<String> = HashSet::new();
+        let heads = o.heads();
+        let hidden = o.hidden();
+        for csha in heads.iter().filter_map(|(_, h)| h.head.clone()).chain(heads.iter().flat_map(|(_, h)| h.names.keys().cloned())) {
+            if let Some(c) = o.commit(&csha) {
+                let mut items = vec![];
+                let _ = crate::remote::cloud::object::walk(&c.tree, "", &fetch, &mut items);
+                protected.extend(items.into_iter().map(|(_, i)| i.sha));
+            }
+        }
+        for (_, h) in &heads {
+            for p in &h.pending {
+                if let Ok(b) = crate::vfs::read(library_dir.join(p)) {
+                    protected.insert(crate::sync_base::blob_sha(&b));
+                }
+            }
+        }
+        let mut by_path: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+        for (cid, c) in o.log() {
+            let parent = c.parent.as_ref().and_then(|s| o.commit(s)).map(|p| p.tree);
+            let mut out = vec![];
+            if crate::remote::cloud::object::diff(parent.as_deref(), Some(&c.tree), "", &fetch, &mut out).is_err() {
+                continue;
+            }
+            for (p, _, new) in out {
+                if let Some(i) = new && !hidden.contains(&crate::objects::version_key(&cid, &p)) {
+                    by_path.entry(p).or_default().push((c.time, i.sha));
+                }
+            }
+        }
+        for (rel_path, vs) in by_path.iter_mut() {
+            vs.sort_by_key(|v| std::cmp::Reverse(v.0));
+            let live_sha = crate::vfs::read(library_dir.join(rel_path))
+                .ok()
+                .map(|b| crate::sync_base::blob_sha(&b));
+            if let Some(ref lsha) = live_sha {
+                protected.insert(lsha.clone());
+            }
+            let mut distinct_kept = 0usize;
+            let mut last_sha: Option<&str> = None;
+            let mut first_entry = true;
+            for (_, sha) in vs.iter() {
+                if last_sha == Some(sha.as_str()) {
+                    continue;
+                }
+                last_sha = Some(sha.as_str());
+                let is_first = std::mem::take(&mut first_entry);
+                if is_first && live_sha.as_deref() == Some(sha.as_str()) {
+                    protected.insert(sha.clone());
+                    continue;
+                }
+                if distinct_kept < keep {
+                    protected.insert(sha.clone());
+                    distinct_kept += 1;
+                }
+            }
+        }
+        if let Ok(buckets) = std::fs::read_dir(&objects_dir) {
+            for bucket in buckets.flatten() {
+                let bname = bucket.file_name().to_string_lossy().into_owned();
+                if !is_hex_len(&bname, 2) || !bucket.path().is_dir() {
+                    continue;
+                }
+                let Ok(files) = std::fs::read_dir(bucket.path()) else { continue };
+                for f in files.flatten() {
+                    let fname = f.file_name().to_string_lossy().into_owned();
+                    if !is_hex_len(&fname, 38) {
+                        continue;
+                    }
+                    let sha = format!("{bname}{fname}");
+                    if protected.contains(&sha) {
+                        continue;
+                    }
+                    let rel = format!("{}/{}/{bname}/{fname}", crate::store::INTERNAL, crate::objects::DIR);
+                    if !confirmed_remote.contains(&rel) {
+                        continue;
+                    }
+                    if matches!(o.get(&sha), Some((crate::remote::cloud::object::Kind::Blob, _)))
+                        && std::fs::remove_file(f.path()).is_ok()
+                    {
+                        offloaded.insert(rel);
+                    }
+                }
+            }
         }
     }
 
-    if report.results.iter().any(|r| r.outcome.as_ref().is_ok_and(outcome_had_changes)) {
-        gc_bases(state_root);
+    let hist_dir = omn_dir.join("history");
+    if let Ok(dirs) = std::fs::read_dir(&hist_dir) {
+        for d in dirs.flatten() {
+            if !d.path().is_dir() { continue; }
+            let doc_id = d.file_name().to_string_lossy().into_owned();
+            let versions = crate::versions::list(&omn_dir, &doc_id, false);
+            let mut unnamed_kept = 0usize;
+            for v in &versions {
+                if v.label.is_some() {
+                    continue;
+                }
+                if unnamed_kept < keep {
+                    unnamed_kept += 1;
+                    continue;
+                }
+                let rel = format!("{}/history/{doc_id}/{}", crate::store::INTERNAL, v.name);
+                if !confirmed_remote.contains(&rel) {
+                    continue;
+                }
+                let file_path = d.path().join(&v.name);
+                if std::fs::remove_file(&file_path).is_ok() {
+                    offloaded.insert(rel);
+                }
+            }
+        }
     }
-    report
+
+    offloaded
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteHistorySource {
+    ObjectBlob { commit: String, sha: String, path: String },
+    LegacySnapshot { rel: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteHistoryVersion {
+    pub id: String,
+    pub ms: u64,
+    pub size: u64,
+    pub label: Option<String>,
+    pub backend_id: BackendId,
+    pub backend_name: String,
+    pub device_name: String,
+    pub source: RemoteHistorySource,
+    pub local_available: bool,
+}
+
+fn decode_object_raw(compressed: &[u8], expected_sha: &str) -> Result<(crate::remote::cloud::object::Kind, Vec<u8>), String> {
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(compressed)
+        .map_err(|_| format!("corrupted remote object {expected_sha}"))?;
+    let nul = raw.iter().position(|&b| b == 0).ok_or_else(|| format!("malformed remote object {expected_sha}"))?;
+    let header = std::str::from_utf8(&raw[..nul]).map_err(|_| format!("invalid header in remote object {expected_sha}"))?;
+    let (kind_str, len_str) = header.split_once(' ').ok_or_else(|| format!("invalid header in remote object {expected_sha}"))?;
+    let kind = crate::remote::cloud::object::Kind::parse(kind_str).ok_or_else(|| format!("unknown kind in remote object {expected_sha}"))?;
+    let payload = raw[nul + 1..].to_vec();
+    let expected_len: usize = len_str.parse().map_err(|_| format!("invalid length in remote object {expected_sha}"))?;
+    if expected_len != payload.len() || crate::remote::cloud::object::object_sha(kind, &payload) != expected_sha {
+        return Err(format!("checksum mismatch for remote object {expected_sha}"));
+    }
+    Ok((kind, payload))
+}
+
+pub fn list_storage_history_versions(
+    library_dir: &Path,
+    config: &MultiSyncConfig,
+    secrets: &SecretStore,
+    doc_id: &str,
+    doc_rel: &str,
+) -> Result<Vec<RemoteHistoryVersion>, String> {
+    let enabled = config.enabled_profiles();
+    if enabled.is_empty() {
+        return Err("no enabled storage backend".to_string());
+    }
+    let mut last_err = String::new();
+    let mut any_ok = false;
+    for profile in enabled {
+        let backend = match build_concrete_backend(profile, &config.settings, secrets) {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        match list_storage_history_from_backend(library_dir, profile, &*backend, doc_id, doc_rel) {
+            Ok(list) if !list.is_empty() => return Ok(list),
+            Ok(_) => any_ok = true,
+            Err(e) => last_err = e,
+        }
+    }
+    if any_ok {
+        return Ok(Vec::new());
+    }
+    Err(if last_err.is_empty() { "could not reach storage backend".to_string() } else { last_err })
+}
+
+pub fn list_storage_history_from_backend(
+    library_dir: &Path,
+    profile: &SyncProfile,
+    backend: &dyn RemoteBackend,
+    doc_id: &str,
+    doc_rel: &str,
+) -> Result<Vec<RemoteHistoryVersion>, String> {
+    let remote_objs = backend.list_objects()?;
+    let remote_map: HashMap<String, RemoteObject> = remote_objs
+        .into_iter()
+        .map(|o| (o.key.trim_start_matches('/').to_string(), o))
+        .collect();
+    let backend_name = if profile.name.trim().is_empty() {
+        profile.backend.kind_name().to_string()
+    } else {
+        profile.name.clone()
+    };
+    let omn_dir = library_dir.join(crate::store::INTERNAL);
+    let mut out: Vec<RemoteHistoryVersion> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut imported_legacy: HashSet<String> = HashSet::new();
+
+    if omn_dir.join(crate::objects::DIR).is_dir() && !doc_rel.is_empty() {
+        let d = crate::store::device();
+        let o = crate::objects::Objects::at(library_dir, &omn_dir, &d.id, &d.label());
+        imported_legacy = o.imported();
+        let names = o.names();
+        for v in o.versions_of(doc_rel) {
+            let Some(sha) = v.sha else { continue };
+            if sha.len() != 40 { continue; }
+            let obj_rel = format!("{}/{}/{}/{}", crate::store::INTERNAL, crate::objects::DIR, &sha[..2], &sha[2..]);
+            if !remote_map.contains_key(&obj_rel) {
+                continue;
+            }
+            let id = format!("obj:{}:{}", v.commit, sha);
+            if !seen_ids.insert(id.clone()) { continue; }
+            let local_available = o.readable(&sha, &v.path);
+            out.push(RemoteHistoryVersion {
+                id,
+                ms: v.time,
+                size: v.size,
+                label: names.get(&v.commit).cloned(),
+                backend_id: profile.id.clone(),
+                backend_name: backend_name.clone(),
+                device_name: v.device_name,
+                source: RemoteHistorySource::ObjectBlob { commit: v.commit, sha, path: v.path },
+                local_available,
+            });
+        }
+    }
+
+    let legacy_prefix = format!("{}/history/{doc_id}/", crate::store::INTERNAL);
+    for (rel, obj) in &remote_map {
+        let Some(fname) = rel.strip_prefix(&legacy_prefix) else { continue };
+        if fname.contains('/') || fname.ends_with(".name") { continue; }
+        if imported_legacy.contains(&format!("{doc_id}/{fname}")) { continue; }
+        let Some(ms) = crate::versions::stamp(fname) else { continue };
+        if !(fname.ends_with(".xml") || fname.ends_with(".md") || fname.ends_with(".sqlite")) {
+            continue;
+        }
+        let id = format!("snap:{fname}");
+        if !seen_ids.insert(id.clone()) { continue; }
+        let label_rel = format!("{rel}.name");
+        let label = if remote_map.contains_key(&label_rel) {
+            backend.get_object(&label_rel).ok().and_then(|b| {
+                let s = String::from_utf8(b).ok()?;
+                let l = s.lines().next().unwrap_or("").trim().to_string();
+                (!l.is_empty()).then_some(l)
+            })
+        } else {
+            None
+        };
+        let local_available = rel_to_path(library_dir, rel).is_ok_and(|p| p.is_file());
+        out.push(RemoteHistoryVersion {
+            id,
+            ms,
+            size: obj.size,
+            label,
+            backend_id: profile.id.clone(),
+            backend_name: backend_name.clone(),
+            device_name: String::new(),
+            source: RemoteHistorySource::LegacySnapshot { rel: rel.clone() },
+            local_available,
+        });
+    }
+
+    out.sort_by(|a, b| b.ms.cmp(&a.ms).then(b.id.cmp(&a.id)));
+    Ok(out)
+}
+
+pub fn fetch_storage_history_bytes(
+    library_dir: &Path,
+    config: &MultiSyncConfig,
+    secrets: &SecretStore,
+    version: &RemoteHistoryVersion,
+) -> Result<Vec<u8>, String> {
+    let local_fallback = || -> Option<Vec<u8>> {
+        match &version.source {
+            RemoteHistorySource::ObjectBlob { sha, path, .. } => {
+                let omn_dir = library_dir.join(crate::store::INTERNAL);
+                let d = crate::store::device();
+                let o = crate::objects::Objects::at(library_dir, &omn_dir, &d.id, &d.label());
+                o.blob(sha, Some(path))
+            }
+            RemoteHistorySource::LegacySnapshot { rel } => {
+                let p = rel_to_path(library_dir, rel).ok()?;
+                std::fs::read(p).ok()
+            }
+        }
+    };
+
+    if matches!(version.source, RemoteHistorySource::ObjectBlob { .. })
+        && let Some(local) = local_fallback()
+    {
+        return Ok(local);
+    }
+
+    let remote_try = (|| -> Result<Vec<u8>, String> {
+        let profile = config
+            .profile(&version.backend_id)
+            .ok_or_else(|| "storage backend no longer configured".to_string())?;
+        let backend = build_concrete_backend(profile, &config.settings, secrets).map_err(|e| e.to_string())?;
+        fetch_storage_history_bytes_from_backend(&*backend, version)
+    })();
+
+    match remote_try {
+        Ok(bytes) => Ok(bytes),
+        Err(remote_err) => {
+            if let Some(local) = local_fallback() {
+                Ok(local)
+            } else {
+                Err(remote_err)
+            }
+        }
+    }
+}
+
+pub fn fetch_storage_history_bytes_from_backend(
+    backend: &dyn RemoteBackend,
+    version: &RemoteHistoryVersion,
+) -> Result<Vec<u8>, String> {
+    match &version.source {
+        RemoteHistorySource::ObjectBlob { sha, .. } => {
+            if sha.len() != 40 {
+                return Err(format!("invalid object sha: {sha}"));
+            }
+            let rel = format!("{}/{}/{}/{}", crate::store::INTERNAL, crate::objects::DIR, &sha[..2], &sha[2..]);
+            let raw = backend.get_object(&rel)?;
+            let (kind, bytes) = decode_object_raw(&raw, sha)?;
+            if kind != crate::remote::cloud::object::Kind::Blob {
+                return Err(format!("remote object {sha} is not a file blob"));
+            }
+            Ok(bytes)
+        }
+        RemoteHistorySource::LegacySnapshot { rel } => backend.get_object(rel),
+    }
 }
 
 pub fn sync_multi(
@@ -2227,6 +3155,10 @@ pub struct ExportedGlobalSettings {
     pub sync_on_save_delay_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_status_bar: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefer_remote_history: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_history_keep_count: Option<u32>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub encryption_passphrase: String,
 }
@@ -2243,6 +3175,8 @@ impl ExportedGlobalSettings {
             && self.sync_on_save.is_none()
             && self.sync_on_save_delay_secs.is_none()
             && self.show_status_bar.is_none()
+            && self.prefer_remote_history.is_none()
+            && self.local_history_keep_count.is_none()
             && self.encryption_passphrase.is_empty()
     }
 }
@@ -2447,6 +3381,8 @@ pub fn export_partial_json(
         sync_on_save: sel.include_sync_options.then_some(gs.sync_on_save),
         sync_on_save_delay_secs: sel.include_sync_options.then_some(gs.sync_on_save_delay_secs),
         show_status_bar: sel.include_status_bar.then_some(gs.show_status_bar),
+        prefer_remote_history: sel.include_sync_options.then_some(gs.prefer_remote_history),
+        local_history_keep_count: sel.include_sync_options.then_some(gs.local_history_keep_count),
         encryption_passphrase: global_passphrase,
     };
     let has_any_secret = !exported_settings.encryption_passphrase.is_empty()
@@ -2641,6 +3577,11 @@ pub fn apply_import(
     if let Some(v) = s.sync_on_save { current.settings.sync_on_save = v; }
     if let Some(d) = s.sync_on_save_delay_secs && d > 0 { current.settings.sync_on_save_delay_secs = d; }
     if let Some(sb) = s.show_status_bar { current.settings.show_status_bar = sb; }
+    if let Some(prh) = s.prefer_remote_history { current.settings.prefer_remote_history = prh; }
+    if let Some(keep) = s.local_history_keep_count && keep > 0 { current.settings.local_history_keep_count = keep; }
+    if current.settings.prefer_remote_history && current.settings.local_history_keep_count == 0 {
+        current.settings.local_history_keep_count = DEFAULT_LOCAL_HISTORY_KEEP_COUNT;
+    }
     if !s.encryption_passphrase.is_empty() {
         secrets.set_global_passphrase(&s.encryption_passphrase)?;
     } else if s.encryption.is_some() && secrets.get_global_passphrase()?.is_some() {
@@ -2889,6 +3830,90 @@ pub(crate) fn normalize_etag(raw: &str) -> String {
 
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex_lower(&Sha256::digest(data))
+}
+
+pub(crate) fn sha1_hex(data: &[u8]) -> String {
+    hex_lower(&sha1_smol::Sha1::from(data).digest().bytes())
+}
+
+pub(crate) fn is_hex_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn md5_bytes(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let pad_len = (56usize.wrapping_sub((data.len() + 1) % 64)) % 64;
+    let mut msg = Vec::with_capacity(data.len() + 1 + pad_len + 8);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    msg.resize(msg.len() + pad_len, 0);
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, w) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(*w);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+pub(crate) fn md5_hex(data: &[u8]) -> String {
+    hex_lower(&md5_bytes(data))
+}
+
+pub(crate) fn dropbox_content_hash(data: &[u8]) -> String {
+    const BLOCK: usize = 4 * 1024 * 1024;
+    let mut overall = Sha256::new();
+    for chunk in data.chunks(BLOCK) {
+        overall.update(Sha256::digest(chunk));
+    }
+    hex_lower(&overall.finalize())
 }
 
 pub(crate) fn hex_lower(bytes: &[u8]) -> String {
@@ -3561,5 +4586,674 @@ mod tests {
         assert!(GoogleDriveConfig { drive_id: "bad/id".into(), ..Default::default() }.validate().is_err());
         assert!(GoogleDriveConfig { root_folder_id: "bad id".into(), ..Default::default() }.validate().is_err());
         assert!(matches!(classify_backend_error("HTTP 403 insufficientPermissions".into()), SyncError::AuthRequired(_)));
+    }
+
+    #[test]
+    fn md5_sha1_and_dropbox_content_hash_match_spec_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(md5_hex(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
+        assert_eq!(md5_hex(b"abcdefghijklmnopqrstuvwxyz"), "c3fcd3d76192e4007dfb496cca67e13b");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            dropbox_content_hash(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let sample = b"hello dropbox content hash";
+        let expected_single = sha256_hex(&Sha256::digest(sample));
+        assert_eq!(dropbox_content_hash(sample), expected_single);
+        let big = vec![b'a'; 4 * 1024 * 1024 + 17];
+        let mut concat = Vec::with_capacity(64);
+        concat.extend_from_slice(&Sha256::digest(&big[..4 * 1024 * 1024]));
+        concat.extend_from_slice(&Sha256::digest(&big[4 * 1024 * 1024..]));
+        assert_eq!(dropbox_content_hash(&big), sha256_hex(&concat));
+    }
+
+    #[test]
+    fn interrupted_upload_recovery_avoids_false_conflicts_and_protect_abort() {
+        #[derive(Clone, Default)]
+        struct HashAwareRemote {
+            inner: TestRemote,
+            get_calls: Arc<AtomicUsize>,
+            use_md5_match: bool,
+        }
+        impl RemoteBackend for HashAwareRemote {
+            fn test_connection(&self) -> Result<(), String> { self.inner.test_connection() }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
+                Ok(self
+                    .inner
+                    .files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, (b, m, v))| RemoteObject {
+                        key: k.clone(),
+                        etag: if self.use_md5_match { md5_hex(b) } else { format!("opaque-{v}") },
+                        size: b.len() as u64,
+                        mtime_ms: *m,
+                    })
+                    .collect())
+            }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.get_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_object(rel)
+            }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                self.put_object_with_mtime(rel, bytes, None)
+            }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                let res = self.inner.put_object_with_mtime(rel, bytes, mtime_ms)?;
+                if self.use_md5_match {
+                    Ok(Some(md5_hex(bytes)))
+                } else {
+                    Ok(res)
+                }
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
+            fn remote_content_matches(&self, remote: &RemoteObject, local_bytes: &[u8], _local_sha256: &str) -> Option<bool> {
+                if self.use_md5_match && is_hex_len(&remote.etag, 32) {
+                    Some(remote.etag.eq_ignore_ascii_case(&md5_hex(local_bytes)))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let (v1, s1) = (TmpDir::new("int-md5-v"), TmpDir::new("int-md5-s"));
+        let r1 = HashAwareRemote { use_md5_match: true, ..Default::default() };
+        for i in 0..12 {
+            let name = format!("doc{i:02}.md");
+            let body = format!("body for {name}");
+            v1.write(&name, body.as_bytes());
+            r1.inner.insert(&name, body.as_bytes(), None);
+        }
+        let profile = SyncProfile { id: "p-int".into(), name: "S3".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { conflict: ConflictStrategy::SmartMerge, protect_modify_percentage: 20, ..Default::default() };
+        let out1 = sync_profile_with_backend(v1.path(), s1.path(), &profile, &settings, &r1, false).unwrap();
+        assert_eq!((out1.summary.unchanged, out1.summary.conflicts, out1.summary.uploaded, out1.summary.downloaded), (12, 0, 0, 0));
+        assert_eq!(r1.get_calls.load(Ordering::SeqCst), 0, "Phase 1 hash match must require zero downloads");
+
+        let (v2, s2) = (TmpDir::new("int-op-v"), TmpDir::new("int-op-s"));
+        let r2 = HashAwareRemote { use_md5_match: false, ..Default::default() };
+        for i in 0..12 {
+            let name = format!("doc{i:02}.md");
+            let body = format!("opaque body {name}");
+            v2.write(&name, body.as_bytes());
+            r2.inner.insert(&name, body.as_bytes(), None);
+        }
+        let out2 = sync_profile_with_backend(v2.path(), s2.path(), &profile, &settings, &r2, false).unwrap();
+        assert_eq!((out2.summary.unchanged, out2.summary.conflicts, out2.summary.uploaded, out2.summary.downloaded), (12, 0, 0, 0));
+        let conflict_files: Vec<_> = std::fs::read_dir(v2.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".conflict-"))
+            .collect();
+        assert!(conflict_files.is_empty(), "must not emit false conflict copies");
+    }
+
+    #[test]
+    fn smart_merge_crlf_snapshot_and_concurrent_local_edit_guards() {
+        let (va, sa) = (TmpDir::new("sm-crlf-v"), TmpDir::new("sm-crlf-s"));
+        let remote = TestRemote::default();
+        let profile = SyncProfile { id: "p-sm".into(), name: "SM".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { conflict: ConflictStrategy::SmartMerge, protect_modify_percentage: 100, ..Default::default() };
+
+        va.write("crlf.md", b"# Title\n\nLine one.\n\nLine two.\n");
+        sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        va.write("crlf.md", b"# Title\r\n\r\nLine one.\r\n\r\nLine two.\r\n");
+        remote.insert("crlf.md", b"# Title\n\nLine one.\n\nLine two.\n", None);
+        let out = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(out.summary.conflicts, 0, "CRLF-only delta must not create false conflict");
+
+        let base = "# Doc\n\nShared paragraph.\n";
+        va.write("overlap.md", base.as_bytes());
+        sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        va.write("overlap.md", b"# Doc\n\nLocal overlapping edit.\n");
+        remote.insert("overlap.md", b"# Doc\n\nRemote overlapping edit.\n", None);
+        let out_ov = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(out_ov.summary.conflicts, 1);
+        let conflict_files: Vec<_> = std::fs::read_dir(va.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("overlap.conflict-"))
+            .collect();
+        assert_eq!(conflict_files.len(), 1, "must keep remote copy in conflict file");
+
+        struct MutatingDownloadRemote {
+            inner: TestRemote,
+            vault: PathBuf,
+            mutate_on_get: Mutex<Option<(String, Vec<u8>)>>,
+            mutate_on_list: Mutex<Option<(String, Vec<u8>)>>,
+        }
+        impl RemoteBackend for MutatingDownloadRemote {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
+                if let Some((rel, bytes)) = self.mutate_on_list.lock().unwrap().take() {
+                    std::fs::write(self.vault.join(rel), bytes).unwrap();
+                }
+                self.inner.list_objects()
+            }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> {
+                if let Some((target, bytes)) = self.mutate_on_get.lock().unwrap().take() {
+                    std::fs::write(self.vault.join(target), bytes).unwrap();
+                }
+                self.inner.get_object(rel)
+            }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                self.inner.put_object(rel, bytes)
+            }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                self.inner.put_object_with_mtime(rel, bytes, mtime_ms)
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
+        }
+
+        let (vc, sc) = (TmpDir::new("conc-v"), TmpDir::new("conc-s"));
+        let mr = MutatingDownloadRemote {
+            inner: TestRemote::default(),
+            vault: vc.path().to_path_buf(),
+            mutate_on_get: Mutex::new(None),
+            mutate_on_list: Mutex::new(None),
+        };
+        vc.write("dl.md", b"# H\n\nbase\n");
+        vc.write("del.md", b"keep me if edited");
+        sync_profile_with_backend(vc.path(), sc.path(), &profile, &settings, &mr, false).unwrap();
+
+        mr.inner.insert("dl.md", b"# H\n\nremote change\n", None);
+        mr.inner.remove("del.md");
+        *mr.mutate_on_get.lock().unwrap() = Some(("dl.md".into(), b"# H\n\nbrand new local typing\n".to_vec()));
+        *mr.mutate_on_list.lock().unwrap() = Some(("del.md".into(), b"user just edited before delete".to_vec()));
+
+        let out_c = sync_profile_with_backend(vc.path(), sc.path(), &profile, &settings, &mr, false).unwrap();
+        assert!(vc.path().join("del.md").is_file(), "DeleteLocal must abort if local file changed concurrently");
+        assert_eq!(std::fs::read(vc.path().join("del.md")).unwrap(), b"user just edited before delete");
+        assert_eq!(out_c.summary.deleted_local, 0);
+        let dl_now = std::fs::read_to_string(vc.path().join("dl.md")).unwrap();
+        assert!(
+            dl_now.contains("brand new local typing"),
+            "concurrent local edit during Download must not be silently overwritten, got: {dl_now:?}"
+        );
+    }
+
+    #[test]
+    fn target_fingerprint_change_preserves_local_originals() {
+        let (vault, state) = (TmpDir::new("fp-v"), TmpDir::new("fp-s"));
+        for i in 0..5 {
+            vault.write(&format!("orig{i}.md"), format!("important original {i}").as_bytes());
+        }
+        let remote_a = TestRemote::default();
+        let mut profile = SyncProfile {
+            id: "p-fp".into(),
+            name: "R2".into(),
+            enabled: true,
+            backend: BackendConfig::S3(S3Config {
+                endpoint: "https://r2.example.com".into(),
+                bucket: "notes".into(),
+                prefix: "folder-a".into(),
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                ..Default::default()
+            }),
+        };
+        let settings = GlobalSyncSettings { protect_modify_percentage: 50, ..Default::default() };
+        let out1 = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote_a, false).unwrap();
+        assert_eq!(out1.summary.uploaded, 5);
+
+        if let BackendConfig::S3(c) = &mut profile.backend {
+            c.prefix = "folder-b".into();
+        }
+        let remote_b = TestRemote::default();
+        let out2 = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote_b, false).unwrap();
+        assert_eq!((out2.summary.deleted_local, out2.summary.uploaded), (0, 5));
+        for i in 0..5 {
+            let rel = format!("orig{i}.md");
+            assert_eq!(std::fs::read(vault.path().join(&rel)).unwrap(), format!("important original {i}").as_bytes());
+            assert_eq!(remote_b.read(&rel).unwrap(), format!("important original {i}").as_bytes());
+        }
+    }
+
+    #[test]
+    fn prefer_remote_history_trims_local_preserves_remote_and_supports_offline_fallback() {
+        let (vault, state) = (TmpDir::new("hist-v"), TmpDir::new("hist-s"));
+        let omn_dir = vault.path().join(crate::store::INTERNAL);
+        std::fs::create_dir_all(&omn_dir).unwrap();
+
+        let o = crate::objects::Objects::at(vault.path(), &omn_dir, "dev1", "Mac");
+        let mut blob_shas = Vec::new();
+        for i in 1..=5u64 {
+            let body = format!("<doc>version {i}</doc>");
+            vault.write("note.xml", body.as_bytes());
+            let csha = o
+                .record(
+                    &[("note.xml".to_string(), Some(body.as_bytes().to_vec()))],
+                    &|_| format!("save v{i}"),
+                    1_700_000_000_000 + i * 600_000,
+                )
+                .unwrap()
+                .unwrap();
+            o.seal().unwrap();
+            let c = o.commit(&csha).unwrap();
+            let item = o.item_at(&c.tree, "note.xml").unwrap();
+            blob_shas.push(item.sha);
+        }
+
+        for i in 1..=4u64 {
+            let ms = 1_700_000_000_000 + i * 60_000;
+            vault.write(
+                &format!("{}/history/doc-legacy/{ms}-v{i}.xml", crate::store::INTERNAL),
+                format!("<doc>legacy {i}</doc>").as_bytes(),
+            );
+        }
+
+        let remote = TestRemote::default();
+        let profile = SyncProfile { id: "bk-hist".into(), name: "R2".into(), enabled: true, backend: BackendConfig::default() };
+        let mut cfg = MultiSyncConfig {
+            version: MULTI_CONFIG_VERSION,
+            vault_path: vault.path().display().to_string(),
+            settings: GlobalSyncSettings {
+                prefer_remote_history: true,
+                local_history_keep_count: 2,
+                protect_modify_percentage: 100,
+                ..Default::default()
+            },
+            profiles: vec![profile.clone()],
+        };
+
+        let rep1 = sync_multi_with_factory(vault.path(), state.path(), &cfg, &SyncRunOptions::default(), |_| {
+            Ok(Box::new(remote.clone()))
+        });
+        assert!(rep1.all_ok(), "{:?}", rep1.results);
+
+        assert_eq!(std::fs::read(vault.path().join("note.xml")).unwrap(), b"<doc>version 5</doc>");
+
+        for sha in &blob_shas {
+            let rel = format!("{}/{}/{}/{}", crate::store::INTERNAL, crate::objects::DIR, &sha[..2], &sha[2..]);
+            assert!(remote.read(&rel).is_some(), "remote must have blob {rel}");
+        }
+        for i in 1..=4u64 {
+            let ms = 1_700_000_000_000 + i * 60_000;
+            let rel = format!("{}/history/doc-legacy/{ms}-v{i}.xml", crate::store::INTERNAL);
+            assert!(remote.read(&rel).is_some(), "remote must have legacy snapshot {rel}");
+        }
+
+        assert!(o.has(&blob_shas[4]), "live head v5 must stay local");
+        assert!(o.has(&blob_shas[3]), "recent history v4 must stay local");
+        assert!(o.has(&blob_shas[2]), "recent history v3 must stay local");
+        assert!(!o.has(&blob_shas[1]), "older v2 should be trimmed locally after upload");
+        assert!(!o.has(&blob_shas[0]), "oldest v1 should be trimmed locally after upload");
+
+        let kept_legacy = crate::versions::list(&omn_dir, "doc-legacy", false);
+        assert_eq!(kept_legacy.len(), 2, "legacy local history must keep exact count=2");
+
+        let rep2 = sync_multi_with_factory(vault.path(), state.path(), &cfg, &SyncRunOptions::default(), |_| {
+            Ok(Box::new(remote.clone()))
+        });
+        assert!(rep2.all_ok());
+        let o2 = rep2.results[0].outcome.as_ref().unwrap();
+        assert_eq!((o2.summary.deleted_remote, o2.summary.downloaded), (0, 0));
+        for sha in &blob_shas {
+            let rel = format!("{}/{}/{}/{}", crate::store::INTERNAL, crate::objects::DIR, &sha[..2], &sha[2..]);
+            assert!(remote.read(&rel).is_some(), "second sync must preserve remote blob {rel}");
+        }
+
+        let listed = list_storage_history_from_backend(vault.path(), &profile, &remote, "doc-obj", "note.xml").unwrap();
+        assert_eq!(listed.len(), 5);
+        assert!(listed.iter().filter(|v| v.local_available).count() == 3);
+        assert!(listed.iter().filter(|v| !v.local_available).count() == 2);
+
+        let oldest = listed.last().unwrap();
+        assert!(!oldest.local_available);
+        let fetched_old = fetch_storage_history_bytes_from_backend(&remote, oldest).unwrap();
+        assert_eq!(fetched_old, b"<doc>version 1</doc>");
+
+        let kept_ver = listed.iter().find(|v| v.local_available).unwrap();
+        let offline_cfg = MultiSyncConfig { profiles: vec![], ..cfg.clone() };
+        let offline_bytes = fetch_storage_history_bytes(vault.path(), &offline_cfg, &SecretStore::memory(), kept_ver).unwrap();
+        assert!(!offline_bytes.is_empty());
+        assert!(fetch_storage_history_bytes(vault.path(), &offline_cfg, &SecretStore::memory(), oldest).is_err());
+
+        cfg.settings.prefer_remote_history = false;
+        let rep3 = sync_multi_with_factory(vault.path(), state.path(), &cfg, &SyncRunOptions::default(), |_| {
+            Ok(Box::new(remote.clone()))
+        });
+        assert!(rep3.all_ok());
+        assert_eq!(rep3.results[0].outcome.as_ref().unwrap().summary.deleted_remote, 0);
+        for sha in &blob_shas {
+            let rel = format!("{}/{}/{}/{}", crate::store::INTERNAL, crate::objects::DIR, &sha[..2], &sha[2..]);
+            assert!(remote.read(&rel).is_some(), "disabling prefer_remote_history must not delete remote history");
+        }
+
+        cfg.settings.prefer_remote_history = true;
+        cfg.settings.local_history_keep_count = 20;
+        let sec = SecretStore::memory();
+        let exported = export_partial_json(&cfg, &sec, &ExportSelection::default()).unwrap();
+        let mut imported_cfg = MultiSyncConfig::default();
+        apply_import(&mut imported_cfg, &sec, &parse_import_payload(&exported, None).unwrap()).unwrap();
+        assert!(imported_cfg.settings.prefer_remote_history);
+        assert_eq!(imported_cfg.settings.local_history_keep_count, 20);
+    }
+
+    #[test]
+    fn multi_backend_stale_target_fingerprint_blocks_premature_history_trim() {
+        let (vault, state) = (TmpDir::new("stale-fp-v"), TmpDir::new("stale-fp-s"));
+        let omn_dir = vault.path().join(crate::store::INTERNAL);
+        std::fs::create_dir_all(&omn_dir).unwrap();
+        for i in 1..=4u64 {
+            let ms = 1_700_000_000_000 + i * 60_000;
+            vault.write(
+                &format!("{}/history/doc-x/{ms}-v{i}.xml", crate::store::INTERNAL),
+                format!("<doc>{i}</doc>").as_bytes(),
+            );
+        }
+        let r_a = TestRemote::default();
+        let r_b1 = TestRemote::default();
+        let p_a = SyncProfile {
+            id: "bk-a".into(),
+            name: "A".into(),
+            enabled: true,
+            backend: BackendConfig::S3(S3Config { endpoint: "https://a.example.com".into(), bucket: "a".into(), prefix: "p1".into(), ..Default::default() }),
+        };
+        let mut p_b = SyncProfile {
+            id: "bk-b".into(),
+            name: "B".into(),
+            enabled: true,
+            backend: BackendConfig::S3(S3Config { endpoint: "https://b.example.com".into(), bucket: "b".into(), prefix: "old".into(), ..Default::default() }),
+        };
+        let mut cfg = MultiSyncConfig {
+            version: MULTI_CONFIG_VERSION,
+            vault_path: vault.path().display().to_string(),
+            settings: GlobalSyncSettings {
+                prefer_remote_history: false,
+                local_history_keep_count: 1,
+                protect_modify_percentage: 100,
+                ..Default::default()
+            },
+            profiles: vec![p_a.clone(), p_b.clone()],
+        };
+        let rep0 = sync_multi_with_factory(vault.path(), state.path(), &cfg, &SyncRunOptions::default(), |p| {
+            Ok(Box::new(if p.id == "bk-a" { r_a.clone() } else { r_b1.clone() }))
+        });
+        assert!(rep0.all_ok());
+
+        if let BackendConfig::S3(c) = &mut p_b.backend {
+            c.prefix = "brand-new-empty".into();
+        }
+        cfg.profiles[1] = p_b;
+        cfg.settings.prefer_remote_history = true;
+        let opts_a_only = SyncRunOptions { only_backends: Some(vec!["bk-a".into()]), ..Default::default() };
+        let rep1 = sync_multi_with_factory(vault.path(), state.path(), &cfg, &opts_a_only, |_| Ok(Box::new(r_a.clone())));
+        assert!(rep1.all_ok());
+        assert_eq!(
+            crate::versions::list(&omn_dir, "doc-x", false).len(),
+            4,
+            "local history must NOT be trimmed when another enabled backend target changed and has not synced yet"
+        );
+    }
+
+    #[test]
+    fn cooperative_cancel_aborts_sync_and_persists_completed_progress() {
+        struct CancelAfterTwo {
+            inner: TestRemote,
+            puts: AtomicUsize,
+            cancel: Arc<AtomicBool>,
+        }
+        impl RemoteBackend for CancelAfterTwo {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel) }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                self.put_object_with_mtime(rel, bytes, None)
+            }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
+                let res = self.inner.put_object_with_mtime(rel, bytes, mtime_ms);
+                if n == 2 {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+                res
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
+        }
+
+        let (vault, state) = (TmpDir::new("cancel-v"), TmpDir::new("cancel-s"));
+        for i in 0..8 {
+            vault.write(&format!("f{i}.md"), format!("content {i}").as_bytes());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(CancelAfterTwo {
+            inner: TestRemote::default(),
+            puts: AtomicUsize::new(0),
+            cancel: cancel.clone(),
+        });
+        let progress_events = Arc::new(Mutex::new(Vec::new()));
+        let pe = progress_events.clone();
+        let cfg = MultiSyncConfig {
+            version: MULTI_CONFIG_VERSION,
+            vault_path: vault.path().display().to_string(),
+            settings: GlobalSyncSettings { protect_modify_percentage: 100, ..Default::default() },
+            profiles: vec![SyncProfile { id: "bk-c".into(), name: "C".into(), enabled: true, backend: BackendConfig::default() }],
+        };
+        let opts = SyncRunOptions {
+            cancel: Some(cancel.clone()),
+            progress: Some(Arc::new(move |p| pe.lock().unwrap().push((p.done, p.total)))),
+            ..Default::default()
+        };
+        struct SharedRef(Arc<CancelAfterTwo>);
+        impl RemoteBackend for SharedRef {
+            fn test_connection(&self) -> Result<(), String> { self.0.test_connection() }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.0.list_objects() }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.0.get_object(rel) }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> { self.0.put_object(rel, bytes) }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { self.0.put_object_with_mtime(rel, bytes, mtime_ms) }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.0.delete_object(rel) }
+        }
+
+        let rep = sync_multi_with_factory(vault.path(), state.path(), &cfg, &opts, |_| Ok(Box::new(SharedRef(backend.clone()))));
+        assert!(matches!(rep.results[0].outcome, Err(SyncError::Cancelled)));
+        assert_eq!(backend.puts.load(Ordering::SeqCst), 2, "must stop promptly after cancel flag is raised");
+        assert!(!progress_events.lock().unwrap().is_empty(), "progress callback should emit updates");
+
+        let saved = load_backend_state(state.path(), vault.path(), "bk-c");
+        assert_eq!(saved.files.len(), 2);
+        assert!(saved.last_error.is_none(), "cancelling sync must not persist a failure error on disk");
+
+        cancel.store(false, Ordering::SeqCst);
+        let rep2 = sync_multi_with_factory(vault.path(), state.path(), &cfg, &SyncRunOptions::default(), |_| {
+            Ok(Box::new(SharedRef(backend.clone())))
+        });
+        assert!(rep2.all_ok());
+        let o2 = rep2.results[0].outcome.as_ref().unwrap();
+        assert_eq!((o2.summary.uploaded, o2.summary.unchanged, o2.summary.conflicts), (6, 2, 0));
+    }
+
+    #[test]
+    fn webdav_username_change_resets_target_fingerprint_and_preserves_locals() {
+        let (vault, state) = (TmpDir::new("dav-user-v"), TmpDir::new("dav-user-s"));
+        for i in 0..4 {
+            vault.write(&format!("doc{i}.md"), format!("original {i}").as_bytes());
+        }
+        let remote_alice = TestRemote::default();
+        let mut profile = SyncProfile {
+            id: "p-dav-user".into(),
+            name: "Nutstore".into(),
+            enabled: true,
+            backend: BackendConfig::WebDav(WebDavConfig {
+                url: "https://dav.example.com/dav/".into(),
+                remote_path: "OhMyNotes".into(),
+                username: "alice@example.com".into(),
+                password: "pw1".into(),
+            }),
+        };
+        let settings = GlobalSyncSettings { protect_modify_percentage: 50, ..Default::default() };
+        let out1 = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote_alice, false).unwrap();
+        assert_eq!(out1.summary.uploaded, 4);
+
+        if let BackendConfig::WebDav(c) = &mut profile.backend {
+            c.username = "bob@example.com".into();
+        }
+        let remote_bob = TestRemote::default();
+        let out2 = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote_bob, false).unwrap();
+        assert_eq!((out2.summary.deleted_local, out2.summary.uploaded), (0, 4));
+        for i in 0..4 {
+            assert_eq!(remote_bob.read(&format!("doc{i}.md")).unwrap(), format!("original {i}").as_bytes());
+        }
+    }
+
+    #[test]
+    fn phase2_reconciles_sz_placeholder_etags_and_persists_progress_on_protect_abort() {
+        let (vault, state) = (TmpDir::new("sz-rec-v"), TmpDir::new("sz-rec-s"));
+        let remote = TestRemote::default();
+        let profile = SyncProfile { id: "p-sz".into(), name: "DAV".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { protect_modify_percentage: 50, ..Default::default() };
+
+        let mut prev = BackendState {
+            target_fingerprint: Some(profile_target_fingerprint(&profile)),
+            ..Default::default()
+        };
+        for i in 0..12 {
+            let rel = format!("f{i:02}.md");
+            let body = format!("same content {i}");
+            vault.write(&rel, body.as_bytes());
+            remote.insert(&rel, body.as_bytes(), None);
+            let mtime = crate::vfs::modified_ms(&vault.path().join(&rel)).unwrap_or(0);
+            prev.files.insert(rel, SyncedFile {
+                local_sha256: sha256_hex(body.as_bytes()),
+                remote_etag: format!("sz:{}", body.len()),
+                local_size: body.len() as u64,
+                local_mtime_ms: mtime,
+                remote_mtime_ms: None,
+            });
+        }
+        save_backend_state(state.path(), &profile.id, &prev).unwrap();
+
+        let out = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!((out.summary.unchanged, out.summary.downloaded, out.summary.conflicts), (12, 0, 0));
+
+        let (v2, s2) = (TmpDir::new("p2-persist-v"), TmpDir::new("p2-persist-s"));
+        let r2 = TestRemote::default();
+        for i in 0..4 {
+            let rel = format!("same{i}.md");
+            let body = format!("identical {i}");
+            v2.write(&rel, body.as_bytes());
+            r2.insert(&rel, body.as_bytes(), None);
+        }
+        for i in 0..8 {
+            let rel = format!("diff{i}.md");
+            v2.write(&rel, format!("local {i}").as_bytes());
+            r2.insert(&rel, format!("remote {i}").as_bytes(), None);
+        }
+        let err = sync_profile_with_backend(v2.path(), s2.path(), &profile, &settings, &r2, false).unwrap_err();
+        assert!(matches!(err, SyncError::ProtectAborted { .. }), "expected ProtectAborted, got {err:?}");
+        let saved = load_backend_state(s2.path(), v2.path(), &profile.id);
+        for i in 0..4 {
+            assert!(saved.files.contains_key(&format!("same{i}.md")));
+        }
+        assert!(!saved.files.contains_key("diff0.md"));
+    }
+
+    #[test]
+    fn named_legacy_history_protected_offloaded_cleared_on_redownload_and_e2ee_history_works() {
+        let (vault, state) = (TmpDir::new("hist-edge-v"), TmpDir::new("hist-edge-s"));
+        let omn_dir = vault.path().join(crate::store::INTERNAL);
+        std::fs::create_dir_all(&omn_dir).unwrap();
+
+        for i in 1..=4u64 {
+            let ms = 1_700_000_000_000 + i * 60_000;
+            let name = format!("{ms}-s{i}.xml");
+            vault.write(
+                &format!("{}/history/doc-named/{name}", crate::store::INTERNAL),
+                format!("<doc>v{i}</doc>").as_bytes(),
+            );
+            if i == 1 {
+                crate::versions::set_label(&omn_dir, "doc-named", &name, Some("Milestone 1"), false).unwrap();
+            }
+        }
+        let remote = TestRemote::default();
+        let profile = SyncProfile { id: "bk-e".into(), name: "R2".into(), enabled: true, backend: BackendConfig::default() };
+        let mut cfg = MultiSyncConfig {
+            version: MULTI_CONFIG_VERSION,
+            vault_path: vault.path().display().to_string(),
+            settings: GlobalSyncSettings {
+                prefer_remote_history: true,
+                local_history_keep_count: 1,
+                protect_modify_percentage: 100,
+                ..Default::default()
+            },
+            profiles: vec![profile.clone()],
+        };
+
+        let rep1 = sync_multi_with_factory(vault.path(), state.path(), &cfg, &SyncRunOptions::default(), |_| {
+            Ok(Box::new(remote.clone()))
+        });
+        assert!(rep1.all_ok());
+        let kept = crate::versions::list(&omn_dir, "doc-named", false);
+        assert_eq!(kept.len(), 2, "must keep 1 newest unnamed + 1 named legacy version");
+        assert!(kept.iter().any(|v| v.label.as_deref() == Some("Milestone 1")));
+
+        cfg.settings.prefer_remote_history = false;
+        let rep2 = sync_multi_with_factory(vault.path(), state.path(), &cfg, &SyncRunOptions::default(), |_| {
+            Ok(Box::new(remote.clone()))
+        });
+        assert!(rep2.all_ok());
+        let st_after = load_backend_state(state.path(), vault.path(), "bk-e");
+        assert!(st_after.offloaded_history.is_empty(), "re-downloaded history must be cleared from offloaded_history immediately");
+        assert_eq!(crate::versions::list(&omn_dir, "doc-named", false).len(), 4);
+
+        let (ev, es) = (TmpDir::new("e2ee-hist-v"), TmpDir::new("e2ee-hist-s"));
+        let eomn = ev.path().join(crate::store::INTERNAL);
+        std::fs::create_dir_all(&eomn).unwrap();
+        let eo = crate::objects::Objects::at(ev.path(), &eomn, "dev-e", "Mac");
+        for i in 1..=3u64 {
+            let body = format!("<doc>secret {i}</doc>");
+            ev.write("sec.xml", body.as_bytes());
+            eo.record(&[("sec.xml".to_string(), Some(body.as_bytes().to_vec()))], &|_| format!("v{i}"), 1_700_000_000_000 + i * 600_000).unwrap();
+            eo.seal().unwrap();
+        }
+        let raw_remote = TestRemote::default();
+        let enc_factory = || {
+            super::super::crypt::EncryptedBackend::with_params(
+                raw_remote.clone(),
+                "pass-hist-123",
+                true,
+                super::super::crypt::KdfParams::fast_for_test(),
+            )
+            .unwrap()
+        };
+        let ecfg = MultiSyncConfig {
+            version: MULTI_CONFIG_VERSION,
+            vault_path: ev.path().display().to_string(),
+            settings: GlobalSyncSettings {
+                prefer_remote_history: true,
+                local_history_keep_count: 1,
+                protect_modify_percentage: 100,
+                ..Default::default()
+            },
+            profiles: vec![profile.clone()],
+        };
+        let erep = sync_multi_with_factory(ev.path(), es.path(), &ecfg, &SyncRunOptions::default(), |_| {
+            Ok(Box::new(enc_factory()))
+        });
+        assert!(erep.all_ok());
+        let listed = list_storage_history_from_backend(ev.path(), &profile, &enc_factory(), "doc-s", "sec.xml").unwrap();
+        assert_eq!(listed.len(), 3);
+        let oldest = listed.last().unwrap();
+        assert!(!oldest.local_available);
+        assert_eq!(fetch_storage_history_bytes_from_backend(&enc_factory(), oldest).unwrap(), b"<doc>secret 1</doc>");
+
+        let mut import_target = MultiSyncConfig::default();
+        import_target.settings.local_history_keep_count = 0;
+        let preview = SettingsImportPreview {
+            exported_at: 0,
+            includes_secrets: false,
+            was_encrypted: false,
+            settings: ExportedGlobalSettings {
+                prefer_remote_history: Some(true),
+                ..Default::default()
+            },
+            profiles: Vec::new(),
+        };
+        apply_import(&mut import_target, &SecretStore::memory(), &preview).unwrap();
+        assert!(import_target.settings.prefer_remote_history);
+        assert_eq!(import_target.settings.local_history_keep_count, DEFAULT_LOCAL_HISTORY_KEEP_COUNT);
     }
 }

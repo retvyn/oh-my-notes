@@ -430,15 +430,23 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
 
   const ToggleRow: React.FC<{
     title: string;
+    desc?: string;
     checked: boolean;
     onToggle: () => void;
     borderTop?: boolean;
-  }> = ({ title, checked, onToggle, borderTop }) => (
+  }> = ({ title, desc, checked, onToggle, borderTop }) => (
     <div
       className="settings-row"
       style={borderTop ? { paddingTop: 11, borderTop: '1px solid var(--line-subtle)' } : undefined}
     >
-      <span style={{ fontWeight: 580, fontSize: 14, color: 'var(--ink-primary)' }}>{title}</span>
+      <div style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+        <div style={{ fontWeight: 580, fontSize: 14, color: 'var(--ink-primary)' }}>{title}</div>
+        {desc && (
+          <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2, lineHeight: 1.4 }}>
+            {desc}
+          </div>
+        )}
+      </div>
       <button
         type="button"
         role="switch"
@@ -933,6 +941,39 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                         void handleGlobalSyncPatch({ syncOnSave: !syncOverview.settings.syncOnSave })
                       }
                     />
+
+                    <ToggleRow
+                      title={dict.syncPreferRemoteHistoryLabel}
+                      desc={dict.syncPreferRemoteHistoryDesc}
+                      borderTop
+                      checked={Boolean(syncOverview.settings.preferRemoteHistory)}
+                      onToggle={() =>
+                        void handleGlobalSyncPatch({
+                          preferRemoteHistory: !syncOverview.settings.preferRemoteHistory,
+                        })
+                      }
+                    />
+
+                    {syncOverview.settings.preferRemoteHistory && (
+                      <div style={{ paddingTop: 10, borderTop: '1px solid var(--line-subtle)' }}>
+                        <div className="settings-row">
+                          <span style={{ fontSize: 13.5, fontWeight: 580 }}>{dict.syncLocalHistoryKeepLabel}</span>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                          {[1, 3, 5, 10, 20, 50].map((cnt) => (
+                            <button
+                              key={cnt}
+                              type="button"
+                              className={`pill-btn ${(syncOverview.settings.localHistoryKeepCount || 10) === cnt ? 'primary' : 'subtle'}`}
+                              style={{ height: 32, fontSize: 12.5 }}
+                              onClick={() => void handleGlobalSyncPatch({ localHistoryKeepCount: cnt })}
+                            >
+                              {dict.syncCopiesUnit ? `${cnt} ${dict.syncCopiesUnit}` : `${cnt}`}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     <ToggleRow
                       title={dict.syncUnderscoreLabel}
@@ -1552,7 +1593,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                   />
                   <h3 style={{ margin: '10px 0 2px', fontSize: 19, fontWeight: 720 }}>{dict.appName}</h3>
                   <div style={{ fontSize: 13, color: 'var(--ink-muted)' }}>
-                    v{env?.versionName || '0.0.11'}
+                    v{env?.versionName || '0.0.12'}
                   </div>
                 </div>
               </>

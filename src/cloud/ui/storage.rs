@@ -4,7 +4,7 @@ use crate::design::{
 };
 use crate::input::{TextField, TextFieldEvent};
 use crate::settings::{group, row, settings_primary_lh, settings_primary_px, settings_secondary_lh, settings_secondary_px, switch, tr};
-use crate::shared_store::{FileTaskGuard, SharedStore};
+use crate::shared_store::SharedStore;
 use fdl_core::remote::dropbox::DropboxClient;
 use fdl_core::remote::gdrive::{self, DriveFolderInfo, DriveTargetKind, GoogleDriveClient, SharedDriveInfo};
 use fdl_core::remote::oauth::{self, OAuthAppConfig, OAuthProvider};
@@ -13,8 +13,8 @@ use fdl_core::remote::s3::S3Config;
 use fdl_core::remote::storage_sync::{
     self, BackendConfig, BackendId, BackendState, ConflictStrategy, DropboxConfig, EncryptionMode, ExportSelection,
     GlobalSyncSettings, GoogleDriveConfig, MultiSyncConfig, MultiSyncReport, OAuthTokenSet, OneDriveConfig,
-    SECRET_OAUTH_CLIENT_SECRET, SecretStore, SettingsImportPreview, SyncDirection, SyncError, SyncOutcome, SyncProfile,
-    SyncRunOptions, SyncSummary,
+    RemoteHistoryVersion, SECRET_OAUTH_CLIENT_SECRET, SecretStore, SettingsImportPreview, SyncDirection, SyncError,
+    SyncOutcome, SyncProfile, SyncProgress, SyncRunOptions, SyncSummary,
 };
 use fdl_core::remote::webdav::WebDavConfig;
 use gpui::prelude::FluentBuilder;
@@ -751,6 +751,8 @@ struct State {
     last_outcomes: BTreeMap<BackendId, Result<SyncOutcome, SyncError>>,
     busy_sync: bool,
     busy_backends: BTreeSet<BackendId>,
+    sync_cancel: Option<Arc<AtomicBool>>,
+    sync_progress: BTreeMap<BackendId, (usize, usize)>,
     busy_test: Option<BackendId>,
     notice: Option<Feedback>,
     auto_gen: u64,
@@ -842,6 +844,15 @@ pub fn init(cx: &mut App) {
     let state_root = bindings.state_dir(space_id.as_deref(), &dir);
     let states = if test_mode { BTreeMap::new() } else { storage_sync::load_all_backend_states(&state_root, &dir, &config) };
     cx.set_global(State { config, bindings, global_passphrase: saved_passphrase.clone(), saved_passphrase, states, ..Default::default() });
+    cx.on_app_quit(|cx| {
+        if let Some(s) = cx.try_global::<State>()
+            && let Some(cancel) = &s.sync_cancel
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        async {}
+    })
+    .detach();
     reschedule_auto_sync(cx);
 }
 
@@ -870,6 +881,92 @@ pub fn notify_space_moved(key: &str, new_path: &Path, cx: &mut App) {
 fn ensure_state(cx: &mut App) { if !cx.has_global::<State>() { init(cx); } }
 pub fn select_cloudflare(_cx: &mut App) {}
 pub fn show_status_bar_enabled(cx: &App) -> bool { cx.try_global::<State>().is_none_or(|s| s.config.settings.show_status_bar) }
+pub fn prefer_remote_history(cx: &App) -> bool { cx.try_global::<State>().is_some_and(|s| s.config.settings.prefer_remote_history) }
+pub fn has_enabled_storage_backends(cx: &App) -> bool { cx.try_global::<State>().is_some_and(|s| !s.config.enabled_profiles().is_empty()) }
+
+fn effective_run_config_for_space(space_id: Option<&str>, space_name: &str, dir: &Path, cx: &App) -> Option<MultiSyncConfig> {
+    let s = cx.try_global::<State>()?;
+    if s.config.enabled_profiles().is_empty() || !s.config.matches_vault(dir) {
+        return None;
+    }
+    let mut run_cfg = s.config.clone();
+    if let Some(sid) = space_id {
+        s.bindings.apply_to_run_config(sid, space_name, &mut run_cfg);
+    }
+    Some(run_cfg)
+}
+
+fn spawn_io_task<T: Send + 'static>(
+    name: &'static str,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    cx: &mut App,
+) -> Task<Result<T, String>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Result<T, String>>();
+    let sem = Arc::new(async_lock::Semaphore::new(0));
+    let sem_done = sem.clone();
+    let spawn_res = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(v) => v,
+            Err(payload) => Err(panic_payload_message(payload)),
+        };
+        let _ = tx.send(res);
+        sem_done.add_permits(1);
+    });
+    if let Err(e) = spawn_res {
+        return Task::ready(Err(format!("spawn {name}: {e}")));
+    }
+    cx.spawn(async move |_| {
+        sem.acquire().await.forget();
+        rx.try_recv().unwrap_or_else(|_| Err(format!("{name} worker exited unexpectedly")))
+    })
+}
+
+pub fn load_storage_history(
+    space_id: Option<String>,
+    space_name: String,
+    dir: PathBuf,
+    doc_id: String,
+    doc_rel: String,
+    cx: &mut App,
+) -> Task<Result<Vec<RemoteHistoryVersion>, String>> {
+    ensure_state(cx);
+    let Some(run_cfg) = effective_run_config_for_space(space_id.as_deref(), &space_name, &dir, cx) else {
+        return Task::ready(Ok(Vec::new()));
+    };
+    let sec = secrets();
+    spawn_io_task(
+        "storage-history-list",
+        move || storage_sync::list_storage_history_versions(&dir, &run_cfg, &sec, &doc_id, &doc_rel),
+        cx,
+    )
+}
+
+pub fn fetch_storage_history_bytes(
+    space_id: Option<String>,
+    space_name: String,
+    dir: PathBuf,
+    version: RemoteHistoryVersion,
+    cx: &mut App,
+) -> Task<Result<Vec<u8>, String>> {
+    ensure_state(cx);
+    let Some(run_cfg) = effective_run_config_for_space(space_id.as_deref(), &space_name, &dir, cx) else {
+        return Task::ready(Err(tr("未配置可用的存储后端", "No storage backend available").to_string()));
+    };
+    let sec = secrets();
+    spawn_io_task(
+        "storage-history-get",
+        move || storage_sync::fetch_storage_history_bytes(&dir, &run_cfg, &sec, &version),
+        cx,
+    )
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unexpected internal error".to_string())
+}
 
 fn provider_badge_label(backend: &BackendConfig) -> &'static str {
     match backend {
@@ -894,6 +991,7 @@ fn build_status_snapshot(
     for p in &enabled {
         let st = states.get(&p.id);
         let last_error = match last_outcomes.get(&p.id) {
+            Some(Err(SyncError::Cancelled)) => None,
             Some(Err(e)) => Some(format_sync_error(e)),
             Some(Ok(_)) => None,
             None => st.and_then(|s| s.last_error.clone()),
@@ -1047,6 +1145,19 @@ fn format_sync_error(e: &SyncError) -> String {
 pub fn sync_all_now(window: &mut Window, cx: &mut App) { start_sync(Some(window), None, false, false, cx); }
 pub fn sync_single_now(id: &str, override_protect: bool, window: &mut Window, cx: &mut App) { start_sync(Some(window), Some(vec![id.to_string()]), override_protect, false, cx); }
 
+pub fn cancel_sync(cx: &mut App) {
+    update_state(cx, |s| {
+        if let Some(cancel) = &s.sync_cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+enum SyncWorkerMsg {
+    Progress(SyncProgress),
+    Done(Result<MultiSyncReport, String>),
+}
+
 fn start_sync(active_window: Option<&mut Window>, only_backends: Option<Vec<BackendId>>, override_protect: bool, background: bool, cx: &mut App) {
     ensure_state(cx);
     if cx.global::<State>().busy_sync { return }
@@ -1083,19 +1194,19 @@ fn start_sync(active_window: Option<&mut Window>, only_backends: Option<Vec<Back
     let busy_msg = tr("当前正在执行其他文件操作，请稍后再同步", "Another file operation is in progress. Please try syncing again shortly.");
     if cx.try_global::<SharedStore>().is_some_and(|s| s.file_task_busy()) { return fail(busy_msg, cx); }
     if !flush_open_editors(active_window, cx) { return fail(tr("部分文档尚未保存，请先保存后再同步", "Some open documents could not be saved. Save them before syncing."), cx); }
-    let guard: Option<FileTaskGuard> = match cx.try_global::<SharedStore>() {
-        Some(store) => match store.begin_file_task() { Some(g) => Some(g), None => return fail(busy_msg, cx) },
-        None => None,
-    };
     let mut run_cfg = cfg.clone();
     if let Some(sid) = space_id.as_deref() {
         bindings.apply_to_run_config(sid, &space_name, &mut run_cfg);
     }
     if let Some(ids) = &only_backends { for p in &mut run_cfg.profiles { if ids.contains(&p.id) { p.enabled = true; } } }
+    let cancel = Arc::new(AtomicBool::new(false));
     let now_secs = crate::time::now();
     update_state(cx, |s| {
         s.busy_sync = true;
         s.busy_backends = targets.iter().cloned().collect();
+        s.sync_cancel = Some(cancel.clone());
+        s.sync_progress.clear();
+        s.save_gen = s.save_gen.wrapping_add(1);
         if !background {
             s.notice = None;
             for id in &targets { s.backoff_until.remove(id); s.consecutive_failures.remove(id); }
@@ -1103,50 +1214,176 @@ fn start_sync(active_window: Option<&mut Window>, only_backends: Option<Vec<Back
         for id in &targets { s.last_auto_tick_at.insert(id.clone(), now_secs); }
     });
     let (sec, state_root) = (secrets(), bindings.state_dir(space_id.as_deref(), &dir));
-    let opts = SyncRunOptions { override_protect, only_backends: Some(targets), max_passes: 2 };
-    spawn_bg(
-        cx,
-        move || {
-            let _guard = guard;
-            let report = storage_sync::sync_multi(&dir, &state_root, &run_cfg, &sec, &opts);
-            (report, storage_sync::load_all_backend_states(&state_root, &dir, &cfg))
-        },
-        move |(report, states), cx| apply_multi_report(report, states, background, cx),
-    );
+    let (tx, rx) = std::sync::mpsc::channel::<SyncWorkerMsg>();
+    let sem = Arc::new(async_lock::Semaphore::new(0));
+    let last_emit = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<BackendId, std::time::Instant>::new()));
+    let tx_prog = tx.clone();
+    let sem_prog = sem.clone();
+    let progress: Arc<dyn Fn(SyncProgress) + Send + Sync> = Arc::new(move |p: SyncProgress| {
+        let emit = p.done == 0 || p.done >= p.total || {
+            let mut map = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            match map.get(&p.backend_id) {
+                Some(prev) if now.duration_since(*prev) < Duration::from_millis(100) => false,
+                _ => { map.insert(p.backend_id.clone(), now); true }
+            }
+        };
+        if emit && tx_prog.send(SyncWorkerMsg::Progress(p)).is_ok() {
+            sem_prog.add_permits(1);
+        }
+    });
+    let opts = SyncRunOptions {
+        override_protect,
+        only_backends: Some(targets),
+        max_passes: 2,
+        cancel: Some(cancel),
+        progress: Some(progress),
+    };
+    let synced_dir = dir.clone();
+    let sem_done = sem.clone();
+    let spawn_res = std::thread::Builder::new().name("storage-sync".into()).spawn(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            storage_sync::sync_multi(&dir, &state_root, &run_cfg, &sec, &opts)
+        }));
+        let msg = match res {
+            Ok(v) => SyncWorkerMsg::Done(Ok(v)),
+            Err(payload) => SyncWorkerMsg::Done(Err(panic_payload_message(payload))),
+        };
+        let _ = tx.send(msg);
+        sem_done.add_permits(1);
+    });
+    if let Err(e) = spawn_res {
+        update_state(cx, |s| {
+            s.busy_sync = false;
+            s.busy_backends.clear();
+            s.sync_cancel = None;
+            s.sync_progress.clear();
+            if !background {
+                s.notice = Some(Feedback::Err(crate::localized_format!("无法启动同步线程：{}", "Could not start sync thread: {}", e)));
+            }
+        });
+        return;
+    }
+    cx.spawn(async move |cx| {
+        loop {
+            sem.acquire().await.forget();
+            let mut batch_progress = Vec::new();
+            let mut done_res = None;
+            loop {
+                match rx.try_recv() {
+                    Ok(SyncWorkerMsg::Progress(p)) => batch_progress.push(p),
+                    Ok(SyncWorkerMsg::Done(res)) => {
+                        done_res = Some(res);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        done_res = Some(Err("sync worker exited unexpectedly".to_string()));
+                        break;
+                    }
+                }
+            }
+            if !batch_progress.is_empty() {
+                cx.update(|cx| {
+                    if !cx.has_global::<State>() { return }
+                    cx.update_global::<State, _>(|s, _| {
+                        for p in batch_progress {
+                            s.sync_progress.insert(p.backend_id, (p.done, p.total));
+                        }
+                    });
+                    cx.refresh_windows();
+                });
+            }
+            if let Some(res) = done_res {
+                cx.update(|cx| {
+                    if !cx.has_global::<State>() { return }
+                    match res {
+                        Ok(report) => apply_multi_report(report, &synced_dir, background, cx),
+                        Err(err) => apply_sync_crash(err, background, cx),
+                    }
+                });
+                break;
+            }
+        }
+    }).detach();
 }
 
-fn apply_multi_report(report: MultiSyncReport, states: BTreeMap<BackendId, BackendState>, background: bool, cx: &mut App) {
-    let (needs_refresh, now_secs, mut follow_up) = (report.any_local_mutated(), crate::time::now(), None);
+fn apply_sync_crash(err: String, background: bool, cx: &mut App) {
+    let mut follow_up = None;
+    let now_secs = crate::time::now();
     cx.update_global::<State, _>(|s, _| {
         s.busy_sync = false;
         s.busy_backends.clear();
-        s.states = states;
-        for r in &report.results {
-            match &r.outcome {
-                Ok(_) => { s.consecutive_failures.remove(&r.backend_id); s.backoff_until.remove(&r.backend_id); }
-                Err(_) => {
-                    let f = s.consecutive_failures.entry(r.backend_id.clone()).or_insert(0);
-                    *f = f.saturating_add(1);
-                    s.backoff_until.insert(r.backend_id.clone(), now_secs.saturating_add(backoff_secs(*f)));
-                }
-            }
-            s.last_outcomes.insert(r.backend_id.clone(), r.outcome.clone());
-        }
-        if !background && !report.results.is_empty() {
-            s.notice = Some(if report.all_ok() {
-                Feedback::Ok(if report.results.len() == 1 && let Ok(o) = &report.results[0].outcome {
-                    format_outcome(o)
-                } else {
-                    crate::localized_count!(report.results.len(), "{} 个存储后端已完成同步", "{} storage backend synced", "{} storage backends synced", report.results.len())
-                })
-            } else {
-                let failed = report.results.iter().filter(|r| r.outcome.is_err()).count();
-                Feedback::Err(crate::localized_count!(failed, "{} 个存储后端同步失败，请查看下方详情", "{} storage backend failed; see details below", "{} storage backends failed; see details below", failed))
-            });
+        s.sync_cancel = None;
+        s.sync_progress.clear();
+        if !background {
+            s.notice = Some(Feedback::Err(crate::localized_format!("同步异常中止：{}", "Sync aborted unexpectedly: {}", err)));
         }
         if s.pending_resync {
             s.pending_resync = false;
             follow_up = sync_on_save_targets(&s.config, &s.backoff_until, now_secs).map(|(d, _)| d);
+        }
+    });
+    if let Some(delay) = follow_up { schedule_save_sync(delay, cx); }
+    cx.refresh_windows();
+}
+
+fn apply_multi_report(report: MultiSyncReport, synced_dir: &Path, background: bool, cx: &mut App) {
+    let (needs_refresh, now_secs, mut follow_up) = (report.any_local_mutated(), crate::time::now(), None);
+    let (cur_space_id, _, cur_dir) = active_space(cx);
+    let same_space = fdl_core::vault::canonical(&cur_dir) == fdl_core::vault::canonical(synced_dir);
+    let (cur_state_root, cur_cfg) = {
+        let s = cx.global::<State>();
+        (s.bindings.state_dir(cur_space_id.as_deref(), &cur_dir), s.config.clone())
+    };
+    let fresh_states = if cfg!(test) || crate::selftest::active() {
+        BTreeMap::new()
+    } else {
+        storage_sync::load_all_backend_states(&cur_state_root, &cur_dir, &cur_cfg)
+    };
+    let any_cancelled = report.results.iter().any(|r| matches!(&r.outcome, Err(SyncError::Cancelled)));
+    cx.update_global::<State, _>(|s, _| {
+        s.busy_sync = false;
+        s.busy_backends.clear();
+        s.sync_cancel = None;
+        s.sync_progress.clear();
+        s.states = fresh_states;
+        if same_space {
+            for r in &report.results {
+                if s.config.profile(&r.backend_id).is_none() {
+                    continue;
+                }
+                match &r.outcome {
+                    Ok(_) => { s.consecutive_failures.remove(&r.backend_id); s.backoff_until.remove(&r.backend_id); }
+                    Err(SyncError::Cancelled) => {}
+                    Err(_) => {
+                        let f = s.consecutive_failures.entry(r.backend_id.clone()).or_insert(0);
+                        *f = f.saturating_add(1);
+                        s.backoff_until.insert(r.backend_id.clone(), now_secs.saturating_add(backoff_secs(*f)));
+                    }
+                }
+                s.last_outcomes.insert(r.backend_id.clone(), r.outcome.clone());
+            }
+            if !background && !report.results.is_empty() {
+                let non_cancel_failed = report.results.iter().filter(|r| matches!(&r.outcome, Err(e) if !matches!(e, SyncError::Cancelled))).count();
+                s.notice = Some(if report.all_ok() {
+                    Feedback::Ok(if report.results.len() == 1 && let Ok(o) = &report.results[0].outcome {
+                        format_outcome(o)
+                    } else {
+                        crate::localized_count!(report.results.len(), "{} 个存储后端已完成同步", "{} storage backend synced", "{} storage backends synced", report.results.len())
+                    })
+                } else if non_cancel_failed == 0 && any_cancelled {
+                    Feedback::Ok(tr("已取消同步", "Sync cancelled").to_string())
+                } else {
+                    Feedback::Err(crate::localized_count!(non_cancel_failed, "{} 个存储后端同步失败，请查看下方详情", "{} storage backend failed; see details below", "{} storage backends failed; see details below", non_cancel_failed))
+                });
+            }
+        }
+        if s.pending_resync {
+            s.pending_resync = false;
+            if !any_cancelled {
+                follow_up = sync_on_save_targets(&s.config, &s.backoff_until, now_secs).map(|(d, _)| d);
+            }
         }
     });
     if needs_refresh { refresh_workspaces(cx); }
@@ -1247,6 +1484,7 @@ fn sync_global_fields_from_state(cx: &mut App) {
 
 fn delete_profile(id: &str, cx: &mut App) {
     ensure_state(cx);
+    if cx.global::<State>().busy_sync { return }
     let sec = secrets();
     let (space_id, _, dir) = active_space(cx);
     let state_root = cx.global::<State>().bindings.state_dir(space_id.as_deref(), &dir);
@@ -1269,7 +1507,13 @@ fn run_profile_test(profile: SyncProfile, temp_cs: Option<String>, from_editor: 
         s.busy_test = Some(id);
         if from_editor && let Some(ed) = &mut s.editor { ed.oauth_status = None; } else { s.notice = None; }
     });
-    spawn_bg(cx, move || storage_sync::test_profile(&profile, &settings, &sec), move |res, cx| {
+    spawn_bg(
+        cx,
+        move || match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || storage_sync::test_profile(&profile, &settings, &sec))) {
+            Ok(res) => res,
+            Err(payload) => Err(panic_payload_message(payload)),
+        },
+        move |res, cx| {
         let fb = match res {
             Ok(()) => Feedback::Ok(tr("连接成功", "Connection succeeded").to_string()),
             Err(e) => Feedback::Err(crate::localized_format!("连接失败：{}", "Connection failed: {}", e)),
@@ -1292,6 +1536,7 @@ fn open_editor(draft: EditorDraft, cx: &mut App) {
 
 fn open_edit_editor(id: &str, cx: &mut App) {
     ensure_state(cx);
+    if cx.global::<State>().busy_sync { return }
     let Some(profile) = cx.global::<State>().config.profile(id).cloned() else { return };
     let sec = secrets();
     let cs = sec.get(id, SECRET_OAUTH_CLIENT_SECRET).ok().flatten().unwrap_or_default();
@@ -1391,6 +1636,9 @@ fn set_editor_err(e: String, cx: &mut App) { update_state(cx, |s| if let Some(ed
 
 fn save_editor(cx: &mut App) {
     ensure_state(cx);
+    if cx.global::<State>().busy_sync && cx.global::<State>().editor.as_ref().is_some_and(|e| !e.is_new) {
+        return;
+    }
     sync_editor_fields_to_draft(cx);
     let data = {
         let Some(ed) = &cx.global::<State>().editor else { return };
@@ -1947,6 +2195,17 @@ fn reauth_btn(id: &'static str, disabled: bool) -> Button {
 
 fn auto_sync_label(mins: u32) -> &'static str { match mins { 5 => tr("5 分钟", "5 min"), 15 => tr("15 分钟", "15 min"), 30 => tr("30 分钟", "30 min"), 60 => tr("60 分钟", "60 min"), _ => tr("关闭", "Off") } }
 fn save_delay_label(secs: u64) -> &'static str { match secs { 3 => tr("3 秒", "3 s"), 5 => tr("5 秒", "5 s"), 10 => tr("10 秒", "10 s"), 30 => tr("30 秒", "30 s"), _ => tr("5 秒", "5 s") } }
+fn local_history_keep_label(count: u32) -> &'static str {
+    match count {
+        1 => tr("1 份", "1"),
+        3 => tr("3 份", "3"),
+        5 => tr("5 份", "5"),
+        10 => tr("10 份", "10"),
+        20 => tr("20 份", "20"),
+        50 => tr("50 份", "50"),
+        _ => tr("10 份", "10"),
+    }
+}
 
 fn direction_label(d: SyncDirection) -> &'static str {
     match d {
@@ -1971,7 +2230,36 @@ pub(crate) fn format_sync_time_at(secs: u64, now_secs: u64) -> String {
     if (y, mo, d) == (ny, nmo, nd) { format!("{h:02}:{mi:02}") } else { format!("{mo:02}-{d:02} {h:02}:{mi:02}") }
 }
 
-fn render_profile_row(idx: usize, profile: &SyncProfile, state: Option<&BackendState>, last_outcome: Option<&Result<SyncOutcome, SyncError>>, retained_remote: Option<String>, syncing: bool, testing: bool, any_syncing: bool) -> AnyElement {
+fn sync_progress_percent(done: usize, total: usize) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    ((done.min(total) as u64).saturating_mul(100) / (total as u64)).min(100) as u8
+}
+
+fn format_sync_progress(done: usize, total: usize) -> String {
+    let done = done.min(total);
+    let pct = sync_progress_percent(done, total);
+    crate::localized_format!("正在同步… {}/{} ({}%)", "Syncing… {}/{} ({}%)", done, total, pct)
+}
+
+fn aggregate_sync_progress(busy_backends: &BTreeSet<BackendId>, progress: &BTreeMap<BackendId, (usize, usize)>) -> Option<(usize, usize)> {
+    let (mut done, mut total, mut reported) = (0usize, 0usize, 0usize);
+    for id in busy_backends {
+        if let Some(&(d, t)) = progress.get(id) {
+            reported += 1;
+            done = done.saturating_add(d.min(t));
+            total = total.saturating_add(t);
+        }
+    }
+    if total == 0 || (done >= total && reported < busy_backends.len()) {
+        return None;
+    }
+    Some((done, total))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_profile_row(idx: usize, profile: &SyncProfile, state: Option<&BackendState>, last_outcome: Option<&Result<SyncOutcome, SyncError>>, retained_remote: Option<String>, progress: Option<(usize, usize)>, syncing: bool, cancelling: bool, testing: bool, any_syncing: bool) -> AnyElement {
     let id = profile.id.clone();
     let sub_badge = match &profile.backend {
         BackendConfig::GoogleDrive(c) if c.use_app_data => Some(tr("隐藏应用区", "App Data").to_string()),
@@ -1981,9 +2269,18 @@ fn render_profile_row(idx: usize, profile: &SyncProfile, state: Option<&BackendS
     let retained_badge = retained_remote.map(|f| crate::localized_format!("原远端目录：{}", "Remote: {}", f));
     let protect_aborted = matches!(last_outcome, Some(Err(SyncError::ProtectAborted { .. })));
     let (lead, status_text, is_err): (AnyElement, String, bool) = if syncing {
-        (Spinner::new(12.).id(("storage-row-spin", idx)).into_any_element(), tr("正在同步…", "Syncing…").to_string(), false)
+        let label = if cancelling {
+            tr("正在取消…", "Cancelling…").to_string()
+        } else if let Some((done, total)) = progress && total > 0 {
+            format_sync_progress(done, total)
+        } else {
+            tr("正在同步…", "Syncing…").to_string()
+        };
+        (Spinner::new(12.).id(("storage-row-spin", idx)).into_any_element(), label, false)
     } else if testing {
         (Spinner::new(12.).id(("storage-test-spin", idx)).into_any_element(), tr("正在测试连接…", "Testing connection…").to_string(), false)
+    } else if let Some(Err(SyncError::Cancelled)) = last_outcome {
+        (StatusDot::new().color(color::muted_foreground()).into_any_element(), tr("已取消同步", "Sync cancelled").to_string(), false)
     } else if let Some(Err(err)) = last_outcome {
         (StatusDot::new().color(if protect_aborted { color::warning() } else { color::destructive() }).into_any_element(), format_sync_error(err), true)
     } else if let Some(err) = state.and_then(|s| s.last_error.as_ref()) {
@@ -2001,11 +2298,12 @@ fn render_profile_row(idx: usize, profile: &SyncProfile, state: Option<&BackendS
     item_col(8.)
         .child(
             div().w_full().flex().items_center().gap(px(10.))
-                .child(switch(SharedString::from(format!("storage-en-{idx}")), profile.enabled).on_click(move |_, _, cx| {
+                .child(switch(SharedString::from(format!("storage-en-{idx}")), profile.enabled).when(any_syncing, |d| d.opacity(0.5)).when(!any_syncing, |d| d.on_click(move |_, _, cx| {
                     ensure_state(cx);
+                    if cx.global::<State>().busy_sync { return }
                     cx.update_global::<State, _>(|s, _| if let Some(p) = s.config.profile_mut(&id_tog) { p.enabled = !p.enabled; });
                     run_persist(cx, None);
-                }))
+                })))
                 .child(
                     div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
                         .child(
@@ -2029,8 +2327,8 @@ fn render_profile_row(idx: usize, profile: &SyncProfile, state: Option<&BackendS
                             ensure_state(cx);
                             if cx.global::<State>().busy_test.is_none() && let Some(p) = cx.global::<State>().config.profile(&id_test).cloned() { run_profile_test(p, None, false, cx); }
                         }))
-                        .child(Button::ghost(("storage-edit-one", idx)).sized(ButtonSize::Xs).icon("pen-line").on_click(move |_, _, cx| open_edit_editor(&id_edit, cx)))
-                        .child(Button::ghost(("storage-del-one", idx)).sized(ButtonSize::Xs).icon("bin").on_click(move |_, _, cx| delete_profile(&id_del, cx))),
+                        .child(Button::ghost(("storage-edit-one", idx)).sized(ButtonSize::Xs).icon("pen-line").disabled(any_syncing).on_click(move |_, _, cx| open_edit_editor(&id_edit, cx)))
+                        .child(Button::ghost(("storage-del-one", idx)).sized(ButtonSize::Xs).icon("bin").disabled(any_syncing).on_click(move |_, _, cx| delete_profile(&id_del, cx))),
                 ),
         )
         .when(protect_aborted, |d| d.child(div().w_full().pl(px(42.)).flex().items_center().gap(px(8.)).child(
@@ -2162,6 +2460,35 @@ fn render_global_settings(cx: &mut Context<Workspace>) -> Div {
     rows.push(switch_row(tr("保存时自动同步", "Sync on save"), Some(tr("保存文档后合并去抖并自动触发后台同步。", "Debounces saves and syncs automatically in the background.")), "gl-sync-save", settings.sync_on_save, |cx| update_global_settings(cx, |gs| gs.sync_on_save = !gs.sync_on_save)));
     if settings.sync_on_save { rows.push(row(tr("保存后延迟同步", "Sync-on-save delay"), None, save_delay_seg).into_any_element()); }
     rows.push(row(tr("定时自动同步", "Auto-sync interval"), None, auto_seg).into_any_element());
+    rows.push(switch_row(
+        tr("历史版本优先使用存储后端", "Prioritize storage backend for version history"),
+        Some(tr("开启后，历史版本优先上传至存储后端并在查看历史时优先从存储后端读取；上传成功后自动按下方份数裁剪本地旧历史副本。", "Uploads version history to configured storage backends and reads remote history first; trims older local copies to the retention count below after upload succeeds.")),
+        "gl-prefer-remote-history",
+        settings.prefer_remote_history,
+        |cx| update_global_settings(cx, |gs| {
+            gs.prefer_remote_history = !gs.prefer_remote_history;
+            if gs.prefer_remote_history && gs.local_history_keep_count == 0 {
+                gs.local_history_keep_count = storage_sync::DEFAULT_LOCAL_HISTORY_KEEP_COUNT;
+            }
+        }),
+    ));
+    if settings.prefer_remote_history {
+        let keep_seg = Segmented::new().named("gl-local-history-keep").children(
+            storage_sync::LOCAL_HISTORY_KEEP_COUNTS.into_iter().enumerate().map(|(i, n)| {
+                Segment::new(("gl-hist-keep", i), local_history_keep_label(n))
+                    .selected(settings.local_history_keep_count == n)
+                    .on_click(move |_, _, cx| update_global_settings(cx, |gs| gs.local_history_keep_count = n))
+            }),
+        );
+        rows.push(
+            row(
+                tr("本地历史版本保留份数", "Local history copies to keep"),
+                Some(tr("网络中断无法连接存储后端时，仍可查看每个文档最近保留的本地历史版本。", "Recent local history copies kept per document for offline viewing if the storage backend is unreachable.").into()),
+                keep_seg,
+            )
+            .into_any_element(),
+        );
+    }
     rows.push(switch_row(tr("同步 `_` 开头的文件与文件夹", "Sync `_`-prefixed files and folders"), Some(tr("关闭后将跳过名称以下划线开头的笔记与文件夹，且不会删除已排除的项目。", "When off, skips files and folders starting with `_` without deleting excluded items.")), "gl-underscore", settings.sync_underscore_items, |cx| update_global_settings(cx, |gs| gs.sync_underscore_items = !gs.sync_underscore_items)));
     rows.push(switch_row(tr("在文档顶栏显示上次同步时间", "Show last sync time in document header"), Some(tr("在编辑文档时于顶栏路径下方显示同步状态与上次成功同步时间，点击可查看历史记录。", "Shows sync status and last successful sync time below the document breadcrumb; click to view version history.")), "gl-show-status-bar", settings.show_status_bar, |cx| update_global_settings(cx, |gs| gs.show_status_bar = !gs.show_status_bar)));
     group("sync-storage-global-settings", Some(tr("通用同步设置", "Sync settings")), rows)
@@ -2473,9 +2800,10 @@ pub fn render_storage_page(cx: &mut Context<Workspace>) -> Div {
     ensure_state(cx);
     let g = geo();
     let (space_id, space_name, dir) = active_space(cx);
-    let (config, bindings, states, last_outcomes, busy_sync, busy_backends, busy_test, notice) = {
+    let (config, bindings, states, last_outcomes, busy_sync, busy_backends, sync_progress, sync_cancelling, busy_test, notice) = {
         let s = cx.global::<State>();
-        (s.config.clone(), s.bindings.clone(), s.states.clone(), s.last_outcomes.clone(), s.busy_sync, s.busy_backends.clone(), s.busy_test.clone(), s.notice.clone())
+        let cancelling = s.sync_cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+        (s.config.clone(), s.bindings.clone(), s.states.clone(), s.last_outcomes.clone(), s.busy_sync, s.busy_backends.clone(), s.sync_progress.clone(), cancelling, s.busy_test.clone(), s.notice.clone())
     };
     let enabled_count = config.enabled_profiles().len();
     let vault_mismatch = enabled_count > 0 && !config.matches_vault(&dir);
@@ -2486,10 +2814,28 @@ pub fn render_storage_page(cx: &mut Context<Workspace>) -> Div {
             open_editor(EditorDraft::new(true, SyncProfile::new(provider_badge_label(&kind), kind), String::new(), false, String::new()), cx);
         })
     };
+    let agg_progress = if busy_sync && !sync_cancelling {
+        aggregate_sync_progress(&busy_backends, &sync_progress)
+            .map(|(done, total)| format!("{done}/{total} ({}%)", sync_progress_percent(done, total)))
+    } else {
+        None
+    };
     let add_bar = div().w_full().px(px(g.item_px)).py(px(g.item_py)).flex().flex_wrap().items_center().justify_between().gap(px(8.))
         .child(div().flex().flex_wrap().items_center().gap(px(6.))
             .child(Button::primary("storage-sync-all").sized(ButtonSize::Sm).label(if busy_sync { tr("正在同步…", "Syncing…") } else { tr("全部同步", "Sync All") }).disabled(busy_sync || enabled_count == 0).on_click(|_, w, cx| sync_all_now(w, cx)))
-            .when(busy_sync, |d| d.child(Spinner::new(14.).id("storage-sync-all-spin"))))
+            .when(busy_sync, |d| {
+                d.child(Spinner::new(14.).id("storage-sync-all-spin"))
+                    .when_some(agg_progress, |d, text| {
+                        d.child(div().text_size(px(settings_secondary_px())).text_color(color::muted_foreground()).child(text))
+                    })
+                    .child(
+                        Button::outline("storage-sync-cancel")
+                            .sized(ButtonSize::Sm)
+                            .label(if sync_cancelling { tr("正在取消…", "Cancelling…") } else { tr("取消", "Cancel") })
+                            .disabled(sync_cancelling)
+                            .on_click(|_, _, cx| cancel_sync(cx)),
+                    )
+            }))
         .child(div().flex().flex_wrap().items_center().gap(px(6.))
             .child(add_btn("add-bk-s3", "S3", || BackendConfig::S3(S3Config::default())))
             .child(add_btn("add-bk-dav", "WebDAV", || BackendConfig::WebDav(WebDavConfig::default())))
@@ -2503,7 +2849,7 @@ pub fn render_storage_page(cx: &mut Context<Workspace>) -> Div {
     } else {
         for (i, p) in config.profiles.iter().enumerate() {
             let retained = space_id.as_deref().and_then(|sid| bindings.retained_remote_label(sid, &space_name, p));
-            list_rows.push(render_profile_row(i, p, states.get(&p.id), last_outcomes.get(&p.id), retained, busy_backends.contains(&p.id), busy_test.as_deref() == Some(p.id.as_str()), busy_sync));
+            list_rows.push(render_profile_row(i, p, states.get(&p.id), last_outcomes.get(&p.id), retained, sync_progress.get(&p.id).copied(), busy_backends.contains(&p.id), sync_cancelling, busy_test.as_deref() == Some(p.id.as_str()), busy_sync));
         }
     }
     let (editor, global_settings, transfer) = (render_editor(cx), render_global_settings(cx), render_transfer(cx));
@@ -2528,9 +2874,10 @@ pub fn render_storage_page(cx: &mut Context<Workspace>) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        backoff_secs, build_status_snapshot, due_auto_sync_ids, format_gdrive_target_summary,
-        format_hhmm, format_outcome, format_summary, format_sync_time_at, gdrive_needs_reauth,
-        gdrive_space_from_config, has_any_auto_sync, sync_on_save_targets, GoogleDriveSpace,
+        aggregate_sync_progress, backoff_secs, build_status_snapshot, due_auto_sync_ids,
+        format_gdrive_target_summary, format_hhmm, format_outcome, format_summary,
+        format_sync_progress, format_sync_time_at, gdrive_needs_reauth, gdrive_space_from_config,
+        has_any_auto_sync, sync_on_save_targets, sync_progress_percent, GoogleDriveSpace,
     };
     use fdl_core::remote::s3::S3Config;
     use fdl_core::remote::storage_sync::{
@@ -2561,6 +2908,18 @@ mod tests {
         cfg.settings.show_status_bar = true;
         let snap = build_status_snapshot(&cfg, &states, &outcomes, &BTreeSet::new()).unwrap();
         assert_eq!((snap.enabled_count, snap.latest_success_at, snap.any_error, snap.any_protect_aborted, snap.any_syncing), (2, Some(1_700_000_500), true, true, false));
+        let cancelled_outcomes = BTreeMap::from([("b".into(), Err(SyncError::Cancelled))]);
+        let snap_cancel = build_status_snapshot(&cfg, &states, &cancelled_outcomes, &BTreeSet::new()).unwrap();
+        assert!(!snap_cancel.any_error && !snap_cancel.any_protect_aborted);
+        assert_eq!(sync_progress_percent(0, 10), 0);
+        assert_eq!(sync_progress_percent(3, 10), 30);
+        assert_eq!(sync_progress_percent(12, 10), 100);
+        assert_eq!(format_sync_progress(3, 10), "Syncing… 3/10 (30%)");
+        let busy = BTreeSet::from(["a".to_string(), "b".to_string()]);
+        let prog = BTreeMap::from([("a".to_string(), (3, 10)), ("b".to_string(), (2, 10))]);
+        assert_eq!(aggregate_sync_progress(&busy, &prog), Some((5, 20)));
+        let partial_done = BTreeMap::from([("a".to_string(), (10, 10))]);
+        assert_eq!(aggregate_sync_progress(&busy, &partial_done), None);
         let t = fdl_core::time::local_to_unix(2026, 12, 5, 9, 7) as u64;
         assert_eq!((format_hhmm(t).as_str(), format_sync_time_at(t, fdl_core::time::local_to_unix(2026, 12, 5, 18, 0) as u64).as_str(), format_sync_time_at(t, fdl_core::time::local_to_unix(2026, 12, 6, 8, 0) as u64).as_str()), ("09:07", "09:07", "12-05 09:07"));
     }

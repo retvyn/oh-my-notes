@@ -8,6 +8,7 @@ use fdl_core::changes::Change;
 use fdl_core::model::BlockId;
 use fdl_core::versions::Version;
 use fdl_core::remote::cloud::api::FileVersion;
+use fdl_core::remote::storage_sync::{RemoteHistorySource, RemoteHistoryVersion};
 use gpui::{prelude::FluentBuilder, *};
 use std::collections::{HashMap, HashSet};
 
@@ -28,6 +29,13 @@ pub struct HistoryView {
     pub list_scroll: ScrollHandle,
     pub cloud: Vec<FileVersion>,
     pub cloud_from: Option<(String, String)>,
+    pub storage: Vec<RemoteHistoryVersion>,
+    pub storage_from: Option<(Option<String>, String, std::path::PathBuf, String)>,
+    pub storage_offline: Option<String>,
+    pub storage_preview_bytes: Option<Vec<u8>>,
+    pub storage_loading: bool,
+    pub storage_preview_loading: bool,
+    pub preview_seq: u64,
     pub past: Option<Past>,
     pub authors: HashMap<String, (String, Option<String>)>,
     pub expanded: HashSet<String>,
@@ -49,14 +57,28 @@ pub struct Folder {
 pub struct FolderChange { pub index: usize, pub commit: String, pub ms: u64, pub who: String, pub round: Option<String>, pub files: Vec<String> }
 
 const CLOUD: &str = "cloud:";
+const STORAGE: &str = "storage:";
 
 fn cloud_commit(name: &str) -> Option<&str> { name.strip_prefix(CLOUD) }
+fn storage_id(name: &str) -> Option<&str> { name.strip_prefix(STORAGE) }
 
 #[derive(Clone, Copy)]
-enum Row<'a> { Local(&'a Version), Cloud(&'a FileVersion) }
+enum Row<'a> { Local(&'a Version), Cloud(&'a FileVersion), Storage(&'a RemoteHistoryVersion) }
 impl Row<'_> {
-    fn ms(&self) -> u64 { match self { Row::Local(v) => v.ms, Row::Cloud(v) => v.time } }
-    fn name(&self) -> String { match self { Row::Local(v) => v.name.clone(), Row::Cloud(v) => format!("{CLOUD}{}", v.commit) } }
+    fn ms(&self) -> u64 {
+        match self {
+            Row::Local(v) => v.ms,
+            Row::Cloud(v) => v.time,
+            Row::Storage(v) => v.ms,
+        }
+    }
+    fn name(&self) -> String {
+        match self {
+            Row::Local(v) => v.name.clone(),
+            Row::Cloud(v) => format!("{CLOUD}{}", v.commit),
+            Row::Storage(v) => format!("{STORAGE}{}", v.id),
+        }
+    }
 }
 
 pub struct Preview {
@@ -116,11 +138,60 @@ fn delta_text(name: &str, delta: &HashMap<String, (usize, usize)>) -> String {
 
 fn same_save(v: &Version, c: &FileVersion) -> bool { v.size == c.size && v.ms.abs_diff(c.time) <= 10_000 }
 
-fn merged<'a>(versions: &'a [Version], cloud: &'a [FileVersion]) -> (Vec<&'a Version>, Vec<&'a FileVersion>) {
+fn same_storage_version(v: &Version, s: &RemoteHistoryVersion) -> bool {
+    match &s.source {
+        RemoteHistorySource::ObjectBlob { commit, .. } if !commit.is_empty() && v.name.contains(commit.as_str()) => true,
+        RemoteHistorySource::LegacySnapshot { rel } if rel.ends_with(&format!("/{}", v.name)) => true,
+        _ => v.size == s.size && v.ms.abs_diff(s.ms) <= 10_000,
+    }
+}
+
+fn storage_rename_key(s: &RemoteHistoryVersion, versions: &[Version]) -> Option<String> {
+    match &s.source {
+        RemoteHistorySource::ObjectBlob { commit, path, .. } if !commit.is_empty() => {
+            let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("xml");
+            Some(format!("{}-{commit}.{ext}", s.ms))
+        }
+        RemoteHistorySource::LegacySnapshot { .. } => {
+            versions.iter().find(|v| same_storage_version(v, s)).map(|v| v.name.clone())
+        }
+        _ => None,
+    }
+}
+
+fn selection_ready(h: &HistoryView, preview_name: Option<&str>, is_table: bool) -> bool {
+    let Some(sel) = h.selected.as_deref() else { return false };
+    if h.error.is_some() || h.storage_preview_loading {
+        return false;
+    }
+    if cloud_commit(sel).is_some() {
+        return preview_name == Some(sel);
+    }
+    if storage_id(sel).is_some() {
+        return preview_name == Some(sel) && (!is_table || h.storage_preview_bytes.is_some());
+    }
+    preview_name == Some(sel)
+}
+
+fn merged<'a>(
+    versions: &'a [Version],
+    cloud: &'a [FileVersion],
+    storage: &'a [RemoteHistoryVersion],
+) -> (Vec<&'a Version>, Vec<&'a FileVersion>, Vec<&'a RemoteHistoryVersion>) {
     let same = same_save;
-    let locals: Vec<&Version> = versions.iter().filter(|v| v.label.is_some() || !cloud.iter().any(|c| same(v, c))).collect();
-    let clouds = cloud.iter().filter(|c| !versions.iter().any(|v| v.label.is_some() && same(v, c))).collect();
-    (locals, clouds)
+    let locals: Vec<&Version> = versions
+        .iter()
+        .filter(|v| {
+            !storage.iter().any(|s| same_storage_version(v, s))
+                && (v.label.is_some() || !cloud.iter().any(|c| same(v, c)))
+        })
+        .collect();
+    let clouds: Vec<&FileVersion> = cloud
+        .iter()
+        .filter(|c| !versions.iter().any(|v| v.label.is_some() && same(v, c)))
+        .collect();
+    let storages: Vec<&RemoteHistoryVersion> = storage.iter().collect();
+    (locals, clouds, storages)
 }
 
 impl Workspace {
@@ -148,6 +219,13 @@ impl Workspace {
             list_scroll: ScrollHandle::new(),
             cloud: vec![],
             cloud_from: None,
+            storage: vec![],
+            storage_from: None,
+            storage_offline: None,
+            storage_preview_bytes: None,
+            storage_loading: false,
+            storage_preview_loading: false,
+            preview_seq: 0,
             past: None,
             authors: HashMap::new(),
             expanded: HashSet::new(),
@@ -156,6 +234,7 @@ impl Workspace {
             pending: None,
         });
         self.read_cloud_versions(id, window, cx);
+        self.read_storage_versions(id, window, cx);
         self.doc_menu = false;
         self.doc_sub = None;
         self.mark_history_drawer(true, cx);
@@ -173,6 +252,7 @@ impl Workspace {
         let _ = window;
         let Some(h) = self.history.as_ref() else { return };
         if let Some(commit) = cloud_commit(name) { return self.preview_cloud(commit.to_string(), window, cx) }
+        if let Some(sid) = storage_id(name) { return self.preview_storage(sid.to_string(), window, cx) }
         let id = h.id.clone();
         let marks_on = h.marks;
         let Some(index) = h.versions.iter().position(|v| v.name == name) else { return };
@@ -219,6 +299,9 @@ impl Workspace {
             h.change_blocks = change_blocks;
             h.change_index = 0;
             h.error = None;
+            h.storage_preview_loading = false;
+            h.storage_preview_bytes = None;
+            h.preview_seq = h.preview_seq.wrapping_add(1);
         }
         cx.notify();
     }
@@ -240,6 +323,9 @@ impl Workspace {
             h.selected = None;
             h.change_blocks.clear();
             h.change_index = 0;
+            h.storage_preview_loading = false;
+            h.storage_preview_bytes = None;
+            h.preview_seq = h.preview_seq.wrapping_add(1);
         }
         cx.notify();
     }
@@ -273,6 +359,8 @@ impl Workspace {
         if !on {
             h.change_blocks.clear();
             h.change_index = 0;
+            h.preview_seq = h.preview_seq.wrapping_add(1);
+            h.storage_preview_loading = false;
             if let Some(ed) = &self.editor {
                 ed.update(cx, |e, cx| {
                     e.diff_marks = None;
@@ -285,6 +373,9 @@ impl Workspace {
         }
         if let Some(commit) = cloud_commit(&name) {
             return self.preview_cloud(commit.to_string(), window, cx);
+        }
+        if let Some(sid) = storage_id(&name) {
+            return self.preview_storage(sid.to_string(), window, cx);
         }
         let (id, versions) = (h.id.clone(), h.versions.clone());
         let previous = versions.iter().position(|v| v.name == name).and_then(|i| versions.get(i + 1).map(|v| v.name.clone()));
@@ -359,8 +450,37 @@ impl Workspace {
         }
         let was_previewing = self.preview.is_some();
         let target = keep
-            .filter(|k| versions.iter().any(|v| &v.name == k))
-            .or_else(|| was_previewing.then(|| versions.first().map(|v| v.name.clone())).flatten());
+            .and_then(|k| {
+                if let Some(sid) = storage_id(&k) {
+                    h.storage.iter().any(|sv| sv.id == sid).then_some(k)
+                } else if let Some(c) = cloud_commit(&k) {
+                    h.cloud.iter().any(|cv| cv.commit == c).then_some(k)
+                } else {
+                    versions.iter().find(|v| v.name == k).map(|lv| {
+                        h.storage
+                            .iter()
+                            .find(|sv| same_storage_version(lv, sv))
+                            .map(|sv| format!("{STORAGE}{}", sv.id))
+                            .unwrap_or(k)
+                    })
+                }
+            })
+            .or_else(|| {
+                if !was_previewing {
+                    return None;
+                }
+                if let Some(first_local) = versions.first() {
+                    Some(
+                        h.storage
+                            .iter()
+                            .find(|sv| same_storage_version(first_local, sv))
+                            .map(|sv| format!("{STORAGE}{}", sv.id))
+                            .unwrap_or_else(|| first_local.name.clone()),
+                    )
+                } else {
+                    h.storage.first().map(|sv| format!("{STORAGE}{}", sv.id))
+                }
+            });
         if let Some(h) = self.history.as_mut() {
             h.versions = versions;
             h.delta = delta;
@@ -378,9 +498,19 @@ impl Workspace {
 
     fn is_table(&self, id: &str) -> bool { self.entries.iter().any(|e| e.id == id && e.meta.kind == crate::store::DocKind::Table) }
 
+    fn preview_ready(&self) -> bool {
+        let Some(h) = self.history.as_ref() else { return false };
+        selection_ready(h, self.preview.as_ref().map(|p| p.name.as_str()), self.is_table(&h.id))
+    }
+
     pub fn restore_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preview_ready() { return }
         let Some((id, name)) = self.history.as_ref().and_then(|h| h.selected.clone().map(|n| (h.id.clone(), n))) else { return };
+        if self.store.is_locked(&id) {
+            return self.set_history_error(crate::settings::tr("文档已锁定，请先解锁后再还原", "Document is locked; unlock it before restoring").to_string(), cx);
+        }
         if cloud_commit(&name).is_some() { return self.restore_cloud(window, cx) }
+        if storage_id(&name).is_some() { return self.restore_storage(window, cx) }
         self.restore_to(&id, &name, window, cx);
     }
 
@@ -416,7 +546,29 @@ impl Workspace {
     }
 
     pub fn version_as_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preview_ready() { return }
         let Some((id, name)) = self.history.as_ref().and_then(|h| h.selected.clone().map(|n| (h.id.clone(), n))) else { return };
+        if let Some(sid) = storage_id(&name) {
+            if self.is_table(&id) { return }
+            let Some(mut doc) = self.preview.as_ref().and(self.editor.as_ref()).map(|ed| ed.read(cx).core.doc.clone()) else { return };
+            let meta = self.history.as_ref().and_then(|h| h.storage.iter().find(|v| v.id == sid)).map(|v| (v.label.clone(), v.ms));
+            let (label, ms) = meta.unwrap_or_default();
+            let tag = label.unwrap_or_else(|| match ms { 0 => String::new(), ms => hhmm(ms / 1000) });
+            let base = crate::settings::display_title(&doc.title.text);
+            let title = if tag.is_empty() { base.to_string() } else { crate::localized_format!("{}（{}）", "{} ({})", base, tag) };
+            doc.title = crate::model::RichText::plain(title);
+            match self.store.create_from(&doc) {
+                Ok(new) => {
+                    self.entries.set(self.store.list());
+                    self.sort();
+                    self.reveal_and_scroll_in_tree(&new, window, cx);
+                    self.close_history(cx);
+                    self.open(&new, window, cx);
+                }
+                Err(e) => self.set_history_error(e.to_string(), cx),
+            }
+            return;
+        }
         let meta = self.history.as_ref().and_then(|h| h.versions.iter().find(|v| v.name == name)).map(|v| (v.label.clone(), v.ms));
         if self.is_table(&id) {
             let (label, ms) = meta.unwrap_or_default();
@@ -457,7 +609,18 @@ impl Workspace {
     }
 
     pub fn start_version_rename(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(label) = self.history.as_ref().and_then(|h| h.versions.iter().find(|v| v.name == name)).map(|v| v.label.clone().unwrap_or_default()) else { return };
+        let Some(label) = self.history.as_ref().and_then(|h| {
+            h.versions
+                .iter()
+                .find(|v| v.name == name)
+                .map(|v| v.label.clone().unwrap_or_default())
+                .or_else(|| {
+                    h.storage
+                        .iter()
+                        .find(|sv| storage_rename_key(sv, &h.versions).as_deref() == Some(name))
+                        .map(|sv| sv.label.clone().unwrap_or_default())
+                })
+        }) else { return };
         let field = cx.new(|cx| {
             let mut f = TextField::new(crate::settings::tr("给这个版本起个名字", "Name this version"), cx);
             f.set_text(&label, cx);
@@ -480,15 +643,28 @@ impl Workspace {
 
     pub(crate) fn finish_version_rename(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.version_rename.take() else { return };
+        if !save {
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
         let Some(h) = self.history.as_ref() else { return };
         let id = h.id.clone();
-        let text = if save { r.field.read(cx).text.clone() } else { String::new() };
+        let text = r.field.read(cx).text.clone();
         let label = (!text.trim().is_empty()).then(|| text.trim().to_string());
         if self.store.set_version_label(&id, &r.name, label.as_deref()).is_err() {
             return self.set_history_error(crate::settings::tr("重命名失败", "Could not rename").to_string(), cx);
         }
-        if let Some(v) = self.history.as_mut().and_then(|h| h.versions.iter_mut().find(|v| v.name == r.name)) {
-            v.label = label;
+        if let Some(h) = self.history.as_mut() {
+            if let Some(v) = h.versions.iter_mut().find(|v| v.name == r.name) {
+                v.label = label.clone();
+            }
+            let versions_snapshot = h.versions.clone();
+            for sv in &mut h.storage {
+                if storage_rename_key(sv, &versions_snapshot).as_deref() == Some(r.name.as_str()) {
+                    sv.label = label.clone();
+                }
+            }
         }
         window.focus(&self.focus, cx);
         cx.notify();
@@ -531,7 +707,7 @@ impl Workspace {
 
     fn render_history_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let h = self.history.as_ref();
-        let has_sel = h.is_some_and(|h| h.selected.is_some());
+        let can_restore = self.preview_ready() && h.is_some_and(|h| !self.store.is_locked(&h.id));
         let changes_len = h.filter(|h| h.marks).map_or(0, |h| h.change_blocks.len());
         let change_ix = h.map_or(0, |h| h.change_index);
         let g = geo();
@@ -572,10 +748,10 @@ impl Workspace {
                         Button::primary("history-restore")
                             .sized(ButtonSize::Sm)
                             .label(crate::settings::tr("还原此历史记录", "Restore this version"))
-                            .disabled(!has_sel)
+                            .disabled(!can_restore)
                             .no_drag()
                             .children(crate::devtools::anchor_probe("history-restore"))
-                            .when(has_sel, |b| b.on_click(cx.listener(|w, _, window, cx| w.restore_selected(window, cx)))),
+                            .when(can_restore, |b| b.on_click(cx.listener(|w, _, window, cx| w.restore_selected(window, cx)))),
                     ),
             )
             .child(
@@ -631,12 +807,18 @@ impl Workspace {
         if h.folder.is_some() { return None }
         let selected = h.selected.clone();
         let renaming = self.version_rename.as_ref().map(|r| (r.name.clone(), r.field.clone()));
-        let (locals, clouds) = merged(&h.versions, &h.cloud);
-        let all = locals.len() + clouds.len();
-        let visible: Vec<&Version> = locals.into_iter().filter(|v| !h.named_only || v.label.is_some()).collect();
+        let (locals, clouds, storages) = merged(&h.versions, &h.cloud, &h.storage);
+        let all = locals.len() + clouds.len() + storages.len();
+        let visible_locals: Vec<&Version> = locals.iter().copied().filter(|v| !h.named_only || v.label.is_some()).collect();
+        let visible_storages: Vec<&RemoteHistoryVersion> = storages.iter().copied().filter(|v| !h.named_only || v.label.is_some()).collect();
         let mut rows: Vec<AnyElement> = vec![];
         let mut day: Option<(i64, u32, u32)> = None;
-        let mut listed: Vec<Row> = visible.into_iter().map(Row::Local).chain(clouds.into_iter().filter(|_| !h.named_only).map(Row::Cloud)).collect();
+        let mut listed: Vec<Row> = visible_locals
+            .into_iter()
+            .map(Row::Local)
+            .chain(clouds.into_iter().filter(|_| !h.named_only).map(Row::Cloud))
+            .chain(visible_storages.into_iter().map(Row::Storage))
+            .collect();
         listed.sort_by_key(|r| std::cmp::Reverse(r.ms()));
         let round = |r: &Row| match r { Row::Cloud(c) => h.authors.get(&c.commit).and_then(|a| a.1.clone()), _ => None };
         let rounds: Vec<Option<String>> = listed.iter().map(round).collect();
@@ -654,6 +836,58 @@ impl Workspace {
             }
             let v = match r {
                 Row::Local(v) => *v,
+                Row::Storage(sv) => {
+                    let name = r.name();
+                    let on = selected.as_deref() == Some(name.as_str());
+                    let is_latest = i == 0 && !h.named_only;
+                    let group = format!("hrow-{i}");
+                    let rename_key = storage_rename_key(sv, &h.versions);
+                    let editing = rename_key.as_deref().is_some_and(|rk| renaming.as_ref().is_some_and(|(n, _)| n == rk));
+                    let field = rename_key.as_deref().and_then(|rk| renaming.as_ref().filter(|(n, _)| n == rk).map(|(_, f)| f.clone()));
+                    let sub = if sv.local_available {
+                        crate::localized_format!("{} · 本地已保留", "{} · Kept locally", sv.backend_name)
+                    } else {
+                        crate::localized_format!("{} · 存储后端", "{} · Storage backend", sv.backend_name)
+                    };
+                    let row_h = if sv.label.is_some() { 54. } else { 44. };
+                    let label = sv.label.clone();
+                    rows.push(
+                        div().id(("history-row", i)).group(group.clone()).flex_none().mx(px(dmenu::PAD + 4.))
+                            .h(px(row_h)).px(px(10.))
+                            .flex().flex_row().items_center().gap(px(10.)).rounded(px(crate::design::G.menu_row_r))
+                            .when(on, |d| d.bg(color::accent()))
+                            .when(!editing && !on, |d| d.hover(|s| s.bg(color::muted())))
+                            .when(!editing, |d| d.cursor_default().on_click(cx.listener(move |w: &mut Workspace, _, window, cx| w.preview_version(&name, window, cx))))
+                            .when(editing, |d| d.bg(color::muted()))
+                            .child(match field {
+                                Some(field) => div().flex_1().min_w_0().child(field).into_any_element(),
+                                None => div().flex_1().min_w_0().flex().flex_col().justify_center().gap(px(1.))
+                                    .child(
+                                        div().flex().items_center().gap(px(6.))
+                                            .child(div().flex_none().text_size(px(13.)).line_height(px(18.)).text_color(color::foreground())
+                                                .when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(hhmm(sv.ms / 1000)))
+                                            .when_some(label.clone(), |d, l| d.child(div().min_w_0().text_size(px(12.)).line_height(px(18.)).font_weight(FontWeight::MEDIUM).text_color(color::foreground())
+                                                .overflow_hidden().whitespace_nowrap().text_ellipsis().child(l)))
+                                            .when(is_latest && label.is_none(), |d| d.child(Badge::new(crate::settings::tr("最近更新", "Latest")))),
+                                    )
+                                    .child(
+                                        div().flex().items_center().gap(px(5.)).text_size(px(12.)).line_height(px(16.)).text_color(color::muted_foreground())
+                                            .child(crate::design::icon("cloud", 11., color::muted_foreground()))
+                                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(sub)),
+                                    )
+                                    .into_any_element(),
+                            })
+                            .when(!editing, |d| d.when_some(rename_key, |d, rk| {
+                                d.child(
+                                    Button::ghost(("history-rename", i)).sized(ButtonSize::Xs).icon("pen-line")
+                                        .invisible().group_hover(group.clone(), |s| s.visible())
+                                        .on_click(cx.listener(move |w: &mut Workspace, _, window, cx| w.start_version_rename(&rk, window, cx))),
+                                )
+                            }))
+                            .into_any_element(),
+                    );
+                    continue;
+                }
                 Row::Cloud(c) => {
                     let name = r.name();
                     let on = selected.as_deref() == Some(name.as_str());
@@ -715,12 +949,14 @@ impl Workspace {
                     .into_any_element(),
             );
         }
-        let count = h.versions.iter().filter(|v| v.label.is_some()).count();
+        let count = locals.iter().filter(|v| v.label.is_some()).count() + storages.iter().filter(|v| v.label.is_some()).count();
         let has_sel = selected.is_some();
         let has_marks = selected_has_marks(h);
         let marks_on = h.marks && has_marks;
         let tab = |id: &'static str, text: String, on: bool| Segment::new(id, text).selected(on);
         let cloud_sel = selected.as_deref().is_some_and(|s| cloud_commit(s).is_some());
+        let storage_sel = selected.as_deref().is_some_and(|s| storage_id(s).is_some());
+        let can_copy_sel = self.preview_ready() && !cloud_sel && !(storage_sel && self.is_table(&h.id));
         let round_sel = cloud_sel && selected.as_deref().and_then(cloud_commit).and_then(|commit| h.cloud.iter().find(|c| c.commit == commit))
             .and_then(|c| h.authors.get(&c.commit)).is_some_and(|a| a.1.is_some());
         let g = geo();
@@ -763,7 +999,7 @@ impl Workspace {
                             Button::outline("history-snapshot").sized(ButtonSize::Xs).label(crate::settings::tr("保存当前版本", "Save a version"))
                                 .on_click(cx.listener(|w, _, window, cx| w.save_version_now(window, cx))),
                         ))
-                        .when(!cloud_sel && has_sel, |d| d.child(
+                        .when(can_copy_sel, |d| d.child(
                             Button::ghost("history-copy").sized(ButtonSize::Xs).label(crate::settings::tr("另存副本", "Save as copy"))
                                 .on_click(cx.listener(|w, _, window, cx| w.version_as_copy(window, cx))),
                         )),
@@ -774,7 +1010,12 @@ impl Workspace {
             .child(div().mt(px(4.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(color::foreground()).child(title))
             .child(div().text_size(px(12.)).line_height(px(18.)).text_color(color::muted_foreground()).text_center().child(hint));
         let list = if listed.is_empty() {
-            if h.versions.is_empty() {
+            if h.storage_loading {
+                div().flex_1().flex().flex_col().items_center().justify_center().gap(px(8.)).px(px(28.)).pb(px(40.))
+                    .child(crate::design::Spinner::new(16.).id("history-storage-loading-spin"))
+                    .child(div().text_size(px(12.)).line_height(px(18.)).text_color(color::muted_foreground()).text_center()
+                        .child(crate::settings::tr("正在读取存储后端历史版本…", "Loading storage backend history…")))
+            } else if h.versions.is_empty() && h.storage.is_empty() {
                 empty(crate::settings::tr("还没有历史版本", "No versions yet"), crate::settings::tr("编辑时会自动保存历史记录，默认永久保留；保存时长可在 设置 › 编辑 里调整。", "Versions are saved automatically as you edit and kept forever by default. Adjust retention in Settings › Editing."))
             } else {
                 empty(crate::settings::tr("还没有命名版本", "Nothing named yet"), crate::settings::tr("把鼠标移到某一版上，点铅笔给它起个名字。", "Hover a version and click the pencil to name it."))
@@ -818,6 +1059,18 @@ impl Workspace {
                 .overflow_hidden()
                 .child(header)
                 .child(controls)
+                .children(h.storage_preview_loading.then(|| {
+                    div().flex_none().mx(px(12.)).mb(px(6.)).flex().items_center().gap(px(6.))
+                        .text_size(px(12.)).line_height(px(18.)).text_color(color::muted_foreground())
+                        .child(crate::design::Spinner::new(12.).id("history-storage-preview-spin"))
+                        .child(crate::settings::tr("正在加载所选版本…", "Loading selected version…"))
+                        .into_any_element()
+                }))
+                .children(h.storage_offline.clone().map(|msg| {
+                    div().flex_none().mx(px(12.)).mb(px(6.))
+                        .child(crate::design::Notice::new(msg).plain())
+                        .into_any_element()
+                }))
                 .children(h.error.clone().map(|e| div().flex_none().mx(px(12.)).mb(px(6.)).child(if h.blocked.is_some() {
                     crate::design::Notice::new(crate::settings::tr("之后对这几段的修改会丢掉，历史里还能找回", "Later edits to these blocks are dropped; they stay in the history")).title(e).plain()
                         .action(Button::outline("history-undo-anyway").sized(ButtonSize::Tool).label(crate::settings::tr("仍然撤回", "Undo anyway"))
@@ -837,6 +1090,8 @@ fn selected_has_marks(h: &HistoryView) -> bool {
     let Some(sel) = h.selected.as_deref() else { return false };
     if let Some(commit) = cloud_commit(sel) {
         h.cloud.iter().position(|c| c.commit == commit).is_some_and(|i| i + 1 < h.cloud.len())
+    } else if let Some(sid) = storage_id(sel) {
+        h.storage.iter().position(|v| v.id == sid).is_some_and(|i| i + 1 < h.storage.len())
     } else {
         h.versions.iter().position(|v| v.name == sel).is_some_and(|i| i + 1 < h.versions.len())
     }
@@ -929,10 +1184,11 @@ impl Workspace {
     fn preview_cloud(&mut self, commit: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some((key, rel)) = self.history.as_ref().and_then(|h| h.cloud_from.clone()) else { return };
         let name = format!("{CLOUD}{commit}");
-        let Some((sha, older)) = self.history.as_mut().and_then(|h| {
-            h.selected = Some(name.clone()); h.error = None; h.blocked = None;
+        let Some((doc_id, seq, sha, older)) = self.history.as_mut().and_then(|h| {
+            h.selected = Some(name.clone()); h.error = None; h.blocked = None; h.storage_preview_loading = false; h.storage_preview_bytes = None;
+            h.preview_seq = h.preview_seq.wrapping_add(1);
             let i = h.cloud.iter().position(|c| c.commit == commit)?;
-            Some((h.cloud[i].sha.clone()?, h.cloud.get(i + 1).and_then(|c| c.sha.clone()).filter(|_| h.marks)))
+            Some((h.id.clone(), h.preview_seq, h.cloud[i].sha.clone()?, h.cloud.get(i + 1).and_then(|c| c.sha.clone()).filter(|_| h.marks)))
         }) else { return };
         let task = crate::cloud::Cloud::version(&key, &sha, cx);
         let before = older.map(|o| crate::cloud::Cloud::version(&key, &o, cx));
@@ -940,7 +1196,7 @@ impl Workspace {
             let r = task.await;
             let older = match before { Some(t) => t.await.ok(), None => None };
             let _ = this.update(cx, |w, cx| {
-                if w.history.as_ref().and_then(|h| h.selected.as_deref()) != Some(name.as_str()) { return }
+                if w.history.as_ref().is_none_or(|h| h.id != doc_id || h.preview_seq != seq || h.selected.as_deref() != Some(name.as_str())) { return }
                 let kind = fdl_core::merge_file::Kind::of_name(&rel);
                 let doc = r.ok().and_then(|b| fdl_core::merge_file::parse_doc(&b, kind));
                 let Some(doc) = doc else { return w.set_history_error(crate::settings::tr("这个版本打不开", "This version can’t be opened").to_string(), cx) };
@@ -980,7 +1236,251 @@ impl Workspace {
         cx.notify();
     }
 
+    fn read_storage_versions(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::cloud::ui::storage::prefer_remote_history(cx)
+            || !crate::cloud::ui::storage::has_enabled_storage_backends(cx)
+        {
+            return;
+        }
+        if (self.store.is_encrypted(id) || self.store.enclosing_vault(id).is_some()) && !self.store.is_unlocked(id) {
+            return;
+        }
+        let key = self.store.top_of(id);
+        let (space_name, dir) = if let Some(k) = key.as_deref()
+            && let Some((_, name, path, _)) = self.store.top_folders().into_iter().find(|(tk, _, _, err)| tk == k && err.is_none())
+        {
+            (name, path)
+        } else if let Some((_, name, path)) = self.store.primary_top() {
+            (name, path)
+        } else {
+            return;
+        };
+        let Some(file) = self.store.file_path(id) else { return };
+        let Some(rel) = file.strip_prefix(&dir).ok().map(|r| r.to_string_lossy().replace('\\', "/")) else { return };
+        if let Some(h) = self.history.as_mut() {
+            h.storage_from = Some((key.clone(), space_name.clone(), dir.clone(), rel.clone()));
+            h.storage_offline = None;
+            h.storage_loading = true;
+        }
+        let task = crate::cloud::ui::storage::load_storage_history(key, space_name, dir, id.to_string(), rel, cx);
+        let want = id.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let r = task.await;
+            let _ = this.update_in(cx, |w, window, cx| {
+                let Some(h) = w.history.as_mut().filter(|h| h.id == want) else { return };
+                h.storage_loading = false;
+                match r {
+                    Ok(mut list) => {
+                        for sv in &mut list {
+                            if sv.label.is_none()
+                                && let Some(lv) = h.versions.iter().find(|v| v.label.is_some() && same_storage_version(v, sv))
+                            {
+                                sv.label = lv.label.clone();
+                            }
+                        }
+                        h.storage = list;
+                        h.storage_offline = None;
+                        let promoted = h
+                            .selected
+                            .as_deref()
+                            .filter(|s| cloud_commit(s).is_none() && storage_id(s).is_none())
+                            .and_then(|s| h.versions.iter().find(|v| v.name == s))
+                            .and_then(|v| h.storage.iter().find(|sv| same_storage_version(v, sv)))
+                            .or_else(|| if h.selected.is_none() { h.storage.first() } else { None })
+                            .map(|sv| sv.id.clone());
+                        if let Some(sid) = promoted {
+                            w.preview_storage(sid, window, cx);
+                        }
+                    }
+                    Err(_) => {
+                        h.storage_offline = Some(
+                            crate::settings::tr(
+                                "无法连接存储后端，已显示本地保留的历史版本",
+                                "Storage backend unreachable — showing locally kept versions",
+                            )
+                            .to_string(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn preview_storage(&mut self, sid: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((space_id, space_name, dir, rel)) = self.history.as_ref().and_then(|h| h.storage_from.clone()) else { return };
+        let name = format!("{STORAGE}{sid}");
+        let Some((doc_id, seq, version, older)) = self.history.as_mut().and_then(|h| {
+            h.selected = Some(name.clone());
+            h.error = None;
+            h.blocked = None;
+            h.storage_preview_bytes = None;
+            h.storage_preview_loading = true;
+            h.preview_seq = h.preview_seq.wrapping_add(1);
+            let i = h.storage.iter().position(|v| v.id == sid)?;
+            Some((h.id.clone(), h.preview_seq, h.storage[i].clone(), h.storage.get(i + 1).cloned().filter(|_| h.marks)))
+        }) else { return };
+        let is_table = self.is_table(&doc_id);
+        let task = crate::cloud::ui::storage::fetch_storage_history_bytes(
+            space_id.clone(),
+            space_name.clone(),
+            dir.clone(),
+            version,
+            cx,
+        );
+        let before = (!is_table)
+            .then_some(older)
+            .flatten()
+            .map(|o| crate::cloud::ui::storage::fetch_storage_history_bytes(space_id, space_name, dir, o, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let r = task.await;
+            let older = match before { Some(t) => t.await.ok(), None => None };
+            let _ = this.update(cx, |w, cx| {
+                if w.history.as_ref().is_none_or(|h| h.id != doc_id || h.preview_seq != seq || h.selected.as_deref() != Some(name.as_str())) { return }
+                if let Some(h) = w.history.as_mut() {
+                    h.storage_preview_loading = false;
+                }
+                let bytes = match r {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return w.set_history_error(
+                            crate::localized_format!("无法读取存储后端版本：{}", "Couldn’t load storage backend version: {}", e),
+                            cx,
+                        );
+                    }
+                };
+                if fdl_core::doc_crypto::is_encrypted_bytes(&bytes) {
+                    return w.set_history_error(
+                        crate::settings::tr("此历史版本为加密密文，无法以明文查看", "This version is encrypted and cannot be previewed in plain text").to_string(),
+                        cx,
+                    );
+                }
+                let (doc, changes) = if is_table {
+                    let preview_dir = std::env::temp_dir().join("oh-my-notes-storage-preview");
+                    let _ = std::fs::create_dir_all(&preview_dir);
+                    if let Ok(rd) = std::fs::read_dir(&preview_dir) {
+                        let day = std::time::Duration::from_secs(86_400);
+                        for f in rd.flatten() {
+                            if f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|m| m.elapsed().ok()).is_some_and(|e| e > day) {
+                                let _ = std::fs::remove_file(f.path());
+                            }
+                        }
+                    }
+                    use sha2::Digest as _;
+                    let digest = sha2::Sha256::digest(&bytes);
+                    let hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+                    let preview_path = preview_dir.join(format!("{hash}.sqlite"));
+                    if !preview_path.is_file() && fdl_core::remote::write_atomic(&preview_path, &bytes).is_err() {
+                        return w.set_history_error(crate::settings::tr("这个版本打不开", "This version can’t be opened").to_string(), cx);
+                    }
+                    let title = w
+                        .entries
+                        .iter()
+                        .find(|e| e.id == doc_id)
+                        .map(|e| e.title.clone())
+                        .unwrap_or_default();
+                    let doc = fdl_core::table::file_doc(&title, &preview_path.to_string_lossy());
+                    (doc, Vec::new())
+                } else {
+                    let kind = fdl_core::merge_file::Kind::of_name(&rel);
+                    let Some(doc) = fdl_core::merge_file::parse_doc(&bytes, kind) else {
+                        return w.set_history_error(crate::settings::tr("这个版本打不开", "This version can’t be opened").to_string(), cx);
+                    };
+                    let changes: Vec<(BlockId, Change)> = older
+                        .filter(|b| !fdl_core::doc_crypto::is_encrypted_bytes(b))
+                        .and_then(|b| fdl_core::merge_file::parse_doc(&b, kind))
+                        .map(|o| fdl_core::changes::block_changes(&o, &doc))
+                        .unwrap_or_default();
+                    (doc, changes)
+                };
+                let change_blocks: Vec<BlockId> = changes.iter().map(|(id, _)| *id).collect();
+                let first_change = change_blocks.first().copied();
+                let marks: HashMap<BlockId, Change> = changes.into_iter().collect();
+                if w.preview.is_none() && let Some(ed) = &w.editor {
+                    let e = ed.read(cx);
+                    w.preview = Some(Preview { core: e.core.clone(), reading: e.read_only, name: name.clone() });
+                }
+                if let Some(ed) = &w.editor {
+                    ed.update(cx, |e, cx| {
+                        if e.table_file { e.reset_tables(); }
+                        e.receive_document(&Core::new(doc), cx);
+                        e.set_read_only(true, cx);
+                        e.set_preview(true, cx);
+                        e.diff_marks = (!marks.is_empty()).then_some(marks);
+                        e.diff_focus = first_change;
+                        match first_change {
+                            Some(b) => e.scroll_to_block(b, cx),
+                            None => {
+                                e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+                if let Some(p) = w.preview.as_mut() { p.name = name.clone() }
+                if let Some(h) = w.history.as_mut() {
+                    h.change_blocks = change_blocks;
+                    h.change_index = 0;
+                    h.storage_preview_bytes = is_table.then_some(bytes);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn restore_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preview_ready() { return }
+        let Some(id) = self.history.as_ref().map(|h| h.id.clone()) else { return };
+        if self.store.is_locked(&id) {
+            return self.set_history_error(crate::settings::tr("文档已锁定，请先解锁后再还原", "Document is locked; unlock it before restoring").to_string(), cx);
+        }
+        if self.is_table(&id) {
+            let Some(path) = self.store.file_path(&id) else { return };
+            if fdl_core::lock::lock_flag(&path) {
+                return self.set_history_error(crate::settings::tr("文档已锁定，请先解锁后再还原", "Document is locked; unlock it before restoring").to_string(), cx);
+            }
+            let Some(bytes) = self.history.as_ref().and_then(|h| h.storage_preview_bytes.clone()) else { return };
+            if let Some(ed) = self.editor.clone() {
+                ed.update(cx, |e, cx| e.commit_tables(cx));
+            }
+            crate::table::flush_all(cx);
+            let _ = self.store.save_version_now(&id);
+            if fdl_core::remote::write_atomic(&path, &bytes).is_err() {
+                self.show_toast_with(
+                    crate::design::Toast::new(crate::editor_ui::ToastKind::Error, crate::settings::tr("恢复失败", "Restore failed"))
+                        .description(crate::settings::tr("当前版本保持原样", "The current version stays as it was")),
+                    cx,
+                );
+                return;
+            }
+            crate::table::reload(&path, cx);
+            let title = self.entries.iter().find(|e| e.id == id).map(|e| e.title.clone()).unwrap_or_default();
+            let doc = fdl_core::table::file_doc(&title, &path.to_string_lossy());
+            self.exit_preview(cx);
+            self.history = None;
+            self.mark_history_drawer(false, cx);
+            if let Some(ed) = &self.editor {
+                ed.update(cx, |e, cx| {
+                    if e.table_file { e.reset_tables(); }
+                    e.receive_document(&Core::new(doc), cx);
+                });
+            }
+            self.unsaved = false;
+            self.status = crate::app::SaveStatus::Saved;
+            self.sync_document(window, cx);
+            self.entries.set(self.store.list());
+            self.sort();
+            self.show_toast_kind(crate::editor_ui::ToastKind::Success, crate::settings::tr("已恢复到所选版本", "Restored that version"), cx);
+            return;
+        }
+        self.restore_cloud(window, cx);
+    }
+
     fn restore_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preview_ready() { return }
         let Some(doc) = self.preview.as_ref().and(self.editor.as_ref()).map(|ed| ed.read(cx).core.doc.clone()) else { return };
         self.close_history(cx);
         if let Some(ed) = self.editor.clone() {
@@ -1087,6 +1587,13 @@ mod tests {
             list_scroll: ScrollHandle::new(),
             cloud: vec![],
             cloud_from: None,
+            storage: vec![],
+            storage_from: None,
+            storage_offline: None,
+            storage_preview_bytes: None,
+            storage_loading: false,
+            storage_preview_loading: false,
+            preview_seq: 0,
             past: None,
             authors: HashMap::new(),
             expanded: HashSet::new(),
@@ -1098,6 +1605,94 @@ mod tests {
         h.selected = Some("v1".into());
         assert!(!selected_has_marks(&h));
         h.selected = None;
+        assert!(!selected_has_marks(&h));
+    }
+
+    #[test]
+    fn storage_history_merge_prioritizes_remote_keeps_offline_locals_and_tracks_marks() {
+        use super::{STORAGE, merged, selection_ready};
+        use fdl_core::remote::storage_sync::{RemoteHistorySource, RemoteHistoryVersion};
+
+        let local_versions = vec![
+            Version { name: "3000-localonly.xml".into(), ms: 3000, size: 30, label: None },
+            Version { name: "2000-commit2.xml".into(), ms: 2000, size: 20, label: Some("Draft".into()) },
+            Version { name: "1000-commit1.xml".into(), ms: 1000, size: 10, label: None },
+        ];
+        let storage_versions = vec![
+            RemoteHistoryVersion {
+                id: "obj:commit2:sha2".into(),
+                ms: 2000,
+                size: 20,
+                label: Some("Draft".into()),
+                backend_id: "bk1".into(),
+                backend_name: "R2".into(),
+                device_name: "Mac".into(),
+                source: RemoteHistorySource::ObjectBlob { commit: "commit2".into(), sha: "sha2".into(), path: "a.xml".into() },
+                local_available: true,
+            },
+            RemoteHistoryVersion {
+                id: "obj:commit1:sha1".into(),
+                ms: 1000,
+                size: 10,
+                label: None,
+                backend_id: "bk1".into(),
+                backend_name: "R2".into(),
+                device_name: "Mac".into(),
+                source: RemoteHistorySource::ObjectBlob { commit: "commit1".into(), sha: "sha1".into(), path: "a.xml".into() },
+                local_available: false,
+            },
+        ];
+
+        let (locals, _clouds, storages) = merged(&local_versions, &[], &storage_versions);
+        assert_eq!(locals.len(), 1);
+        assert_eq!(locals[0].name, "3000-localonly.xml");
+        assert_eq!(storages.len(), 2);
+
+        let (off_locals, _, off_storages) = merged(&local_versions, &[], &[]);
+        assert_eq!(off_locals.len(), 3);
+        assert!(off_storages.is_empty());
+
+        let sel_name = format!("{STORAGE}obj:commit2:sha2");
+        let mut h = HistoryView {
+            id: "doc".into(),
+            versions: local_versions,
+            selected: Some(sel_name.clone()),
+            marks: true,
+            change_blocks: vec![],
+            change_index: 0,
+            named_only: false,
+            delta: HashMap::new(),
+            error: None,
+            list_scroll: ScrollHandle::new(),
+            cloud: vec![],
+            cloud_from: None,
+            storage: storage_versions,
+            storage_from: None,
+            storage_offline: None,
+            storage_preview_bytes: None,
+            storage_loading: false,
+            storage_preview_loading: true,
+            preview_seq: 0,
+            past: None,
+            authors: HashMap::new(),
+            expanded: HashSet::new(),
+            blocked: None,
+            folder: None,
+            pending: None,
+        };
+        assert!(selected_has_marks(&h));
+        assert!(!selection_ready(&h, Some("3000-localonly.xml"), false));
+        assert!(!selection_ready(&h, Some(&sel_name), false));
+        h.storage_preview_loading = false;
+        assert!(!selection_ready(&h, Some("3000-localonly.xml"), false));
+        assert!(selection_ready(&h, Some(&sel_name), false));
+        assert!(!selection_ready(&h, Some(&sel_name), true));
+        h.storage_preview_bytes = Some(vec![1, 2, 3]);
+        assert!(selection_ready(&h, Some(&sel_name), true));
+        h.error = Some("failed".into());
+        assert!(!selection_ready(&h, Some(&sel_name), false));
+        h.error = None;
+        h.selected = Some(format!("{STORAGE}obj:commit1:sha1"));
         assert!(!selected_has_marks(&h));
     }
 }

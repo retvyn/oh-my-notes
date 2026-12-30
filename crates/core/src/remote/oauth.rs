@@ -617,14 +617,34 @@ impl TokenManager {
     }
 }
 
+fn sleep_cancellable(dur: Duration) -> Result<(), String> {
+    let end = Instant::now() + dur;
+    while Instant::now() < end {
+        if super::ureq_http::is_http_cancelled() {
+            return Err(super::ureq_http::HTTP_CANCELLED.to_string());
+        }
+        let step = end.saturating_duration_since(Instant::now()).min(Duration::from_millis(50));
+        if !step.is_zero() {
+            std::thread::sleep(step);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn send_authed<F>(tokens: &TokenManager, mut send: F) -> Result<HttpResp, String>
 where
     F: FnMut(&str) -> Result<HttpResp, String>,
 {
+    if super::ureq_http::is_http_cancelled() {
+        return Err(super::ureq_http::HTTP_CANCELLED.to_string());
+    }
     let mut bearer = tokens.bearer_token()?;
     let mut refreshed = false;
     let mut retries = 0u32;
     loop {
+        if super::ureq_http::is_http_cancelled() {
+            return Err(super::ureq_http::HTTP_CANCELLED.to_string());
+        }
         let resp = send(&bearer)?;
         if resp.status == 401 && !refreshed {
             refreshed = true;
@@ -632,7 +652,7 @@ where
             continue;
         }
         if matches!(resp.status, 429 | 503) && retries < MAX_TRANSIENT_RETRIES {
-            std::thread::sleep(retry_delay(&resp, retries));
+            sleep_cancellable(retry_delay(&resp, retries))?;
             retries += 1;
             continue;
         }
@@ -646,9 +666,12 @@ where
 {
     let mut retries = 0u32;
     loop {
+        if super::ureq_http::is_http_cancelled() {
+            return Err(super::ureq_http::HTTP_CANCELLED.to_string());
+        }
         let resp = send()?;
         if matches!(resp.status, 429 | 503) && retries < MAX_TRANSIENT_RETRIES {
-            std::thread::sleep(retry_delay(&resp, retries));
+            sleep_cancellable(retry_delay(&resp, retries))?;
             retries += 1;
             continue;
         }

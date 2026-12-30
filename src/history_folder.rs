@@ -20,7 +20,7 @@ impl Workspace {
         let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.history = Some(HistoryView {
             id: String::new(), versions: vec![], selected: None, marks: false, change_blocks: vec![], change_index: 0, named_only: false, delta: HashMap::new(), error: None,
-            list_scroll: ScrollHandle::new(), cloud: vec![], cloud_from: None, past: None, authors: HashMap::new(), expanded: HashSet::new(), blocked: None, pending: None,
+            list_scroll: ScrollHandle::new(), cloud: vec![], cloud_from: None, storage: vec![], storage_from: None, storage_offline: None, storage_preview_bytes: None, storage_loading: false, storage_preview_loading: false, preview_seq: 0, past: None, authors: HashMap::new(), expanded: HashSet::new(), blocked: None, pending: None,
             folder: Some(Folder { key: key.to_string(), root: root.clone(), name, read: false, changes: vec![], selected: None, busy: false }),
         });
         let task = crate::cloud::Cloud::folder_history(key, root, cx);

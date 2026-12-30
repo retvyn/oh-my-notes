@@ -1134,6 +1134,19 @@ fn storage_cmd_with(
                         cfg.settings.sync_on_save_delay_secs = secs;
                     }
                     "show_status_bar" => cfg.settings.show_status_bar = parse_bool_opt(key, val)?,
+                    "prefer_remote_history" => {
+                        cfg.settings.prefer_remote_history = parse_bool_opt(key, val)?;
+                        if cfg.settings.prefer_remote_history && cfg.settings.local_history_keep_count == 0 {
+                            cfg.settings.local_history_keep_count = storage_sync::DEFAULT_LOCAL_HISTORY_KEEP_COUNT;
+                        }
+                    }
+                    "local_history_keep_count" | "history_keep" => {
+                        let count: u32 = val.parse().map_err(|_| fail("bad_args", format!("--set {key}={val}: expected positive integer")))?;
+                        if count == 0 {
+                            return Err(fail("bad_args", format!("--set {key}={val}: must be at least 1")));
+                        }
+                        cfg.settings.local_history_keep_count = count;
+                    }
                     "encryption" | "encryption_mode" => {
                         cfg.settings.encryption.mode = match val {
                             "none" | "off" => EncryptionMode::None,
@@ -1164,7 +1177,7 @@ fn storage_cmd_with(
             }
             let s = &cfg.settings;
             *out += &format!(
-                "direction\t{:?}\nconflict\t{:?}\nprotect_modify_percentage\t{}%\naccurate_mtime\t{}\nsync_underscore_items\t{}\nencryption\t{:?} (filenames={}, passphrase={})\nauto_sync_mins\t{}\nsync_on_save\t{} (delay={}s)\nshow_status_bar\t{}\n",
+                "direction\t{:?}\nconflict\t{:?}\nprotect_modify_percentage\t{}%\naccurate_mtime\t{}\nsync_underscore_items\t{}\nencryption\t{:?} (filenames={}, passphrase={})\nauto_sync_mins\t{}\nsync_on_save\t{} (delay={}s)\nshow_status_bar\t{}\nprefer_remote_history\t{} (keep_local={})\n",
                 s.direction,
                 s.conflict,
                 s.protect_modify_percentage,
@@ -1177,6 +1190,8 @@ fn storage_cmd_with(
                 s.sync_on_save,
                 s.sync_on_save_delay_secs,
                 s.show_status_bar,
+                s.prefer_remote_history,
+                s.local_history_keep_count,
             );
             Ok(())
         }
@@ -1210,6 +1225,7 @@ fn storage_cmd_with(
                 override_protect: a.has("override-protect"),
                 only_backends,
                 max_passes: 2,
+                ..Default::default()
             };
             let report = storage_sync::sync_multi(library_dir, &state_root, &run_cfg, secrets, &opts);
             if report.results.is_empty() {
@@ -1466,6 +1482,8 @@ mod tests {
             "--set", "sync_on_save=on",
             "--set", "sync_on_save_delay_secs=10",
             "--set", "sync_underscore_items=off",
+            "--set", "prefer_remote_history=on",
+            "--set", "local_history_keep_count=5",
             "--json",
         ].into_iter().map(String::from).collect()).unwrap();
         super::storage_cmd_with(&a_set, &cfg_path, &vault, &secrets, &mut set_out).unwrap();
@@ -1474,6 +1492,8 @@ mod tests {
         assert_eq!(sv["settings"]["sync_on_save"], true);
         assert_eq!(sv["settings"]["sync_on_save_delay_secs"], 10);
         assert_eq!(sv["settings"]["sync_underscore_items"], false);
+        assert_eq!(sv["settings"]["prefer_remote_history"], true);
+        assert_eq!(sv["settings"]["local_history_keep_count"], 5);
 
         let mut uri_out = String::new();
         let a_exp = crate::parse(["storage", "export", "--backend", "Work S3", "--uri", "--passphrase", "secret123"].into_iter().map(String::from).collect()).unwrap();
@@ -1506,6 +1526,8 @@ mod tests {
         assert!(reloaded.settings.sync_on_save);
         assert_eq!(reloaded.settings.sync_on_save_delay_secs, 10);
         assert!(!reloaded.settings.sync_underscore_items);
+        assert!(reloaded.settings.prefer_remote_history);
+        assert_eq!(reloaded.settings.local_history_keep_count, 5);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

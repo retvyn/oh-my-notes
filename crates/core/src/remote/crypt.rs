@@ -442,6 +442,16 @@ impl<B: RemoteBackend> EncryptedBackend<B> {
     }
 }
 
+fn looks_like_encrypted_seg(seg: &str) -> bool {
+    let Some(b64) = seg.strip_prefix(SEG_PREFIX) else {
+        return false;
+    };
+    b64.len() >= 55
+        && b64.len() <= MAX_ENCODED_SEG_LEN - SEG_PREFIX.len()
+        && b64.len() % 4 != 1
+        && b64.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
     fn test_connection(&self) -> Result<(), String> {
         self.inner.test_connection()?;
@@ -459,6 +469,9 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
             let plain_key = if keys.encrypt_filenames {
                 match decrypt_rel_path(&keys.name, k) {
                     Ok(p) => p,
+                    Err(e) if k.split('/').all(looks_like_encrypted_seg) => {
+                        return Err(format!("encrypted filename list failed for '{k}': {e}"));
+                    }
                     Err(_) => continue,
                 }
             } else {
@@ -507,6 +520,10 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
         let clean = rel_path.trim_start_matches('/');
         let remote_key = self.remote_key_for(&keys, clean)?;
         self.inner.head_mtime(&remote_key)
+    }
+
+    fn remote_content_matches(&self, _obj: &RemoteObject, _local_bytes: &[u8], _local_sha256: &str) -> Option<bool> {
+        None
     }
 }
 
@@ -757,5 +774,21 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].key, "a.md");
         assert_eq!(dev_b.get_object("a.md").unwrap(), b"from a");
+    }
+
+    #[test]
+    fn list_objects_ignores_ordinary_e_prefixed_files_but_rejects_corrupted_encrypted_segments() {
+        let raw = MemBackend::default();
+        let enc = EncryptedBackend::with_params(raw.clone(), "list-pass", true, KdfParams::fast_for_test()).unwrap();
+        enc.put_object("real.md", b"secret").unwrap();
+        raw.put_object("e_book.pdf", b"ordinary user file").unwrap();
+        raw.put_object("e_notes.md", b"plain note").unwrap();
+        let listed = enc.list_objects().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, "real.md");
+
+        let fake_enc_seg = format!("{SEG_PREFIX}{}", "A".repeat(60));
+        raw.put_object(&fake_enc_seg, b"corrupted").unwrap();
+        assert!(enc.list_objects().is_err());
     }
 }
