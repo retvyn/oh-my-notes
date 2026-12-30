@@ -1,11 +1,13 @@
 use super::storage_sync::{
-    HttpPool, HttpResp, RemoteBackend, RemoteObject, encode_uri_segment, normalize_etag, parse_http_date_ms, parse_rfc3339_ms, parse_url_origin, percent_decode, should_skip_dir_with,
+    HttpPool, HttpResp, HttpStreamResp, RemoteBackend, RemoteDirListing, RemoteObject, encode_uri_segment, normalize_etag,
+    parse_http_date_ms, parse_rfc3339_ms, parse_url_origin, percent_decode, should_skip_dir_with,
 };
 use base64::Engine;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const PROPFIND_TEST_BODY: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>";
@@ -127,7 +129,25 @@ impl WebDavClient {
             headers.push(("Authorization", auth.as_str()));
         }
         headers.extend_from_slice(extra_headers);
-        self.http.send(method, url, &headers, body)
+        super::oauth::retry_transient(|| self.http.send(method, url, &headers, body))
+    }
+
+    fn send_file(&self, method: &str, url: &str, extra_headers: &[(&str, &str)], src_path: &Path, offset: u64, len: u64) -> Result<HttpResp, String> {
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + 1);
+        if let Some(ref auth) = self.auth_header {
+            headers.push(("Authorization", auth.as_str()));
+        }
+        headers.extend_from_slice(extra_headers);
+        super::oauth::retry_transient(|| self.http.send_file(method, url, &headers, src_path, offset, len, true))
+    }
+
+    fn download_to_file(&self, method: &str, url: &str, extra_headers: &[(&str, &str)], dest_path: &Path) -> Result<HttpStreamResp, String> {
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + 1);
+        if let Some(ref auth) = self.auth_header {
+            headers.push(("Authorization", auth.as_str()));
+        }
+        headers.extend_from_slice(extra_headers);
+        super::oauth::retry_transient(|| self.http.download_to_file(method, url, &headers, true, dest_path))
     }
 
     pub fn test_connection(&self) -> Result<(), String> {
@@ -213,6 +233,71 @@ impl WebDavClient {
         Ok(())
     }
 
+    pub fn list_dir_shallow(&self, rel_dir: &str) -> Result<RemoteDirListing, String> {
+        let dir = rel_dir.trim_matches('/');
+        let url = self.url_for_rel(dir, true);
+        let resp = self.send(
+            "PROPFIND",
+            &url,
+            &[("Depth", "1"), ("Content-Type", "application/xml; charset=utf-8")],
+            Some(PROPFIND_LIST_BODY),
+        )?;
+        if resp.status == 404 {
+            return Ok(RemoteDirListing { dir_exists: false, files: Vec::new(), subdirs: Vec::new() });
+        }
+        if resp.status != 207 && resp.status != 200 {
+            return Err(webdav_error(&format!("WebDAV list '{dir}' failed"), resp.status));
+        }
+        {
+            let mut ensured = self.ensured_dirs.lock().unwrap_or_else(|e| e.into_inner());
+            if !dir.is_empty() {
+                let mut acc = String::new();
+                for seg in dir.split('/').filter(|s| !s.is_empty()) {
+                    if !acc.is_empty() { acc.push('/'); }
+                    acc.push_str(seg);
+                    ensured.insert(acc.clone());
+                }
+            }
+        }
+        let entries = parse_multistatus(&resp.body)?;
+        let mut files: Vec<RemoteObject> = Vec::new();
+        let mut subdirs: Vec<String> = Vec::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut seen_dirs: HashSet<String> = HashSet::new();
+        for entry in entries {
+            let Some(rel) = self.href_to_rel(&entry.href) else { continue };
+            if rel == dir || rel.is_empty() { continue; }
+            let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
+            if parent != dir { continue; }
+            let is_dir = entry.is_collection || entry.href.ends_with('/');
+            if is_dir {
+                if !should_skip_dir_with(&rel, true) && seen_dirs.insert(rel.clone()) {
+                    subdirs.push(rel);
+                }
+            } else if seen_files.insert(rel.clone()) {
+                let mut etag = normalize_etag(&entry.etag);
+                if etag.is_empty() {
+                    if !entry.last_modified.trim().is_empty() {
+                        etag = format!("lm:{}:{}", entry.last_modified.trim(), entry.size);
+                    } else {
+                        etag = format!("sz:{}", entry.size);
+                    }
+                }
+                let mtime_ms = parse_http_date_ms(&entry.last_modified)
+                    .or_else(|| parse_rfc3339_ms(&entry.last_modified));
+                files.push(RemoteObject {
+                    key: rel,
+                    etag,
+                    size: entry.size,
+                    mtime_ms,
+                });
+            }
+        }
+        files.sort_by(|a, b| a.key.cmp(&b.key));
+        subdirs.sort();
+        Ok(RemoteDirListing { dir_exists: true, files, subdirs })
+    }
+
     pub fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
         let mut objects: Vec<RemoteObject> = Vec::new();
         let mut queue: VecDeque<String> = VecDeque::new();
@@ -223,45 +308,21 @@ impl WebDavClient {
         visited.insert(String::new());
 
         while let Some(dir) = queue.pop_front() {
-            let url = self.url_for_rel(&dir, true);
-            let resp = self.send(
-                "PROPFIND",
-                &url,
-                &[("Depth", "1"), ("Content-Type", "application/xml; charset=utf-8")],
-                Some(PROPFIND_LIST_BODY),
-            )?;
-            if resp.status == 404 && dir.is_empty() {
-                return Ok(Vec::new());
+            let listing = self.list_dir_shallow(&dir)?;
+            if !listing.dir_exists {
+                if dir.is_empty() {
+                    return Ok(Vec::new());
+                }
+                continue;
             }
-            if resp.status != 207 && resp.status != 200 {
-                return Err(webdav_error(&format!("WebDAV list '{dir}' failed"), resp.status));
+            for sub in listing.subdirs {
+                if visited.insert(sub.clone()) {
+                    queue.push_back(sub);
+                }
             }
-            let entries = parse_multistatus(&resp.body)?;
-            for entry in entries {
-                let Some(rel) = self.href_to_rel(&entry.href) else { continue };
-                if rel == dir { continue; }
-                let is_dir = entry.is_collection || entry.href.ends_with('/');
-                if is_dir {
-                    if !rel.is_empty() && !should_skip_dir_with(&rel, true) && visited.insert(rel.clone()) {
-                        queue.push_back(rel);
-                    }
-                } else if !rel.is_empty() && seen_keys.insert(rel.clone()) {
-                    let mut etag = normalize_etag(&entry.etag);
-                    if etag.is_empty() {
-                        if !entry.last_modified.trim().is_empty() {
-                            etag = format!("lm:{}:{}", entry.last_modified.trim(), entry.size);
-                        } else {
-                            etag = format!("sz:{}", entry.size);
-                        }
-                    }
-                    let mtime_ms = parse_http_date_ms(&entry.last_modified)
-                        .or_else(|| parse_rfc3339_ms(&entry.last_modified));
-                    objects.push(RemoteObject {
-                        key: rel,
-                        etag,
-                        size: entry.size,
-                        mtime_ms,
-                    });
+            for obj in listing.files {
+                if seen_keys.insert(obj.key.clone()) {
+                    objects.push(obj);
                 }
             }
         }
@@ -284,8 +345,55 @@ impl WebDavClient {
         }
     }
 
+    pub fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        let clean = rel_path.trim_start_matches('/');
+        if clean.is_empty() {
+            return Err("WebDAV path must not be empty".to_string());
+        }
+        let url = self.url_for_rel(clean, false);
+        let resp = self.download_to_file("GET", &url, &[], dest_path)?;
+        if resp.status == 200 {
+            Ok(resp.bytes_written)
+        } else {
+            Err(webdav_error(&format!("WebDAV download '{clean}' failed"), resp.status))
+        }
+    }
+
     pub fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
         self.put_object_with_mtime(rel_path, bytes, None)
+    }
+
+    pub fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        let clean = rel_path.trim_start_matches('/');
+        if clean.is_empty() {
+            return Err("WebDAV path must not be empty".to_string());
+        }
+        let total = std::fs::metadata(src_path)
+            .map_err(|e| format!("stat upload file {}: {e}", src_path.display()))?
+            .len();
+        let url = self.url_for_rel(clean, false);
+        let mtime_secs = mtime_ms.filter(|&ms| ms >= 1000).map(|ms| (ms / 1000).to_string());
+        let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/octet-stream")];
+        if let Some(ref secs) = mtime_secs {
+            headers.push(("X-OC-Mtime", secs.as_str()));
+        }
+        let resp = self.send_file("PUT", &url, &headers, src_path, 0, total)?;
+        let put_resp = if (200..300).contains(&resp.status) {
+            resp
+        } else if resp.status == 404 || resp.status == 409 {
+            let parent = clean.rsplit_once('/').map_or("", |(d, _)| d);
+            self.ensured_dirs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.ensure_dir(parent)?;
+            let retry = self.send_file("PUT", &url, &headers, src_path, 0, total)?;
+            if (200..300).contains(&retry.status) {
+                retry
+            } else {
+                return Err(webdav_error(&format!("WebDAV upload '{clean}' failed"), retry.status));
+            }
+        } else {
+            return Err(webdav_error(&format!("WebDAV upload '{clean}' failed"), resp.status));
+        };
+        self.verify_put_result(clean, &url, total, put_resp.etag)
     }
 
     pub fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
@@ -441,9 +549,19 @@ impl WebDavClient {
 impl RemoteBackend for WebDavClient {
     fn test_connection(&self) -> Result<(), String> { WebDavClient::test_connection(self) }
     fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { WebDavClient::list_objects(self) }
+    fn supports_shallow_dir_listing(&self) -> bool { true }
+    fn list_dir_shallow(&self, rel_dir: &str) -> Option<Result<RemoteDirListing, String>> {
+        Some(WebDavClient::list_dir_shallow(self, rel_dir))
+    }
     fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> { WebDavClient::get_object(self, rel_path) }
+    fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        WebDavClient::get_object_to_file(self, rel_path, dest_path)
+    }
     fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> { WebDavClient::put_object(self, rel_path, bytes) }
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { WebDavClient::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
+    fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        WebDavClient::put_object_from_file(self, rel_path, src_path, mtime_ms)
+    }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { WebDavClient::delete_object(self, rel_path) }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { WebDavClient::head_mtime(self, rel_path) }
 }

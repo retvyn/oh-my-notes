@@ -1408,3 +1408,159 @@ fn s3_and_webdav_upload_integrity_and_interrupted_upload_recovery() {
     let sum2 = sync_v3(d_nocl.path(), s_nocl.path(), &dav_nocl).unwrap();
     assert_eq!((sum2.unchanged, sum2.downloaded, sum2.conflicts, sum2.uploaded), (1, 0, 0, 0));
 }
+
+#[test]
+fn webdav_e2ee_streaming_sync_works_with_encrypted_filenames_and_docs_first() {
+    use fdl_core::remote::crypt::CRYPT_HEADER_KEY;
+    use fdl_core::remote::storage_sync::{
+        EncryptionConfig, EncryptionMode, MultiSyncConfig, SecretStore, SyncDirection, SyncRunOptions, sync_multi,
+    };
+
+    let (dav_srv, dav_state) = spawn_mock_webdav("/dav", "alice", "pw123", false);
+    let secrets = SecretStore::memory();
+    secrets.set_global_passphrase("stream-e2ee-pass").unwrap();
+
+    let dav_profile = SyncProfile {
+        id: "bk-dav-e2ee".into(),
+        name: "WebDAV E2EE".into(),
+        enabled: true,
+        backend: BackendConfig::WebDav(WebDavConfig {
+            url: format!("{}/dav/", dav_srv.url()),
+            remote_path: "/Vault".into(),
+            username: "alice".into(),
+            password: "pw123".into(),
+        }),
+    };
+
+    let dev_a = TestDir::new("dav-e2ee-stream-a");
+    let st_a = TestDir::new("dav-e2ee-stream-st-a");
+    dev_a.write("root.md", b"# Root Note");
+    dev_a.write("projects/plan.md", b"# Project Plan");
+    dev_a.write(".assets/pic.bin", b"\x89PNG\r\n\x1a\nstream");
+    dev_a.write(".ohmynote/objects/ab/abcdef1234", b"history-object-bytes");
+
+    let cfg_a = MultiSyncConfig {
+        version: fdl_core::remote::storage_sync::MULTI_CONFIG_VERSION,
+        vault_path: dev_a.path().display().to_string(),
+        settings: GlobalSyncSettings {
+            direction: SyncDirection::Bidirectional,
+            conflict: ConflictStrategy::SmartMerge,
+            encryption: EncryptionConfig { mode: EncryptionMode::OmnE2ee, encrypt_filenames: true },
+            protect_modify_percentage: 50,
+            accurate_mtime: true,
+            ..Default::default()
+        },
+        profiles: vec![dav_profile.clone()],
+    };
+
+    let rep_a = sync_multi(dev_a.path(), st_a.path(), &cfg_a, &secrets, &SyncRunOptions::default());
+    assert!(rep_a.all_ok(), "{:?}", rep_a.results);
+    assert_eq!(rep_a.results[0].outcome.as_ref().unwrap().summary.uploaded, 4);
+
+    {
+        let st = dav_state.lock().unwrap();
+        assert!(st.files.contains_key(&format!("Vault/{CRYPT_HEADER_KEY}")));
+        assert!(!st.files.keys().any(|k| k.contains("root.md") || k.contains("projects") || k.contains("plan.md")));
+        assert!(!st.files.keys().any(|k| k.contains(".ohmynote")));
+    }
+
+    let dev_b = TestDir::new("dav-e2ee-stream-b");
+    let st_b = TestDir::new("dav-e2ee-stream-st-b");
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.vault_path = dev_b.path().display().to_string();
+    let rep_b = sync_multi(dev_b.path(), st_b.path(), &cfg_b, &secrets, &SyncRunOptions::default());
+    assert!(rep_b.all_ok(), "{:?}", rep_b.results);
+    assert_eq!(rep_b.results[0].outcome.as_ref().unwrap().summary.downloaded, 4);
+    assert_eq!(dev_b.read("root.md"), b"# Root Note");
+    assert_eq!(dev_b.read("projects/plan.md"), b"# Project Plan");
+    assert_eq!(dev_b.read(".assets/pic.bin"), b"\x89PNG\r\n\x1a\nstream");
+    assert_eq!(dev_b.read(".ohmynote/objects/ab/abcdef1234"), b"history-object-bytes");
+
+    let rep_b2 = sync_multi(dev_b.path(), st_b.path(), &cfg_b, &secrets, &SyncRunOptions::default());
+    assert!(rep_b2.all_ok(), "{:?}", rep_b2.results);
+    let s_b2 = &rep_b2.results[0].outcome.as_ref().unwrap().summary;
+    assert_eq!((s_b2.unchanged, s_b2.uploaded, s_b2.downloaded, s_b2.conflicts), (4, 0, 0, 0));
+
+    dev_a.write("projects/plan.md", b"# Project Plan v2");
+    let rep_a2 = sync_multi(dev_a.path(), st_a.path(), &cfg_a, &secrets, &SyncRunOptions::default());
+    assert!(rep_a2.all_ok(), "{:?}", rep_a2.results);
+    assert_eq!(rep_a2.results[0].outcome.as_ref().unwrap().summary.uploaded, 1);
+
+    let rep_b3 = sync_multi(dev_b.path(), st_b.path(), &cfg_b, &secrets, &SyncRunOptions::default());
+    assert!(rep_b3.all_ok(), "{:?}", rep_b3.results);
+    assert_eq!(rep_b3.results[0].outcome.as_ref().unwrap().summary.downloaded, 1);
+    assert_eq!(dev_b.read("projects/plan.md"), b"# Project Plan v2");
+}
+
+#[test]
+fn streaming_binary_conflict_and_large_e2ee_webdav_sync_round_trip() {
+    use fdl_core::remote::storage_sync::{
+        EncryptionConfig, EncryptionMode, MultiSyncConfig, SecretStore, SyncDirection, SyncRunOptions, sync_multi,
+    };
+
+    let (dav_srv, _) = spawn_mock_webdav("/dav", "alice", "pw123", false);
+    let secrets = SecretStore::memory();
+    secrets.set_global_passphrase("big-bin-e2ee").unwrap();
+
+    let dav_profile = SyncProfile {
+        id: "bk-dav-big".into(),
+        name: "WebDAV Big".into(),
+        enabled: true,
+        backend: BackendConfig::WebDav(WebDavConfig {
+            url: format!("{}/dav/", dav_srv.url()),
+            remote_path: "/Vault".into(),
+            username: "alice".into(),
+            password: "pw123".into(),
+        }),
+    };
+
+    let dev_a = TestDir::new("dav-big-a");
+    let st_a = TestDir::new("dav-big-st-a");
+    let dev_b = TestDir::new("dav-big-b");
+    let st_b = TestDir::new("dav-big-st-b");
+
+    let blob_v1: Vec<u8> = (0..1_500_000).map(|i| (i % 251) as u8).collect();
+    let blob_a2: Vec<u8> = (0..1_600_000).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let blob_b2: Vec<u8> = (0..1_400_000).map(|i| ((i * 11 + 5) % 251) as u8).collect();
+    dev_a.write(".assets/archive.bin", &blob_v1);
+
+    let make_cfg = |vault: &Path| MultiSyncConfig {
+        version: fdl_core::remote::storage_sync::MULTI_CONFIG_VERSION,
+        vault_path: vault.display().to_string(),
+        settings: GlobalSyncSettings {
+            direction: SyncDirection::Bidirectional,
+            conflict: ConflictStrategy::SmartMerge,
+            encryption: EncryptionConfig { mode: EncryptionMode::OmnE2ee, encrypt_filenames: true },
+            protect_modify_percentage: 50,
+            accurate_mtime: true,
+            ..Default::default()
+        },
+        profiles: vec![dav_profile.clone()],
+    };
+
+    let cfg_a = make_cfg(dev_a.path());
+    let cfg_b = make_cfg(dev_b.path());
+    assert!(sync_multi(dev_a.path(), st_a.path(), &cfg_a, &secrets, &SyncRunOptions::default()).all_ok());
+    assert!(sync_multi(dev_b.path(), st_b.path(), &cfg_b, &secrets, &SyncRunOptions::default()).all_ok());
+    assert_eq!(dev_b.read(".assets/archive.bin"), blob_v1);
+
+    dev_a.write(".assets/archive.bin", &blob_a2);
+    dev_b.write(".assets/archive.bin", &blob_b2);
+    assert!(sync_multi(dev_a.path(), st_a.path(), &cfg_a, &secrets, &SyncRunOptions::default()).all_ok());
+    let rep_conflict = sync_multi(dev_b.path(), st_b.path(), &cfg_b, &secrets, &SyncRunOptions::default());
+    assert!(rep_conflict.all_ok(), "{:?}", rep_conflict.results);
+    assert_eq!(rep_conflict.results[0].outcome.as_ref().unwrap().summary.conflicts, 1);
+    assert_eq!(dev_b.read(".assets/archive.bin"), blob_b2);
+
+    let assets_entries: Vec<String> = std::fs::read_dir(dev_b.path().join(".assets"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    assert!(!assets_entries.iter().any(|n| n.ends_with(".tmp")), "must not leave .tmp files: {assets_entries:?}");
+    let conflict_file = assets_entries
+        .iter()
+        .find(|n| n.starts_with("archive.conflict-") && n.ends_with(".bin"))
+        .expect("must create binary conflict copy");
+    assert_eq!(dev_b.read(&format!(".assets/{conflict_file}")), blob_a2);
+}

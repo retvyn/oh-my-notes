@@ -1,9 +1,11 @@
 use super::oauth::{OAuthAppConfig, OAuthProvider, TokenManager, send_authed};
 use super::storage_sync::{
-    DropboxConfig, HttpPool, RemoteBackend, RemoteObject, SECRET_OAUTH_CLIENT_SECRET, SecretStore, dropbox_content_hash, format_rfc3339_secs, is_hex_len, json_escape_ascii, normalize_etag, parse_rfc3339_ms,
+    DropboxConfig, HttpPool, RemoteBackend, RemoteObject, SECRET_OAUTH_CLIENT_SECRET, SecretStore,
+    dropbox_content_hash, dropbox_content_hash_file, format_rfc3339_secs, is_hex_len, json_escape_ascii, normalize_etag, parse_rfc3339_ms,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::path::Path;
 
 const DEFAULT_API_BASE: &str = "https://api.dropboxapi.com";
 const DEFAULT_CONTENT_BASE: &str = "https://content.dropboxapi.com";
@@ -216,8 +218,165 @@ impl DropboxClient {
         }
     }
 
+    pub fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        let full = self.dropbox_path(rel_path)?;
+        let arg = encode_dropbox_arg(&serde_json::json!({ "path": full }))?;
+        let url = format!("{}/2/files/download", self.content_base);
+        let resp = send_authed(&self.tokens, |bearer| {
+            let auth = format!("Bearer {bearer}");
+            self.http.download_to_file(
+                "POST",
+                &url,
+                &[
+                    ("Authorization", auth.as_str()),
+                    ("Dropbox-API-Arg", arg.as_str()),
+                ],
+                true,
+                dest_path,
+            )
+        })?;
+        if resp.status == 200 {
+            Ok(resp.bytes_written)
+        } else {
+            Err(dropbox_error(&format!("Dropbox download '{rel_path}' failed"), resp.status, &resp.error_body))
+        }
+    }
+
     pub fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
         self.put_object_with_mtime(rel_path, bytes, None)
+    }
+
+    pub fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        let full = self.dropbox_path(rel_path)?;
+        let commit = build_commit_info(&full, mtime_ms);
+        let total = std::fs::metadata(src_path)
+            .map_err(|e| format!("stat upload file {}: {e}", src_path.display()))?
+            .len();
+        if total <= SESSION_CHUNK_SIZE as u64 {
+            let arg = encode_dropbox_arg(&commit)?;
+            let url = format!("{}/2/files/upload", self.content_base);
+            let resp = send_authed(&self.tokens, |bearer| {
+                let auth = format!("Bearer {bearer}");
+                self.http.send_file(
+                    "POST",
+                    &url,
+                    &[
+                        ("Authorization", auth.as_str()),
+                        ("Dropbox-API-Arg", arg.as_str()),
+                        ("Content-Type", "application/octet-stream"),
+                    ],
+                    src_path,
+                    0,
+                    total,
+                    true,
+                )
+            })?;
+            if resp.status != 200 {
+                return Err(dropbox_error(&format!("Dropbox upload '{rel_path}' failed"), resp.status, &resp.body));
+            }
+            let meta: FileEntry = serde_json::from_slice(&resp.body)
+                .map_err(|e| format!("parse Dropbox upload response: {e}"))?;
+            verify_dropbox_entry_file(rel_path, &meta, src_path, total)?;
+            Ok(dropbox_etag_opt(&meta))
+        } else {
+            self.put_upload_session_file(rel_path, src_path, total, commit)
+        }
+    }
+
+    fn put_upload_session_file(&self, rel_path: &str, src_path: &Path, total: u64, commit: serde_json::Value) -> Result<Option<String>, String> {
+        let chunk_sz = SESSION_CHUNK_SIZE as u64;
+        let first_len = chunk_sz.min(total);
+        let start_arg = encode_dropbox_arg(&serde_json::json!({ "close": false }))?;
+        let start_url = format!("{}/2/files/upload_session/start", self.content_base);
+        let start_resp = send_authed(&self.tokens, |bearer| {
+            let auth = format!("Bearer {bearer}");
+            self.http.send_file(
+                "POST",
+                &start_url,
+                &[
+                    ("Authorization", auth.as_str()),
+                    ("Dropbox-API-Arg", start_arg.as_str()),
+                    ("Content-Type", "application/octet-stream"),
+                ],
+                src_path,
+                0,
+                first_len,
+                true,
+            )
+        })?;
+        if start_resp.status != 200 {
+            return Err(dropbox_error(&format!("Dropbox upload_session/start '{rel_path}' failed"), start_resp.status, &start_resp.body));
+        }
+        let started: UploadSessionStartResp = serde_json::from_slice(&start_resp.body)
+            .map_err(|e| format!("parse Dropbox upload_session/start response: {e}"))?;
+        if started.session_id.is_empty() {
+            return Err("Dropbox upload_session/start returned empty session_id".to_string());
+        }
+
+        let mut offset = first_len;
+        let append_url = format!("{}/2/files/upload_session/append_v2", self.content_base);
+        while total.saturating_sub(offset) > chunk_sz {
+            let append_arg = encode_dropbox_arg(&serde_json::json!({
+                "cursor": {
+                    "session_id": started.session_id,
+                    "offset": offset,
+                },
+                "close": false,
+            }))?;
+            let resp = send_authed(&self.tokens, |bearer| {
+                let auth = format!("Bearer {bearer}");
+                self.http.send_file(
+                    "POST",
+                    &append_url,
+                    &[
+                        ("Authorization", auth.as_str()),
+                        ("Dropbox-API-Arg", append_arg.as_str()),
+                        ("Content-Type", "application/octet-stream"),
+                    ],
+                    src_path,
+                    offset,
+                    chunk_sz,
+                    true,
+                )
+            })?;
+            if resp.status != 200 {
+                return Err(dropbox_error(&format!("Dropbox upload_session/append_v2 '{rel_path}' failed"), resp.status, &resp.body));
+            }
+            offset += chunk_sz;
+        }
+
+        let finish_url = format!("{}/2/files/upload_session/finish", self.content_base);
+        let finish_arg = encode_dropbox_arg(&serde_json::json!({
+            "cursor": {
+                "session_id": started.session_id,
+                "offset": offset,
+            },
+            "commit": commit,
+        }))?;
+        let final_len = total.saturating_sub(offset);
+        let finish_resp = send_authed(&self.tokens, |bearer| {
+            let auth = format!("Bearer {bearer}");
+            self.http.send_file(
+                "POST",
+                &finish_url,
+                &[
+                    ("Authorization", auth.as_str()),
+                    ("Dropbox-API-Arg", finish_arg.as_str()),
+                    ("Content-Type", "application/octet-stream"),
+                ],
+                src_path,
+                offset,
+                final_len,
+                true,
+            )
+        })?;
+        if finish_resp.status != 200 {
+            return Err(dropbox_error(&format!("Dropbox upload_session/finish '{rel_path}' failed"), finish_resp.status, &finish_resp.body));
+        }
+        let meta: FileEntry = serde_json::from_slice(&finish_resp.body)
+            .map_err(|e| format!("parse Dropbox upload_session/finish response: {e}"))?;
+        verify_dropbox_entry_file(rel_path, &meta, src_path, total)?;
+        Ok(dropbox_etag_opt(&meta))
     }
 
     pub fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
@@ -396,8 +555,14 @@ impl RemoteBackend for DropboxClient {
     fn test_connection(&self) -> Result<(), String> { DropboxClient::test_connection(self) }
     fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { DropboxClient::list_objects(self) }
     fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> { DropboxClient::get_object(self, rel_path) }
+    fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        DropboxClient::get_object_to_file(self, rel_path, dest_path)
+    }
     fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> { DropboxClient::put_object(self, rel_path, bytes) }
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { DropboxClient::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
+    fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        DropboxClient::put_object_from_file(self, rel_path, src_path, mtime_ms)
+    }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { DropboxClient::delete_object(self, rel_path) }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { DropboxClient::head_mtime(self, rel_path) }
     fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], _local_sha256: &str) -> Option<bool> {
@@ -410,6 +575,40 @@ impl RemoteBackend for DropboxClient {
         }
         None
     }
+    fn remote_content_matches_file(&self, obj: &RemoteObject, local_path: &Path, local_size: u64, _local_sha256: &str) -> Option<bool> {
+        if obj.size != local_size {
+            return Some(false);
+        }
+        let etag = normalize_etag(&obj.etag);
+        if is_hex_len(&etag, 64)
+            && let Ok((local_ch, sz)) = dropbox_content_hash_file(local_path)
+            && sz == local_size
+        {
+            return Some(etag.eq_ignore_ascii_case(&local_ch));
+        }
+        None
+    }
+}
+
+fn verify_dropbox_entry_file(rel_path: &str, meta: &FileEntry, src_path: &Path, total: u64) -> Result<(), String> {
+    if let Some(sz) = meta.size && sz != total {
+        return Err(format!(
+            "Dropbox upload '{rel_path}' integrity check failed: remote size {sz} != expected {total}"
+        ));
+    }
+    if let Some(ref ch) = meta.content_hash {
+        let norm = normalize_etag(ch);
+        if is_hex_len(&norm, 64) {
+            let (expected, _) = dropbox_content_hash_file(src_path)
+                .map_err(|e| format!("hash upload file {}: {e}", src_path.display()))?;
+            if !norm.eq_ignore_ascii_case(&expected) {
+                return Err(format!(
+                    "Dropbox upload '{rel_path}' integrity check failed: remote content_hash {norm} != expected {expected}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_dropbox_entry(rel_path: &str, meta: &FileEntry, bytes: &[u8]) -> Result<(), String> {

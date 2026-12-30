@@ -1593,7 +1593,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                   />
                   <h3 style={{ margin: '10px 0 2px', fontSize: 19, fontWeight: 720 }}>{dict.appName}</h3>
                   <div style={{ fontSize: 13, color: 'var(--ink-muted)' }}>
-                    v{env?.versionName || '0.0.12'}
+                    v{env?.versionName || '0.0.13'}
                   </div>
                 </div>
               </>

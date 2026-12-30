@@ -1,5 +1,5 @@
 use super::storage_sync::{
-    DropboxConfig, GoogleDriveConfig, HttpPool, HttpResp, OAuthTokenSet, OneDriveConfig, SecretStore, form_encode, percent_decode,
+    DropboxConfig, GoogleDriveConfig, HttpPool, HttpResp, HttpResponseMeta, OAuthTokenSet, OneDriveConfig, SecretStore, form_encode, percent_decode,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -631,9 +631,10 @@ fn sleep_cancellable(dur: Duration) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn send_authed<F>(tokens: &TokenManager, mut send: F) -> Result<HttpResp, String>
+pub(crate) fn send_authed<R, F>(tokens: &TokenManager, mut send: F) -> Result<R, String>
 where
-    F: FnMut(&str) -> Result<HttpResp, String>,
+    R: HttpResponseMeta,
+    F: FnMut(&str) -> Result<R, String>,
 {
     if super::ureq_http::is_http_cancelled() {
         return Err(super::ureq_http::HTTP_CANCELLED.to_string());
@@ -646,12 +647,13 @@ where
             return Err(super::ureq_http::HTTP_CANCELLED.to_string());
         }
         let resp = send(&bearer)?;
-        if resp.status == 401 && !refreshed {
+        let status = resp.status_code();
+        if status == 401 && !refreshed {
             refreshed = true;
             bearer = tokens.force_refresh_after(&bearer)?;
             continue;
         }
-        if matches!(resp.status, 429 | 503) && retries < MAX_TRANSIENT_RETRIES {
+        if matches!(status, 429 | 500 | 502 | 503 | 504) && retries < MAX_TRANSIENT_RETRIES {
             sleep_cancellable(retry_delay(&resp, retries))?;
             retries += 1;
             continue;
@@ -660,9 +662,10 @@ where
     }
 }
 
-pub(crate) fn retry_transient<F>(mut send: F) -> Result<HttpResp, String>
+pub(crate) fn retry_transient<R, F>(mut send: F) -> Result<R, String>
 where
-    F: FnMut() -> Result<HttpResp, String>,
+    R: HttpResponseMeta,
+    F: FnMut() -> Result<R, String>,
 {
     let mut retries = 0u32;
     loop {
@@ -670,7 +673,7 @@ where
             return Err(super::ureq_http::HTTP_CANCELLED.to_string());
         }
         let resp = send()?;
-        if matches!(resp.status, 429 | 503) && retries < MAX_TRANSIENT_RETRIES {
+        if matches!(resp.status_code(), 429 | 502 | 503 | 504) && retries < MAX_TRANSIENT_RETRIES {
             sleep_cancellable(retry_delay(&resp, retries))?;
             retries += 1;
             continue;
@@ -679,11 +682,11 @@ where
     }
 }
 
-fn retry_delay(resp: &HttpResp, attempt: u32) -> Duration {
+fn retry_delay<R: HttpResponseMeta>(resp: &R, attempt: u32) -> Duration {
     if cfg!(test) {
         return Duration::from_millis(5u64 << attempt.min(3));
     }
-    if let Some(raw) = resp.header("retry-after") && let Ok(secs) = raw.trim().parse::<u64>() {
+    if let Some(raw) = resp.response_header("retry-after") && let Ok(secs) = raw.trim().parse::<u64>() {
         return Duration::from_secs(secs.clamp(1, 10));
     }
     Duration::from_millis(250u64 << attempt.min(4))
@@ -1001,5 +1004,46 @@ mod tests {
 
         let persisted = secrets.get_oauth_tokens("bk-1").unwrap().unwrap();
         assert_eq!((persisted.access_token.as_str(), persisted.refresh_token.as_str(), persisted.scope.as_str()), ("at-new", "rt-rot", "Files.ReadWrite.AppFolder"));
+    }
+
+    #[test]
+    fn send_authed_retries_http_500_502_504_transients() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let att_bg = attempts.clone();
+        let server = mock_http::MockServer::start(move |req| {
+            if req.path() == "/unstable" {
+                let n = att_bg.fetch_add(1, Ordering::SeqCst);
+                return match n {
+                    0 => MockResp::empty(502),
+                    1 => MockResp::empty(500),
+                    2 => MockResp::empty(504),
+                    _ => MockResp::json(200, r#"{"ok":true}"#),
+                };
+            }
+            MockResp::empty(404)
+        });
+
+        let app = OAuthAppConfig { client_id: "cid".into(), ..Default::default() };
+        let secrets = SecretStore::memory();
+        let mgr = TokenManager::new("bk-5xx", OAuthProvider::GoogleDrive, app, secrets)
+            .with_token_endpoint(format!("{}/token", server.base_url()));
+        mgr.store_tokens(OAuthTokenSet {
+            access_token: "at-valid".into(),
+            refresh_token: "rt".into(),
+            expires_at: crate::time::now() + 3600,
+            token_type: "Bearer".into(),
+            scope: "drive".into(),
+        })
+        .unwrap();
+
+        let http = HttpPool::new();
+        let url = format!("{}/unstable", server.base_url());
+        let resp = send_authed(&mgr, |bearer| {
+            let auth = format!("Bearer {bearer}");
+            http.send("GET", &url, &[("Authorization", auth.as_str())], None)
+        })
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
     }
 }

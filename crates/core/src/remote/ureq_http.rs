@@ -2,13 +2,16 @@ use super::proxy::{self, Route, Source};
 use super::storage_sync::normalize_etag;
 use super::{Error, Http, PAUSED, Request, Response, Result};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 const MAX_HTTP_BODY: u64 = 110 * 1024 * 1024;
+const MAX_STREAM_ERR_BODY: u64 = 256 * 1024;
+const STREAM_BUF_SIZE: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 struct AgentSpec {
@@ -56,7 +59,70 @@ fn build_agent(way: &Option<String>, spec: AgentSpec) -> std::result::Result<ure
 }
 
 fn is_stale_msg(m: &str) -> bool {
-    m.contains("end of file") || m.contains("reset") || m.contains("broken pipe")
+    let low = m.to_ascii_lowercase();
+    low.contains("end of file")
+        || low.contains("unexpected eof")
+        || low.contains("unexpected-eof")
+        || low.contains("close_notify")
+        || low.contains("peer closed connection")
+        || low.contains("peer disconnected")
+        || low.contains("server disconnected")
+        || low.contains("connection disconnected")
+        || low.contains("connection closed")
+        || low.contains("reset")
+        || low.contains("broken pipe")
+        || low.contains("connection aborted")
+        || low.contains("software caused connection abort")
+        || low.contains("forcibly closed")
+        || low.contains("premature")
+        || low.contains("incomplete message")
+}
+
+fn is_retryable_ureq_err(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::*;
+    match e {
+        ureq::Error::Io(io)
+            if matches!(io.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | Interrupted) =>
+        {
+            true
+        }
+        _ => is_stale_msg(&e.to_string()),
+    }
+}
+
+fn retry_backoff(attempt: usize) -> Duration {
+    if cfg!(test) {
+        return match attempt {
+            0 => Duration::ZERO,
+            1 => Duration::from_millis(10),
+            _ => Duration::from_millis(25),
+        };
+    }
+    match attempt {
+        0 => Duration::ZERO,
+        1 => Duration::from_millis(200),
+        _ => Duration::from_millis(600),
+    }
+}
+
+fn sleep_retry_cancellable(dur: Duration, stop: Option<&AtomicBool>, deadline: Option<web_time::Instant>) -> bool {
+    if dur.is_zero() {
+        return !stop.is_some_and(|s| s.load(Ordering::SeqCst));
+    }
+    let end = web_time::Instant::now() + dur;
+    while web_time::Instant::now() < end {
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            return false;
+        }
+        if deadline.is_some_and(|u| web_time::Instant::now() >= u) {
+            return false;
+        }
+        let step = end.saturating_duration_since(web_time::Instant::now()).min(Duration::from_millis(40));
+        if !step.is_zero() {
+            std::thread::sleep(step);
+        }
+    }
+    !stop.is_some_and(|s| s.load(Ordering::SeqCst))
 }
 
 fn connecting(e: &ureq::Error) -> bool {
@@ -66,9 +132,9 @@ fn connecting(e: &ureq::Error) -> bool {
         ureq::Error::Timeout(t) => matches!(t, ureq::Timeout::Connect | ureq::Timeout::Resolve),
         ureq::Error::Io(io) => matches!(
             io.kind(),
-            ConnectionRefused | ConnectionReset | ConnectionAborted | TimedOut | AddrNotAvailable | NotConnected | HostUnreachable | NetworkUnreachable | PermissionDenied
+            ConnectionRefused | ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | TimedOut | AddrNotAvailable | NotConnected | HostUnreachable | NetworkUnreachable | PermissionDenied
         ),
-        _ => false,
+        _ => is_stale_msg(&e.to_string()),
     }
 }
 
@@ -170,7 +236,7 @@ impl UreqHttp {
                     timeout_connect: Some(Duration::from_secs(15)),
                     timeout_rw: Some(Duration::from_secs(60)),
                     timeout_global: Some(Duration::from_secs(3 * 3600)),
-                    max_idle_age: Some(Duration::from_secs(55)),
+                    max_idle_age: Some(Duration::from_secs(15)),
                     with_ua: true,
                 },
             )
@@ -191,11 +257,14 @@ impl UreqHttp {
             if deadline.is_some_and(|u| u.saturating_duration_since(web_time::Instant::now()).is_zero()) {
                 return Err((Error::Offline("download timed out".into()), false));
             }
-            let agent = match self.agent(&way) { Ok(a) => a, Err(e) => { said.push(e); continue } };
+            let mut agent = match self.agent(&way) { Ok(a) => a, Err(e) => { said.push(e); continue } };
             let stale = |r: &std::result::Result<Response, (Error, bool)>| matches!(r, Err((Error::Offline(m), _)) if is_stale_msg(m));
             let mut r = once(&agent, req.clone(), sent, got, stop, deadline);
-            for _ in 0..2 {
+            for attempt in 0..3 {
                 if !stale(&r) || stop.is_some_and(|s| s.load(Ordering::SeqCst)) { break }
+                if !sleep_retry_cancellable(retry_backoff(attempt), stop, deadline) { break }
+                self.agents.lock().unwrap_or_else(|e| e.into_inner()).remove(&way);
+                agent = match self.agent(&way) { Ok(a) => a, Err(e) => { r = Err((Error::Offline(e), true)); break } };
                 r = once(&agent, req.clone(), sent, got, stop, deadline);
             }
             match r {
@@ -318,6 +387,38 @@ impl HttpResp {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct HttpStreamResp {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub bytes_written: u64,
+    pub error_body: Vec<u8>,
+}
+
+impl HttpStreamResp {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+pub(crate) trait HttpResponseMeta {
+    fn status_code(&self) -> u16;
+    fn response_header(&self, name: &str) -> Option<&str>;
+}
+
+impl HttpResponseMeta for HttpResp {
+    fn status_code(&self) -> u16 { self.status }
+    fn response_header(&self, name: &str) -> Option<&str> { self.header(name) }
+}
+
+impl HttpResponseMeta for HttpStreamResp {
+    fn status_code(&self) -> u16 { self.status }
+    fn response_header(&self, name: &str) -> Option<&str> { self.header(name) }
+}
+
 pub(crate) const HTTP_CANCELLED: &str = "sync cancelled";
 
 thread_local! {
@@ -356,7 +457,7 @@ pub(crate) fn is_http_cancelled() -> bool {
 
 #[derive(Clone, Default)]
 pub(crate) struct HttpPool {
-    agents: Arc<Mutex<HashMap<(Option<String>, bool), ureq::Agent>>>,
+    agents: Arc<Mutex<HashMap<(Option<String>, bool, bool), ureq::Agent>>>,
     good: Arc<Mutex<Option<Option<String>>>>,
 }
 
@@ -365,14 +466,24 @@ impl HttpPool {
         Self::default()
     }
 
-    fn agent(&self, way: &Option<String>, follow_redirects: bool) -> std::result::Result<ureq::Agent, String> {
-        let key = (way.clone(), follow_redirects);
+    fn agent(&self, way: &Option<String>, follow_redirects: bool, streaming: bool) -> std::result::Result<ureq::Agent, String> {
+        let key = (way.clone(), follow_redirects, streaming);
         let mut guard = self.agents.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(a) = guard.get(&key) {
             return Ok(a.clone());
         }
-        let agent = build_agent(
-            way,
+        let spec = if streaming {
+            AgentSpec {
+                https_only: false,
+                allow_non_standard_methods: true,
+                follow_redirects,
+                timeout_connect: Some(Duration::from_secs(15)),
+                timeout_rw: Some(Duration::from_secs(60)),
+                timeout_global: None,
+                max_idle_age: Some(Duration::from_secs(15)),
+                with_ua: true,
+            }
+        } else {
             AgentSpec {
                 https_only: false,
                 allow_non_standard_methods: true,
@@ -380,32 +491,21 @@ impl HttpPool {
                 timeout_connect: Some(Duration::from_secs(10)),
                 timeout_rw: Some(Duration::from_secs(30)),
                 timeout_global: Some(Duration::from_secs(120)),
-                max_idle_age: Some(Duration::from_secs(55)),
+                max_idle_age: Some(Duration::from_secs(15)),
                 with_ua: true,
-            },
-        )?;
+            }
+        };
+        let agent = build_agent(way, spec)?;
         guard.insert(key, agent.clone());
         Ok(agent)
     }
 
-    pub(crate) fn send(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> std::result::Result<HttpResp, String> {
-        self.send_inner(method, url, headers, body, true)
-    }
-
-    pub(crate) fn send_no_redirect(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> std::result::Result<HttpResp, String> {
-        self.send_inner(method, url, headers, body, false)
-    }
-
-    fn send_inner(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, follow_redirects: bool) -> std::result::Result<HttpResp, String> {
-        let cancel = current_http_cancel();
-        let stop = cancel.as_deref();
-        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
-            return Err(HTTP_CANCELLED.to_string());
-        }
+    fn resolve_ways(&self, url: &str) -> (String, Vec<Option<String>>) {
         let host = url
             .split_once("://")
-            .map_or("", |(_, rest)| rest.split(['/', '?']).next().unwrap_or(rest));
-        let host_only = extract_host_from_authority(host);
+            .map_or("", |(_, rest)| rest.split(['/', '?']).next().unwrap_or(rest))
+            .to_string();
+        let host_only = extract_host_from_authority(&host);
         let mut ways = if should_bypass_proxy(host_only, "") {
             vec![None]
         } else {
@@ -422,46 +522,319 @@ impl HttpPool {
             let w = ways.remove(i);
             ways.insert(0, w);
         }
+        (host, ways)
+    }
 
+    fn run_across_ways<T, F>(
+        &self,
+        url: &str,
+        follow_redirects: bool,
+        streaming: bool,
+        mut call: F,
+    ) -> std::result::Result<T, String>
+    where
+        F: FnMut(&ureq::Agent, Option<&AtomicBool>) -> std::result::Result<T, (String, bool, bool)>,
+    {
+        let cancel = current_http_cancel();
+        let stop = cancel.as_deref();
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            return Err(HTTP_CANCELLED.to_string());
+        }
+        let (host, ways) = self.resolve_ways(url);
         let mut errs: Vec<String> = Vec::new();
+        let num_ways = ways.len();
         for way in ways {
             if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
                 return Err(HTTP_CANCELLED.to_string());
             }
-            let agent = match self.agent(&way, follow_redirects) {
+            let mut agent = match self.agent(&way, follow_redirects, streaming) {
                 Ok(a) => a,
                 Err(e) => {
                     errs.push(e);
                     continue;
                 }
             };
-            let mut res = send_pool_once(&agent, method, url, headers, body, stop);
-            for _ in 0..2 {
+            let mut res = call(&agent, stop);
+            for attempt in 0..3 {
                 if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
                     return Err(HTTP_CANCELLED.to_string());
                 }
-                if !matches!(&res, Err((m, _)) if is_stale_msg(m)) { break; }
-                res = send_pool_once(&agent, method, url, headers, body, stop);
+                if !matches!(&res, Err((_, _, true))) { break; }
+                if !sleep_retry_cancellable(retry_backoff(attempt), stop, None) {
+                    return Err(HTTP_CANCELLED.to_string());
+                }
+                self.agents.lock().unwrap_or_else(|e| e.into_inner()).remove(&(way.clone(), follow_redirects, streaming));
+                agent = match self.agent(&way, follow_redirects, streaming) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        res = Err((e, true, false));
+                        break;
+                    }
+                };
+                res = call(&agent, stop);
             }
             match res {
                 Ok(resp) => {
                     *self.good.lock().unwrap_or_else(|e| e.into_inner()) = Some(way);
                     return Ok(resp);
                 }
-                Err((msg, _)) if msg == HTTP_CANCELLED || stop.is_some_and(|s| s.load(Ordering::SeqCst)) => {
+                Err((msg, _, _)) if msg == HTTP_CANCELLED || stop.is_some_and(|s| s.load(Ordering::SeqCst)) => {
                     return Err(HTTP_CANCELLED.to_string());
                 }
-                Err((msg, true)) => {
+                Err((msg, try_next, retryable)) if try_next || (retryable && num_ways > 1) => {
                     errs.push(match &way {
                         Some(p) => format!("{p}: {msg}"),
                         None => msg,
                     });
                 }
-                Err((msg, false)) => return Err(format!("{host}: {msg}")),
+                Err((msg, _, _)) => return Err(format!("{host}: {msg}")),
             }
         }
         Err(format!("{host}: {}", errs.join("; ")))
     }
+
+    pub(crate) fn send(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> std::result::Result<HttpResp, String> {
+        self.send_inner(method, url, headers, body, true)
+    }
+
+    pub(crate) fn send_no_redirect(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> std::result::Result<HttpResp, String> {
+        self.send_inner(method, url, headers, body, false)
+    }
+
+    fn send_inner(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, follow_redirects: bool) -> std::result::Result<HttpResp, String> {
+        self.run_across_ways(url, follow_redirects, false, |agent, stop| {
+            send_pool_once(agent, method, url, headers, body, stop)
+        })
+    }
+
+    pub(crate) fn send_file(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        file_path: &Path,
+        offset: u64,
+        len: u64,
+        follow_redirects: bool,
+    ) -> std::result::Result<HttpResp, String> {
+        self.run_across_ways(url, follow_redirects, true, |agent, stop| {
+            send_file_pool_once(agent, method, url, headers, file_path, offset, len, stop)
+        })
+    }
+
+    pub(crate) fn download_to_file(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        follow_redirects: bool,
+        dest_path: &Path,
+    ) -> std::result::Result<HttpStreamResp, String> {
+        self.run_across_ways(url, follow_redirects, true, |agent, stop| {
+            download_pool_once(agent, method, url, headers, dest_path, stop)
+        })
+    }
+}
+
+struct FileSliceReader<'a> {
+    file: std::fs::File,
+    remaining: u64,
+    stop: Option<&'a AtomicBool>,
+}
+
+impl Read for FileSliceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            return Err(std::io::Error::other(HTTP_CANCELLED));
+        }
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let max = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.file.read(&mut buf[..max])?;
+        if n == 0 && self.remaining > 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "local file truncated while streaming upload",
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn send_file_pool_once(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    file_path: &Path,
+    offset: u64,
+    len: u64,
+    stop: Option<&AtomicBool>,
+) -> std::result::Result<HttpResp, (String, bool, bool)> {
+    if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        return Err((HTTP_CANCELLED.to_string(), false, false));
+    }
+    let m = ureq::http::Method::from_bytes(method.as_bytes())
+        .map_err(|e| (format!("invalid method {method}: {e}"), false, false))?;
+    let mut b = ureq::http::Request::builder().method(m).uri(url);
+    let mut has_len = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") { has_len = true; }
+        b = b.header(*k, *v);
+    }
+    if !has_len {
+        b = b.header("Content-Length", len.to_string());
+    }
+    let mut file = std::fs::File::open(file_path)
+        .map_err(|e| (format!("open upload file {}: {e}", file_path.display()), false, false))?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| (format!("seek upload file {}: {e}", file_path.display()), false, false))?;
+    }
+    let mut reader = FileSliceReader { file, remaining: len, stop };
+    let req = b
+        .body(ureq::SendBody::from_reader(&mut reader))
+        .map_err(|e| (e.to_string(), false, false))?;
+    let mut resp = agent.run(req).map_err(|e| {
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            (HTTP_CANCELLED.to_string(), false, false)
+        } else {
+            let msg = e.to_string();
+            let local_trunc = msg.contains("local file truncated while streaming upload");
+            let retryable = !local_trunc && is_retryable_ureq_err(&e);
+            (msg, !local_trunc && connecting(&e), retryable)
+        }
+    })?;
+    let status = resp.status().as_u16();
+    let resp_headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let etag = resp_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
+        .map(|(_, v)| normalize_etag(v))
+        .filter(|s| !s.is_empty());
+    let body = read_response_body(&mut resp, MAX_HTTP_BODY, &|_| {}, stop, None).map_err(|e| {
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            (HTTP_CANCELLED.to_string(), false, false)
+        } else {
+            let msg = e.to_string();
+            let retryable = is_stale_msg(&msg);
+            (msg, false, retryable)
+        }
+    })?;
+    Ok(HttpResp { status, etag, headers: resp_headers, body })
+}
+
+fn download_pool_once(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    dest_path: &Path,
+    stop: Option<&AtomicBool>,
+) -> std::result::Result<HttpStreamResp, (String, bool, bool)> {
+    if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        return Err((HTTP_CANCELLED.to_string(), false, false));
+    }
+    let m = ureq::http::Method::from_bytes(method.as_bytes())
+        .map_err(|e| (format!("invalid method {method}: {e}"), false, false))?;
+    let mut b = ureq::http::Request::builder().method(m).uri(url);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let req = b.body(()).map_err(|e| (e.to_string(), false, false))?;
+    let mut resp = agent.run(req).map_err(|e| {
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            (HTTP_CANCELLED.to_string(), false, false)
+        } else {
+            let retryable = is_retryable_ureq_err(&e);
+            (e.to_string(), connecting(&e), retryable)
+        }
+    })?;
+    let status = resp.status().as_u16();
+    let resp_headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+
+    if !(200..300).contains(&status) {
+        let error_body = read_response_body(&mut resp, MAX_STREAM_ERR_BODY, &|_| {}, stop, None)
+            .unwrap_or_default();
+        return Ok(HttpStreamResp { status, headers: resp_headers, bytes_written: 0, error_body });
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| (format!("create download dir {}: {e}", parent.display()), false, false))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dest_path)
+        .map_err(|e| (format!("open download file {}: {e}", dest_path.display()), false, false))?;
+    let mut writer = BufWriter::with_capacity(STREAM_BUF_SIZE, file);
+    let mut from = resp.body_mut().with_config().limit(u64::MAX).reader();
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+    let mut written = 0u64;
+    loop {
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            drop(writer);
+            let _ = std::fs::remove_file(dest_path);
+            return Err((HTTP_CANCELLED.to_string(), false, false));
+        }
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                writer.write_all(&buf[..n]).map_err(|e| {
+                    (format!("write download file {}: {e}", dest_path.display()), false, false)
+                })?;
+                written += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                drop(writer);
+                let _ = std::fs::remove_file(dest_path);
+                if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    return Err((HTTP_CANCELLED.to_string(), false, false));
+                }
+                let msg = e.to_string();
+                let retryable = is_stale_msg(&msg)
+                    || matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    );
+                return Err((msg, false, retryable));
+            }
+        }
+    }
+    writer.flush().map_err(|e| (format!("flush download file {}: {e}", dest_path.display()), false, false))?;
+    let has_encoding = resp_headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"));
+    if !has_encoding
+        && method != "HEAD"
+        && !matches!(status, 204 | 304)
+        && let Some(expected_len) = resp_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        && written < expected_len
+    {
+        drop(writer);
+        let _ = std::fs::remove_file(dest_path);
+        return Err((format!("incomplete download body: expected {expected_len} bytes, got {written}"), false, true));
+    }
+    Ok(HttpStreamResp { status, headers: resp_headers, bytes_written: written, error_body: Vec::new() })
 }
 
 struct SliceCounted<'a> {
@@ -485,11 +858,11 @@ fn send_pool_once(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     stop: Option<&AtomicBool>,
-) -> std::result::Result<HttpResp, (String, bool)> {
+) -> std::result::Result<HttpResp, (String, bool, bool)> {
     if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
-        return Err((HTTP_CANCELLED.to_string(), false));
+        return Err((HTTP_CANCELLED.to_string(), false, false));
     }
-    let m = ureq::http::Method::from_bytes(method.as_bytes()).map_err(|e| (format!("invalid method {method}: {e}"), false))?;
+    let m = ureq::http::Method::from_bytes(method.as_bytes()).map_err(|e| (format!("invalid method {method}: {e}"), false, false))?;
     let mut b = ureq::http::Request::builder().method(m).uri(url);
     let mut has_len = false;
     for (k, v) in headers {
@@ -502,19 +875,20 @@ fn send_pool_once(
                 b = b.header("Content-Length", bytes.len().to_string());
             }
             let mut reader = SliceCounted { body: std::io::Cursor::new(bytes), stop };
-            let req = b.body(ureq::SendBody::from_reader(&mut reader)).map_err(|e| (e.to_string(), false))?;
+            let req = b.body(ureq::SendBody::from_reader(&mut reader)).map_err(|e| (e.to_string(), false, false))?;
             agent.run(req)
         }
         None => {
-            let req = b.body(()).map_err(|e| (e.to_string(), false))?;
+            let req = b.body(()).map_err(|e| (e.to_string(), false, false))?;
             agent.run(req)
         }
     };
     let mut resp = call_res.map_err(|e| {
         if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
-            (HTTP_CANCELLED.to_string(), false)
+            (HTTP_CANCELLED.to_string(), false, false)
         } else {
-            (e.to_string(), connecting(&e))
+            let retryable = is_retryable_ureq_err(&e);
+            (e.to_string(), connecting(&e), retryable)
         }
     })?;
     let status = resp.status().as_u16();
@@ -530,9 +904,11 @@ fn send_pool_once(
         .filter(|s| !s.is_empty());
     let body = read_response_body(&mut resp, MAX_HTTP_BODY, &|_| {}, stop, None).map_err(|e| {
         if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
-            (HTTP_CANCELLED.to_string(), false)
+            (HTTP_CANCELLED.to_string(), false, false)
         } else {
-            (e.to_string(), false)
+            let msg = e.to_string();
+            let retryable = is_stale_msg(&msg);
+            (msg, false, retryable)
         }
     })?;
     Ok(HttpResp { status, etag, headers: resp_headers, body })
@@ -610,5 +986,152 @@ mod tests {
         );
         assert_eq!(r2, Err(Error::Offline(PAUSED.into())));
         let _ = srv.join();
+    }
+
+    #[test]
+    fn http_pool_retries_unexpected_eof_and_close_notify_on_fresh_connection() {
+        assert!(is_stale_msg(
+            "io: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
+        ));
+        assert!(is_stale_msg("unexpected EOF"));
+        assert!(is_stale_msg("Connection reset by peer"));
+        assert!(is_stale_msg("broken pipe"));
+        assert!(!is_stale_msg("HTTP 403 Forbidden"));
+
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                if n <= 2 {
+                    drop(stream);
+                } else if n == 3 {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\npartial");
+                    let _ = stream.flush();
+                    drop(stream);
+                } else {
+                    let body = b"recovered-ok";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let pool = HttpPool::new();
+        let resp = pool.send("GET", &format!("http://127.0.0.1:{port}/drive"), &[], None).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"recovered-ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn http_pool_streams_file_slice_upload_and_recovers_truncated_file_download() {
+        let tmp_dir = std::env::temp_dir().join(format!("omn-http-stream-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_path = tmp_dir.join("src.bin");
+        let dst_path = tmp_dir.join("dst.bin");
+        let payload: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src_path, &payload).unwrap();
+
+        let slice_off = 12_345u64;
+        let slice_len = 90_000u64;
+        let expected_slice = payload[slice_off as usize..(slice_off + slice_len) as usize].to_vec();
+
+        let up_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let recv_bg = received.clone();
+        let up_srv = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let Ok((mut stream, _)) = up_listener.accept() else { break };
+                if attempt == 0 {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    drop(stream);
+                    continue;
+                }
+                let mut raw = Vec::new();
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end && raw.len() >= he + content_len {
+                        break;
+                    }
+                }
+                let he = header_end.unwrap();
+                *recv_bg.lock().unwrap() = raw[he..he + content_len].to_vec();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                let _ = stream.flush();
+            }
+        });
+
+        let pool = HttpPool::new();
+        let up_resp = pool
+            .send_file("PUT", &format!("http://127.0.0.1:{up_port}/chunk"), &[], &src_path, slice_off, slice_len, true)
+            .unwrap();
+        assert_eq!(up_resp.status, 200);
+        assert_eq!(*received.lock().unwrap(), expected_slice);
+        let _ = up_srv.join();
+
+        let dl_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let dl_port = dl_listener.local_addr().unwrap().port();
+        let dl_payload = payload.clone();
+        let dl_srv = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let Ok((mut stream, _)) = dl_listener.accept() else { break };
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    dl_payload.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                if attempt == 0 {
+                    let _ = stream.write_all(&dl_payload[..4096]);
+                    let _ = stream.flush();
+                    drop(stream);
+                } else {
+                    let _ = stream.write_all(&dl_payload);
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let dl_resp = pool
+            .download_to_file("GET", &format!("http://127.0.0.1:{dl_port}/blob"), &[], true, &dst_path)
+            .unwrap();
+        assert_eq!(dl_resp.status, 200);
+        assert_eq!(dl_resp.bytes_written, payload.len() as u64);
+        assert_eq!(std::fs::read(&dst_path).unwrap(), payload);
+        let _ = dl_srv.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

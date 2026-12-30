@@ -1,7 +1,8 @@
 use super::oauth::{OAuthAppConfig, OAuthProvider, TokenManager, send_authed};
 use super::storage_sync::{
-    GoogleDriveConfig, HttpPool, HttpResp, RemoteBackend, RemoteObject, SECRET_OAUTH_CLIENT_SECRET, SecretStore,
-    encode_uri_segment, form_encode, format_rfc3339_ms, hex_lower, is_hex_len, md5_hex, normalize_etag, parse_rfc3339_ms, percent_decode,
+    GoogleDriveConfig, HttpPool, HttpResp, HttpStreamResp, RemoteBackend, RemoteDirListing, RemoteObject, SECRET_OAUTH_CLIENT_SECRET,
+    SecretStore, encode_uri_segment, form_encode, format_rfc3339_ms, hex_lower, is_hex_len, md5_file, md5_hex, normalize_etag,
+    parse_rfc3339_ms, percent_decode, should_skip_dir_with,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const DEFAULT_API_BASE: &str = "https://www.googleapis.com";
@@ -182,6 +184,30 @@ impl GoogleDriveClient {
             hdrs[1..=extra.len()].copy_from_slice(extra);
             let slice = &hdrs[..=extra.len()];
             if redirects { self.http.send(method, url, slice, body) } else { self.http.send_no_redirect(method, url, slice, body) }
+        })
+    }
+
+    fn send_file(&self, method: &str, url: &str, extra: &[(&str, &str)], src_path: &Path, offset: u64, len: u64, redirects: bool) -> Result<HttpResp, String> {
+        debug_assert!(extra.len() <= 4);
+        send_authed(&self.tokens, |bearer| {
+            let auth = format!("Bearer {bearer}");
+            let mut hdrs = [("", ""); 5];
+            hdrs[0] = ("Authorization", auth.as_str());
+            hdrs[1..=extra.len()].copy_from_slice(extra);
+            let slice = &hdrs[..=extra.len()];
+            self.http.send_file(method, url, slice, src_path, offset, len, redirects)
+        })
+    }
+
+    fn download_to_file(&self, method: &str, url: &str, extra: &[(&str, &str)], dest_path: &Path) -> Result<HttpStreamResp, String> {
+        debug_assert!(extra.len() <= 4);
+        send_authed(&self.tokens, |bearer| {
+            let auth = format!("Bearer {bearer}");
+            let mut hdrs = [("", ""); 5];
+            hdrs[0] = ("Authorization", auth.as_str());
+            hdrs[1..=extra.len()].copy_from_slice(extra);
+            let slice = &hdrs[..=extra.len()];
+            self.http.download_to_file(method, url, slice, true, dest_path)
         })
     }
 
@@ -527,6 +553,128 @@ impl GoogleDriveClient {
         Ok(objects)
     }
 
+    pub fn list_dirs_shallow(&self, rel_dirs: &[String]) -> Result<HashMap<String, RemoteDirListing>, String> {
+        let mut out: HashMap<String, RemoteDirListing> = HashMap::with_capacity(rel_dirs.len());
+        let mut id_to_dirs: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut query_ids: Vec<String> = Vec::new();
+        let mut queued_ids: HashSet<String> = HashSet::new();
+
+        for orig in rel_dirs {
+            let clean = orig.trim_matches('/').to_string();
+            match self.resolve_folder_path(&clean, false)? {
+                Some(dir_id) => {
+                    if queued_ids.insert(dir_id.clone()) {
+                        query_ids.push(dir_id.clone());
+                    }
+                    id_to_dirs.entry(dir_id).or_default().push((clean, orig.clone()));
+                }
+                None => {
+                    out.insert(orig.clone(), RemoteDirListing { dir_exists: false, files: Vec::new(), subdirs: Vec::new() });
+                }
+            }
+        }
+
+        if query_ids.is_empty() {
+            return Ok(out);
+        }
+
+        let mut dir_files: HashMap<String, HashMap<String, (RemoteObject, Vec<String>)>> = HashMap::new();
+        let mut dir_subdirs: HashMap<String, HashMap<String, (String, u64)>> = HashMap::new();
+        for dirs in id_to_dirs.values() {
+            for (_, orig) in dirs {
+                dir_files.entry(orig.clone()).or_default();
+                dir_subdirs.entry(orig.clone()).or_default();
+            }
+        }
+
+        let mut q = String::new();
+        for batch in query_ids.chunks(PARENT_QUERY_BATCH_SIZE) {
+            q.clear();
+            if batch.len() > 1 { q.push('('); }
+            for (i, pid) in batch.iter().enumerate() {
+                if i > 0 { q.push_str(" or "); }
+                q.push('\'');
+                q.push_str(&escape_q(pid));
+                q.push_str("' in parents");
+            }
+            if batch.len() > 1 { q.push(')'); }
+            q.push_str(" and trashed = false");
+
+            for f in self.fetch_files_by_query(&q)? {
+                if f.id.is_empty() || f.name.is_empty() { continue; }
+                let mtime_ms = f.modified_time.as_deref().and_then(parse_rfc3339_ms);
+                for pid in &f.parents {
+                    let Some(targets) = id_to_dirs.get(pid) else { continue };
+                    for (clean_dir, orig) in targets {
+                        let rel = if clean_dir.is_empty() { f.name.clone() } else { format!("{clean_dir}/{}", f.name) };
+                        if f.mime_type == FOLDER_MIME {
+                            if should_skip_dir_with(&rel, true) { continue; }
+                            let entry = dir_subdirs.entry(orig.clone()).or_default();
+                            let ts = mtime_ms.unwrap_or(0);
+                            match entry.get_mut(&rel) {
+                                Some((cur_id, cur_ts)) => {
+                                    if ts > *cur_ts || (ts == *cur_ts && f.id < *cur_id) {
+                                        *cur_id = f.id.clone();
+                                        *cur_ts = ts;
+                                    }
+                                }
+                                None => {
+                                    entry.insert(rel, (f.id.clone(), ts));
+                                }
+                            }
+                        } else if !f.mime_type.starts_with(GOOGLE_APPS_MIME_PREFIX) {
+                            let size = f.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                            let obj = RemoteObject { key: rel.clone(), etag: drive_etag(&f, size), size, mtime_ms };
+                            let files_map = dir_files.entry(orig.clone()).or_default();
+                            match files_map.get_mut(&rel) {
+                                Some((cur, ids)) => {
+                                    if mtime_ms.unwrap_or(0) >= cur.mtime_ms.unwrap_or(0) {
+                                        *cur = obj;
+                                        if let Some(pos) = ids.iter().position(|id| id == &f.id) { ids.remove(pos); }
+                                        ids.insert(0, f.id.clone());
+                                    } else if !ids.contains(&f.id) {
+                                        ids.push(f.id.clone());
+                                    }
+                                }
+                                None => {
+                                    files_map.insert(rel, (obj, vec![f.id.clone()]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut guard = self.cache();
+        for dirs in id_to_dirs.values() {
+            for (clean_dir, orig) in dirs {
+                guard.file_ids.retain(|k, _| {
+                    let parent = k.rsplit_once('/').map_or("", |(p, _)| p);
+                    parent != clean_dir.as_str()
+                });
+                let mut files: Vec<RemoteObject> = Vec::new();
+                if let Some(fmap) = dir_files.remove(orig) {
+                    for (rel, (obj, fids)) in fmap {
+                        guard.file_ids.insert(rel, fids);
+                        files.push(obj);
+                    }
+                }
+                files.sort_by(|a, b| a.key.cmp(&b.key));
+                let mut subdirs: Vec<String> = Vec::new();
+                if let Some(smap) = dir_subdirs.remove(orig) {
+                    for (rel, (fid, _)) in smap {
+                        guard.folder_ids.insert(rel.clone(), fid);
+                        subdirs.push(rel);
+                    }
+                }
+                subdirs.sort();
+                out.insert(orig.clone(), RemoteDirListing { dir_exists: true, files, subdirs });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> {
         let clean = require_clean_rel(rel_path)?;
         let Some(file_id) = self.resolve_file_id(clean, true)? else {
@@ -544,8 +692,158 @@ impl GoogleDriveClient {
         Err(drive_error(&format!("Google Drive download '{clean}' failed"), resp.status, &resp.body))
     }
 
+    pub fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        let clean = require_clean_rel(rel_path)?;
+        let Some(file_id) = self.resolve_file_id(clean, true)? else {
+            return Err(format!("Google Drive download '{clean}' failed (HTTP 404): file not found"));
+        };
+        let resp = self.download_to_file("GET", &self.file_url(&file_id, &[("alt", "media")]), &[], dest_path)?;
+        if resp.status == 200 { return Ok(resp.bytes_written); }
+        if resp.status == 404 {
+            self.cache().file_ids.remove(clean);
+            if let Some(fresh_id) = self.resolve_file_id(clean, false)? && fresh_id != file_id {
+                let retry = self.download_to_file("GET", &self.file_url(&fresh_id, &[("alt", "media")]), &[], dest_path)?;
+                return if retry.status == 200 {
+                    Ok(retry.bytes_written)
+                } else {
+                    Err(drive_error(&format!("Google Drive download '{clean}' failed"), retry.status, &retry.error_body))
+                };
+            }
+        }
+        Err(drive_error(&format!("Google Drive download '{clean}' failed"), resp.status, &resp.error_body))
+    }
+
     pub fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
         self.put_object_with_mtime(rel_path, bytes, None)
+    }
+
+    pub fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        let clean = require_clean_rel(rel_path)?;
+        let total_len = std::fs::metadata(src_path)
+            .map_err(|e| format!("stat upload file {}: {e}", src_path.display()))?
+            .len();
+        if total_len <= SIMPLE_UPLOAD_LIMIT as u64 {
+            let bytes = std::fs::read(src_path)
+                .map_err(|e| format!("read upload file {}: {e}", src_path.display()))?;
+            return self.put_object_with_mtime(clean, &bytes, mtime_ms);
+        }
+        let (parent_dir, name) = clean.rsplit_once('/').unwrap_or(("", clean));
+        let parent_id = self.resolve_folder_path(parent_dir, true)?.ok_or_else(|| "Google Drive root folder could not be resolved".to_string())?;
+        let cached_id = self.cache().file_ids.get(clean).and_then(|v| v.first()).cloned();
+        let existing_id = match cached_id {
+            Some(id) => Some(id),
+            None => {
+                let ids: Vec<String> = self.find_children(&parent_id, name, false)?.into_iter().map(|f| f.id).collect();
+                let first = ids.first().cloned();
+                if !ids.is_empty() {
+                    self.cache().file_ids.insert(clean.to_string(), ids);
+                }
+                first
+            }
+        };
+        let uploaded = match existing_id {
+            Some(ref fid) => match self.upload_file_resumable(Some(fid), &parent_id, name, src_path, total_len, mtime_ms) {
+                Ok(f) => f,
+                Err(UploadErr::NotFound) => {
+                    self.cache().file_ids.remove(clean);
+                    let fresh_ids: Vec<String> = self
+                        .find_children(&parent_id, name, false)?
+                        .into_iter()
+                        .map(|f| f.id)
+                        .filter(|id| id != fid)
+                        .collect();
+                    let next_id = fresh_ids.first().cloned();
+                    if !fresh_ids.is_empty() {
+                        self.cache().file_ids.insert(clean.to_string(), fresh_ids);
+                    }
+                    self.upload_file_resumable(next_id.as_deref(), &parent_id, name, src_path, total_len, mtime_ms)
+                        .map_err(UploadErr::into_string)?
+                }
+                Err(e) => return Err(e.into_string()),
+            },
+            None => self.upload_file_resumable(None, &parent_id, name, src_path, total_len, mtime_ms).map_err(UploadErr::into_string)?,
+        };
+        if let Some(ref md5) = uploaded.md5_checksum {
+            let norm = normalize_etag(md5);
+            if is_hex_len(&norm, 32) {
+                let (expected, _, _) = md5_file(src_path)
+                    .map_err(|e| format!("hash upload file {}: {e}", src_path.display()))?;
+                if !norm.eq_ignore_ascii_case(&expected) {
+                    return Err(format!(
+                        "Google Drive upload '{clean}' integrity check failed: remote MD5 {norm} != expected {expected}"
+                    ));
+                }
+            }
+        }
+        if let Some(sz) = uploaded.size.as_deref().and_then(|s| s.trim().parse::<u64>().ok())
+            && sz != total_len
+        {
+            return Err(format!(
+                "Google Drive upload '{clean}' integrity check failed: remote size {sz} != expected {total_len}"
+            ));
+        }
+        if !uploaded.id.is_empty() {
+            let mut guard = self.cache();
+            let entry = guard.file_ids.entry(clean.to_string()).or_default();
+            if let Some(pos) = entry.iter().position(|id| id == &uploaded.id) {
+                entry.remove(pos);
+            }
+            entry.insert(0, uploaded.id.clone());
+        }
+        Ok(drive_etag_opt(&uploaded))
+    }
+
+    fn upload_file_resumable(
+        &self,
+        existing_id: Option<&str>,
+        parent_id: &str,
+        name: &str,
+        src_path: &Path,
+        total_len: u64,
+        mtime_ms: Option<u64>,
+    ) -> Result<DriveFile, UploadErr> {
+        let mut meta = serde_json::Map::with_capacity(3);
+        meta.insert("name".into(), serde_json::Value::String(name.into()));
+        if existing_id.is_none() { meta.insert("parents".into(), serde_json::json!([parent_id])); }
+        if let Some(ms) = mtime_ms { meta.insert("modifiedTime".into(), serde_json::Value::String(format_rfc3339_ms(ms))); }
+        let meta_json = serde_json::to_string(&serde_json::Value::Object(meta))
+            .map_err(|e| UploadErr::Other(format!("serialize Google Drive metadata: {e}")))?;
+
+        let (method, init_url) = self.upload_target(existing_id, "resumable");
+        let total_str = total_len.to_string();
+        let init_resp = self.send(
+            method,
+            &init_url,
+            &[JSON_CT, ("X-Upload-Content-Type", "application/octet-stream"), ("X-Upload-Content-Length", total_str.as_str())],
+            Some(meta_json.as_bytes()),
+            true,
+        ).map_err(UploadErr::Other)?;
+        if init_resp.status == 404 && existing_id.is_some() { return Err(UploadErr::NotFound); }
+        if !(200..300).contains(&init_resp.status) {
+            return Err(UploadErr::Other(drive_error(&format!("Google Drive start resumable upload '{name}' failed"), init_resp.status, &init_resp.body)));
+        }
+        let session_uri = init_resp.header("location").map(str::trim).filter(|s| !s.is_empty())
+            .ok_or_else(|| UploadErr::Other("Google Drive resumable upload missing Location header".to_string()))?.to_string();
+
+        let chunk_sz = RESUMABLE_CHUNK_SIZE as u64;
+        let mut offset = 0u64;
+        while offset < total_len {
+            let end_excl = (offset + chunk_sz).min(total_len);
+            let chunk_len = end_excl - offset;
+            let range = format!("bytes {offset}-{}/{total_len}", end_excl - 1);
+            let resp = self.send_file(
+                "PUT",
+                &session_uri,
+                &[("Content-Type", "application/octet-stream"), ("Content-Range", range.as_str())],
+                src_path,
+                offset,
+                chunk_len,
+                false,
+            ).map_err(UploadErr::Other)?;
+            if resp.status == 308 && end_excl < total_len { offset = end_excl; continue; }
+            return parse_upload_resp(&resp, false, &format!("Google Drive resumable chunk upload '{name}' failed"));
+        }
+        Err(UploadErr::Other(format!("Google Drive resumable upload '{name}' ended without confirmation")))
     }
 
     pub fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
@@ -720,9 +1018,29 @@ impl GoogleDriveClient {
 impl RemoteBackend for GoogleDriveClient {
     fn test_connection(&self) -> Result<(), String> { GoogleDriveClient::test_connection(self) }
     fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { GoogleDriveClient::list_objects(self) }
+    fn supports_shallow_dir_listing(&self) -> bool { !self.config.use_app_data }
+    fn list_dir_shallow(&self, rel_dir: &str) -> Option<Result<RemoteDirListing, String>> {
+        if self.config.use_app_data {
+            return None;
+        }
+        let key = rel_dir.trim_matches('/').to_string();
+        Some(GoogleDriveClient::list_dirs_shallow(self, std::slice::from_ref(&key)).map(|mut m| m.remove(&key).unwrap_or_default()))
+    }
+    fn list_dirs_shallow(&self, rel_dirs: &[String]) -> Option<Result<HashMap<String, RemoteDirListing>, String>> {
+        if self.config.use_app_data {
+            return None;
+        }
+        Some(GoogleDriveClient::list_dirs_shallow(self, rel_dirs))
+    }
     fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> { GoogleDriveClient::get_object(self, rel_path) }
+    fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        GoogleDriveClient::get_object_to_file(self, rel_path, dest_path)
+    }
     fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> { GoogleDriveClient::put_object(self, rel_path, bytes) }
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { GoogleDriveClient::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
+    fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        GoogleDriveClient::put_object_from_file(self, rel_path, src_path, mtime_ms)
+    }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { GoogleDriveClient::delete_object(self, rel_path) }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { GoogleDriveClient::head_mtime(self, rel_path) }
     fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], _local_sha256: &str) -> Option<bool> {
@@ -732,6 +1050,19 @@ impl RemoteBackend for GoogleDriveClient {
         let etag = normalize_etag(&obj.etag);
         if is_hex_len(&etag, 32) {
             return Some(etag.eq_ignore_ascii_case(&md5_hex(local_bytes)));
+        }
+        None
+    }
+    fn remote_content_matches_file(&self, obj: &RemoteObject, local_path: &Path, local_size: u64, _local_sha256: &str) -> Option<bool> {
+        if obj.size != local_size {
+            return Some(false);
+        }
+        let etag = normalize_etag(&obj.etag);
+        if is_hex_len(&etag, 32)
+            && let Ok((local_md5, _, sz)) = md5_file(local_path)
+            && sz == local_size
+        {
+            return Some(etag.eq_ignore_ascii_case(&local_md5));
         }
         None
     }
@@ -1154,5 +1485,126 @@ mod tests {
         let mut del = deleted.lock().unwrap().clone();
         del.sort();
         assert_eq!(del, vec!["f-new".to_string(), "f-old".to_string()]);
+    }
+
+    #[test]
+    fn list_dirs_shallow_batches_parents_populates_cache_and_marks_missing_dirs() {
+        let queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let q_bg = queries.clone();
+        let server = MockServer::start(move |req| {
+            let dq = percent_decode(&req.query().replace('+', " "));
+            if req.method == "GET" && req.path() == "/drive/v3/files" {
+                q_bg.lock().unwrap().push(dq.clone());
+                if dq.contains("'root' in parents") && dq.contains("OhMyNotes") {
+                    return MockResp::json(200, r#"{"files":[{"id":"root-omn","name":"OhMyNotes","mimeType":"application/vnd.google-apps.folder"}]}"#);
+                }
+                if dq.contains("'root-omn' in parents") && dq.contains("name = 'missing-sub'") {
+                    return MockResp::json(200, r#"{"files":[]}"#);
+                }
+                if dq.contains("'root-omn' in parents") {
+                    return MockResp::json(
+                        200,
+                        r#"{"files":[
+                            {"id":"f-root","name":"index.md","mimeType":"text/markdown","size":"5","modifiedTime":"2026-12-16T10:00:00Z","md5Checksum":"11111111111111111111111111111111","parents":["root-omn"]},
+                            {"id":"d-work","name":"work","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]},
+                            {"id":"d-life","name":"life","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}
+                        ]}"#,
+                    );
+                }
+                if dq.contains("'d-work' in parents") && dq.contains("'d-life' in parents") {
+                    return MockResp::json(
+                        200,
+                        r#"{"files":[
+                            {"id":"f-w1","name":"a.md","mimeType":"text/markdown","size":"3","modifiedTime":"2026-12-16T11:00:00Z","md5Checksum":"22222222222222222222222222222222","parents":["d-work"]},
+                            {"id":"f-l1","name":"b.md","mimeType":"text/markdown","size":"4","modifiedTime":"2026-12-16T12:00:00Z","md5Checksum":"33333333333333333333333333333333","parents":["d-life"]}
+                        ]}"#,
+                    );
+                }
+                return MockResp::json(200, r#"{"files":[]}"#);
+            }
+            MockResp::json(404, "{}")
+        });
+
+        let client = test_client("gd-shallow", GoogleDriveConfig { client_id: "cid".into(), ..Default::default() }, "tok-ok", &server);
+        assert!(client.supports_shallow_dir_listing());
+
+        let root_listing = client.list_dir_shallow("").unwrap().unwrap();
+        assert!(root_listing.dir_exists);
+        assert_eq!(root_listing.files.len(), 1);
+        assert_eq!(root_listing.files[0].key, "index.md");
+        assert_eq!(root_listing.subdirs, vec!["life".to_string(), "work".to_string()]);
+
+        let before = queries.lock().unwrap().len();
+        let batch = client
+            .list_dirs_shallow(&["work".into(), "life".into(), "missing-sub".into()])
+            .unwrap();
+        assert!(batch["work"].dir_exists && batch["work"].files[0].key == "work/a.md");
+        assert!(batch["life"].dir_exists && batch["life"].files[0].key == "life/b.md");
+        assert!(!batch["missing-sub"].dir_exists && batch["missing-sub"].files.is_empty());
+        assert_eq!(queries.lock().unwrap().len() - before, 2);
+    }
+
+    #[test]
+    fn gdrive_file_resumable_upload_and_streaming_download_round_trip() {
+        let assembled = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let chunk_count = Arc::new(AtomicUsize::new(0));
+        let (a_bg, c_bg) = (assembled.clone(), chunk_count.clone());
+        let port_cell: Arc<Mutex<u16>> = Arc::new(Mutex::new(0));
+        let p_bg = port_cell.clone();
+        let server = MockServer::start(move |req| {
+            let dq = percent_decode(&req.query().replace('+', " "));
+            match (req.method.as_str(), req.path()) {
+                ("GET", "/drive/v3/files") if dq.contains("'root' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"root-omn","name":"OhMyNotes","mimeType":"application/vnd.google-apps.folder"}]}"#)
+                }
+                ("GET", "/drive/v3/files") => MockResp::json(200, r#"{"files":[]}"#),
+                ("POST", "/upload/drive/v3/files") if dq.contains("uploadType=resumable") => {
+                    let port = *p_bg.lock().unwrap();
+                    MockResp::empty(200).with_header("Location", format!("http://127.0.0.1:{port}/resumable/sess-1"))
+                }
+                ("PUT", "/resumable/sess-1") => {
+                    let n = c_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut buf = a_bg.lock().unwrap();
+                    buf.extend_from_slice(&req.body);
+                    let total = req
+                        .header("content-range")
+                        .and_then(|v| v.rsplit_once('/'))
+                        .and_then(|(_, t)| t.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() < total {
+                        MockResp::empty(308)
+                    } else {
+                        let md5 = md5_hex(&buf);
+                        let sz = buf.len();
+                        let json = format!(r#"{{"id":"f-big","size":"{sz}","md5Checksum":"{md5}"}}"#);
+                        assert!(n >= 2);
+                        MockResp::json(200, json)
+                    }
+                }
+                ("GET", "/drive/v3/files/f-big") if dq.contains("alt=media") => {
+                    MockResp::bytes(200, a_bg.lock().unwrap().clone())
+                }
+                _ => MockResp::json(404, "{}"),
+            }
+        });
+        *port_cell.lock().unwrap() = server.port;
+
+        let client = test_client("gd-big", GoogleDriveConfig { client_id: "cid".into(), ..Default::default() }, "tok-ok", &server);
+        let dir = std::env::temp_dir().join(format!("omn-gd-big-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("video.bin");
+        let dst = dir.join("video-dl.bin");
+        let payload: Vec<u8> = (0..(5 * 1024 * 1024 + 123_456)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+
+        let etag = client.put_object_from_file("video.bin", &src, None).unwrap();
+        assert_eq!(etag.as_deref(), Some(md5_hex(&payload).as_str()));
+        assert_eq!(chunk_count.load(Ordering::SeqCst), 2);
+        assert_eq!(assembled.lock().unwrap().len(), payload.len());
+
+        let dl_sz = client.get_object_to_file("video.bin", &dst).unwrap();
+        assert_eq!(dl_sz, payload.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

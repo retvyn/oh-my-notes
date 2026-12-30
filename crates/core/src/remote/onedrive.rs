@@ -1,9 +1,12 @@
 use super::oauth::{OAuthAppConfig, OAuthProvider, TokenManager, retry_transient, send_authed};
 use super::storage_sync::{
-    HttpPool, OneDriveConfig, RemoteBackend, RemoteObject, SecretStore, encode_uri_path, format_rfc3339_ms, is_hex_len, normalize_etag, parse_rfc3339_ms, sha1_hex, sha256_hex,
+    HttpPool, OneDriveConfig, RemoteBackend, RemoteDirListing, RemoteObject, SecretStore, encode_uri_path,
+    format_rfc3339_ms, is_hex_len, normalize_etag, parse_rfc3339_ms, quickxorhash_bytes, quickxorhash_file,
+    sha1_file, sha1_hex, sha256_file, sha256_hex, should_skip_dir_with,
 };
 use serde::Deserialize;
 use std::collections::{HashSet, VecDeque};
+use std::path::Path;
 
 const DEFAULT_GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 const SIMPLE_UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
@@ -164,6 +167,66 @@ impl OneDriveClient {
         Ok(())
     }
 
+    pub fn list_dir_shallow(&self, rel_dir: &str) -> Result<RemoteDirListing, String> {
+        let dir = rel_dir.trim_matches('/');
+        let mut files: Vec<RemoteObject> = Vec::new();
+        let mut subdirs: Vec<String> = Vec::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut seen_dirs: HashSet<String> = HashSet::new();
+        let mut next_url = Some(format!(
+            "{}?$select=id,name,size,eTag,cTag,file,folder,fileSystemInfo,lastModifiedDateTime&$top=200",
+            self.item_action_url(dir, "children")
+        ));
+        let mut seen_links: HashSet<String> = HashSet::new();
+        while let Some(url) = next_url.take() {
+            let resp = send_authed(&self.tokens, |bearer| {
+                let auth = format!("Bearer {bearer}");
+                self.http.send("GET", &url, &[("Authorization", auth.as_str())], None)
+            })?;
+            if resp.status == 404 {
+                return Ok(RemoteDirListing { dir_exists: false, files: Vec::new(), subdirs: Vec::new() });
+            }
+            if resp.status != 200 {
+                return Err(onedrive_error(&format!("OneDrive list '{dir}' failed"), resp.status, &resp.body));
+            }
+            let page: ChildrenResp = serde_json::from_slice(&resp.body)
+                .map_err(|e| format!("parse OneDrive children response: {e}"))?;
+            for item in page.value {
+                if item.deleted.is_some() || item.name.is_empty() {
+                    continue;
+                }
+                let rel = if dir.is_empty() {
+                    item.name.clone()
+                } else {
+                    format!("{dir}/{}", item.name)
+                };
+                if item.folder.is_some() {
+                    if !should_skip_dir_with(&rel, true) && seen_dirs.insert(rel.clone()) {
+                        subdirs.push(rel);
+                    }
+                } else if item.file.is_some() && seen_files.insert(rel.clone()) {
+                    let size = item.size.unwrap_or(0);
+                    let mtime_ms = item_mtime_ms(&item);
+                    let etag = item_etag(&item, size);
+                    files.push(RemoteObject {
+                        key: rel,
+                        etag,
+                        size,
+                        mtime_ms,
+                    });
+                }
+            }
+            if let Some(link) = page.next_link.filter(|s| !s.is_empty())
+                && seen_links.insert(link.clone())
+            {
+                next_url = Some(link);
+            }
+        }
+        files.sort_by(|a, b| a.key.cmp(&b.key));
+        subdirs.sort();
+        Ok(RemoteDirListing { dir_exists: true, files, subdirs })
+    }
+
     pub fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
         let mut objects: Vec<RemoteObject> = Vec::new();
         let mut queue: VecDeque<String> = VecDeque::new();
@@ -174,53 +237,21 @@ impl OneDriveClient {
         visited.insert(String::new());
 
         while let Some(dir) = queue.pop_front() {
-            let mut next_url = Some(format!(
-                "{}?$select=id,name,size,eTag,cTag,file,folder,fileSystemInfo,lastModifiedDateTime&$top=200",
-                self.item_action_url(&dir, "children")
-            ));
-            let mut seen_links: HashSet<String> = HashSet::new();
-            while let Some(url) = next_url.take() {
-                let resp = send_authed(&self.tokens, |bearer| {
-                    let auth = format!("Bearer {bearer}");
-                    self.http.send("GET", &url, &[("Authorization", auth.as_str())], None)
-                })?;
-                if resp.status == 404 && dir.is_empty() {
+            let listing = self.list_dir_shallow(&dir)?;
+            if !listing.dir_exists {
+                if dir.is_empty() {
                     return Ok(Vec::new());
                 }
-                if resp.status != 200 {
-                    return Err(onedrive_error(&format!("OneDrive list '{dir}' failed"), resp.status, &resp.body));
+                continue;
+            }
+            for sub in listing.subdirs {
+                if visited.insert(sub.clone()) {
+                    queue.push_back(sub);
                 }
-                let page: ChildrenResp = serde_json::from_slice(&resp.body)
-                    .map_err(|e| format!("parse OneDrive children response: {e}"))?;
-                for item in page.value {
-                    if item.deleted.is_some() || item.name.is_empty() {
-                        continue;
-                    }
-                    let rel = if dir.is_empty() {
-                        item.name.clone()
-                    } else {
-                        format!("{dir}/{}", item.name)
-                    };
-                    if item.folder.is_some() {
-                        if visited.insert(rel.clone()) {
-                            queue.push_back(rel);
-                        }
-                    } else if item.file.is_some() && seen_keys.insert(rel.clone()) {
-                        let size = item.size.unwrap_or(0);
-                        let mtime_ms = item_mtime_ms(&item);
-                        let etag = item_etag(&item, size);
-                        objects.push(RemoteObject {
-                            key: rel,
-                            etag,
-                            size,
-                            mtime_ms,
-                        });
-                    }
-                }
-                if let Some(link) = page.next_link.filter(|s| !s.is_empty())
-                    && seen_links.insert(link.clone())
-                {
-                    next_url = Some(link);
+            }
+            for obj in listing.files {
+                if seen_keys.insert(obj.key.clone()) {
+                    objects.push(obj);
                 }
             }
         }
@@ -257,8 +288,128 @@ impl OneDriveClient {
         Err(onedrive_error(&format!("OneDrive download '{clean}' failed"), resp.status, &resp.body))
     }
 
+    pub fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        let clean = rel_path.trim_start_matches('/');
+        if clean.is_empty() {
+            return Err("OneDrive path must not be empty".to_string());
+        }
+        let url = self.item_action_url(clean, "content");
+        let resp = send_authed(&self.tokens, |bearer| {
+            let auth = format!("Bearer {bearer}");
+            self.http.download_to_file("GET", &url, &[("Authorization", auth.as_str())], false, dest_path)
+        })?;
+        if resp.status == 200 {
+            return Ok(resp.bytes_written);
+        }
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            let loc = resp
+                .header("location")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("OneDrive download '{clean}' redirect missing Location header"))?;
+            let dl = retry_transient(|| self.http.download_to_file("GET", loc, &[], true, dest_path))?;
+            if dl.status == 200 {
+                return Ok(dl.bytes_written);
+            }
+            return Err(onedrive_error(&format!("OneDrive blob download '{clean}' failed"), dl.status, &dl.error_body));
+        }
+        Err(onedrive_error(&format!("OneDrive download '{clean}' failed"), resp.status, &resp.error_body))
+    }
+
     pub fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
         self.put_object_with_mtime(rel_path, bytes, None)
+    }
+
+    pub fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        let clean = rel_path.trim_start_matches('/');
+        if clean.is_empty() {
+            return Err("OneDrive path must not be empty".to_string());
+        }
+        let total = std::fs::metadata(src_path)
+            .map_err(|e| format!("stat upload file {}: {e}", src_path.display()))?
+            .len();
+        if total <= SIMPLE_UPLOAD_LIMIT as u64 {
+            let bytes = std::fs::read(src_path)
+                .map_err(|e| format!("read upload file {}: {e}", src_path.display()))?;
+            return self.put_simple(clean, &bytes, mtime_ms);
+        }
+        self.put_upload_session_file(clean, src_path, total, mtime_ms)
+    }
+
+    fn put_upload_session_file(&self, clean: &str, src_path: &Path, total: u64, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        let url = self.item_action_url(clean, "createUploadSession");
+        let mut item_obj = serde_json::Map::new();
+        item_obj.insert(
+            "@microsoft.graph.conflictBehavior".to_string(),
+            serde_json::Value::String("replace".to_string()),
+        );
+        if let Some(ms) = mtime_ms {
+            item_obj.insert(
+                "fileSystemInfo".to_string(),
+                serde_json::json!({ "lastModifiedDateTime": format_rfc3339_ms(ms) }),
+            );
+        }
+        let req_body = serde_json::to_vec(&serde_json::json!({ "item": serde_json::Value::Object(item_obj) }))
+            .map_err(|e| format!("serialize OneDrive upload session request: {e}"))?;
+        let init_resp = send_authed(&self.tokens, |bearer| {
+            let auth = format!("Bearer {bearer}");
+            self.http.send(
+                "POST",
+                &url,
+                &[
+                    ("Authorization", auth.as_str()),
+                    ("Content-Type", "application/json"),
+                ],
+                Some(&req_body),
+            )
+        })?;
+        if !(200..300).contains(&init_resp.status) {
+            return Err(onedrive_error(&format!("OneDrive createUploadSession '{clean}' failed"), init_resp.status, &init_resp.body));
+        }
+        let session: UploadSessionResp = serde_json::from_slice(&init_resp.body)
+            .map_err(|e| format!("parse OneDrive upload session response: {e}"))?;
+        let upload_url = session.upload_url.trim();
+        if upload_url.is_empty() {
+            return Err("OneDrive createUploadSession response missing uploadUrl".to_string());
+        }
+
+        let chunk_sz = UPLOAD_CHUNK_SIZE as u64;
+        let mut offset = 0u64;
+        while offset < total {
+            let end_excl = (offset + chunk_sz).min(total);
+            let chunk_len = end_excl - offset;
+            let range = format!("bytes {offset}-{}/{total}", end_excl - 1);
+            let resp = retry_transient(|| {
+                self.http.send_file(
+                    "PUT",
+                    upload_url,
+                    &[
+                        ("Content-Type", "application/octet-stream"),
+                        ("Content-Range", range.as_str()),
+                    ],
+                    src_path,
+                    offset,
+                    chunk_len,
+                    true,
+                )
+            })?;
+            if resp.status == 202 && end_excl < total {
+                offset = end_excl;
+                continue;
+            }
+            if (200..300).contains(&resp.status) {
+                let parsed_item = serde_json::from_slice::<DriveItem>(&resp.body).ok();
+                if let Some(ref item) = parsed_item {
+                    verify_onedrive_item_file(clean, item, src_path, total)?;
+                }
+                let etag = parsed_item
+                    .and_then(|item| item_etag_opt(&item))
+                    .or(resp.etag);
+                return Ok(etag);
+            }
+            return Err(onedrive_error(&format!("OneDrive chunk upload '{clean}' failed"), resp.status, &resp.body));
+        }
+        Err(format!("OneDrive upload session '{clean}' ended without completion"))
     }
 
     pub fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
@@ -444,9 +595,19 @@ impl OneDriveClient {
 impl RemoteBackend for OneDriveClient {
     fn test_connection(&self) -> Result<(), String> { OneDriveClient::test_connection(self) }
     fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { OneDriveClient::list_objects(self) }
+    fn supports_shallow_dir_listing(&self) -> bool { true }
+    fn list_dir_shallow(&self, rel_dir: &str) -> Option<Result<RemoteDirListing, String>> {
+        Some(OneDriveClient::list_dir_shallow(self, rel_dir))
+    }
     fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> { OneDriveClient::get_object(self, rel_path) }
+    fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        OneDriveClient::get_object_to_file(self, rel_path, dest_path)
+    }
     fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> { OneDriveClient::put_object(self, rel_path, bytes) }
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { OneDriveClient::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
+    fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        OneDriveClient::put_object_from_file(self, rel_path, src_path, mtime_ms)
+    }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { OneDriveClient::delete_object(self, rel_path) }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { OneDriveClient::head_mtime(self, rel_path) }
     fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], local_sha256: &str) -> Option<bool> {
@@ -460,8 +621,84 @@ impl RemoteBackend for OneDriveClient {
         if is_hex_len(&etag, 40) {
             return Some(etag.eq_ignore_ascii_case(&sha1_hex(local_bytes)));
         }
+        if is_quickxor_hash(&etag) {
+            return Some(etag == quickxorhash_bytes(local_bytes));
+        }
         None
     }
+    fn remote_content_matches_file(&self, obj: &RemoteObject, local_path: &Path, local_size: u64, local_sha256: &str) -> Option<bool> {
+        if obj.size != local_size {
+            return Some(false);
+        }
+        let etag = normalize_etag(&obj.etag);
+        if is_hex_len(&etag, 64) {
+            return Some(etag.eq_ignore_ascii_case(local_sha256));
+        }
+        if is_hex_len(&etag, 40)
+            && let Ok((local_sha1, sz)) = sha1_file(local_path)
+            && sz == local_size
+        {
+            return Some(etag.eq_ignore_ascii_case(&local_sha1));
+        }
+        if is_quickxor_hash(&etag)
+            && let Ok((local_qxh, sz)) = quickxorhash_file(local_path)
+            && sz == local_size
+        {
+            return Some(etag == local_qxh);
+        }
+        None
+    }
+}
+
+fn is_quickxor_hash(s: &str) -> bool {
+    s.len() == 28 && s.ends_with('=') && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+fn verify_onedrive_item_file(clean: &str, item: &DriveItem, src_path: &Path, total: u64) -> Result<(), String> {
+    if let Some(sz) = item.size && sz != total {
+        return Err(format!(
+            "OneDrive upload '{clean}' integrity check failed: remote size {sz} != expected {total}"
+        ));
+    }
+    if let Some(hashes) = item.file.as_ref().and_then(|f| f.hashes.as_ref()) {
+        if let Some(ref qxh) = hashes.quick_xor_hash {
+            let norm = normalize_etag(qxh);
+            if is_quickxor_hash(&norm) {
+                let (expected, _) = quickxorhash_file(src_path)
+                    .map_err(|e| format!("hash upload file {}: {e}", src_path.display()))?;
+                if norm != expected {
+                    return Err(format!(
+                        "OneDrive upload '{clean}' integrity check failed: remote quickXorHash {norm} != expected {expected}"
+                    ));
+                }
+            }
+        }
+        if let Some(ref sha256) = hashes.sha256_hash {
+            let norm = normalize_etag(sha256);
+            if is_hex_len(&norm, 64) {
+                let (expected, _) = sha256_file(src_path)
+                    .map_err(|e| format!("hash upload file {}: {e}", src_path.display()))?;
+                if !norm.eq_ignore_ascii_case(&expected) {
+                    return Err(format!(
+                        "OneDrive upload '{clean}' integrity check failed: remote SHA256 {norm} != expected {expected}"
+                    ));
+                }
+            }
+        }
+        if let Some(ref sha1) = hashes.sha1_hash {
+            let norm = normalize_etag(sha1);
+            if is_hex_len(&norm, 40) {
+                let (expected, _) = sha1_file(src_path)
+                    .map_err(|e| format!("hash upload file {}: {e}", src_path.display()))?;
+                if !norm.eq_ignore_ascii_case(&expected) {
+                    return Err(format!(
+                        "OneDrive upload '{clean}' integrity check failed: remote SHA1 {norm} != expected {expected}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_onedrive_item(clean: &str, item: &DriveItem, bytes: &[u8]) -> Result<(), String> {

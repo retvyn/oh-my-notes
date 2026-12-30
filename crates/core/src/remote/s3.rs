@@ -1,5 +1,7 @@
 use super::storage_sync::{
-    HttpPool, RemoteBackend, RemoteObject, encode_uri_path, encode_uri_segment, hex_lower, is_hex_len, md5_bytes, md5_hex, normalize_etag, parse_http_date_ms, parse_rfc3339_ms, parse_url_origin, sha256_hex, utc_parts,
+    HttpPool, HttpStreamResp, RemoteBackend, RemoteObject, encode_uri_path, encode_uri_segment, hex_lower, is_hex_len,
+    md5_bytes, md5_file, md5_hex, normalize_etag, parse_http_date_ms, parse_rfc3339_ms, parse_url_origin,
+    s3_multipart_etag_file, sha256_and_md5_file_range, sha256_hex, utc_parts,
 };
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -8,6 +10,11 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashSet;
+use std::path::Path;
+
+const MULTIPART_THRESHOLD: u64 = 32 * 1024 * 1024;
+const MULTIPART_PART_SIZE: u64 = 8 * 1024 * 1024;
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -140,7 +147,6 @@ impl S3Client {
     ) -> Result<super::storage_sync::HttpResp, String> {
         let host = self.host();
         let payload = body.unwrap_or(&[]);
-        let now = crate::time::now();
         let signed_extras: Vec<(&str, &str)> = extra_headers
             .iter()
             .copied()
@@ -149,31 +155,112 @@ impl S3Client {
                 lk.starts_with("x-amz-") || lk == "content-md5"
             })
             .collect();
-        let sig = sign_v4_with_headers(
-            method,
-            &host,
-            canonical_uri,
-            query,
-            payload,
-            &signed_extras,
-            self.config.access_key.trim(),
-            self.config.secret_key.trim(),
-            &self.region,
-            now,
-        );
-        let url = if sig.canonical_query.is_empty() {
-            format!("{}://{host}{canonical_uri}", self.scheme)
-        } else {
-            format!("{}://{host}{canonical_uri}?{}", self.scheme, sig.canonical_query)
-        };
-        let mut headers: Vec<(&str, &str)> = vec![
-            ("Host", &host),
-            ("x-amz-date", &sig.amz_date),
-            ("x-amz-content-sha256", &sig.payload_hash),
-            ("Authorization", &sig.authorization),
-        ];
-        headers.extend_from_slice(extra_headers);
-        self.http.send(method, &url, &headers, body)
+        super::oauth::retry_transient(|| {
+            let now = crate::time::now();
+            let sig = sign_v4_with_headers(
+                method,
+                &host,
+                canonical_uri,
+                query,
+                payload,
+                &signed_extras,
+                self.config.access_key.trim(),
+                self.config.secret_key.trim(),
+                &self.region,
+                now,
+            );
+            let url = if sig.canonical_query.is_empty() {
+                format!("{}://{host}{canonical_uri}", self.scheme)
+            } else {
+                format!("{}://{host}{canonical_uri}?{}", self.scheme, sig.canonical_query)
+            };
+            let mut headers: Vec<(&str, &str)> = vec![
+                ("Host", &host),
+                ("x-amz-date", &sig.amz_date),
+                ("x-amz-content-sha256", &sig.payload_hash),
+                ("Authorization", &sig.authorization),
+            ];
+            headers.extend_from_slice(extra_headers);
+            self.http.send(method, &url, &headers, body)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn signed_send_file(
+        &self,
+        method: &str,
+        canonical_uri: &str,
+        query: &[(&str, &str)],
+        src_path: &Path,
+        offset: u64,
+        len: u64,
+        payload_hash: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<super::storage_sync::HttpResp, String> {
+        let host = self.host();
+        let signed_extras: Vec<(&str, &str)> = extra_headers
+            .iter()
+            .copied()
+            .filter(|(k, _)| {
+                let lk = k.to_ascii_lowercase();
+                lk.starts_with("x-amz-") || lk == "content-md5"
+            })
+            .collect();
+        super::oauth::retry_transient(|| {
+            let now = crate::time::now();
+            let sig = sign_v4_with_payload_hash(
+                method,
+                &host,
+                canonical_uri,
+                query,
+                payload_hash,
+                &signed_extras,
+                self.config.access_key.trim(),
+                self.config.secret_key.trim(),
+                &self.region,
+                now,
+            );
+            let url = if sig.canonical_query.is_empty() {
+                format!("{}://{host}{canonical_uri}", self.scheme)
+            } else {
+                format!("{}://{host}{canonical_uri}?{}", self.scheme, sig.canonical_query)
+            };
+            let mut headers: Vec<(&str, &str)> = vec![
+                ("Host", &host),
+                ("x-amz-date", &sig.amz_date),
+                ("x-amz-content-sha256", &sig.payload_hash),
+                ("Authorization", &sig.authorization),
+            ];
+            headers.extend_from_slice(extra_headers);
+            self.http.send_file(method, &url, &headers, src_path, offset, len, true)
+        })
+    }
+
+    fn signed_download_to_file(&self, canonical_uri: &str, dest_path: &Path) -> Result<HttpStreamResp, String> {
+        let host = self.host();
+        super::oauth::retry_transient(|| {
+            let now = crate::time::now();
+            let sig = sign_v4_with_payload_hash(
+                "GET",
+                &host,
+                canonical_uri,
+                &[],
+                EMPTY_SHA256,
+                &[],
+                self.config.access_key.trim(),
+                self.config.secret_key.trim(),
+                &self.region,
+                now,
+            );
+            let url = format!("{}://{host}{canonical_uri}", self.scheme);
+            let headers: Vec<(&str, &str)> = vec![
+                ("Host", &host),
+                ("x-amz-date", &sig.amz_date),
+                ("x-amz-content-sha256", &sig.payload_hash),
+                ("Authorization", &sig.authorization),
+            ];
+            self.http.download_to_file("GET", &url, &headers, true, dest_path)
+        })
     }
 
     pub fn test_connection(&self) -> Result<(), String> {
@@ -254,8 +341,210 @@ impl S3Client {
         }
     }
 
+    pub fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        let uri = self.object_uri(rel_path)?;
+        let resp = self.signed_download_to_file(&uri, dest_path)?;
+        if resp.status == 200 {
+            Ok(resp.bytes_written)
+        } else {
+            Err(s3_error(&format!("S3 download '{rel_path}' failed"), resp.status, &resp.error_body))
+        }
+    }
+
     pub fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
         self.put_object_with_mtime(rel_path, bytes, None)
+    }
+
+    pub fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        self.put_object_from_file_with_limits(rel_path, src_path, mtime_ms, MULTIPART_THRESHOLD, MULTIPART_PART_SIZE)
+    }
+
+    fn put_object_from_file_with_limits(
+        &self,
+        rel_path: &str,
+        src_path: &Path,
+        mtime_ms: Option<u64>,
+        multipart_threshold: u64,
+        part_size: u64,
+    ) -> Result<Option<String>, String> {
+        let uri = self.object_uri(rel_path)?;
+        let total = std::fs::metadata(src_path)
+            .map_err(|e| format!("stat upload file {}: {e}", src_path.display()))?
+            .len();
+        if total > multipart_threshold {
+            match self.put_multipart_from_file(rel_path, &uri, src_path, total, mtime_ms, part_size.max(1)) {
+                Ok(etag) => return Ok(etag),
+                Err(MultipartErr::Unsupported) => {}
+                Err(MultipartErr::Fatal(e)) => return Err(e),
+            }
+        }
+        self.put_single_from_file(rel_path, &uri, src_path, total, mtime_ms)
+    }
+
+    fn put_single_from_file(
+        &self,
+        rel_path: &str,
+        uri: &str,
+        src_path: &Path,
+        total: u64,
+        mtime_ms: Option<u64>,
+    ) -> Result<Option<String>, String> {
+        let (payload_sha256, expected_md5_hex, md5_raw) = sha256_and_md5_file_range(src_path, 0, total)
+            .map_err(|e| format!("hash upload file {}: {e}", src_path.display()))?;
+        let mtime_str = mtime_ms.map(|ms| ms.to_string());
+        let content_md5 = base64::engine::general_purpose::STANDARD.encode(md5_raw);
+        let mut extra: Vec<(&str, &str)> = vec![
+            ("Content-Type", "application/octet-stream"),
+            ("Content-MD5", content_md5.as_str()),
+        ];
+        if let Some(ref v) = mtime_str {
+            extra.push(("x-amz-meta-mtime", v.as_str()));
+        }
+        let resp = self.signed_send_file("PUT", uri, &[], src_path, 0, total, &payload_sha256, &extra)?;
+        if (200..300).contains(&resp.status) {
+            if !is_non_md5_sse(&resp)
+                && let Some(ref etag) = resp.etag
+                && is_hex_len(etag, 32)
+                && !etag.eq_ignore_ascii_case(&expected_md5_hex)
+            {
+                return Err(format!(
+                    "S3 upload '{rel_path}' integrity check failed: remote ETag {etag} != expected MD5 {expected_md5_hex}"
+                ));
+            }
+            Ok(resp.etag)
+        } else {
+            Err(s3_error(&format!("S3 upload '{rel_path}' failed"), resp.status, &resp.body))
+        }
+    }
+
+    fn put_multipart_from_file(
+        &self,
+        rel_path: &str,
+        uri: &str,
+        src_path: &Path,
+        total: u64,
+        mtime_ms: Option<u64>,
+        part_size: u64,
+    ) -> Result<Option<String>, MultipartErr> {
+        let mtime_str = mtime_ms.map(|ms| ms.to_string());
+        let mut init_extra: Vec<(&str, &str)> = vec![("Content-Type", "application/octet-stream")];
+        if let Some(ref v) = mtime_str {
+            init_extra.push(("x-amz-meta-mtime", v.as_str()));
+        }
+        let init_resp = self
+            .signed_send("POST", uri, &[("uploads", "")], None, &init_extra)
+            .map_err(MultipartErr::Fatal)?;
+        if matches!(init_resp.status, 405 | 501) {
+            return Err(MultipartErr::Unsupported);
+        }
+        if !(200..300).contains(&init_resp.status) {
+            return Err(MultipartErr::Fatal(s3_error(
+                &format!("S3 initiate multipart upload '{rel_path}' failed"),
+                init_resp.status,
+                &init_resp.body,
+            )));
+        }
+        let upload_id = parse_s3_tag_xml(&init_resp.body, "UploadId")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MultipartErr::Fatal(format!("S3 initiate multipart upload '{rel_path}' missing UploadId")))?;
+
+        let abort = |uid: &str| {
+            let _ = self.signed_send("DELETE", uri, &[("uploadId", uid)], None, &[]);
+        };
+
+        let mut parts: Vec<(u32, String)> = Vec::new();
+        let mut offset = 0u64;
+        let mut part_num = 1u32;
+        while offset < total {
+            let part_len = part_size.min(total - offset);
+            let (part_sha256, part_md5_hex, part_md5_raw) = match sha256_and_md5_file_range(src_path, offset, part_len) {
+                Ok(v) => v,
+                Err(e) => {
+                    abort(&upload_id);
+                    return Err(MultipartErr::Fatal(format!("hash upload part {part_num} of {}: {e}", src_path.display())));
+                }
+            };
+            let content_md5 = base64::engine::general_purpose::STANDARD.encode(part_md5_raw);
+            let pnum_str = part_num.to_string();
+            let resp = match self.signed_send_file(
+                "PUT",
+                uri,
+                &[("partNumber", pnum_str.as_str()), ("uploadId", upload_id.as_str())],
+                src_path,
+                offset,
+                part_len,
+                &part_sha256,
+                &[("Content-MD5", content_md5.as_str())],
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    abort(&upload_id);
+                    return Err(MultipartErr::Fatal(e));
+                }
+            };
+            if !(200..300).contains(&resp.status) {
+                abort(&upload_id);
+                return Err(MultipartErr::Fatal(s3_error(
+                    &format!("S3 upload part {part_num} for '{rel_path}' failed"),
+                    resp.status,
+                    &resp.body,
+                )));
+            }
+            let Some(part_etag) = resp.etag.clone().filter(|s| !s.is_empty()) else {
+                abort(&upload_id);
+                return Err(MultipartErr::Fatal(format!(
+                    "S3 upload part {part_num} for '{rel_path}' missing ETag header"
+                )));
+            };
+            if !is_non_md5_sse(&resp)
+                && is_hex_len(&part_etag, 32)
+                && !part_etag.eq_ignore_ascii_case(&part_md5_hex)
+            {
+                abort(&upload_id);
+                return Err(MultipartErr::Fatal(format!(
+                    "S3 upload part {part_num} for '{rel_path}' integrity check failed: remote ETag {part_etag} != expected MD5 {part_md5_hex}"
+                )));
+            }
+            parts.push((part_num, part_etag));
+            offset += part_len;
+            part_num += 1;
+        }
+
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (n, etag) in &parts {
+            xml.push_str("<Part><PartNumber>");
+            xml.push_str(&n.to_string());
+            xml.push_str("</PartNumber><ETag>&quot;");
+            xml.push_str(etag);
+            xml.push_str("&quot;</ETag></Part>");
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        let comp = match self.signed_send(
+            "POST",
+            uri,
+            &[("uploadId", upload_id.as_str())],
+            Some(xml.as_bytes()),
+            &[("Content-Type", "application/xml")],
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                abort(&upload_id);
+                return Err(MultipartErr::Fatal(e));
+            }
+        };
+        if !(200..300).contains(&comp.status) {
+            abort(&upload_id);
+            return Err(MultipartErr::Fatal(s3_error(
+                &format!("S3 complete multipart upload '{rel_path}' failed"),
+                comp.status,
+                &comp.body,
+            )));
+        }
+        let final_etag = parse_s3_tag_xml(&comp.body, "ETag")
+            .map(|e| normalize_etag(&e))
+            .filter(|s| !s.is_empty())
+            .or(comp.etag);
+        Ok(final_etag)
     }
 
     pub fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
@@ -320,8 +609,14 @@ impl RemoteBackend for S3Client {
     fn test_connection(&self) -> Result<(), String> { S3Client::test_connection(self) }
     fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { S3Client::list_objects(self) }
     fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> { S3Client::get_object(self, rel_path) }
+    fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        S3Client::get_object_to_file(self, rel_path, dest_path)
+    }
     fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> { S3Client::put_object(self, rel_path, bytes) }
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { S3Client::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
+    fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        S3Client::put_object_from_file(self, rel_path, src_path, mtime_ms)
+    }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { S3Client::delete_object(self, rel_path) }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { S3Client::head_mtime(self, rel_path) }
     fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], local_sha256: &str) -> Option<bool> {
@@ -336,6 +631,81 @@ impl RemoteBackend for S3Client {
             return etag.eq_ignore_ascii_case(local_sha256).then_some(true);
         }
         None
+    }
+    fn remote_content_matches_file(&self, obj: &RemoteObject, local_path: &Path, local_size: u64, local_sha256: &str) -> Option<bool> {
+        if obj.size != local_size {
+            return Some(false);
+        }
+        let etag = normalize_etag(&obj.etag);
+        if is_hex_len(&etag, 32)
+            && let Ok((local_md5, _, sz)) = md5_file(local_path)
+            && sz == local_size
+        {
+            return etag.eq_ignore_ascii_case(&local_md5).then_some(true);
+        }
+        if is_hex_len(&etag, 64) {
+            return etag.eq_ignore_ascii_case(local_sha256).then_some(true);
+        }
+        if let Some((hex_part, count_str)) = etag.split_once('-')
+            && is_hex_len(hex_part, 32)
+            && let Ok(expected_parts) = count_str.parse::<u32>()
+            && expected_parts >= 1
+        {
+            const CANDIDATE_PART_SIZES: [u64; 5] = [
+                MULTIPART_PART_SIZE,
+                5 * 1024 * 1024,
+                16 * 1024 * 1024,
+                32 * 1024 * 1024,
+                64 * 1024 * 1024,
+            ];
+            for ps in CANDIDATE_PART_SIZES {
+                let expected_for_ps = if local_size == 0 { 1 } else { local_size.div_ceil(ps) };
+                if expected_for_ps == expected_parts as u64
+                    && let Ok((mp_etag, _)) = s3_multipart_etag_file(local_path, ps)
+                    && mp_etag.eq_ignore_ascii_case(&etag)
+                {
+                    return Some(true);
+                }
+            }
+        }
+        None
+    }
+}
+
+enum MultipartErr {
+    Unsupported,
+    Fatal(String),
+}
+
+fn parse_s3_tag_xml(xml: &[u8], want_tag: &str) -> Option<String> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut in_tag = false;
+    let mut val = String::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                if local_name(e.name().as_ref()) == want_tag.as_bytes() {
+                    in_tag = true;
+                    val.clear();
+                }
+            }
+            Ok(Event::Text(t)) if in_tag => {
+                if let Ok(s) = t.unescape() {
+                    val.push_str(&s);
+                }
+            }
+            Ok(Event::CData(t)) if in_tag => {
+                val.push_str(&String::from_utf8_lossy(&t.into_inner()));
+            }
+            Ok(Event::End(e)) if in_tag && local_name(e.name().as_ref()) == want_tag.as_bytes() => {
+                return Some(val.trim().to_string());
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
     }
 }
 
@@ -371,6 +741,7 @@ fn sign_v4(
     sign_v4_with_headers(method, host, canonical_uri, query, payload, &[], access_key, secret_key, region, now_secs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_v4_with_headers(
     method: &str,
     host: &str,
@@ -383,10 +754,38 @@ fn sign_v4_with_headers(
     region: &str,
     now_secs: u64,
 ) -> SigV4Output {
+    let payload_hash = sha256_hex(payload);
+    sign_v4_with_payload_hash(
+        method,
+        host,
+        canonical_uri,
+        query,
+        &payload_hash,
+        extra_signed,
+        access_key,
+        secret_key,
+        region,
+        now_secs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_v4_with_payload_hash(
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    query: &[(&str, &str)],
+    payload_hash: &str,
+    extra_signed: &[(&str, &str)],
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    now_secs: u64,
+) -> SigV4Output {
     let (y, m, d, h, mi, s) = utc_parts(now_secs);
     let date_stamp = format!("{y:04}{m:02}{d:02}");
     let amz_date = format!("{date_stamp}T{h:02}{mi:02}{s:02}Z");
-    let payload_hash = sha256_hex(payload);
+    let payload_hash = payload_hash.to_string();
 
     let mut encoded_query: Vec<(String, String)> = query
         .iter()
@@ -704,5 +1103,121 @@ mod tests {
             1_369_353_600,
         );
         assert!(sig.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-mtime"));
+    }
+
+    #[test]
+    fn s3_multipart_file_upload_and_streaming_download_round_trip() {
+        use super::super::oauth::mock_http::{MockResp, MockServer};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        let parts_store: Arc<Mutex<BTreeMap<u32, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let aborted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reject_part2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unsupported_mp = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let (ps, ob, ab, rp2, ump) = (
+            parts_store.clone(),
+            objects.clone(),
+            aborted.clone(),
+            reject_part2.clone(),
+            unsupported_mp.clone(),
+        );
+        let server = MockServer::start(move |req| {
+            let path = req.path().to_string();
+            let q = req.query().to_string();
+            match req.method.as_str() {
+                "POST" if q.contains("uploads") => {
+                    if ump.load(std::sync::atomic::Ordering::SeqCst) {
+                        return MockResp::empty(501);
+                    }
+                    ps.lock().unwrap().clear();
+                    MockResp::bytes(
+                        200,
+                        b"<InitiateMultipartUploadResult><UploadId>up-123</UploadId></InitiateMultipartUploadResult>".to_vec(),
+                    )
+                }
+                "PUT" if q.contains("uploadId=up-123") => {
+                    let pn: u32 = q
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("partNumber="))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if pn == 2 && rp2.load(std::sync::atomic::Ordering::SeqCst) {
+                        return MockResp::empty(400);
+                    }
+                    let expected_md5 = base64::engine::general_purpose::STANDARD.encode(md5_bytes(&req.body));
+                    assert_eq!(req.header("content-md5"), Some(expected_md5.as_str()));
+                    let etag = md5_hex(&req.body);
+                    ps.lock().unwrap().insert(pn, req.body);
+                    MockResp::empty(200).with_header("ETag", format!("\"{etag}\""))
+                }
+                "POST" if q.contains("uploadId=up-123") => {
+                    let mut combined = Vec::new();
+                    for chunk in ps.lock().unwrap().values() {
+                        combined.extend_from_slice(chunk);
+                    }
+                    let count = ps.lock().unwrap().len();
+                    ob.lock().unwrap().insert(path, combined);
+                    let body = format!("<CompleteMultipartUploadResult><ETag>\"deadbeef-{count}\"</ETag></CompleteMultipartUploadResult>");
+                    MockResp::bytes(200, body.into_bytes())
+                }
+                "DELETE" if q.contains("uploadId=") => {
+                    ab.lock().unwrap().push(q);
+                    MockResp::empty(204)
+                }
+                "PUT" => {
+                    let etag = md5_hex(&req.body);
+                    ob.lock().unwrap().insert(path, req.body);
+                    MockResp::empty(200).with_header("ETag", format!("\"{etag}\""))
+                }
+                "GET" => match ob.lock().unwrap().get(&path) {
+                    Some(b) => MockResp::bytes(200, b.clone()),
+                    None => MockResp::empty(404),
+                },
+                _ => MockResp::empty(405),
+            }
+        });
+
+        let client = S3Client::new(S3Config {
+            endpoint: server.base_url(),
+            bucket: "bkt".into(),
+            region: "us-east-1".into(),
+            prefix: "p".into(),
+            access_key: "AK".into(),
+            secret_key: "SK".into(),
+            path_style: true,
+        })
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("omn-s3-mp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("big.bin");
+        let dst = dir.join("big-dl.bin");
+        let payload: Vec<u8> = (0..180_000).map(|i| (i % 239) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+
+        let etag = client
+            .put_object_from_file_with_limits(".assets/big.bin", &src, Some(1_700_000_000_000), 64 * 1024, 64 * 1024)
+            .unwrap();
+        assert_eq!(etag.as_deref(), Some("deadbeef-3"));
+        assert_eq!(parts_store.lock().unwrap().len(), 3);
+
+        let dl_sz = client.get_object_to_file(".assets/big.bin", &dst).unwrap();
+        assert_eq!(dl_sz, payload.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+
+        reject_part2.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(client.put_object_from_file_with_limits(".assets/fail.bin", &src, None, 64 * 1024, 64 * 1024).is_err());
+        assert_eq!(aborted.lock().unwrap().len(), 1);
+        reject_part2.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        unsupported_mp.store(true, std::sync::atomic::Ordering::SeqCst);
+        let fallback_etag = client
+            .put_object_from_file_with_limits(".assets/fallback.bin", &src, None, 64 * 1024, 64 * 1024)
+            .unwrap();
+        assert_eq!(fallback_etag.as_deref(), Some(md5_hex(&payload).as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

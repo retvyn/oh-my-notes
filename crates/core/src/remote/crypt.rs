@@ -1,4 +1,4 @@
-use super::storage_sync::{RemoteBackend, RemoteObject, hex_lower};
+use super::storage_sync::{RemoteBackend, RemoteDirListing, RemoteObject, TempFileGuard, hex_lower};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::aead::{Aead, Payload};
@@ -8,6 +8,8 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use zeroize::Zeroizing;
 
@@ -238,6 +240,181 @@ fn decrypt_content(key: &[u8; 32], rel_path: &str, sealed: &[u8]) -> Result<Vec<
     Ok(plain)
 }
 
+fn encrypt_file_to_file(
+    key: &[u8; 32],
+    rel_path: &str,
+    src_path: &Path,
+    dst_path: &Path,
+    chunk_size: u32,
+) -> Result<u64, String> {
+    let cs = chunk_size.max(1024) as usize;
+    let mut src = std::fs::File::open(src_path)
+        .map_err(|e| format!("open plaintext file {}: {e}", src_path.display()))?;
+    let total_len = src
+        .metadata()
+        .map_err(|e| format!("stat plaintext file {}: {e}", src_path.display()))?
+        .len();
+    let base_nonce = random_bytes::<24>()?;
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let total_chunks = if total_len == 0 { 1u64 } else { total_len.div_ceil(cs as u64) };
+
+    if let Some(parent) = dst_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create encrypted temp dir {}: {e}", parent.display()))?;
+    }
+    let dst = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dst_path)
+        .map_err(|e| format!("open encrypted temp file {}: {e}", dst_path.display()))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, dst);
+    writer
+        .write_all(CONTENT_MAGIC)
+        .and_then(|()| writer.write_all(&(cs as u32).to_be_bytes()))
+        .and_then(|()| writer.write_all(&base_nonce))
+        .map_err(|e| format!("write encrypted header for '{rel_path}': {e}"))?;
+    let mut written = (CONTENT_MAGIC.len() + 4 + 24) as u64;
+
+    if total_len == 0 {
+        let nonce = chunk_nonce(&base_nonce, 0);
+        let aad = chunk_aad(rel_path, 0, true);
+        let ct = cipher
+            .encrypt((&nonce).into(), Payload { msg: &[], aad: &aad })
+            .map_err(|_| format!("encrypt content failed for '{rel_path}'"))?;
+        let len = u32::try_from(ct.len()).map_err(|_| "encrypted chunk exceeds u32 length".to_string())?;
+        writer
+            .write_all(&len.to_be_bytes())
+            .and_then(|()| writer.write_all(&ct))
+            .map_err(|e| format!("write encrypted chunk for '{rel_path}': {e}"))?;
+        written += 4 + ct.len() as u64;
+    } else {
+        let mut buf = vec![0u8; cs];
+        let mut remaining = total_len;
+        for idx in 0..total_chunks {
+            if super::storage_sync::is_http_cancelled() {
+                drop(writer);
+                let _ = std::fs::remove_file(dst_path);
+                return Err(super::storage_sync::HTTP_CANCELLED.to_string());
+            }
+            let want = remaining.min(cs as u64) as usize;
+            src.read_exact(&mut buf[..want])
+                .map_err(|e| format!("read plaintext file '{rel_path}': {e}"))?;
+            let is_final = idx + 1 == total_chunks;
+            let nonce = chunk_nonce(&base_nonce, idx);
+            let aad = chunk_aad(rel_path, idx, is_final);
+            let ct = cipher
+                .encrypt((&nonce).into(), Payload { msg: &buf[..want], aad: &aad })
+                .map_err(|_| format!("encrypt content failed for '{rel_path}'"))?;
+            let len = u32::try_from(ct.len()).map_err(|_| "encrypted chunk exceeds u32 length".to_string())?;
+            writer
+                .write_all(&len.to_be_bytes())
+                .and_then(|()| writer.write_all(&ct))
+                .map_err(|e| format!("write encrypted chunk for '{rel_path}': {e}"))?;
+            remaining -= want as u64;
+            written += 4 + ct.len() as u64;
+        }
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("flush encrypted file for '{rel_path}': {e}"))?;
+    Ok(written)
+}
+
+fn decrypt_file_to_file(
+    key: &[u8; 32],
+    rel_path: &str,
+    src_path: &Path,
+    dst_path: &Path,
+) -> Result<u64, String> {
+    const MAX_FRAME_LEN: usize = 16 * 1024 * 1024 + 64;
+    let src = std::fs::File::open(src_path)
+        .map_err(|e| format!("open encrypted file {}: {e}", src_path.display()))?;
+    let total_len = src
+        .metadata()
+        .map_err(|e| format!("stat encrypted file {}: {e}", src_path.display()))?
+        .len();
+    let header_len = (CONTENT_MAGIC.len() + 4 + 24) as u64;
+    if total_len < header_len {
+        return Err(format!("invalid encrypted file header for '{rel_path}'"));
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, src);
+    let mut hdr = [0u8; 34];
+    reader
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("read encrypted header for '{rel_path}': {e}"))?;
+    if &hdr[..CONTENT_MAGIC.len()] != CONTENT_MAGIC {
+        return Err(format!("invalid encrypted file header for '{rel_path}'"));
+    }
+    let base_nonce: [u8; 24] = hdr[10..34].try_into().expect("24 bytes");
+    let cipher = XChaCha20Poly1305::new(key.into());
+
+    if let Some(parent) = dst_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create decrypted dir {}: {e}", parent.display()))?;
+    }
+    let dst = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dst_path)
+        .map_err(|e| format!("open decrypted file {}: {e}", dst_path.display()))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, dst);
+
+    let mut pos = header_len;
+    let mut idx = 0u64;
+    let mut plain_written = 0u64;
+    let mut len_buf = [0u8; 4];
+    let mut ct_buf: Vec<u8> = Vec::new();
+    let res: Result<(), String> = (|| {
+        while pos < total_len {
+            if super::storage_sync::is_http_cancelled() {
+                return Err(super::storage_sync::HTTP_CANCELLED.to_string());
+            }
+            if pos + 4 > total_len {
+                return Err(format!("truncated encrypted frame length for '{rel_path}'"));
+            }
+            reader
+                .read_exact(&mut len_buf)
+                .map_err(|e| format!("read encrypted frame length for '{rel_path}': {e}"))?;
+            let ct_len = u32::from_be_bytes(len_buf) as usize;
+            pos += 4;
+            if !(16..=MAX_FRAME_LEN).contains(&ct_len) || pos + (ct_len as u64) > total_len {
+                return Err(format!("truncated encrypted frame for '{rel_path}'"));
+            }
+            ct_buf.resize(ct_len, 0);
+            reader
+                .read_exact(&mut ct_buf)
+                .map_err(|e| format!("read encrypted frame for '{rel_path}': {e}"))?;
+            pos += ct_len as u64;
+            let is_final = pos == total_len;
+            let nonce = chunk_nonce(&base_nonce, idx);
+            let aad = chunk_aad(rel_path, idx, is_final);
+            let chunk = cipher
+                .decrypt((&nonce).into(), Payload { msg: &ct_buf, aad: &aad })
+                .map_err(|_| format!("decryption failed for '{rel_path}': wrong passphrase or tampered data"))?;
+            writer
+                .write_all(&chunk)
+                .map_err(|e| format!("write decrypted file for '{rel_path}': {e}"))?;
+            plain_written += chunk.len() as u64;
+            idx += 1;
+        }
+        if idx == 0 {
+            return Err(format!("empty encrypted payload for '{rel_path}'"));
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("flush decrypted file for '{rel_path}': {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        drop(writer);
+        let _ = std::fs::remove_file(dst_path);
+        return Err(e);
+    }
+    Ok(plain_written)
+}
+
 fn seg_siv_nonce(name_key: &[u8; 32], parent: &str, seg: &str) -> [u8; 24] {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(name_key).expect("HMAC key");
     mac.update(b"seg\0");
@@ -388,13 +565,21 @@ impl<B: RemoteBackend> EncryptedBackend<B> {
             Err(e) if !is_not_found_error(&e) => return Err(e),
             Err(_) => {}
         }
-        let objects = self.inner.list_objects()?;
-        let has_header = objects.iter().any(|o| o.key.trim_start_matches('/') == CRYPT_HEADER_KEY);
+        let (has_header, non_header) = if let Some(res) = self.inner.list_dir_shallow("") {
+            let root = res?;
+            let has_hdr = root.files.iter().any(|o| o.key.trim_start_matches('/') == CRYPT_HEADER_KEY);
+            let other = root.files.iter().any(|o| o.key.trim_start_matches('/') != CRYPT_HEADER_KEY) || !root.subdirs.is_empty();
+            (has_hdr, other)
+        } else {
+            let objects = self.inner.list_objects()?;
+            let has_hdr = objects.iter().any(|o| o.key.trim_start_matches('/') == CRYPT_HEADER_KEY);
+            let other = objects.iter().any(|o| o.key.trim_start_matches('/') != CRYPT_HEADER_KEY);
+            (has_hdr, other)
+        };
         let derived = if has_header {
             let bytes = self.inner.get_object(CRYPT_HEADER_KEY)?;
             self.verify_header(&bytes)?
         } else {
-            let non_header = objects.iter().any(|o| o.key.trim_start_matches('/') != CRYPT_HEADER_KEY);
             if non_header {
                 return Err(format!(
                     "encryption mismatch: remote already contains unencrypted files without {CRYPT_HEADER_KEY}"
@@ -488,12 +673,110 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
         Ok(out)
     }
 
+    fn supports_shallow_dir_listing(&self) -> bool {
+        self.inner.supports_shallow_dir_listing()
+    }
+
+    fn list_dir_shallow(&self, rel_dir: &str) -> Option<Result<RemoteDirListing, String>> {
+        if !self.inner.supports_shallow_dir_listing() {
+            return None;
+        }
+        let key = rel_dir.trim_matches('/').to_string();
+        self.list_dirs_shallow(std::slice::from_ref(&key))
+            .map(|r| r.map(|mut m| m.remove(&key).unwrap_or_default()))
+    }
+
+    fn list_dirs_shallow(&self, rel_dirs: &[String]) -> Option<Result<std::collections::HashMap<String, RemoteDirListing>, String>> {
+        if !self.inner.supports_shallow_dir_listing() {
+            return None;
+        }
+        let keys = match self.ensure_keys(true) {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut enc_dirs: Vec<String> = Vec::with_capacity(rel_dirs.len());
+        let mut enc_to_orig: std::collections::HashMap<String, String> = std::collections::HashMap::with_capacity(rel_dirs.len());
+        for orig in rel_dirs {
+            let clean = orig.trim_matches('/');
+            let enc = if clean.is_empty() || !keys.encrypt_filenames {
+                clean.to_string()
+            } else {
+                match encrypt_rel_path(&keys.name, clean) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                }
+            };
+            enc_to_orig.insert(enc.clone(), orig.clone());
+            enc_dirs.push(enc);
+        }
+        let raw_map = match self.inner.list_dirs_shallow(&enc_dirs)? {
+            Ok(m) => m,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut out = std::collections::HashMap::with_capacity(raw_map.len());
+        for (enc_dir, raw) in raw_map {
+            let orig = enc_to_orig.get(&enc_dir).cloned().unwrap_or(enc_dir);
+            let mut files = Vec::with_capacity(raw.files.len());
+            for obj in raw.files {
+                let k = obj.key.trim_start_matches('/');
+                if k == CRYPT_HEADER_KEY { continue; }
+                let plain_key = if keys.encrypt_filenames {
+                    match decrypt_rel_path(&keys.name, k) {
+                        Ok(p) => p,
+                        Err(e) if k.split('/').all(looks_like_encrypted_seg) => {
+                            return Some(Err(format!("encrypted filename list failed for '{k}': {e}")));
+                        }
+                        Err(_) => continue,
+                    }
+                } else {
+                    k.to_string()
+                };
+                files.push(RemoteObject {
+                    key: plain_key,
+                    etag: obj.etag,
+                    size: obj.size,
+                    mtime_ms: obj.mtime_ms,
+                });
+            }
+            files.sort_by(|a, b| a.key.cmp(&b.key));
+            let mut subdirs = Vec::with_capacity(raw.subdirs.len());
+            for sub in raw.subdirs {
+                let s = sub.trim_matches('/');
+                if s.is_empty() { continue; }
+                let plain_sub = if keys.encrypt_filenames {
+                    match decrypt_rel_path(&keys.name, s) {
+                        Ok(p) => p,
+                        Err(e) if s.split('/').all(looks_like_encrypted_seg) => {
+                            return Some(Err(format!("encrypted folder list failed for '{s}': {e}")));
+                        }
+                        Err(_) => continue,
+                    }
+                } else {
+                    s.to_string()
+                };
+                subdirs.push(plain_sub);
+            }
+            subdirs.sort();
+            out.insert(orig, RemoteDirListing { dir_exists: raw.dir_exists, files, subdirs });
+        }
+        Some(Ok(out))
+    }
+
     fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> {
         let keys = self.ensure_keys(true)?;
         let clean = rel_path.trim_start_matches('/');
         let remote_key = self.remote_key_for(&keys, clean)?;
         let sealed = self.inner.get_object(&remote_key)?;
         decrypt_content(&keys.content, clean, &sealed)
+    }
+
+    fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
+        let keys = self.ensure_keys(true)?;
+        let clean = rel_path.trim_start_matches('/');
+        let remote_key = self.remote_key_for(&keys, clean)?;
+        let tmp_enc = TempFileGuard::in_dir(&std::env::temp_dir(), "crypt-dl")?;
+        self.inner.get_object_to_file(&remote_key, tmp_enc.path())?;
+        decrypt_file_to_file(&keys.content, clean, tmp_enc.path(), dest_path)
     }
 
     fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
@@ -506,6 +789,15 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
         let remote_key = self.remote_key_for(&keys, clean)?;
         let sealed = encrypt_content_with_chunk(&keys.content, clean, bytes, DEFAULT_CHUNK_SIZE)?;
         self.inner.put_object_with_mtime(&remote_key, &sealed, mtime_ms)
+    }
+
+    fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+        let keys = self.ensure_keys(true)?;
+        let clean = rel_path.trim_start_matches('/');
+        let remote_key = self.remote_key_for(&keys, clean)?;
+        let tmp_enc = TempFileGuard::in_dir(&std::env::temp_dir(), "crypt-ul")?;
+        encrypt_file_to_file(&keys.content, clean, src_path, tmp_enc.path(), DEFAULT_CHUNK_SIZE)?;
+        self.inner.put_object_from_file(&remote_key, tmp_enc.path(), mtime_ms)
     }
 
     fn delete_object(&self, rel_path: &str) -> Result<(), String> {
@@ -524,6 +816,18 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
 
     fn remote_content_matches(&self, _obj: &RemoteObject, _local_bytes: &[u8], _local_sha256: &str) -> Option<bool> {
         None
+    }
+
+    fn remote_content_matches_file(&self, _obj: &RemoteObject, _local_path: &Path, _local_size: u64, _local_sha256: &str) -> Option<bool> {
+        None
+    }
+
+    fn remote_size_compatible(&self, obj: &RemoteObject, local_size: u64) -> bool {
+        let cs = DEFAULT_CHUNK_SIZE.max(1024) as u64;
+        let chunks = if local_size == 0 { 1 } else { local_size.div_ceil(cs) };
+        let expected = (CONTENT_MAGIC.len() + 4 + 24) as u64
+            + local_size.saturating_add(chunks.saturating_mul(20));
+        obj.size == expected
     }
 }
 
@@ -790,5 +1094,47 @@ mod tests {
         let fake_enc_seg = format!("{SEG_PREFIX}{}", "A".repeat(60));
         raw.put_object(&fake_enc_seg, b"corrupted").unwrap();
         assert!(enc.list_objects().is_err());
+    }
+
+    #[test]
+    fn streaming_file_encryption_matches_in_memory_and_rejects_tamper() {
+        let dir = std::env::temp_dir().join(format!("omn-crypt-stream-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = [0x42u8; 32];
+        let rel = ".assets/huge-video.bin";
+        let sizes = [0usize, 1, 1024, 65_536, 65_537, 200_000];
+        for (i, &sz) in sizes.iter().enumerate() {
+            let plain: Vec<u8> = (0..sz).map(|b| ((b * 31 + i) % 256) as u8).collect();
+            let plain_path = dir.join(format!("plain-{i}.bin"));
+            let enc_path = dir.join(format!("enc-{i}.bin"));
+            let dec_path = dir.join(format!("dec-{i}.bin"));
+            let mem_enc_path = dir.join(format!("mem-enc-{i}.bin"));
+            let mem_dec_path = dir.join(format!("mem-dec-{i}.bin"));
+            std::fs::write(&plain_path, &plain).unwrap();
+
+            let enc_written = encrypt_file_to_file(&key, rel, &plain_path, &enc_path, DEFAULT_CHUNK_SIZE).unwrap();
+            let sealed_disk = std::fs::read(&enc_path).unwrap();
+            assert_eq!(enc_written, sealed_disk.len() as u64);
+            assert_eq!(decrypt_content(&key, rel, &sealed_disk).unwrap(), plain);
+
+            let dec_written = decrypt_file_to_file(&key, rel, &enc_path, &dec_path).unwrap();
+            assert_eq!(dec_written, plain.len() as u64);
+            assert_eq!(std::fs::read(&dec_path).unwrap(), plain);
+
+            let sealed_mem = encrypt_content_with_chunk(&key, rel, &plain, DEFAULT_CHUNK_SIZE).unwrap();
+            std::fs::write(&mem_enc_path, &sealed_mem).unwrap();
+            decrypt_file_to_file(&key, rel, &mem_enc_path, &mem_dec_path).unwrap();
+            assert_eq!(std::fs::read(&mem_dec_path).unwrap(), plain);
+        }
+
+        let tampered_path = dir.join("enc-5.bin");
+        let mut tampered = std::fs::read(&tampered_path).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        std::fs::write(&tampered_path, &tampered).unwrap();
+        let bad_out = dir.join("bad-dec.bin");
+        assert!(decrypt_file_to_file(&key, rel, &tampered_path, &bad_out).is_err());
+        assert!(!bad_out.exists(), "failed streaming decrypt must remove partial plaintext file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
