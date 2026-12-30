@@ -270,8 +270,8 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
   const handleSyncAllNow = async () => {
     if (syncing) return;
     setSyncing(true);
+    let mutated = false;
     try {
-      let mutated = false;
       const enabledCount = syncOverview?.profiles.filter((p) => p.enabled).length ?? 0;
       if (enabledCount > 0) {
         const res = await api.syncRunNow();
@@ -283,17 +283,20 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
         mutated = mutated || cr.localMutated;
         onToast(`↑${cr.uploaded} ↓${cr.downloaded} ⇄${cr.merged}`);
       }
-      const freshOv = await api.syncGetOverview();
-      applySyncOverview(freshOv);
-      if (mutated) {
-        onRefreshLibrary();
-      }
       if (enabledCount === 0 && !syncOverview?.cloud.connected) {
         onToast(dict.syncNotConfigured);
       }
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));
     } finally {
+      try {
+        const freshOv = await api.syncGetOverview();
+        applySyncOverview(freshOv);
+      } catch {
+      }
+      if (mutated) {
+        onRefreshLibrary();
+      }
       setSyncing(false);
     }
   };
@@ -1001,6 +1004,9 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                           void handleGlobalSyncPatch({ protectModifyPercentage: parseInt(e.target.value, 10) })
                         }
                       />
+                      <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 4, lineHeight: 1.45 }}>
+                        {dict.syncProtectDesc}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -1593,7 +1599,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                   />
                   <h3 style={{ margin: '10px 0 2px', fontSize: 19, fontWeight: 720 }}>{dict.appName}</h3>
                   <div style={{ fontSize: 13, color: 'var(--ink-muted)' }}>
-                    v{env?.versionName || '0.0.13'}
+                    v{env?.versionName || '0.0.14'}
                   </div>
                 </div>
               </>

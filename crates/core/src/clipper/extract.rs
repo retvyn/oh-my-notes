@@ -311,72 +311,75 @@ fn extract_meta(root: &Handle, page_url: &str, base: &str) -> ClipMeta {
     ClipMeta { title, author, site_name, published, excerpt, canonical_url, lead_image }
 }
 
-fn collect_meta(n: &Handle, in_head: bool, bag: &mut MetaBag) {
-    let mut next_in_head = in_head;
-    if let NodeData::Element { .. } = &n.data {
-        let t = tag_of(n).unwrap_or_default();
-        match t.as_str() {
-            "head" => {
-                next_in_head = true;
-            }
-            "body" => {
-                next_in_head = false;
-            }
-            "svg" => return,
-            "title" if in_head && bag.doc_title.is_none() => {
-                let txt = collapse_ws(&plain_text(n));
-                if !txt.is_empty() {
-                    bag.doc_title = Some(txt);
+fn collect_meta(root: &Handle, init_in_head: bool, bag: &mut MetaBag) {
+    let mut stack = vec![(root.clone(), init_in_head)];
+    while let Some((n, in_head)) = stack.pop() {
+        let mut next_in_head = in_head;
+        if let NodeData::Element { .. } = &n.data {
+            let t = tag_of(&n).unwrap_or_default();
+            match t.as_str() {
+                "head" => {
+                    next_in_head = true;
                 }
-                return;
-            }
-            "h1" if bag.h1_title.is_none() => {
-                let txt = collapse_ws(&plain_text(n));
-                if !txt.is_empty() && txt.chars().count() <= 180 {
-                    bag.h1_title = Some(txt);
+                "body" => {
+                    next_in_head = false;
                 }
-            }
-            "meta" => {
-                collect_meta_tag(n, bag);
-                return;
-            }
-            "link" => {
-                if bag.canonical.is_none()
-                    && attr_of(n, "rel").is_some_and(|r| r.split_whitespace().any(|w| w.eq_ignore_ascii_case("canonical")))
-                    && let Some(h) = attr_of(n, "href").filter(|h| !h.trim().is_empty())
-                {
-                    bag.canonical = Some(h);
+                "svg" => continue,
+                "title" if in_head && bag.doc_title.is_none() => {
+                    let txt = collapse_ws(&plain_text(&n));
+                    if !txt.is_empty() {
+                        bag.doc_title = Some(txt);
+                    }
+                    continue;
                 }
-                return;
-            }
-            "time" if bag.published.is_none() => {
-                if let Some(dt) = attr_of(n, "datetime").filter(|d| !d.trim().is_empty()) {
-                    bag.published = Some(dt);
-                }
-            }
-            "a" if bag.author.is_none() => {
-                if attr_of(n, "rel").is_some_and(|r| r.split_whitespace().any(|w| w.eq_ignore_ascii_case("author"))) {
-                    let txt = collapse_ws(&plain_text(n));
-                    if !txt.is_empty() && txt.chars().count() <= 80 {
-                        bag.author = Some(txt);
+                "h1" if bag.h1_title.is_none() => {
+                    let txt = collapse_ws(&plain_text(&n));
+                    if !txt.is_empty() && txt.chars().count() <= 180 {
+                        bag.h1_title = Some(txt);
                     }
                 }
-            }
-            "script" => {
-                if bag.ld_scripts < 8
-                    && attr_of(n, "type").is_some_and(|ty| ty.to_ascii_lowercase().contains("ld+json"))
-                {
-                    bag.ld_scripts += 1;
-                    parse_json_ld(&plain_text(n), bag);
+                "meta" => {
+                    collect_meta_tag(&n, bag);
+                    continue;
                 }
-                return;
+                "link" => {
+                    if bag.canonical.is_none()
+                        && attr_of(&n, "rel").is_some_and(|r| r.split_whitespace().any(|w| w.eq_ignore_ascii_case("canonical")))
+                        && let Some(h) = attr_of(&n, "href").filter(|h| !h.trim().is_empty())
+                    {
+                        bag.canonical = Some(h);
+                    }
+                    continue;
+                }
+                "time" if bag.published.is_none() => {
+                    if let Some(dt) = attr_of(&n, "datetime").filter(|d| !d.trim().is_empty()) {
+                        bag.published = Some(dt);
+                    }
+                }
+                "a" if bag.author.is_none() => {
+                    if attr_of(&n, "rel").is_some_and(|r| r.split_whitespace().any(|w| w.eq_ignore_ascii_case("author"))) {
+                        let txt = collapse_ws(&plain_text(&n));
+                        if !txt.is_empty() && txt.chars().count() <= 80 {
+                            bag.author = Some(txt);
+                        }
+                    }
+                }
+                "script" => {
+                    if bag.ld_scripts < 8
+                        && attr_of(&n, "type").is_some_and(|ty| ty.to_ascii_lowercase().contains("ld+json"))
+                    {
+                        bag.ld_scripts += 1;
+                        parse_json_ld(&plain_text(&n), bag);
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    let kids = n.children.borrow().clone();
-    for c in kids {
-        collect_meta(&c, next_in_head, bag);
+        let kids = n.children.borrow().clone();
+        for c in kids.into_iter().rev() {
+            stack.push((c, next_in_head));
+        }
     }
 }
 
@@ -570,34 +573,39 @@ fn extract_article_blocks(doc: &Handle, meta: &ClipMeta, base: &str, is_lark: bo
     }
 }
 
-fn mark_pruned(n: &Handle, inside_article: bool, pruned: &mut FxHashSet<usize>) {
-    let NodeData::Element { .. } = &n.data else {
-        for c in n.children.borrow().clone() {
-            mark_pruned(&c, inside_article, pruned);
+fn mark_pruned(root: &Handle, init_inside_article: bool, pruned: &mut FxHashSet<usize>) {
+    let mut stack = vec![(root.clone(), init_inside_article)];
+    while let Some((n, inside_article)) = stack.pop() {
+        let NodeData::Element { .. } = &n.data else {
+            let kids = n.children.borrow().clone();
+            for c in kids.into_iter().rev() {
+                stack.push((c, inside_article));
+            }
+            continue;
+        };
+        let t = tag_of(&n).unwrap_or_default();
+        if is_hidden_element(&n) || HARD_NOISE_TAGS.contains(&t.as_str()) {
+            pruned.insert(node_key(&n));
+            continue;
         }
-        return;
-    };
-    let t = tag_of(n).unwrap_or_default();
-    if is_hidden_element(n) || HARD_NOISE_TAGS.contains(&t.as_str()) {
-        pruned.insert(node_key(n));
-        return;
-    }
-    if attr_of(n, "role").is_some_and(|r| NOISE_ROLES.contains(&r.trim().to_ascii_lowercase().as_str())) {
-        pruned.insert(node_key(n));
-        return;
-    }
-    if t == "header" && (!inside_article || link_density(n, pruned) >= 0.35) {
-        pruned.insert(node_key(n));
-        return;
-    }
-    let protect = matches!(t.as_str(), "html" | "body" | "article" | "main" | "table" | "thead" | "tbody" | "tr" | "td" | "th" | "pre" | "code" | "blockquote");
-    if !protect && is_unlikely_candidate(n) {
-        pruned.insert(node_key(n));
-        return;
-    }
-    let next_in_article = inside_article || matches!(t.as_str(), "article" | "main");
-    for c in n.children.borrow().clone() {
-        mark_pruned(&c, next_in_article, pruned);
+        if attr_of(&n, "role").is_some_and(|r| NOISE_ROLES.contains(&r.trim().to_ascii_lowercase().as_str())) {
+            pruned.insert(node_key(&n));
+            continue;
+        }
+        if t == "header" && (!inside_article || link_density(&n, pruned) >= 0.35) {
+            pruned.insert(node_key(&n));
+            continue;
+        }
+        let protect = matches!(t.as_str(), "html" | "body" | "article" | "main" | "table" | "thead" | "tbody" | "tr" | "td" | "th" | "pre" | "code" | "blockquote");
+        if !protect && is_unlikely_candidate(&n) {
+            pruned.insert(node_key(&n));
+            continue;
+        }
+        let next_in_article = inside_article || matches!(t.as_str(), "article" | "main");
+        let kids = n.children.borrow().clone();
+        for c in kids.into_iter().rev() {
+            stack.push((c, next_in_article));
+        }
     }
 }
 
@@ -683,42 +691,57 @@ fn select_main_nodes(body: &Handle, pruned: &FxHashSet<usize>) -> Vec<Handle> {
     include_siblings(&top, top_score, pruned, &scores)
 }
 
-fn score_walk(n: &Handle, pruned: &FxHashSet<usize>, ancestors: &mut Vec<Handle>, scores: &mut FxHashMap<usize, (Handle, f32)>) {
-    if pruned.contains(&node_key(n)) {
-        return;
+fn score_walk(root: &Handle, pruned: &FxHashSet<usize>, ancestors: &mut Vec<Handle>, scores: &mut FxHashMap<usize, (Handle, f32)>) {
+    enum Step {
+        Enter(Handle),
+        Exit,
     }
-    let NodeData::Element { .. } = &n.data else {
-        return;
-    };
-    let t = tag_of(n).unwrap_or_default();
-    let is_landmark = matches!(t.as_str(), "article" | "main")
-        || attr_of(n, "role").is_some_and(|r| r.eq_ignore_ascii_case("main"));
-    if is_landmark {
-        ensure_candidate(n, &t, scores);
-    }
-    let is_content_leaf = matches!(t.as_str(), "p" | "pre" | "blockquote" | "td" | "li")
-        || (t == "div" && !has_block_paragraphs(n));
-    if is_content_leaf {
-        let txt = visible_text(n, pruned);
-        let (eff_len, punct) = text_metrics(&txt);
-        if eff_len >= 25.0 {
-            let pts = 1.0 + punct as f32 + (eff_len / 100.0).min(3.0);
-            for (depth, anc) in ancestors.iter().rev().take(3).enumerate() {
-                let Some(at) = tag_of(anc) else { continue };
-                if at == "html" {
+    let mut stack = vec![Step::Enter(root.clone())];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit => {
+                ancestors.pop();
+            }
+            Step::Enter(n) => {
+                if pruned.contains(&node_key(&n)) {
                     continue;
                 }
-                let div = match depth { 0 => 1.0, 1 => 2.0, _ => 3.0 };
-                let entry = ensure_candidate(anc, &at, scores);
-                entry.1 += pts / div;
+                let NodeData::Element { .. } = &n.data else {
+                    continue;
+                };
+                let t = tag_of(&n).unwrap_or_default();
+                let is_landmark = matches!(t.as_str(), "article" | "main")
+                    || attr_of(&n, "role").is_some_and(|r| r.eq_ignore_ascii_case("main"));
+                if is_landmark {
+                    ensure_candidate(&n, &t, scores);
+                }
+                let is_content_leaf = matches!(t.as_str(), "p" | "pre" | "blockquote" | "td" | "li")
+                    || (t == "div" && !has_block_paragraphs(&n));
+                if is_content_leaf {
+                    let txt = visible_text(&n, pruned);
+                    let (eff_len, punct) = text_metrics(&txt);
+                    if eff_len >= 25.0 {
+                        let pts = 1.0 + punct as f32 + (eff_len / 100.0).min(3.0);
+                        for (depth, anc) in ancestors.iter().rev().take(3).enumerate() {
+                            let Some(at) = tag_of(anc) else { continue };
+                            if at == "html" {
+                                continue;
+                            }
+                            let div = match depth { 0 => 1.0, 1 => 2.0, _ => 3.0 };
+                            let entry = ensure_candidate(anc, &at, scores);
+                            entry.1 += pts / div;
+                        }
+                    }
+                }
+                let kids = n.children.borrow().clone();
+                ancestors.push(n);
+                stack.push(Step::Exit);
+                for c in kids.into_iter().rev() {
+                    stack.push(Step::Enter(c));
+                }
             }
         }
     }
-    ancestors.push(n.clone());
-    for c in n.children.borrow().clone() {
-        score_walk(&c, pruned, ancestors, scores);
-    }
-    ancestors.pop();
 }
 
 fn ensure_candidate<'a>(n: &Handle, t: &str, scores: &'a mut FxHashMap<usize, (Handle, f32)>) -> &'a mut (Handle, f32) {
@@ -809,31 +832,36 @@ fn link_density(n: &Handle, pruned: &FxHashSet<usize>) -> f32 {
     if total <= 0.0 { 0.0 } else { linked / total }
 }
 
-fn count_link_chars(n: &Handle, pruned: &FxHashSet<usize>, in_link: bool, total: &mut f32, linked: &mut f32) {
-    if pruned.contains(&node_key(n)) {
-        return;
-    }
-    match &n.data {
-        NodeData::Text { contents } => {
-            let (eff, _) = text_metrics(&contents.borrow());
-            *total += eff;
-            if in_link {
-                *linked += eff;
-            }
+fn count_link_chars(root: &Handle, pruned: &FxHashSet<usize>, init_in_link: bool, total: &mut f32, linked: &mut f32) {
+    let mut stack = vec![(root.clone(), init_in_link)];
+    while let Some((n, in_link)) = stack.pop() {
+        if pruned.contains(&node_key(&n)) {
+            continue;
         }
-        NodeData::Element { .. } => {
-            let t = tag_of(n).unwrap_or_default();
-            if HARD_NOISE_TAGS.contains(&t.as_str()) {
-                return;
+        match &n.data {
+            NodeData::Text { contents } => {
+                let (eff, _) = text_metrics(&contents.borrow());
+                *total += eff;
+                if in_link {
+                    *linked += eff;
+                }
             }
-            let next_link = in_link || (t == "a" && attr_of(n, "href").is_some());
-            for c in n.children.borrow().clone() {
-                count_link_chars(&c, pruned, next_link, total, linked);
+            NodeData::Element { .. } => {
+                let t = tag_of(&n).unwrap_or_default();
+                if HARD_NOISE_TAGS.contains(&t.as_str()) {
+                    continue;
+                }
+                let next_link = in_link || (t == "a" && attr_of(&n, "href").is_some());
+                let kids = n.children.borrow().clone();
+                for c in kids.into_iter().rev() {
+                    stack.push((c, next_link));
+                }
             }
-        }
-        _ => {
-            for c in n.children.borrow().clone() {
-                count_link_chars(&c, pruned, in_link, total, linked);
+            _ => {
+                let kids = n.children.borrow().clone();
+                for c in kids.into_iter().rev() {
+                    stack.push((c, in_link));
+                }
             }
         }
     }
@@ -845,59 +873,74 @@ fn visible_text(n: &Handle, pruned: &FxHashSet<usize>) -> String {
     out
 }
 
-fn collect_visible(n: &Handle, pruned: &FxHashSet<usize>, out: &mut String) {
-    if pruned.contains(&node_key(n)) {
-        return;
-    }
-    match &n.data {
-        NodeData::Text { contents } => {
-            out.push_str(&contents.borrow());
-            out.push(' ');
-        }
-        NodeData::Element { .. } => {
-            let t = tag_of(n).unwrap_or_default();
-            if HARD_NOISE_TAGS.contains(&t.as_str()) {
-                return;
-            }
-            for c in n.children.borrow().clone() {
-                collect_visible(&c, pruned, out);
-            }
-        }
-        _ => {
-            for c in n.children.borrow().clone() {
-                collect_visible(&c, pruned, out);
-            }
-        }
-    }
-}
-
-fn clean_tree(n: &Handle, pruned: &FxHashSet<usize>) {
-    let kids = n.children.borrow().clone();
-    let mut keep = Vec::with_capacity(kids.len());
-    for c in kids {
-        if pruned.contains(&node_key(&c)) || is_tracking_pixel(&c) || is_link_noise_block(&c, pruned) {
+fn collect_visible(root: &Handle, pruned: &FxHashSet<usize>, out: &mut String) {
+    let mut stack = vec![root.clone()];
+    while let Some(n) = stack.pop() {
+        if pruned.contains(&node_key(&n)) {
             continue;
         }
-        clean_tree(&c, pruned);
-        keep.push(c);
-    }
-    *n.children.borrow_mut() = keep;
-}
-
-fn strip_active_and_hidden(n: &Handle) {
-    let kids = n.children.borrow().clone();
-    let mut keep = Vec::with_capacity(kids.len());
-    for c in kids {
-        if let NodeData::Element { .. } = &c.data {
-            let t = tag_of(&c).unwrap_or_default();
-            if matches!(t.as_str(), "script" | "style" | "noscript" | "template") || is_hidden_element(&c) || is_tracking_pixel(&c) {
-                continue;
+        match &n.data {
+            NodeData::Text { contents } => {
+                out.push_str(&contents.borrow());
+                out.push(' ');
+            }
+            NodeData::Element { .. } => {
+                let t = tag_of(&n).unwrap_or_default();
+                if HARD_NOISE_TAGS.contains(&t.as_str()) {
+                    continue;
+                }
+                let kids = n.children.borrow().clone();
+                for c in kids.into_iter().rev() {
+                    stack.push(c);
+                }
+            }
+            _ => {
+                let kids = n.children.borrow().clone();
+                for c in kids.into_iter().rev() {
+                    stack.push(c);
+                }
             }
         }
-        strip_active_and_hidden(&c);
-        keep.push(c);
     }
-    *n.children.borrow_mut() = keep;
+}
+
+fn clean_tree(root: &Handle, pruned: &FxHashSet<usize>) {
+    let mut stack = vec![root.clone()];
+    while let Some(n) = stack.pop() {
+        let kids = n.children.borrow().clone();
+        let mut keep = Vec::with_capacity(kids.len());
+        for c in kids {
+            if pruned.contains(&node_key(&c)) || is_tracking_pixel(&c) || is_link_noise_block(&c, pruned) {
+                continue;
+            }
+            keep.push(c);
+        }
+        for c in keep.iter().rev() {
+            stack.push(c.clone());
+        }
+        *n.children.borrow_mut() = keep;
+    }
+}
+
+fn strip_active_and_hidden(root: &Handle) {
+    let mut stack = vec![root.clone()];
+    while let Some(n) = stack.pop() {
+        let kids = n.children.borrow().clone();
+        let mut keep = Vec::with_capacity(kids.len());
+        for c in kids {
+            if let NodeData::Element { .. } = &c.data {
+                let t = tag_of(&c).unwrap_or_default();
+                if matches!(t.as_str(), "script" | "style" | "noscript" | "template") || is_hidden_element(&c) || is_tracking_pixel(&c) {
+                    continue;
+                }
+            }
+            keep.push(c);
+        }
+        for c in keep.iter().rev() {
+            stack.push(c.clone());
+        }
+        *n.children.borrow_mut() = keep;
+    }
 }
 
 fn is_tracking_pixel(n: &Handle) -> bool {
@@ -925,29 +968,34 @@ fn is_link_noise_block(n: &Handle, pruned: &FxHashSet<usize>) -> bool {
     eff > 0.0 && eff < 160.0 && link_density(n, pruned) > 0.65
 }
 
-fn strip_duplicate_h1(n: &Handle, title: &str) -> bool {
+fn strip_duplicate_h1(root: &Handle, title: &str) -> bool {
     let norm = |s: &str| collapse_ws(s).to_ascii_lowercase();
     let target = norm(title);
-    let kids = n.children.borrow().clone();
-    for (idx, c) in kids.iter().enumerate() {
-        if let NodeData::Element { .. } = &c.data {
-            let t = tag_of(c).unwrap_or_default();
-            if t == "h1" {
-                let txt = norm(&plain_text(c));
-                if !txt.is_empty() && (txt == target || target.starts_with(&txt)) {
-                    let mut list = n.children.borrow_mut();
-                    if idx < list.len() && Rc::ptr_eq(&list[idx], c) {
-                        list.remove(idx);
+    let mut stack = vec![root.clone()];
+    while let Some(n) = stack.pop() {
+        let kids = n.children.borrow().clone();
+        let mut next_nodes = Vec::new();
+        for (idx, c) in kids.iter().enumerate() {
+            if let NodeData::Element { .. } = &c.data {
+                let t = tag_of(c).unwrap_or_default();
+                if t == "h1" {
+                    let txt = norm(&plain_text(c));
+                    if !txt.is_empty() && (txt == target || target.starts_with(&txt)) {
+                        let mut list = n.children.borrow_mut();
+                        if idx < list.len() && Rc::ptr_eq(&list[idx], c) {
+                            list.remove(idx);
+                        }
                     }
+                    return true;
                 }
-                return true;
+                if matches!(t.as_str(), "p" | "pre" | "blockquote" | "ul" | "ol" | "table") && !collapse_ws(&plain_text(c)).is_empty() {
+                    return true;
+                }
+                next_nodes.push(c.clone());
             }
-            if matches!(t.as_str(), "p" | "pre" | "blockquote" | "ul" | "ol" | "table") && !collapse_ws(&plain_text(c)).is_empty() {
-                return true;
-            }
-            if strip_duplicate_h1(c, title) {
-                return true;
-            }
+        }
+        for c in next_nodes.into_iter().rev() {
+            stack.push(c);
         }
     }
     false
@@ -961,26 +1009,34 @@ fn supported_picture_source(n: &Handle) -> bool {
     mime.is_empty() || matches!(mime.as_str(), "image/webp" | "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/bmp")
 }
 
-fn unwrap_pictures(n: &Handle) {
-    let kids = n.children.borrow().clone();
-    for c in &kids {
-        unwrap_pictures(c);
+fn unwrap_pictures(root: &Handle) {
+    let mut order = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(n) = stack.pop() {
+        let kids = n.children.borrow().clone();
+        order.push(n);
+        for c in kids {
+            stack.push(c);
+        }
     }
-    if tag_of(n).as_deref() != Some("picture") {
-        return;
+    for n in order.into_iter().rev() {
+        if tag_of(&n).as_deref() != Some("picture") {
+            continue;
+        }
+        let kids = n.children.borrow().clone();
+        let Some(img) = find_tag(&n, "img") else { continue };
+        let source_srcset = kids.iter().find_map(|c| {
+            (tag_of(c).as_deref() == Some("source") && supported_picture_source(c))
+                .then(|| attr_of(c, "srcset").or_else(|| attr_of(c, "data-srcset")))
+                .flatten()
+        });
+        if let Some(ss) = source_srcset
+            && attr_of(&img, "src").is_none_or(|s| s.trim().is_empty() || s.starts_with("data:image/svg") || s.starts_with("data:image/gif"))
+        {
+            set_attr(&img, "srcset", &ss);
+        }
+        *n.children.borrow_mut() = vec![img];
     }
-    let Some(img) = find_tag(n, "img") else { return };
-    let source_srcset = kids.iter().find_map(|c| {
-        (tag_of(c).as_deref() == Some("source") && supported_picture_source(c))
-            .then(|| attr_of(c, "srcset").or_else(|| attr_of(c, "data-srcset")))
-            .flatten()
-    });
-    if let Some(ss) = source_srcset
-        && attr_of(&img, "src").is_none_or(|s| s.trim().is_empty() || s.starts_with("data:image/svg") || s.starts_with("data:image/gif"))
-    {
-        set_attr(&img, "srcset", &ss);
-    }
-    *n.children.borrow_mut() = vec![img];
 }
 
 fn resolve_img_srcset(base: &str, srcset: &str) -> String {
@@ -997,24 +1053,28 @@ fn resolve_img_srcset(base: &str, srcset: &str) -> String {
     out.join(", ")
 }
 
-fn rewrite_urls(n: &Handle, base: &str) {
-    if let NodeData::Element { name, attrs, .. } = &n.data {
-        let t = name.local.to_string().to_ascii_lowercase();
-        let mut borrowed = attrs.borrow_mut();
-        for a in borrowed.iter_mut() {
-            let k = a.name.local.to_string().to_ascii_lowercase();
-            let v = a.value.to_string();
-            if t == "a" && k == "href" {
-                a.value = resolve_url(base, &v).unwrap_or_default().into();
-            } else if t == "img" && (k == "src" || LAZY_ATTRS.contains(&k.as_str())) {
-                a.value = resolve_url(base, &v).filter(|u| is_safe_clipped_image_src(u)).unwrap_or_default().into();
-            } else if matches!(t.as_str(), "img" | "source") && matches!(k.as_str(), "srcset" | "data-srcset") {
-                a.value = resolve_img_srcset(base, &v).into();
+fn rewrite_urls(root: &Handle, base: &str) {
+    let mut stack = vec![root.clone()];
+    while let Some(n) = stack.pop() {
+        if let NodeData::Element { name, attrs, .. } = &n.data {
+            let t = name.local.to_string().to_ascii_lowercase();
+            let mut borrowed = attrs.borrow_mut();
+            for a in borrowed.iter_mut() {
+                let k = a.name.local.to_string().to_ascii_lowercase();
+                let v = a.value.to_string();
+                if t == "a" && k == "href" {
+                    a.value = resolve_url(base, &v).unwrap_or_default().into();
+                } else if t == "img" && (k == "src" || LAZY_ATTRS.contains(&k.as_str())) {
+                    a.value = resolve_url(base, &v).filter(|u| is_safe_clipped_image_src(u)).unwrap_or_default().into();
+                } else if matches!(t.as_str(), "img" | "source") && matches!(k.as_str(), "srcset" | "data-srcset") {
+                    a.value = resolve_img_srcset(base, &v).into();
+                }
             }
         }
-    }
-    for c in n.children.borrow().clone() {
-        rewrite_urls(&c, base);
+        let kids = n.children.borrow().clone();
+        for c in kids.into_iter().rev() {
+            stack.push(c);
+        }
     }
 }
 
@@ -1061,37 +1121,52 @@ fn attr_of(n: &Handle, key: &str) -> Option<String> {
     }
 }
 
-fn has_class(n: &Handle, class: &str) -> bool {
-    if attr_of(n, "class").is_some_and(|c| c.split_whitespace().any(|w| w == class)) {
-        return true;
+fn has_class(root: &Handle, class: &str) -> bool {
+    let mut stack = vec![root.clone()];
+    while let Some(n) = stack.pop() {
+        if attr_of(&n, "class").is_some_and(|c| c.split_whitespace().any(|w| w == class)) {
+            return true;
+        }
+        let kids = n.children.borrow();
+        for c in kids.iter().rev() {
+            stack.push(c.clone());
+        }
     }
-    n.children.borrow().iter().any(|c| has_class(c, class))
+    false
 }
 
-fn find_tag(n: &Handle, target: &str) -> Option<Handle> {
-    if tag_of(n).as_deref() == Some(target) {
-        return Some(n.clone());
+fn find_tag(root: &Handle, target: &str) -> Option<Handle> {
+    let mut stack = vec![root.clone()];
+    while let Some(n) = stack.pop() {
+        if tag_of(&n).as_deref() == Some(target) {
+            return Some(n);
+        }
+        let kids = n.children.borrow();
+        for c in kids.iter().rev() {
+            stack.push(c.clone());
+        }
     }
-    n.children.borrow().iter().find_map(|c| find_tag(c, target))
+    None
 }
 
 fn has_tag(n: &Handle, target: &str) -> bool {
     find_tag(n, target).is_some()
 }
 
-fn plain_text(n: &Handle) -> String {
+fn plain_text(root: &Handle) -> String {
     let mut out = String::new();
-    fn walk(n: &Handle, out: &mut String) {
+    let mut stack = vec![root.clone()];
+    while let Some(n) = stack.pop() {
         match &n.data {
             NodeData::Text { contents } => out.push_str(&contents.borrow()),
             _ => {
-                for c in n.children.borrow().iter() {
-                    walk(c, out);
+                let kids = n.children.borrow();
+                for c in kids.iter().rev() {
+                    stack.push(c.clone());
                 }
             }
         }
     }
-    walk(n, &mut out);
     out
 }
 

@@ -32,6 +32,57 @@ An Oh My Notes database file. Each of its tables is a SQL table of the same name
 
 pub const fn available() -> bool { true }
 
+pub fn has_active_wal_or_journal(path: &Path) -> bool {
+    ["-wal", "-journal"].iter().any(|suf| {
+        let mut s = path.as_os_str().to_os_string();
+        s.push(suf);
+        Path::new(&s).metadata().is_ok_and(|m| m.len() > 0)
+    })
+}
+
+pub fn checkpoint_or_snapshot_sqlite(path: &Path, snapshot_dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    if !has_active_wal_or_journal(path) {
+        return Ok(None);
+    }
+    let wait = if cfg!(test) { std::time::Duration::from_millis(150) } else { std::time::Duration::from_secs(2) };
+    let mut checkpoint_clean = false;
+    crate::writers::unrecorded(|| {
+        if let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
+            let _ = conn.busy_timeout(wait);
+            if let Ok((busy, log, checkpointed)) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            }) {
+                checkpoint_clean = busy == 0 && (log <= 0 || checkpointed >= log);
+            }
+        }
+    });
+    if checkpoint_clean && !has_active_wal_or_journal(path) {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(snapshot_dir)
+        .with_context(|| format!("create sqlite snapshot dir {}", snapshot_dir.display()))?;
+    let tmp = snapshot_dir.join(format!("omn-sql-snap-{}-{}.sqlite", std::process::id(), uuid::Uuid::new_v4()));
+    let res = (|| -> Result<()> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .with_context(|| format!("open sqlite {} for consistent snapshot", path.display()))?;
+        let _ = conn.busy_timeout(wait);
+        conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])
+            .with_context(|| format!("snapshot sqlite {} with active WAL", path.display()))?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) if tmp.is_file() => Ok(Some(tmp)),
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("sqlite snapshot missing for {} with active WAL", path.display());
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 pub fn checkpoint_wal_dir(root: &Path) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {

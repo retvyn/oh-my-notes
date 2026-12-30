@@ -1,4 +1,4 @@
-use super::storage_sync::{RemoteBackend, RemoteDirListing, RemoteObject, TempFileGuard, hex_lower};
+use super::storage_sync::{DeltaChange, DeltaListing, RemoteBackend, RemoteDirListing, RemoteObject, TempFileGuard, hex_lower};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::aead::{Aead, Payload};
@@ -503,6 +503,7 @@ pub struct EncryptedBackend<B: RemoteBackend> {
     encrypt_filenames: bool,
     kdf_params: KdfParams,
     keys: Mutex<Option<DerivedKeys>>,
+    init_lock: Mutex<()>,
 }
 
 impl<B: RemoteBackend> EncryptedBackend<B> {
@@ -522,6 +523,7 @@ impl<B: RemoteBackend> EncryptedBackend<B> {
             encrypt_filenames,
             kdf_params,
             keys: Mutex::new(None),
+            init_lock: Mutex::new(()),
         })
     }
 
@@ -552,15 +554,24 @@ impl<B: RemoteBackend> EncryptedBackend<B> {
         Ok(derived)
     }
 
-    fn ensure_keys(&self, allow_init: bool) -> Result<DerivedKeys, String> {
+    fn ensure_keys(&self) -> Result<DerivedKeys, String> {
+        self.ensure_keys_opt(true)?
+            .ok_or_else(|| "encryption keys not initialized".to_string())
+    }
+
+    fn ensure_keys_opt(&self, allow_init: bool) -> Result<Option<DerivedKeys>, String> {
         if let Some(k) = self.keys.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            return Ok(k);
+            return Ok(Some(k));
+        }
+        let _init_guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = self.keys.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Ok(Some(k));
         }
         match self.inner.get_object(CRYPT_HEADER_KEY) {
             Ok(bytes) => {
                 let derived = self.verify_header(&bytes)?;
                 *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = Some(derived.clone());
-                return Ok(derived);
+                return Ok(Some(derived));
             }
             Err(e) if !is_not_found_error(&e) => return Err(e),
             Err(_) => {}
@@ -585,33 +596,30 @@ impl<B: RemoteBackend> EncryptedBackend<B> {
                     "encryption mismatch: remote already contains unencrypted files without {CRYPT_HEADER_KEY}"
                 ));
             }
+            if !allow_init {
+                return Ok(None);
+            }
             let salt = random_bytes::<16>()?;
             let derived = DerivedKeys::derive(&self.passphrase, &salt, self.kdf_params, self.encrypt_filenames)?;
-            if allow_init {
-                let header = CryptHeader {
-                    v: 1,
-                    alg: "omn-e2ee-v1".to_string(),
-                    kdf: "argon2id".to_string(),
-                    m: self.kdf_params.m_kib,
-                    t: self.kdf_params.t_cost,
-                    p: self.kdf_params.p_cost,
-                    salt: URL_SAFE_NO_PAD.encode(salt),
-                    encrypt_filenames: self.encrypt_filenames,
-                    check: derived.check_hex.clone(),
-                };
-                let bytes = serde_json::to_vec_pretty(&header)
-                    .map_err(|e| format!("serialize encryption header: {e}"))?;
-                self.inner.put_object(CRYPT_HEADER_KEY, &bytes)?;
-                let canonical_bytes = self.inner.get_object(CRYPT_HEADER_KEY)?;
-                self.verify_header(&canonical_bytes)?
-            } else {
-                derived
-            }
+            let header = CryptHeader {
+                v: 1,
+                alg: "omn-e2ee-v1".to_string(),
+                kdf: "argon2id".to_string(),
+                m: self.kdf_params.m_kib,
+                t: self.kdf_params.t_cost,
+                p: self.kdf_params.p_cost,
+                salt: URL_SAFE_NO_PAD.encode(salt),
+                encrypt_filenames: self.encrypt_filenames,
+                check: derived.check_hex.clone(),
+            };
+            let bytes = serde_json::to_vec_pretty(&header)
+                .map_err(|e| format!("serialize encryption header: {e}"))?;
+            self.inner.put_object(CRYPT_HEADER_KEY, &bytes)?;
+            let canonical_bytes = self.inner.get_object(CRYPT_HEADER_KEY)?;
+            self.verify_header(&canonical_bytes)?
         };
-        if allow_init || has_header {
-            *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = Some(derived.clone());
-        }
-        Ok(derived)
+        *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = Some(derived.clone());
+        Ok(Some(derived))
     }
 
     fn remote_key_for(&self, keys: &DerivedKeys, rel_path: &str) -> Result<String, String> {
@@ -637,15 +645,27 @@ fn looks_like_encrypted_seg(seg: &str) -> bool {
         && b64.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+fn looks_like_encrypted_seg_ci(seg: &str) -> bool {
+    if seg.len() < SEG_PREFIX.len() + 55 || seg.len() > MAX_ENCODED_SEG_LEN {
+        return false;
+    }
+    let Some((pref, b64)) = seg.split_at_checked(SEG_PREFIX.len()) else {
+        return false;
+    };
+    pref.eq_ignore_ascii_case(SEG_PREFIX)
+        && b64.len() % 4 != 1
+        && b64.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
     fn test_connection(&self) -> Result<(), String> {
         self.inner.test_connection()?;
-        let _ = self.ensure_keys(false)?;
+        let _ = self.ensure_keys_opt(false)?;
         Ok(())
     }
 
     fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
-        let keys = self.ensure_keys(true)?;
+        let keys = self.ensure_keys()?;
         let raw = self.inner.list_objects()?;
         let mut out = Vec::with_capacity(raw.len());
         for obj in raw {
@@ -677,6 +697,116 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
         self.inner.supports_shallow_dir_listing()
     }
 
+    fn supports_delta_sync(&self) -> bool {
+        self.inner.supports_delta_sync()
+    }
+
+    fn uses_snapshot_delta_init(&self) -> bool {
+        self.inner.uses_snapshot_delta_init()
+    }
+
+    fn case_insensitive_paths(&self) -> bool {
+        !self.encrypt_filenames && self.inner.case_insensitive_paths()
+    }
+
+    fn begin_delta_snapshot(&self) -> Result<Option<String>, String> {
+        let _ = self.ensure_keys()?;
+        self.inner.begin_delta_snapshot()
+    }
+
+    fn finish_delta_snapshot(&self, token: &str) -> Result<Option<String>, String> {
+        self.inner.finish_delta_snapshot(token)
+    }
+
+    fn list_changes(&self, cursor: Option<&str>) -> Result<DeltaListing, String> {
+        let keys = self.ensure_keys()?;
+        match self.inner.list_changes(cursor)? {
+            DeltaListing::Full { objects, cursor: next } => {
+                let mut out = Vec::with_capacity(objects.len());
+                for obj in objects {
+                    let k = obj.key.trim_start_matches('/');
+                    if k == CRYPT_HEADER_KEY { continue; }
+                    let plain_key = if keys.encrypt_filenames {
+                        match decrypt_rel_path(&keys.name, k) {
+                            Ok(p) => p,
+                            Err(e) if k.split('/').all(looks_like_encrypted_seg) => {
+                                return Err(format!("encrypted filename list failed for '{k}': {e}"));
+                            }
+                            Err(_) => continue,
+                        }
+                    } else {
+                        k.to_string()
+                    };
+                    out.push(RemoteObject { key: plain_key, etag: obj.etag, size: obj.size, mtime_ms: obj.mtime_ms });
+                }
+                out.sort_by(|a, b| a.key.cmp(&b.key));
+                Ok(DeltaListing::Full { objects: out, cursor: next })
+            }
+            DeltaListing::Changes { changes, cursor: next } => {
+                let mut out = Vec::with_capacity(changes.len());
+                for ch in changes {
+                    match ch {
+                        DeltaChange::Upsert(obj) => {
+                            let k = obj.key.trim_start_matches('/');
+                            if k == CRYPT_HEADER_KEY { continue; }
+                            let plain_key = if keys.encrypt_filenames {
+                                match decrypt_rel_path(&keys.name, k) {
+                                    Ok(p) => p,
+                                    Err(e) if k.split('/').all(looks_like_encrypted_seg) => {
+                                        return Err(format!("encrypted filename list failed for '{k}': {e}"));
+                                    }
+                                    Err(_) => continue,
+                                }
+                            } else {
+                                k.to_string()
+                            };
+                            out.push(DeltaChange::Upsert(RemoteObject {
+                                key: plain_key,
+                                etag: obj.etag,
+                                size: obj.size,
+                                mtime_ms: obj.mtime_ms,
+                            }));
+                        }
+                        DeltaChange::Delete(raw_k) => {
+                            let k = raw_k.trim_start_matches('/');
+                            if k == CRYPT_HEADER_KEY { continue; }
+                            if keys.encrypt_filenames {
+                                match decrypt_rel_path(&keys.name, k) {
+                                    Ok(p) => out.push(DeltaChange::Delete(p)),
+                                    Err(_) if k.split('/').all(looks_like_encrypted_seg_ci) => {
+                                        return Ok(DeltaListing::Reset);
+                                    }
+                                    Err(_) => {}
+                                }
+                            } else {
+                                out.push(DeltaChange::Delete(k.to_string()));
+                            }
+                        }
+                        DeltaChange::DeletePrefix(raw_p) => {
+                            let p = raw_p.trim_matches('/');
+                            if p.is_empty() { continue; }
+                            if keys.encrypt_filenames {
+                                match decrypt_rel_path(&keys.name, p) {
+                                    Ok(plain_p) => out.push(DeltaChange::DeletePrefix(format!("{plain_p}/"))),
+                                    Err(_) if p.split('/').all(looks_like_encrypted_seg_ci) => {
+                                        return Ok(DeltaListing::Reset);
+                                    }
+                                    Err(_) => {}
+                                }
+                            } else {
+                                out.push(DeltaChange::DeletePrefix(format!("{p}/")));
+                            }
+                        }
+                    }
+                }
+                Ok(DeltaListing::Changes { changes: out, cursor: next })
+            }
+            DeltaListing::Reset => Ok(DeltaListing::Reset),
+            DeltaListing::Unsupported => Ok(DeltaListing::Unsupported),
+            DeltaListing::UnsupportedPermanent => Ok(DeltaListing::UnsupportedPermanent),
+        }
+    }
+
     fn list_dir_shallow(&self, rel_dir: &str) -> Option<Result<RemoteDirListing, String>> {
         if !self.inner.supports_shallow_dir_listing() {
             return None;
@@ -690,7 +820,7 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
         if !self.inner.supports_shallow_dir_listing() {
             return None;
         }
-        let keys = match self.ensure_keys(true) {
+        let keys = match self.ensure_keys() {
             Ok(k) => k,
             Err(e) => return Some(Err(e)),
         };
@@ -763,7 +893,7 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
     }
 
     fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> {
-        let keys = self.ensure_keys(true)?;
+        let keys = self.ensure_keys()?;
         let clean = rel_path.trim_start_matches('/');
         let remote_key = self.remote_key_for(&keys, clean)?;
         let sealed = self.inner.get_object(&remote_key)?;
@@ -771,7 +901,7 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
     }
 
     fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
-        let keys = self.ensure_keys(true)?;
+        let keys = self.ensure_keys()?;
         let clean = rel_path.trim_start_matches('/');
         let remote_key = self.remote_key_for(&keys, clean)?;
         let tmp_enc = TempFileGuard::in_dir(&std::env::temp_dir(), "crypt-dl")?;
@@ -784,31 +914,55 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
     }
 
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
-        let keys = self.ensure_keys(true)?;
+        self.put_object_with_mtime_if_match(rel_path, bytes, mtime_ms, None)
+    }
+
+    fn put_object_with_mtime_if_match(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        mtime_ms: Option<u64>,
+        expected_etag: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let keys = self.ensure_keys()?;
         let clean = rel_path.trim_start_matches('/');
         let remote_key = self.remote_key_for(&keys, clean)?;
         let sealed = encrypt_content_with_chunk(&keys.content, clean, bytes, DEFAULT_CHUNK_SIZE)?;
-        self.inner.put_object_with_mtime(&remote_key, &sealed, mtime_ms)
+        self.inner.put_object_with_mtime_if_match(&remote_key, &sealed, mtime_ms, expected_etag)
     }
 
     fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
-        let keys = self.ensure_keys(true)?;
+        self.put_object_from_file_if_match(rel_path, src_path, mtime_ms, None)
+    }
+
+    fn put_object_from_file_if_match(
+        &self,
+        rel_path: &str,
+        src_path: &Path,
+        mtime_ms: Option<u64>,
+        expected_etag: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let keys = self.ensure_keys()?;
         let clean = rel_path.trim_start_matches('/');
         let remote_key = self.remote_key_for(&keys, clean)?;
         let tmp_enc = TempFileGuard::in_dir(&std::env::temp_dir(), "crypt-ul")?;
         encrypt_file_to_file(&keys.content, clean, src_path, tmp_enc.path(), DEFAULT_CHUNK_SIZE)?;
-        self.inner.put_object_from_file(&remote_key, tmp_enc.path(), mtime_ms)
+        self.inner.put_object_from_file_if_match(&remote_key, tmp_enc.path(), mtime_ms, expected_etag)
     }
 
     fn delete_object(&self, rel_path: &str) -> Result<(), String> {
-        let keys = self.ensure_keys(true)?;
+        self.delete_object_if_match(rel_path, None)
+    }
+
+    fn delete_object_if_match(&self, rel_path: &str, expected_etag: Option<&str>) -> Result<(), String> {
+        let keys = self.ensure_keys()?;
         let clean = rel_path.trim_start_matches('/');
         let remote_key = self.remote_key_for(&keys, clean)?;
-        self.inner.delete_object(&remote_key)
+        self.inner.delete_object_if_match(&remote_key, expected_etag)
     }
 
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> {
-        let keys = self.ensure_keys(true)?;
+        let keys = self.ensure_keys()?;
         let clean = rel_path.trim_start_matches('/');
         let remote_key = self.remote_key_for(&keys, clean)?;
         self.inner.head_mtime(&remote_key)
@@ -1081,6 +1235,88 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_backend_translates_delta_changes_for_upserts_and_deletes() {
+        struct DeltaMemBackend {
+            inner: MemBackend,
+            changes: Mutex<Vec<DeltaChange>>,
+        }
+        impl RemoteBackend for DeltaMemBackend {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn supports_delta_sync(&self) -> bool { true }
+            fn list_changes(&self, cursor: Option<&str>) -> Result<DeltaListing, String> {
+                match cursor {
+                    None => Ok(DeltaListing::Full {
+                        objects: self.inner.list_objects()?,
+                        cursor: "c1".into(),
+                    }),
+                    Some(_) => Ok(DeltaListing::Changes {
+                        changes: std::mem::take(&mut *self.changes.lock().unwrap()),
+                        cursor: "c2".into(),
+                    }),
+                }
+            }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel) }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                let etag = self.inner.put_object(rel, bytes)?;
+                self.changes.lock().unwrap().push(DeltaChange::Upsert(RemoteObject {
+                    key: rel.to_string(),
+                    etag: etag.clone().unwrap_or_default(),
+                    size: bytes.len() as u64,
+                    mtime_ms: None,
+                }));
+                Ok(etag)
+            }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                let etag = self.inner.put_object_with_mtime(rel, bytes, mtime_ms)?;
+                self.changes.lock().unwrap().push(DeltaChange::Upsert(RemoteObject {
+                    key: rel.to_string(),
+                    etag: etag.clone().unwrap_or_default(),
+                    size: bytes.len() as u64,
+                    mtime_ms,
+                }));
+                Ok(etag)
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> {
+                self.inner.delete_object(rel)?;
+                self.changes.lock().unwrap().push(DeltaChange::Delete(rel.to_string()));
+                Ok(())
+            }
+        }
+
+        let raw = Arc::new(DeltaMemBackend { inner: MemBackend::default(), changes: Mutex::new(Vec::new()) });
+        struct SharedDelta(Arc<DeltaMemBackend>);
+        impl RemoteBackend for SharedDelta {
+            fn test_connection(&self) -> Result<(), String> { self.0.test_connection() }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.0.list_objects() }
+            fn supports_delta_sync(&self) -> bool { self.0.supports_delta_sync() }
+            fn list_changes(&self, cursor: Option<&str>) -> Result<DeltaListing, String> { self.0.list_changes(cursor) }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.0.get_object(rel) }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> { self.0.put_object(rel, bytes) }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { self.0.put_object_with_mtime(rel, bytes, mtime_ms) }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.0.delete_object(rel) }
+        }
+
+        let enc = EncryptedBackend::with_params(SharedDelta(raw.clone()), "delta-e2ee-pass", true, KdfParams::fast_for_test()).unwrap();
+        enc.put_object("工作/a.md", b"v1").unwrap();
+        raw.changes.lock().unwrap().clear();
+
+        let DeltaListing::Full { objects, cursor } = enc.list_changes(None).unwrap() else {
+            panic!("expected Full");
+        };
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].key, "工作/a.md");
+
+        enc.put_object("工作/b.md", b"v2").unwrap();
+        enc.delete_object("工作/a.md").unwrap();
+        let DeltaListing::Changes { changes, .. } = enc.list_changes(Some(&cursor)).unwrap() else {
+            panic!("expected Changes");
+        };
+        assert!(changes.iter().any(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "工作/b.md")));
+        assert!(changes.iter().any(|c| matches!(c, DeltaChange::Delete(k) if k == "工作/a.md")));
+    }
+
+    #[test]
     fn list_objects_ignores_ordinary_e_prefixed_files_but_rejects_corrupted_encrypted_segments() {
         let raw = MemBackend::default();
         let enc = EncryptedBackend::with_params(raw.clone(), "list-pass", true, KdfParams::fast_for_test()).unwrap();
@@ -1136,5 +1372,188 @@ mod tests {
         assert!(decrypt_file_to_file(&key, rel, &tampered_path, &bad_out).is_err());
         assert!(!bad_out.exists(), "failed streaming decrypt must remove partial plaintext file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_keys_serializes_concurrent_init_and_deduplicates_header_reads() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        #[derive(Clone, Default)]
+        struct SlowHeaderBackend {
+            inner: MemBackend,
+            header_puts: Arc<AtomicUsize>,
+            header_gets: Arc<AtomicUsize>,
+            list_calls: Arc<AtomicUsize>,
+            in_flight_header_puts: Arc<AtomicUsize>,
+            max_concurrent_header_puts: Arc<AtomicUsize>,
+        }
+
+        impl RemoteBackend for SlowHeaderBackend {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_objects()
+            }
+            fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> {
+                if rel_path == CRYPT_HEADER_KEY {
+                    self.header_gets.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                self.inner.get_object(rel_path)
+            }
+            fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                if rel_path == CRYPT_HEADER_KEY {
+                    let active = self.in_flight_header_puts.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_concurrent_header_puts.fetch_max(active, Ordering::SeqCst);
+                    self.header_puts.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    let res = self.inner.put_object(rel_path, bytes);
+                    self.in_flight_header_puts.fetch_sub(1, Ordering::SeqCst);
+                    return res;
+                }
+                self.inner.put_object(rel_path, bytes)
+            }
+            fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                if rel_path == CRYPT_HEADER_KEY {
+                    return self.put_object(rel_path, bytes);
+                }
+                self.inner.put_object_with_mtime(rel_path, bytes, mtime_ms)
+            }
+            fn delete_object(&self, rel_path: &str) -> Result<(), String> { self.inner.delete_object(rel_path) }
+            fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { self.inner.head_mtime(rel_path) }
+        }
+
+        let raw = SlowHeaderBackend::default();
+        let enc = Arc::new(
+            EncryptedBackend::with_params(raw.clone(), "concurrent-init-pass", true, KdfParams::fast_for_test()).unwrap(),
+        );
+        let barrier = Arc::new(Barrier::new(6));
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for i in 0..6usize {
+                let b = barrier.clone();
+                let e = enc.clone();
+                handles.push(s.spawn(move || {
+                    b.wait();
+                    e.put_object(&format!("dir/file-{i}.md"), format!("payload-{i}").as_bytes()).unwrap();
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(raw.header_puts.load(Ordering::SeqCst), 1, ".omn-crypt.json must be created exactly once");
+        assert_eq!(raw.max_concurrent_header_puts.load(Ordering::SeqCst), 1);
+        assert_eq!(raw.list_calls.load(Ordering::SeqCst), 1);
+
+        raw.header_gets.store(0, Ordering::SeqCst);
+        let reader = Arc::new(
+            EncryptedBackend::with_params(raw.clone(), "concurrent-init-pass", true, KdfParams::fast_for_test()).unwrap(),
+        );
+        let read_barrier = Arc::new(Barrier::new(6));
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for i in 0..6usize {
+                let b = read_barrier.clone();
+                let r = reader.clone();
+                handles.push(s.spawn(move || {
+                    b.wait();
+                    let data = r.get_object(&format!("dir/file-{i}.md")).unwrap();
+                    assert_eq!(data, format!("payload-{i}").as_bytes());
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(raw.header_gets.load(Ordering::SeqCst), 1, "only one caller should fetch header & derive keys");
+    }
+
+    #[test]
+    fn ensure_keys_test_connection_concurrent_with_init_and_error_recovery() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        #[derive(Clone, Default)]
+        struct FlakyInitBackend {
+            inner: MemBackend,
+            fail_first_header_put: Arc<AtomicBool>,
+            header_puts: Arc<AtomicUsize>,
+        }
+
+        impl RemoteBackend for FlakyInitBackend {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel_path) }
+            fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                if rel_path == CRYPT_HEADER_KEY {
+                    std::thread::sleep(Duration::from_millis(10));
+                    if self.fail_first_header_put.swap(false, Ordering::SeqCst) {
+                        return Err("transient network error during header init".to_string());
+                    }
+                    self.header_puts.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.put_object(rel_path, bytes)
+            }
+            fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                if rel_path == CRYPT_HEADER_KEY {
+                    return self.put_object(rel_path, bytes);
+                }
+                self.inner.put_object_with_mtime(rel_path, bytes, mtime_ms)
+            }
+            fn delete_object(&self, rel_path: &str) -> Result<(), String> { self.inner.delete_object(rel_path) }
+            fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { self.inner.head_mtime(rel_path) }
+        }
+
+        let raw = FlakyInitBackend::default();
+        let enc = Arc::new(
+            EncryptedBackend::with_params(raw.clone(), "interleaved-pass", true, KdfParams::fast_for_test()).unwrap(),
+        );
+        enc.test_connection().unwrap();
+        assert!(raw.inner.files.lock().unwrap().is_empty());
+        assert!(enc.keys.lock().unwrap().is_none());
+
+        let barrier = Arc::new(Barrier::new(6));
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for i in 0..6usize {
+                let b = barrier.clone();
+                let e = enc.clone();
+                handles.push(s.spawn(move || {
+                    b.wait();
+                    if i % 2 == 0 {
+                        e.test_connection().unwrap();
+                    } else {
+                        e.put_object(&format!("n{i}.md"), format!("body-{i}").as_bytes()).unwrap();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(raw.header_puts.load(Ordering::SeqCst), 1);
+        assert!(enc.keys.lock().unwrap().is_some());
+        for i in [1usize, 3, 5] {
+            assert_eq!(enc.get_object(&format!("n{i}.md")).unwrap(), format!("body-{i}").as_bytes());
+        }
+
+        let flaky_raw = FlakyInitBackend {
+            inner: MemBackend::default(),
+            fail_first_header_put: Arc::new(AtomicBool::new(true)),
+            header_puts: Arc::new(AtomicUsize::new(0)),
+        };
+        let flaky_enc = Arc::new(
+            EncryptedBackend::with_params(flaky_raw.clone(), "retry-init-pass", true, KdfParams::fast_for_test()).unwrap(),
+        );
+        let err = flaky_enc.put_object("first.md", b"fail-once").unwrap_err();
+        assert!(err.contains("transient network error"));
+        assert!(flaky_enc.keys.lock().unwrap().is_none());
+        flaky_enc.put_object("second.md", b"recover-ok").unwrap();
+        assert_eq!(flaky_raw.header_puts.load(Ordering::SeqCst), 1);
+        assert_eq!(flaky_enc.get_object("second.md").unwrap(), b"recover-ok");
     }
 }

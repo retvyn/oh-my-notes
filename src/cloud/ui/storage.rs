@@ -13,8 +13,8 @@ use fdl_core::remote::s3::S3Config;
 use fdl_core::remote::storage_sync::{
     self, BackendConfig, BackendId, BackendState, ConflictStrategy, DropboxConfig, EncryptionMode, ExportSelection,
     GlobalSyncSettings, GoogleDriveConfig, MultiSyncConfig, MultiSyncReport, OAuthTokenSet, OneDriveConfig,
-    RemoteHistoryVersion, SECRET_OAUTH_CLIENT_SECRET, SecretStore, SettingsImportPreview, SyncDirection, SyncError,
-    SyncOutcome, SyncProfile, SyncProgress, SyncRunOptions, SyncSummary,
+    RemoteHistoryVersion, SECRET_OAUTH_CLIENT_SECRET, SecretStore, SettingsImportPreview, SpaceBindings, SyncDirection,
+    SyncError, SyncOutcome, SyncProfile, SyncProgress, SyncRunOptions, SyncSummary,
 };
 use fdl_core::remote::webdav::WebDavConfig;
 use gpui::prelude::FluentBuilder;
@@ -29,307 +29,6 @@ const AUTO_SYNC_MINS: [u32; 5] = [0, 5, 15, 30, 60];
 const SAVE_DELAY_SECS: [u64; 4] = [3, 5, 10, 30];
 const PROTECT_PRESETS: [u8; 4] = [20, 50, 75, 100];
 const QR_MAX_BYTES: usize = 2200;
-const SPACE_BINDINGS_FILE: &str = "storage-sync-spaces.json";
-const SPACE_BINDINGS_VERSION: u32 = 1;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct RemoteSpaceBinding {
-    remote_folder: String,
-    original_name: String,
-    connection_key: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct SpaceBinding {
-    space_id: String,
-    local_path: String,
-    state_key: String,
-    #[serde(default)]
-    remote_folders: BTreeMap<BackendId, RemoteSpaceBinding>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct SpaceBindings {
-    version: u32,
-    spaces: BTreeMap<String, SpaceBinding>,
-}
-
-impl Default for SpaceBindings {
-    fn default() -> Self {
-        Self { version: SPACE_BINDINGS_VERSION, spaces: BTreeMap::new() }
-    }
-}
-
-fn backend_connection_key(backend: &BackendConfig) -> String {
-    match backend {
-        BackendConfig::S3(c) => format!("s3|{}|{}", c.endpoint.trim().trim_end_matches('/'), c.bucket.trim()),
-        BackendConfig::WebDav(c) => format!("webdav|{}", c.url.trim().trim_end_matches('/')),
-        BackendConfig::GoogleDrive(c) => format!("gdrive|{}|{}|{}", c.account_email.trim(), c.drive_id.trim(), c.use_app_data),
-        BackendConfig::OneDrive(c) => format!("onedrive|{}|{}|{}", c.account_email.trim(), c.effective_tenant(), c.use_app_folder),
-        BackendConfig::Dropbox(c) => format!("dropbox|{}", c.account_email.trim()),
-    }
-}
-
-fn backend_remote_folder(backend: &BackendConfig) -> String {
-    match backend {
-        BackendConfig::S3(c) => c.prefix.trim().trim_matches('/').to_string(),
-        BackendConfig::WebDav(c) => c.remote_path.trim().trim_matches('/').to_string(),
-        BackendConfig::GoogleDrive(c) => {
-            if c.use_app_data {
-                "appDataFolder".to_string()
-            } else if !c.root_folder_id.trim().is_empty() {
-                let sub = c.remote_path.trim().trim_matches('/');
-                if sub.is_empty() { format!("id:{}", c.root_folder_id.trim()) } else { format!("id:{}/{}", c.root_folder_id.trim(), sub) }
-            } else {
-                c.normalized_remote_path()
-            }
-        }
-        BackendConfig::OneDrive(c) => c.normalized_remote_path(),
-        BackendConfig::Dropbox(c) => c.remote_path.trim().trim_matches('/').to_string(),
-    }
-}
-
-fn apply_backend_remote_folder(backend: &mut BackendConfig, folder: &str) {
-    let trimmed = folder.trim().trim_matches('/');
-    match backend {
-        BackendConfig::S3(c) => {
-            if c.prefix.trim().trim_matches('/').is_empty() && !trimmed.is_empty() {
-                c.prefix = format!("{trimmed}/");
-            }
-        }
-        BackendConfig::WebDav(c) => {
-            if c.remote_path.trim().trim_matches('/').is_empty() && !trimmed.is_empty() {
-                c.remote_path = trimmed.to_string();
-            }
-        }
-        BackendConfig::GoogleDrive(c) => {
-            if !c.use_app_data && c.root_folder_id.trim().is_empty() && c.remote_path.trim().is_empty() && !trimmed.is_empty() && !trimmed.starts_with("id:") {
-                c.remote_path = trimmed.to_string();
-            }
-        }
-        BackendConfig::OneDrive(c) => {
-            if c.remote_path.trim().is_empty() && !trimmed.is_empty() {
-                c.remote_path = trimmed.to_string();
-            }
-        }
-        BackendConfig::Dropbox(c) => {
-            if c.remote_path.trim().is_empty() && !trimmed.is_empty() {
-                c.remote_path = trimmed.to_string();
-            }
-        }
-    }
-}
-
-fn same_vault_path(a: &str, b: &Path) -> bool {
-    let a = a.trim();
-    !a.is_empty() && fdl_core::vault::canonical(Path::new(a)) == fdl_core::vault::canonical(b)
-}
-
-fn short_space_suffix(space_id: &str) -> String {
-    let clean: String = space_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
-    if clean.is_empty() { "space".to_string() } else { clean }
-}
-
-impl SpaceBindings {
-    fn file_path() -> PathBuf {
-        fdl_core::store::Store::settings_dir().join(SPACE_BINDINGS_FILE)
-    }
-
-    fn load() -> Self {
-        Self::load_from(&Self::file_path())
-    }
-
-    fn load_from(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<SpaceBindings>(&b).ok())
-            .map(|mut b| { b.version = SPACE_BINDINGS_VERSION; b })
-            .unwrap_or_default()
-    }
-
-    fn save(&self) -> Result<(), String> {
-        self.save_to(&Self::file_path())
-    }
-
-    fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create space bindings dir: {e}"))?;
-        }
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("serialize space bindings: {e}"))?;
-        fdl_core::remote::write_atomic(path, &bytes).map_err(|e| format!("save space bindings: {e}"))
-    }
-
-    fn reconcile_space(&mut self, cfg: &mut MultiSyncConfig, space_id: &str, dir: &Path) -> (String, bool, bool) {
-        let dir_str = dir.display().to_string();
-        if let Some(existing) = self.spaces.get_mut(space_id) {
-            let mut bindings_changed = false;
-            let mut cfg_changed = false;
-            if existing.state_key.trim().is_empty() {
-                existing.state_key = fdl_core::store::library_key(dir);
-                bindings_changed = true;
-            }
-            if !same_vault_path(&existing.local_path, dir) {
-                if !existing.local_path.is_empty() && same_vault_path(&cfg.vault_path, Path::new(&existing.local_path)) {
-                    cfg.vault_path = dir_str.clone();
-                    cfg_changed = true;
-                }
-                existing.local_path = dir_str;
-                bindings_changed = true;
-            }
-            return (existing.state_key.clone(), bindings_changed, cfg_changed);
-        }
-        let state_key = fdl_core::store::library_key(dir);
-        self.spaces.insert(space_id.to_string(), SpaceBinding {
-            space_id: space_id.to_string(),
-            local_path: dir_str,
-            state_key: state_key.clone(),
-            remote_folders: BTreeMap::new(),
-        });
-        (state_key, true, false)
-    }
-
-    fn sync_profile_bindings(&mut self, space_id: &str, space_name: &str, dir: &Path, profiles: &[SyncProfile]) -> bool {
-        let mut changed = false;
-        let had_spaces = !self.spaces.is_empty();
-        let active_ids: BTreeSet<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
-        let reserved: BTreeMap<BackendId, BTreeSet<String>> = {
-            let mut map: BTreeMap<BackendId, BTreeSet<String>> = BTreeMap::new();
-            for (sid, b) in &self.spaces {
-                if sid == space_id { continue }
-                for (bid, rb) in &b.remote_folders {
-                    if !rb.remote_folder.is_empty() {
-                        map.entry(bid.clone()).or_default().insert(rb.remote_folder.clone());
-                    }
-                }
-            }
-            map
-        };
-        let entry = self.spaces.entry(space_id.to_string()).or_insert_with(|| {
-            changed = true;
-            SpaceBinding {
-                space_id: space_id.to_string(),
-                local_path: dir.display().to_string(),
-                state_key: fdl_core::store::library_key(dir),
-                remote_folders: BTreeMap::new(),
-            }
-        });
-        let before_len = entry.remote_folders.len();
-        entry.remote_folders.retain(|bid, _| active_ids.contains(bid.as_str()));
-        changed |= entry.remote_folders.len() != before_len;
-
-        for p in profiles {
-            let conn = backend_connection_key(&p.backend);
-            let configured = backend_remote_folder(&p.backend);
-            let existing = entry.remote_folders.get(&p.id).cloned();
-            match existing {
-                Some(prev) if prev.connection_key == conn => {
-                    if configured != prev.remote_folder {
-                        if configured.is_empty() {
-                            entry.remote_folders.remove(&p.id);
-                        } else {
-                            entry.remote_folders.insert(p.id.clone(), RemoteSpaceBinding {
-                                remote_folder: configured,
-                                original_name: space_name.to_string(),
-                                connection_key: conn,
-                            });
-                        }
-                        changed = true;
-                    }
-                }
-                _ => {
-                    let has_existing_root_state = configured.is_empty() && had_spaces && {
-                        let root_state_dir = storage_sync::vault_state_dir(dir);
-                        storage_sync::backend_state_path(&root_state_dir, &p.id).is_file()
-                    };
-                    let candidate = if !configured.is_empty() || has_existing_root_state {
-                        configured
-                    } else {
-                        let base = space_name.trim();
-                        if base.is_empty() {
-                            String::new()
-                        } else if reserved.get(&p.id).is_some_and(|set| set.contains(base)) {
-                            format!("{base}-{}", short_space_suffix(space_id))
-                        } else {
-                            base.to_string()
-                        }
-                    };
-                    if !candidate.is_empty() {
-                        entry.remote_folders.insert(p.id.clone(), RemoteSpaceBinding {
-                            remote_folder: candidate,
-                            original_name: space_name.to_string(),
-                            connection_key: conn,
-                        });
-                        changed = true;
-                    } else if existing.is_some() {
-                        entry.remote_folders.remove(&p.id);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        changed
-    }
-
-    fn effective_remote_folder(&self, space_id: &str, current_name: &str, profile: &SyncProfile) -> String {
-        let conn = backend_connection_key(&profile.backend);
-        let configured = backend_remote_folder(&profile.backend);
-        if let Some(prev) = self.spaces.get(space_id).and_then(|s| s.remote_folders.get(&profile.id))
-            && prev.connection_key == conn
-            && !prev.remote_folder.is_empty()
-        {
-            if !configured.is_empty() && configured != prev.remote_folder {
-                return configured;
-            }
-            return prev.remote_folder.clone();
-        }
-        if !configured.is_empty() {
-            return configured;
-        }
-        let base = current_name.trim();
-        if base.is_empty() {
-            return String::new();
-        }
-        let taken = self.spaces.iter().any(|(sid, s)| {
-            sid != space_id
-                && s.remote_folders
-                    .get(&profile.id)
-                    .is_some_and(|rb| rb.connection_key == conn && rb.remote_folder == base)
-        });
-        if taken { format!("{base}-{}", short_space_suffix(space_id)) } else { base.to_string() }
-    }
-
-    fn apply_to_run_config(&self, space_id: &str, current_name: &str, run_cfg: &mut MultiSyncConfig) {
-        for p in &mut run_cfg.profiles {
-            let folder = self.effective_remote_folder(space_id, current_name, p);
-            if !folder.is_empty() {
-                apply_backend_remote_folder(&mut p.backend, &folder);
-            }
-        }
-    }
-
-    fn retained_remote_label(&self, space_id: &str, current_name: &str, profile: &SyncProfile) -> Option<String> {
-        let conn = backend_connection_key(&profile.backend);
-        let rb = self.spaces.get(space_id)?.remote_folders.get(&profile.id)?;
-        if rb.connection_key != conn || rb.remote_folder.is_empty() { return None }
-        let renamed = !rb.original_name.is_empty() && rb.original_name != current_name;
-        renamed.then(|| rb.remote_folder.clone())
-    }
-
-    fn state_dir(&self, space_id: Option<&str>, dir: &Path) -> PathBuf {
-        if let Some(sid) = space_id
-            && let Some(b) = self.spaces.get(sid)
-            && !b.state_key.trim().is_empty()
-        {
-            return fdl_core::store::local_data_dir().join("storage-sync").join(&b.state_key);
-        }
-        storage_sync::vault_state_dir(dir)
-    }
-}
 
 #[derive(Clone, PartialEq, Eq)]
 enum Feedback { Ok(String), Err(String) }
@@ -755,6 +454,7 @@ struct State {
     sync_progress: BTreeMap<BackendId, (usize, usize)>,
     busy_test: Option<BackendId>,
     notice: Option<Feedback>,
+    config_corrupted: Option<String>,
     auto_gen: u64,
     last_auto_tick_at: BTreeMap<BackendId, u64>,
     save_gen: u64,
@@ -816,11 +516,18 @@ fn set_account_email(backend: &mut BackendConfig, email: Option<String>) {
 
 pub fn init(cx: &mut App) {
     let test_mode = cfg!(test) || crate::selftest::active();
-    let mut config = if test_mode { MultiSyncConfig::default() } else { MultiSyncConfig::load() };
+    let (mut config, config_load_err) = if test_mode {
+        (MultiSyncConfig::default(), None)
+    } else {
+        match MultiSyncConfig::try_load() {
+            Ok(c) => (c, None),
+            Err(e) => (MultiSyncConfig::default(), Some(e)),
+        }
+    };
     let mut bindings = if test_mode { SpaceBindings::default() } else { SpaceBindings::load() };
     let saved_passphrase = if test_mode { String::new() } else { secrets().get_global_passphrase().ok().flatten().unwrap_or_default() };
     let (space_id, space_name, dir) = active_space(cx);
-    if !test_mode {
+    if !test_mode && config_load_err.is_none() {
         let mut b_changed = false;
         let mut cfg_changed = false;
         if let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() {
@@ -843,7 +550,8 @@ pub fn init(cx: &mut App) {
     }
     let state_root = bindings.state_dir(space_id.as_deref(), &dir);
     let states = if test_mode { BTreeMap::new() } else { storage_sync::load_all_backend_states(&state_root, &dir, &config) };
-    cx.set_global(State { config, bindings, global_passphrase: saved_passphrase.clone(), saved_passphrase, states, ..Default::default() });
+    let notice = config_load_err.as_ref().map(|e| Feedback::Err(format!("{}: {e}", tr("同步配置文件损坏，未覆盖原文件", "Sync configuration file is corrupted and was left untouched"))));
+    cx.set_global(State { config, bindings, global_passphrase: saved_passphrase.clone(), saved_passphrase, states, notice, config_corrupted: config_load_err, ..Default::default() });
     cx.on_app_quit(|cx| {
         if let Some(s) = cx.try_global::<State>()
             && let Some(cancel) = &s.sync_cancel
@@ -865,7 +573,7 @@ pub fn notify_space_moved(key: &str, new_path: &Path, cx: &mut App) {
         let (_, b_changed, cfg_changed) = s.bindings.reconcile_space(&mut s.config, key, new_path);
         let state_root = s.bindings.state_dir(Some(key), new_path);
         let reload = (!test_mode && is_active && (b_changed || cfg_changed)).then(|| (state_root, new_path.to_path_buf(), s.config.clone()));
-        (cfg_changed.then(|| s.config.clone()), b_changed.then(|| s.bindings.clone()), reload)
+        ((cfg_changed && s.config_corrupted.is_none()).then(|| s.config.clone()), b_changed.then(|| s.bindings.clone()), reload)
     });
     if !test_mode {
         if let Some(cfg) = cfg_to_save { let _ = cfg.save(); }
@@ -1392,6 +1100,9 @@ fn apply_multi_report(report: MultiSyncReport, synced_dir: &Path, background: bo
 }
 
 fn persist_config(cx: &mut App) -> Result<(), String> {
+    if let Some(ref err) = cx.global::<State>().config_corrupted {
+        return Err(format!("{}: {err}", tr("同步配置文件损坏，未覆盖原文件", "Sync configuration file is corrupted and was left untouched")));
+    }
     let (space_id, space_name, dir) = active_space(cx);
     let mut cfg = cx.global::<State>().config.clone();
     let mut bindings = cx.global::<State>().bindings.clone();
@@ -2442,7 +2153,7 @@ fn render_global_settings(cx: &mut Context<Workspace>) -> Div {
     let mut rows: Vec<AnyElement> = vec![
         item_col(8.).child(primary_title(tr("同步方向", "Sync direction"))).child(dir_btns).into_any_element(),
         item_col(8.).child(primary_title(tr("冲突处理策略", "Conflict resolution"))).child(conf_btns).into_any_element(),
-        row(tr("大范围变更保护阈值 (%)", "Protect modify percentage (%)"), Some(tr("单次同步修改或删除比例达到阈值时自动中止（1–100%，默认 50%），防止误删扩散。", "Aborts sync when deletions or overwrites reach this percentage (1–100%, default 50%).").into()), protect_ctl).into_any_element(),
+        row(tr("大范围变更保护阈值 (%)", "Protect modify percentage (%)"), Some(tr("当文件总数 ≥ 10 且单次删除或覆盖 ≥ 5 个文件并达到阈值时自动中止（1–99%，默认 50%；设为 100% 关闭保护）。", "Aborts sync when deletions or overwrites reach this percentage (active when total ≥ 10 and affected ≥ 5; 100% disables protection).").into()), protect_ctl).into_any_element(),
         switch_row(tr("使用准确的文件修改时间", "Accurate file modification time"), Some(tr("上传与下载时保留精确的毫秒级修改时间，提高「保留较新版本」判断准确度。", "Preserves exact file mtime on upload and download for accurate newer-wins comparisons.")), "gl-accurate-mtime", settings.accurate_mtime, |cx| update_global_settings(cx, |gs| gs.accurate_mtime = !gs.accurate_mtime)),
         row(tr("远端加密方式", "Encryption"), Some(tr("客户端使用 Argon2id + XChaCha20-Poly1305 加密后再上传，远端无法读取明文。", "Client-side Argon2id + XChaCha20-Poly1305 AEAD encryption before upload.").into()), enc_seg).into_any_element(),
     ];
@@ -3015,6 +2726,8 @@ mod tests {
         assert_eq!(key_after, key_before, "state_key must stay stable across local folder rename");
         assert!(cfg.matches_vault(&renamed_dir), "vault_path must follow the renamed space automatically");
 
+        assert!(!reloaded.sync_profile_bindings("sp-alpha123", "Research", &renamed_dir, &cfg.profiles));
+        assert!(!reloaded.sync_profile_bindings("sp-alpha123", "Research", &renamed_dir, &cfg.profiles));
         assert_eq!(reloaded.effective_remote_folder("sp-alpha123", "Research", &cfg.profiles[0]), "Notes");
         assert_eq!(reloaded.retained_remote_label("sp-alpha123", "Research", &cfg.profiles[0]).as_deref(), Some("Notes"));
         let mut run_cfg = cfg.clone();

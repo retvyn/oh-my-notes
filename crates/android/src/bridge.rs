@@ -1504,6 +1504,156 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
             let res = get_paths().and_then(|(_, app)| sync_settings::sync_test_profile(&app, &id));
             Some(to_json(res))
         }
+        "listVersions" => {
+            let id = s("id").unwrap_or_default().to_string();
+            let res = (|| -> BridgeResult<Vec<VersionDto>> {
+                let (lib, app, doc_rel, mut local_versions) = {
+                    let mut state = lock_state();
+                    let (lib, app) = state.paths()?;
+                    let store = state.store_mut()?;
+                    let local_versions = board_db::list_versions(store, &id)?;
+                    let doc_rel = store
+                        .file_path(&id)
+                        .and_then(|p| p.strip_prefix(&lib).ok().map(|r| r.to_string_lossy().replace('\\', "/")))
+                        .or_else(|| store.list().into_iter().find(|e| e.id == id).map(|e| e.meta.rel))
+                        .unwrap_or_default();
+                    (lib, app, doc_rel, local_versions)
+                };
+                if let Ok(remote) = sync_settings::list_remote_versions(&lib, &app, &id, &doc_rel) {
+                    let local_ms: std::collections::HashSet<u64> =
+                        local_versions.iter().map(|v| v.ms).collect();
+                    for rv in remote {
+                        if rv.local_available && local_ms.contains(&rv.ms) {
+                            continue;
+                        }
+                        let label = match rv.label {
+                            Some(ref l) if !l.trim().is_empty() => {
+                                format!("{} · {}", l.trim(), rv.backend_name)
+                            }
+                            _ => rv.backend_name.clone(),
+                        };
+                        local_versions.push(VersionDto {
+                            name: format!("{}{}", sync_settings::STORAGE_VERSION_PREFIX, rv.id),
+                            ms: rv.ms,
+                            size: rv.size,
+                            label: Some(label),
+                        });
+                    }
+                    local_versions.sort_by(|a, b| b.ms.cmp(&a.ms).then_with(|| b.name.cmp(&a.name)));
+                }
+                Ok(local_versions)
+            })();
+            Some(to_json(res))
+        }
+        "getVersionDiff" => {
+            let id = s("id").unwrap_or_default().to_string();
+            let name = s("name").unwrap_or_default().to_string();
+            let remote_id = name.strip_prefix(sync_settings::STORAGE_VERSION_PREFIX)?.to_string();
+            let res = (|| -> BridgeResult<Vec<DiffLineDto>> {
+                let (lib, app, doc_rel, cur_text, is_md) = {
+                    let mut state = lock_state();
+                    let (lib, app) = state.paths()?;
+                    let store = state.store_mut()?;
+                    if !store.has(&id) {
+                        return Err(BridgeError::new("not_found", format!("Document {id} not found")));
+                    }
+                    if is_crypto_locked(store, &id) {
+                        return Err(BridgeError::new("locked", "Encrypted document is locked"));
+                    }
+                    let doc_rel = store
+                        .file_path(&id)
+                        .and_then(|p| p.strip_prefix(&lib).ok().map(|r| r.to_string_lossy().replace('\\', "/")))
+                        .or_else(|| store.list().into_iter().find(|e| e.id == id).map(|e| e.meta.rel))
+                        .unwrap_or_default();
+                    let is_md = store.is_markdown(&id);
+                    let cur_path = store
+                        .file_path(&id)
+                        .ok_or_else(|| BridgeError::new("not_found", format!("Document {id} file not found")))?;
+                    let cur_text = std::fs::read_to_string(&cur_path)
+                        .map_err(|e| BridgeError::new("io_error", format!("Read current doc: {e}")))?;
+                    (lib, app, doc_rel, cur_text, is_md)
+                };
+                let bytes =
+                    sync_settings::fetch_remote_version_bytes(&lib, &app, &id, &doc_rel, &remote_id)?;
+                if fdl_core::doc_crypto::is_encrypted_bytes(&bytes) {
+                    return Err(BridgeError::new(
+                        "locked",
+                        "Encrypted remote version cannot be diffed in plain text",
+                    ));
+                }
+                let old_text = String::from_utf8(bytes)
+                    .map_err(|e| BridgeError::new("invalid_arg", format!("Invalid UTF-8 version: {e}")))?;
+                let lines = fdl_core::diff::diff(&old_text, &cur_text, is_md);
+                Ok(lines
+                    .into_iter()
+                    .map(|l| DiffLineDto {
+                        kind: match l.kind {
+                            fdl_core::diff::Kind::Same => "same".to_string(),
+                            fdl_core::diff::Kind::Added => "added".to_string(),
+                            fdl_core::diff::Kind::Removed => "removed".to_string(),
+                        },
+                        text: l.text,
+                    })
+                    .collect())
+            })();
+            Some(to_json(res))
+        }
+        "restoreVersion" => {
+            let id = s("id").unwrap_or_default().to_string();
+            let name = s("name").unwrap_or_default().to_string();
+            let remote_id = name.strip_prefix(sync_settings::STORAGE_VERSION_PREFIX)?.to_string();
+            let res = (|| -> BridgeResult<RichDocumentDto> {
+                let (lib, app, doc_rel) = {
+                    let mut state = lock_state();
+                    let (lib, app) = state.paths()?;
+                    let store = state.store_mut()?;
+                    if !store.has(&id) {
+                        return Err(BridgeError::new("not_found", format!("Document {id} not found")));
+                    }
+                    if store.is_locked(&id) {
+                        return Err(BridgeError::new("locked", "Document is locked"));
+                    }
+                    if is_crypto_locked(store, &id) {
+                        return Err(BridgeError::new("locked", "Encrypted document is locked"));
+                    }
+                    let doc_rel = store
+                        .file_path(&id)
+                        .and_then(|p| p.strip_prefix(&lib).ok().map(|r| r.to_string_lossy().replace('\\', "/")))
+                        .or_else(|| store.list().into_iter().find(|e| e.id == id).map(|e| e.meta.rel))
+                        .unwrap_or_default();
+                    (lib, app, doc_rel)
+                };
+                let bytes =
+                    sync_settings::fetch_remote_version_bytes(&lib, &app, &id, &doc_rel, &remote_id)?;
+                if fdl_core::doc_crypto::is_encrypted_bytes(&bytes) {
+                    return Err(BridgeError::new(
+                        "locked",
+                        "Encrypted remote version cannot be restored directly",
+                    ));
+                }
+                let kind = fdl_core::merge_file::Kind::of_name(&doc_rel);
+                let mut doc = fdl_core::merge_file::parse_doc(&bytes, kind)
+                    .ok_or_else(|| BridgeError::new("invalid_arg", "Could not parse remote version"))?;
+                let mut state = lock_state();
+                let store = state.store_mut()?;
+                if !store.has(&id) {
+                    return Err(BridgeError::new("not_found", format!("Document {id} not found")));
+                }
+                if store.is_locked(&id) || is_crypto_locked(store, &id) {
+                    return Err(BridgeError::new("locked", "Document is locked"));
+                }
+                if doc.title.text.trim().is_empty()
+                    && let Some(prev_title) = store.list().into_iter().find(|e| e.id == id).map(|e| e.title)
+                    && !prev_title.trim().is_empty()
+                {
+                    doc.title = fdl_core::model::RichText::plain(prev_title);
+                }
+                let _ = store.save_version_now(&id);
+                store.save(&id, &doc).map_err(BridgeError::from_anyhow)?;
+                state.load_rich_document(&id)
+            })();
+            Some(to_json(res))
+        }
         "syncRunNow" => {
             let Some(_op_guard) = AsyncOpGuard::try_acquire() else {
                 return Some(error_json(

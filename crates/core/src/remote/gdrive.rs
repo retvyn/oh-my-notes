@@ -1,14 +1,15 @@
 use super::oauth::{OAuthAppConfig, OAuthProvider, TokenManager, send_authed};
 use super::storage_sync::{
-    GoogleDriveConfig, HttpPool, HttpResp, HttpStreamResp, RemoteBackend, RemoteDirListing, RemoteObject, SECRET_OAUTH_CLIENT_SECRET,
-    SecretStore, encode_uri_segment, form_encode, format_rfc3339_ms, hex_lower, is_hex_len, md5_file, md5_hex, normalize_etag,
+    DeltaChange, DeltaListing, GoogleDriveConfig, HttpPool, HttpResp, HttpStreamResp, PRECONDITION_FAILED_MARKER,
+    RemoteBackend, RemoteDirListing, RemoteObject, SECRET_OAUTH_CLIENT_SECRET, SecretStore, encode_uri_segment,
+    form_encode, format_rfc3339_ms, hex_lower, is_hex_len, is_weak_size_only_etag, md5_file, md5_hex, normalize_etag,
     parse_rfc3339_ms, percent_decode, should_skip_dir_with,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -110,6 +111,10 @@ struct DriveCache {
     root_id: Option<String>,
     folder_ids: HashMap<String, String>,
     file_ids: HashMap<String, Vec<String>>,
+    snapshot_active: bool,
+    snapshot_root_id: Option<String>,
+    snapshot_folders: BTreeMap<String, String>,
+    snapshot_files: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -120,6 +125,7 @@ pub struct GoogleDriveClient {
     api_base: String,
     upload_base: String,
     cache: Arc<Mutex<DriveCache>>,
+    folder_create_lock: Arc<Mutex<()>>,
 }
 
 impl GoogleDriveClient {
@@ -135,6 +141,7 @@ impl GoogleDriveClient {
             api_base: DEFAULT_API_BASE.to_string(),
             upload_base: DEFAULT_UPLOAD_BASE.to_string(),
             cache: Arc::new(Mutex::new(DriveCache { root_id, ..Default::default() })),
+            folder_create_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -432,6 +439,7 @@ impl GoogleDriveClient {
     }
 
     fn resolve_folder_path(&self, rel_dir: &str, create: bool) -> Result<Option<String>, String> {
+        let _guard = create.then(|| self.folder_create_lock.lock().unwrap_or_else(|e| e.into_inner()));
         let Some(root_id) = self.resolve_root_id(create)? else { return Ok(None); };
         self.walk_folders(root_id, rel_dir, create, true)
     }
@@ -549,8 +557,50 @@ impl GoogleDriveClient {
         }
         objects.sort_by(|a, b| a.key.cmp(&b.key));
         let mut guard = self.cache();
+        if guard.snapshot_active {
+            guard.snapshot_root_id = Some(root_id.clone());
+            guard.snapshot_folders.insert(root_id.clone(), String::new());
+            for (rel_dir, fid) in &new_folder_ids {
+                if !fid.is_empty() {
+                    guard.snapshot_folders.insert(fid.clone(), rel_dir.clone());
+                }
+            }
+            for (rel_path, ids) in &new_file_ids {
+                if let Some(first) = ids.first() && !first.is_empty() {
+                    guard.snapshot_files.insert(first.clone(), rel_path.clone());
+                }
+            }
+        }
         (guard.folder_ids, guard.file_ids) = (new_folder_ids, new_file_ids);
         Ok(objects)
+    }
+
+    fn fetch_children_for_parents(&self, parent_ids: &[String]) -> Result<Vec<DriveFile>, String> {
+        let mut out = Vec::new();
+        let mut q = String::new();
+        for batch in parent_ids.chunks(PARENT_QUERY_BATCH_SIZE) {
+            q.clear();
+            if batch.len() > 1 { q.push('('); }
+            for (i, pid) in batch.iter().enumerate() {
+                if i > 0 { q.push_str(" or "); }
+                q.push('\'');
+                q.push_str(&escape_q(pid));
+                q.push_str("' in parents");
+            }
+            if batch.len() > 1 { q.push(')'); }
+            q.push_str(" and trashed = false");
+            out.extend(self.fetch_files_by_query(&q)?);
+        }
+        Ok(out)
+    }
+
+    fn clear_cache_for_reset(&self, clear_root: bool) {
+        let mut c = self.cache();
+        c.folder_ids.clear();
+        c.file_ids.clear();
+        if clear_root && !self.config.use_app_data {
+            c.root_id = None;
+        }
     }
 
     pub fn list_dirs_shallow(&self, rel_dirs: &[String]) -> Result<HashMap<String, RemoteDirListing>, String> {
@@ -587,58 +637,44 @@ impl GoogleDriveClient {
             }
         }
 
-        let mut q = String::new();
-        for batch in query_ids.chunks(PARENT_QUERY_BATCH_SIZE) {
-            q.clear();
-            if batch.len() > 1 { q.push('('); }
-            for (i, pid) in batch.iter().enumerate() {
-                if i > 0 { q.push_str(" or "); }
-                q.push('\'');
-                q.push_str(&escape_q(pid));
-                q.push_str("' in parents");
-            }
-            if batch.len() > 1 { q.push(')'); }
-            q.push_str(" and trashed = false");
-
-            for f in self.fetch_files_by_query(&q)? {
-                if f.id.is_empty() || f.name.is_empty() { continue; }
-                let mtime_ms = f.modified_time.as_deref().and_then(parse_rfc3339_ms);
-                for pid in &f.parents {
-                    let Some(targets) = id_to_dirs.get(pid) else { continue };
-                    for (clean_dir, orig) in targets {
-                        let rel = if clean_dir.is_empty() { f.name.clone() } else { format!("{clean_dir}/{}", f.name) };
-                        if f.mime_type == FOLDER_MIME {
-                            if should_skip_dir_with(&rel, true) { continue; }
-                            let entry = dir_subdirs.entry(orig.clone()).or_default();
-                            let ts = mtime_ms.unwrap_or(0);
-                            match entry.get_mut(&rel) {
-                                Some((cur_id, cur_ts)) => {
-                                    if ts > *cur_ts || (ts == *cur_ts && f.id < *cur_id) {
-                                        *cur_id = f.id.clone();
-                                        *cur_ts = ts;
-                                    }
-                                }
-                                None => {
-                                    entry.insert(rel, (f.id.clone(), ts));
+        for f in self.fetch_children_for_parents(&query_ids)? {
+            if f.id.is_empty() || f.name.is_empty() { continue; }
+            let mtime_ms = f.modified_time.as_deref().and_then(parse_rfc3339_ms);
+            for pid in &f.parents {
+                let Some(targets) = id_to_dirs.get(pid) else { continue };
+                for (clean_dir, orig) in targets {
+                    let rel = if clean_dir.is_empty() { f.name.clone() } else { format!("{clean_dir}/{}", f.name) };
+                    if f.mime_type == FOLDER_MIME {
+                        if should_skip_dir_with(&rel, true) { continue; }
+                        let entry = dir_subdirs.entry(orig.clone()).or_default();
+                        let ts = mtime_ms.unwrap_or(0);
+                        match entry.get_mut(&rel) {
+                            Some((cur_id, cur_ts)) => {
+                                if ts > *cur_ts || (ts == *cur_ts && f.id < *cur_id) {
+                                    *cur_id = f.id.clone();
+                                    *cur_ts = ts;
                                 }
                             }
-                        } else if !f.mime_type.starts_with(GOOGLE_APPS_MIME_PREFIX) {
-                            let size = f.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                            let obj = RemoteObject { key: rel.clone(), etag: drive_etag(&f, size), size, mtime_ms };
-                            let files_map = dir_files.entry(orig.clone()).or_default();
-                            match files_map.get_mut(&rel) {
-                                Some((cur, ids)) => {
-                                    if mtime_ms.unwrap_or(0) >= cur.mtime_ms.unwrap_or(0) {
-                                        *cur = obj;
-                                        if let Some(pos) = ids.iter().position(|id| id == &f.id) { ids.remove(pos); }
-                                        ids.insert(0, f.id.clone());
-                                    } else if !ids.contains(&f.id) {
-                                        ids.push(f.id.clone());
-                                    }
+                            None => {
+                                entry.insert(rel, (f.id.clone(), ts));
+                            }
+                        }
+                    } else if !f.mime_type.starts_with(GOOGLE_APPS_MIME_PREFIX) {
+                        let size = f.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                        let obj = RemoteObject { key: rel.clone(), etag: drive_etag(&f, size), size, mtime_ms };
+                        let files_map = dir_files.entry(orig.clone()).or_default();
+                        match files_map.get_mut(&rel) {
+                            Some((cur, ids)) => {
+                                if mtime_ms.unwrap_or(0) >= cur.mtime_ms.unwrap_or(0) {
+                                    *cur = obj;
+                                    if let Some(pos) = ids.iter().position(|id| id == &f.id) { ids.remove(pos); }
+                                    ids.insert(0, f.id.clone());
+                                } else if !ids.contains(&f.id) {
+                                    ids.push(f.id.clone());
                                 }
-                                None => {
-                                    files_map.insert(rel, (obj, vec![f.id.clone()]));
-                                }
+                            }
+                            None => {
+                                files_map.insert(rel, (obj, vec![f.id.clone()]));
                             }
                         }
                     }
@@ -647,6 +683,13 @@ impl GoogleDriveClient {
         }
 
         let mut guard = self.cache();
+        let capture_snap = guard.snapshot_active;
+        if capture_snap && guard.snapshot_root_id.is_none()
+            && let Some(rid) = guard.root_id.clone().filter(|s| !s.is_empty())
+        {
+            guard.snapshot_folders.insert(rid.clone(), String::new());
+            guard.snapshot_root_id = Some(rid);
+        }
         for dirs in id_to_dirs.values() {
             for (clean_dir, orig) in dirs {
                 guard.file_ids.retain(|k, _| {
@@ -656,6 +699,9 @@ impl GoogleDriveClient {
                 let mut files: Vec<RemoteObject> = Vec::new();
                 if let Some(fmap) = dir_files.remove(orig) {
                     for (rel, (obj, fids)) in fmap {
+                        if capture_snap && let Some(first) = fids.first() && !first.is_empty() {
+                            guard.snapshot_files.insert(first.clone(), rel.clone());
+                        }
                         guard.file_ids.insert(rel, fids);
                         files.push(obj);
                     }
@@ -664,6 +710,9 @@ impl GoogleDriveClient {
                 let mut subdirs: Vec<String> = Vec::new();
                 if let Some(smap) = dir_subdirs.remove(orig) {
                     for (rel, (fid, _)) in smap {
+                        if capture_snap && !fid.is_empty() {
+                            guard.snapshot_folders.insert(fid.clone(), rel.clone());
+                        }
                         guard.folder_ids.insert(rel.clone(), fid);
                         subdirs.push(rel);
                     }
@@ -999,6 +1048,543 @@ impl GoogleDriveClient {
         Err(drive_error(&format!("Google Drive delete '{clean}' failed"), resp.status, &resp.body))
     }
 
+    fn verify_remote_etag(&self, clean: &str, expected_etag: &str) -> Result<bool, String> {
+        let exp = normalize_etag(expected_etag);
+        if exp.is_empty() || is_weak_size_only_etag(&exp) {
+            return Ok(true);
+        }
+        let Some(fid) = self.resolve_file_id(clean, true)? else {
+            return Ok(false);
+        };
+        let url = self.file_url(&fid, &[("fields", "id,size,md5Checksum,headRevisionId,trashed")]);
+        let resp = self.send("GET", &url, &[], None, true)?;
+        if resp.status == 404 {
+            self.cache().file_ids.remove(clean);
+            return Ok(false);
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(drive_error(&format!("Google Drive metadata '{clean}' failed"), resp.status, &resp.body));
+        }
+        let f: DriveFile = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("parse Google Drive metadata response: {e}"))?;
+        if f.trashed == Some(true) {
+            self.cache().file_ids.remove(clean);
+            return Ok(false);
+        }
+        let size = f.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let cur = drive_etag(&f, size);
+        if !cur.is_empty() && !is_weak_size_only_etag(&cur) && !cur.eq_ignore_ascii_case(&exp) {
+            return Err(format!(
+                "{PRECONDITION_FAILED_MARKER} Google Drive '{clean}' modified concurrently (expected {exp}, found {cur})"
+            ));
+        }
+        Ok(true)
+    }
+
+    pub fn put_object_with_mtime_if_match(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        mtime_ms: Option<u64>,
+        expected_etag: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let clean = require_clean_rel(rel_path)?;
+        if let Some(exp) = expected_etag.filter(|e| !e.is_empty() && !is_weak_size_only_etag(e)) {
+            let _ = self.verify_remote_etag(clean, exp)?;
+        }
+        self.put_object_with_mtime(clean, bytes, mtime_ms)
+    }
+
+    pub fn put_object_from_file_if_match(
+        &self,
+        rel_path: &str,
+        src_path: &Path,
+        mtime_ms: Option<u64>,
+        expected_etag: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let clean = require_clean_rel(rel_path)?;
+        if let Some(exp) = expected_etag.filter(|e| !e.is_empty() && !is_weak_size_only_etag(e)) {
+            let _ = self.verify_remote_etag(clean, exp)?;
+        }
+        self.put_object_from_file(clean, src_path, mtime_ms)
+    }
+
+    pub fn delete_object_if_match(&self, rel_path: &str, expected_etag: Option<&str>) -> Result<(), String> {
+        let clean = require_clean_rel(rel_path)?;
+        if let Some(exp) = expected_etag.filter(|e| !e.is_empty() && !is_weak_size_only_etag(e))
+            && !self.verify_remote_etag(clean, exp)?
+        {
+            return Ok(());
+        }
+        self.delete_object(clean)
+    }
+
+    pub fn begin_delta_snapshot(&self) -> Result<Option<String>, String> {
+        {
+            let mut c = self.cache();
+            c.snapshot_active = true;
+            c.snapshot_root_id = None;
+            c.snapshot_folders.clear();
+            c.snapshot_files.clear();
+        }
+        let mut params: Vec<(&str, &str)> = Vec::new();
+        if !self.config.use_app_data {
+            params.push(("supportsAllDrives", "true"));
+            if let Some(did) = self.shared_drive_id() {
+                params.push(("driveId", did));
+            }
+        }
+        let resp = self.send(
+            "GET",
+            &Self::build_url(&self.api_base, "/drive/v3/changes/startPageToken", &params),
+            &[],
+            None,
+            true,
+        )?;
+        if matches!(resp.status, 403 | 404 | 405 | 501) {
+            self.cache().snapshot_active = false;
+            return Ok(None);
+        }
+        if resp.status != 200 {
+            self.cache().snapshot_active = false;
+            return Err(drive_error("Google Drive changes startPageToken failed", resp.status, &resp.body));
+        }
+        let parsed: StartPageTokenResp = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("parse Google Drive startPageToken response: {e}"))?;
+        let tok = parsed.start_page_token.trim().to_string();
+        if tok.is_empty() {
+            self.cache().snapshot_active = false;
+            return Ok(None);
+        }
+        Ok(Some(tok))
+    }
+
+    pub fn finish_delta_snapshot(&self, token: &str) -> Result<Option<String>, String> {
+        let mut cache = self.cache();
+        let was_active = cache.snapshot_active;
+        cache.snapshot_active = false;
+        if token.trim().is_empty() {
+            return Ok(None);
+        }
+        let (root_id, folders, files) = if was_active {
+            let Some(rid) = cache.snapshot_root_id.take().or_else(|| cache.root_id.clone()).filter(|s| !s.is_empty()) else {
+                cache.snapshot_folders.clear();
+                cache.snapshot_files.clear();
+                return Ok(None);
+            };
+            let mut folders = std::mem::take(&mut cache.snapshot_folders);
+            folders.insert(rid.clone(), String::new());
+            let files = std::mem::take(&mut cache.snapshot_files);
+            (rid, folders, files)
+        } else {
+            let Some(rid) = cache.root_id.clone().filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            let mut folders: BTreeMap<String, String> = BTreeMap::new();
+            folders.insert(rid.clone(), String::new());
+            for (rel_dir, fid) in &cache.folder_ids {
+                if !fid.is_empty() {
+                    folders.insert(fid.clone(), rel_dir.clone());
+                }
+            }
+            let mut files: BTreeMap<String, String> = BTreeMap::new();
+            for (rel_path, ids) in &cache.file_ids {
+                if let Some(first) = ids.first() && !first.is_empty() {
+                    files.insert(first.clone(), rel_path.clone());
+                }
+            }
+            (rid, folders, files)
+        };
+        drop(cache);
+        let cur = GDriveDeltaCursor {
+            v: 1,
+            page_token: token.to_string(),
+            root_id,
+            folders,
+            files,
+        };
+        serde_json::to_string(&cur)
+            .map(Some)
+            .map_err(|e| format!("serialize Google Drive delta cursor: {e}"))
+    }
+
+    pub fn list_changes(&self, cursor: Option<&str>) -> Result<DeltaListing, String> {
+        let Some(raw) = cursor else {
+            return Ok(DeltaListing::Unsupported);
+        };
+        let mut state: GDriveDeltaCursor = match serde_json::from_str::<GDriveDeltaCursor>(raw) {
+            Ok(s) if s.v == 1 && !s.page_token.is_empty() && !s.root_id.is_empty() => s,
+            _ => {
+                self.clear_cache_for_reset(true);
+                return Ok(DeltaListing::Reset);
+            }
+        };
+        state.folders.entry(state.root_id.clone()).or_default();
+
+        let mut token = state.page_token.clone();
+        let mut seen_tokens = HashSet::new();
+        let mut all_changes: Vec<DriveChangeItem> = Vec::new();
+        let mut new_start_token: Option<String> = None;
+
+        loop {
+            let mut params = vec![
+                ("pageToken", token.as_str()),
+                ("spaces", self.space()),
+                ("includeRemoved", "true"),
+                ("pageSize", "1000"),
+                ("fields", "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,size,modifiedTime,md5Checksum,headRevisionId,parents,trashed))"),
+            ];
+            if !self.config.use_app_data {
+                params.push(("supportsAllDrives", "true"));
+                params.push(("includeItemsFromAllDrives", "true"));
+                if let Some(did) = self.shared_drive_id() {
+                    params.push(("driveId", did));
+                }
+            }
+            let url = Self::build_url(&self.api_base, "/drive/v3/changes", &params);
+            let resp = self.send("GET", &url, &[], None, true)?;
+            if matches!(resp.status, 404 | 410) {
+                self.clear_cache_for_reset(true);
+                return Ok(DeltaListing::Reset);
+            }
+            if resp.status != 200 {
+                return Err(drive_error("Google Drive changes list failed", resp.status, &resp.body));
+            }
+            let page: DriveChangesPage = serde_json::from_slice(&resp.body)
+                .map_err(|e| format!("parse Google Drive changes response: {e}"))?;
+            all_changes.extend(page.changes);
+            if let Some(nst) = page.new_start_token.filter(|s| !s.is_empty()) {
+                new_start_token = Some(nst);
+            }
+            match page.next_page_token.filter(|s| !s.is_empty()) {
+                Some(next) if seen_tokens.insert(next.clone()) => token = next,
+                _ => break,
+            }
+        }
+
+        let Some(next_token) = new_start_token else {
+            self.clear_cache_for_reset(false);
+            return Ok(DeltaListing::Reset);
+        };
+        state.page_token = next_token;
+
+        let mut last_idx_by_id: HashMap<String, usize> = HashMap::with_capacity(all_changes.len());
+        for (idx, ch) in all_changes.iter().enumerate() {
+            let fid = if !ch.file_id.is_empty() {
+                ch.file_id.as_str()
+            } else {
+                ch.file.as_ref().map(|f| f.id.as_str()).unwrap_or("")
+            };
+            if !fid.is_empty() {
+                last_idx_by_id.insert(fid.to_string(), idx);
+            }
+        }
+
+        let mut delete_changes: Vec<DeltaChange> = Vec::new();
+        let mut upsert_changes: Vec<DeltaChange> = Vec::new();
+        let mut removed_dirs: Vec<String> = Vec::new();
+        let mut removed_file_links: Vec<(String, String)> = Vec::new();
+        let mut removed_ids: HashSet<String> = HashSet::new();
+        let mut pending_folders: Vec<DriveFile> = Vec::new();
+        let mut pending_files: Vec<DriveFile> = Vec::new();
+
+        for (idx, ch) in all_changes.into_iter().enumerate() {
+            let fid = if !ch.file_id.is_empty() {
+                ch.file_id.clone()
+            } else {
+                ch.file.as_ref().map(|f| f.id.clone()).unwrap_or_default()
+            };
+            if fid.is_empty() || last_idx_by_id.get(&fid).copied() != Some(idx) {
+                continue;
+            }
+            let is_removed = ch.removed || ch.file.as_ref().is_none_or(|f| f.trashed == Some(true));
+            if is_removed {
+                if fid == state.root_id {
+                    self.clear_cache_for_reset(true);
+                    return Ok(DeltaListing::Reset);
+                }
+                removed_ids.insert(fid.clone());
+                if let Some(old_rel) = state.files.remove(&fid) {
+                    removed_file_links.push((old_rel.clone(), fid.clone()));
+                    delete_changes.push(DeltaChange::Delete(old_rel));
+                }
+                if let Some(old_dir) = state.folders.remove(&fid) {
+                    if old_dir.is_empty() || state.folders.values().any(|v| v == &old_dir) {
+                        self.clear_cache_for_reset(false);
+                        return Ok(DeltaListing::Reset);
+                    }
+                    let pref = format!("{old_dir}/");
+                    state.files.retain(|_, v| !v.starts_with(&pref));
+                    state.folders.retain(|_, v| !v.starts_with(&pref));
+                    removed_dirs.push(old_dir);
+                    delete_changes.push(DeltaChange::DeletePrefix(pref));
+                }
+                continue;
+            }
+            if let Some(mut f) = ch.file {
+                if f.id.is_empty() {
+                    f.id = fid;
+                }
+                if f.mime_type == FOLDER_MIME {
+                    if f.id != state.root_id {
+                        pending_folders.push(f);
+                    }
+                } else if !f.mime_type.starts_with(GOOGLE_APPS_MIME_PREFIX) {
+                    pending_files.push(f);
+                }
+            }
+        }
+
+        let mut newly_entered: Vec<(String, String)> = Vec::new();
+        let mut visited_entered_ids: HashSet<String> = HashSet::from([state.root_id.clone()]);
+        let mut entered_folder_ids: HashSet<String> = HashSet::new();
+        let mut entered_file_ids: HashSet<String> = HashSet::new();
+        let mut updated_folder_ids: Vec<(String, String)> = Vec::new();
+        let mut bfs_discovered_files: HashMap<String, (RemoteObject, Vec<String>)> = HashMap::new();
+        let pending_file_ids: HashSet<String> = pending_files
+            .iter()
+            .filter(|f| !f.id.is_empty())
+            .map(|f| f.id.clone())
+            .collect();
+
+        loop {
+            loop {
+                let mut progress = false;
+                let mut still_pending = Vec::new();
+                for f in pending_folders {
+                    if f.id.is_empty() || f.name.is_empty() {
+                        continue;
+                    }
+                    let parent_dir = f.parents.iter().find_map(|pid| state.folders.get(pid).cloned());
+                    match parent_dir {
+                        Some(pdir) => {
+                            let new_dir = if pdir.is_empty() { f.name.clone() } else { format!("{pdir}/{}", f.name) };
+                            if let Some(prev_dir) = state.folders.get(&f.id) {
+                                if prev_dir != &new_dir {
+                                    self.clear_cache_for_reset(false);
+                                    return Ok(DeltaListing::Reset);
+                                }
+                            } else {
+                                if should_skip_dir_with(&new_dir, true) {
+                                    progress = true;
+                                    continue;
+                                }
+                                if visited_entered_ids.insert(f.id.clone()) {
+                                    newly_entered.push((f.id.clone(), new_dir.clone()));
+                                }
+                                entered_folder_ids.insert(f.id.clone());
+                            }
+                            state.folders.insert(f.id.clone(), new_dir.clone());
+                            updated_folder_ids.push((new_dir, f.id));
+                            progress = true;
+                        }
+                        None => {
+                            still_pending.push(f);
+                        }
+                    }
+                }
+                pending_folders = still_pending;
+                if !progress || pending_folders.is_empty() {
+                    break;
+                }
+            }
+
+            if newly_entered.is_empty() {
+                break;
+            }
+
+            let mut frontier: Vec<(String, String)> = std::mem::take(&mut newly_entered);
+            let mut discovered_any_folder = false;
+
+            while !frontier.is_empty() {
+                let parent_ids: Vec<String> = frontier.iter().map(|(id, _)| id.clone()).collect();
+                let id_to_rel: HashMap<String, String> = frontier.into_iter().collect();
+                let children = self.fetch_children_for_parents(&parent_ids)?;
+                let mut next_frontier: Vec<(String, String)> = Vec::new();
+                for f in children {
+                    if f.id.is_empty() || f.name.is_empty() || removed_ids.contains(&f.id) {
+                        continue;
+                    }
+                    let Some(parent_rel) = f.parents.iter().find_map(|pid| id_to_rel.get(pid)) else {
+                        continue;
+                    };
+                    let rel = if parent_rel.is_empty() { f.name.clone() } else { format!("{parent_rel}/{}", f.name) };
+                    if f.mime_type == FOLDER_MIME {
+                        if let Some(prev_dir) = state.folders.get(&f.id)
+                            && prev_dir != &rel
+                        {
+                            self.clear_cache_for_reset(false);
+                            return Ok(DeltaListing::Reset);
+                        }
+                        if should_skip_dir_with(&rel, true) {
+                            continue;
+                        }
+                        if state.folders.insert(f.id.clone(), rel.clone()).is_none() {
+                            discovered_any_folder = true;
+                            entered_folder_ids.insert(f.id.clone());
+                        }
+                        updated_folder_ids.push((rel.clone(), f.id.clone()));
+                        if visited_entered_ids.insert(f.id.clone()) {
+                            next_frontier.push((f.id, rel));
+                        }
+                    } else if !f.mime_type.starts_with(GOOGLE_APPS_MIME_PREFIX) {
+                        let size = f.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                        let mtime_ms = f.modified_time.as_deref().and_then(parse_rfc3339_ms);
+                        let obj = RemoteObject { key: rel.clone(), etag: drive_etag(&f, size), size, mtime_ms };
+                        match bfs_discovered_files.get_mut(&rel) {
+                            Some((cur, ids)) => {
+                                let cur_ts = cur.mtime_ms.unwrap_or(0);
+                                let new_ts = mtime_ms.unwrap_or(0);
+                                let new_wins = new_ts > cur_ts
+                                    || (new_ts == cur_ts && ids.first().is_none_or(|cid| f.id < *cid));
+                                if new_wins {
+                                    *cur = obj;
+                                    if let Some(pos) = ids.iter().position(|id| id == &f.id) {
+                                        ids.remove(pos);
+                                    }
+                                    ids.insert(0, f.id);
+                                } else if !ids.contains(&f.id) {
+                                    ids.push(f.id);
+                                }
+                            }
+                            None => {
+                                bfs_discovered_files.insert(rel, (obj, vec![f.id]));
+                            }
+                        }
+                    }
+                }
+                frontier = next_frontier;
+            }
+
+            if !discovered_any_folder || pending_folders.is_empty() {
+                break;
+            }
+        }
+
+        let mut updated_file_ids: HashMap<String, Vec<String>> = HashMap::new();
+        for (rel, (obj, fids)) in bfs_discovered_files {
+            let Some(primary_fid) = fids.first().cloned().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            updated_file_ids.insert(rel.clone(), fids);
+            if pending_file_ids.contains(&primary_fid) {
+                continue;
+            }
+            entered_file_ids.insert(primary_fid.clone());
+            if let Some(old_rel) = state.files.insert(primary_fid.clone(), rel.clone())
+                && old_rel != rel
+            {
+                removed_file_links.push((old_rel.clone(), primary_fid));
+                delete_changes.push(DeltaChange::Delete(old_rel));
+            }
+            upsert_changes.push(DeltaChange::Upsert(obj));
+        }
+
+        for f in pending_folders {
+            if let Some(old_dir) = state.folders.remove(&f.id) {
+                let has_surviving_preexisting_twin = state
+                    .folders
+                    .iter()
+                    .any(|(other_id, dir)| dir == &old_dir && !entered_folder_ids.contains(other_id));
+                if old_dir.is_empty() || has_surviving_preexisting_twin {
+                    self.clear_cache_for_reset(false);
+                    return Ok(DeltaListing::Reset);
+                }
+                let pref = format!("{old_dir}/");
+                state.files.retain(|fid, v| !v.starts_with(&pref) || entered_file_ids.contains(fid));
+                state.folders.retain(|fid, v| !v.starts_with(&pref) || entered_folder_ids.contains(fid));
+                removed_dirs.push(old_dir);
+                delete_changes.push(DeltaChange::DeletePrefix(pref));
+            }
+        }
+
+        for f in pending_files {
+            if f.id.is_empty() || f.name.is_empty() {
+                continue;
+            }
+            let parent_dir = f.parents.iter().find_map(|pid| state.folders.get(pid).cloned());
+            match parent_dir {
+                Some(pdir) => {
+                    let rel = if pdir.is_empty() { f.name.clone() } else { format!("{pdir}/{}", f.name) };
+                    if let Some(old_rel) = state.files.insert(f.id.clone(), rel.clone())
+                        && old_rel != rel
+                    {
+                        removed_file_links.push((old_rel.clone(), f.id.clone()));
+                        delete_changes.push(DeltaChange::Delete(old_rel));
+                    }
+                    let entry = updated_file_ids.entry(rel.clone()).or_default();
+                    if let Some(pos) = entry.iter().position(|id| id == &f.id) {
+                        entry.remove(pos);
+                    }
+                    entry.insert(0, f.id.clone());
+                    let size = f.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                    let mtime_ms = f.modified_time.as_deref().and_then(parse_rfc3339_ms);
+                    upsert_changes.push(DeltaChange::Upsert(RemoteObject {
+                        key: rel,
+                        etag: drive_etag(&f, size),
+                        size,
+                        mtime_ms,
+                    }));
+                }
+                None => {
+                    if let Some(old_rel) = state.files.remove(&f.id) {
+                        removed_file_links.push((old_rel.clone(), f.id));
+                        delete_changes.push(DeltaChange::Delete(old_rel));
+                    }
+                }
+            }
+        }
+
+        {
+            let mut c = self.cache();
+            if c.root_id.is_none() {
+                c.root_id = Some(state.root_id.clone());
+            }
+            for old_dir in &removed_dirs {
+                let pref = format!("{old_dir}/");
+                c.folder_ids.remove(old_dir);
+                c.folder_ids.retain(|k, _| !k.starts_with(&pref));
+                c.file_ids.retain(|k, _| !k.starts_with(&pref));
+            }
+            for (old_rel, fid) in &removed_file_links {
+                if let Some(ids) = c.file_ids.get_mut(old_rel) {
+                    ids.retain(|id| id != fid);
+                    if ids.is_empty() {
+                        c.file_ids.remove(old_rel);
+                    }
+                }
+            }
+            for (fid, rel_dir) in &state.folders {
+                if !rel_dir.is_empty() {
+                    c.folder_ids.entry(rel_dir.clone()).or_insert_with(|| fid.clone());
+                }
+            }
+            for (rel_dir, fid) in updated_folder_ids {
+                if !rel_dir.is_empty() {
+                    c.folder_ids.insert(rel_dir, fid);
+                }
+            }
+            for (fid, rel_path) in &state.files {
+                c.file_ids.entry(rel_path.clone()).or_insert_with(|| vec![fid.clone()]);
+            }
+            for (rel_path, fids) in updated_file_ids {
+                let entry = c.file_ids.entry(rel_path).or_default();
+                for fid in fids.into_iter().rev() {
+                    if let Some(pos) = entry.iter().position(|id| id == &fid) {
+                        entry.remove(pos);
+                    }
+                    entry.insert(0, fid);
+                }
+            }
+        }
+
+        let mut delta_changes = delete_changes;
+        delta_changes.extend(upsert_changes);
+        let cursor_json = serde_json::to_string(&state)
+            .map_err(|e| format!("serialize Google Drive delta cursor: {e}"))?;
+        Ok(DeltaListing::Changes { changes: delta_changes, cursor: cursor_json })
+    }
+
     pub fn delete_object(&self, rel_path: &str) -> Result<(), String> {
         let clean = require_clean_rel(rel_path)?;
         let ids = self.resolve_file_ids(clean, true)?;
@@ -1032,16 +1618,36 @@ impl RemoteBackend for GoogleDriveClient {
         }
         Some(GoogleDriveClient::list_dirs_shallow(self, rel_dirs))
     }
+    fn supports_delta_sync(&self) -> bool { !self.config.use_app_data }
+    fn uses_snapshot_delta_init(&self) -> bool { !self.config.use_app_data }
+    fn list_changes(&self, cursor: Option<&str>) -> Result<DeltaListing, String> {
+        GoogleDriveClient::list_changes(self, cursor)
+    }
+    fn begin_delta_snapshot(&self) -> Result<Option<String>, String> {
+        GoogleDriveClient::begin_delta_snapshot(self)
+    }
+    fn finish_delta_snapshot(&self, token: &str) -> Result<Option<String>, String> {
+        GoogleDriveClient::finish_delta_snapshot(self, token)
+    }
     fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> { GoogleDriveClient::get_object(self, rel_path) }
     fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
         GoogleDriveClient::get_object_to_file(self, rel_path, dest_path)
     }
     fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> { GoogleDriveClient::put_object(self, rel_path, bytes) }
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { GoogleDriveClient::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
+    fn put_object_with_mtime_if_match(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>, expected_etag: Option<&str>) -> Result<Option<String>, String> {
+        GoogleDriveClient::put_object_with_mtime_if_match(self, rel_path, bytes, mtime_ms, expected_etag)
+    }
     fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
         GoogleDriveClient::put_object_from_file(self, rel_path, src_path, mtime_ms)
     }
+    fn put_object_from_file_if_match(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>, expected_etag: Option<&str>) -> Result<Option<String>, String> {
+        GoogleDriveClient::put_object_from_file_if_match(self, rel_path, src_path, mtime_ms, expected_etag)
+    }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { GoogleDriveClient::delete_object(self, rel_path) }
+    fn delete_object_if_match(&self, rel_path: &str, expected_etag: Option<&str>) -> Result<(), String> {
+        GoogleDriveClient::delete_object_if_match(self, rel_path, expected_etag)
+    }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { GoogleDriveClient::head_mtime(self, rel_path) }
     fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], _local_sha256: &str) -> Option<bool> {
         if obj.size != local_bytes.len() as u64 {
@@ -1139,6 +1745,42 @@ fn drive_etag(file: &DriveFile, size: u64) -> String {
         return format!("lm:{mt}:{size}");
     }
     format!("sz:{size}")
+}
+
+#[derive(Serialize, Deserialize)]
+struct GDriveDeltaCursor {
+    v: u32,
+    page_token: String,
+    root_id: String,
+    #[serde(default)]
+    folders: BTreeMap<String, String>,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct StartPageTokenResp {
+    #[serde(rename = "startPageToken", default)]
+    start_page_token: String,
+}
+
+#[derive(Deserialize)]
+struct DriveChangesPage {
+    #[serde(rename = "nextPageToken")]
+    next_page_token: Option<String>,
+    #[serde(rename = "newStartPageToken")]
+    new_start_token: Option<String>,
+    #[serde(default)]
+    changes: Vec<DriveChangeItem>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DriveChangeItem {
+    #[serde(rename = "fileId")]
+    file_id: String,
+    removed: bool,
+    file: Option<DriveFile>,
 }
 
 #[derive(Deserialize)]
@@ -1606,5 +2248,666 @@ mod tests {
         assert_eq!(dl_sz, payload.len() as u64);
         assert_eq!(std::fs::read(&dst).unwrap(), payload);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gdrive_delta_snapshot_and_changes_list_handles_upsert_delete_and_410_reset() {
+        let server = MockServer::start(move |req| {
+            let dq = percent_decode(&req.query().replace('+', " "));
+            match (req.method.as_str(), req.path()) {
+                ("GET", "/drive/v3/changes/startPageToken") => {
+                    MockResp::json(200, r#"{"startPageToken":"tok-10"}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'root' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"root-omn","name":"OhMyNotes","mimeType":"application/vnd.google-apps.folder"}]}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'root-omn' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"f-1","name":"a.md","mimeType":"text/markdown","size":"5","md5Checksum":"m1","parents":["root-omn"]}]}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'d-sub' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"f-2","name":"b.md","mimeType":"text/markdown","size":"7","md5Checksum":"m2","parents":["d-sub"]}]}"#)
+                }
+                ("GET", "/drive/v3/changes") if dq.contains("pageToken=tok-10") => {
+                    MockResp::json(
+                        200,
+                        r#"{"newStartPageToken":"tok-11","changes":[
+                            {"fileId":"d-sub","removed":false,"file":{"id":"d-sub","name":"sub","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}},
+                            {"fileId":"f-2","removed":false,"file":{"id":"f-2","name":"b.md","mimeType":"text/markdown","size":"7","md5Checksum":"m2","parents":["d-sub"]}},
+                            {"fileId":"f-1","removed":true}
+                        ]}"#,
+                    )
+                }
+                ("GET", "/drive/v3/changes") if dq.contains("pageToken=tok-11") => {
+                    MockResp::json(410, r#"{"error":{"message":"gone"}}"#)
+                }
+                _ => MockResp::json(404, "{}"),
+            }
+        });
+
+        let client = test_client("gd-delta", GoogleDriveConfig { client_id: "cid".into(), ..Default::default() }, "tok-ok", &server);
+        let tok = client.begin_delta_snapshot().unwrap().unwrap();
+        assert_eq!(tok, "tok-10");
+        let objs = client.list_objects().unwrap();
+        assert_eq!(objs.len(), 1);
+        let cursor = client.finish_delta_snapshot(&tok).unwrap().unwrap();
+
+        let DeltaListing::Changes { changes, cursor: c2 } = client.list_changes(Some(&cursor)).unwrap() else {
+            panic!("expected Changes");
+        };
+        assert_eq!(
+            changes.iter().filter(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "sub/b.md" && o.etag == "m2")).count(),
+            1
+        );
+        assert!(changes.iter().any(|c| matches!(c, DeltaChange::Delete(k) if k == "a.md")));
+
+        assert!(matches!(client.list_changes(Some(&c2)).unwrap(), DeltaListing::Reset));
+    }
+
+    #[test]
+    fn gdrive_snapshot_survives_mid_sync_delete_dedups_changes_clears_moved_folder_cache_and_checks_if_match() {
+        let server = MockServer::start(move |req| {
+            let dq = percent_decode(&req.query().replace('+', " "));
+            match (req.method.as_str(), req.path()) {
+                ("GET", "/drive/v3/changes/startPageToken") => {
+                    MockResp::json(200, r#"{"startPageToken":"tok-20"}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'root' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"root-omn","name":"OhMyNotes","mimeType":"application/vnd.google-apps.folder"}]}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'root-omn' in parents") => {
+                    MockResp::json(200, r#"{"files":[
+                        {"id":"f-1","name":"a.md","mimeType":"text/markdown","size":"5","md5Checksum":"m1","parents":["root-omn"]},
+                        {"id":"d-moved","name":"moved","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}
+                    ]}"#)
+                }
+                ("DELETE", "/drive/v3/files/f-1") => MockResp::empty(204),
+                ("GET", "/drive/v3/files/f-1") => {
+                    MockResp::json(200, r#"{"id":"f-1","size":"5","md5Checksum":"m-changed","trashed":false}"#)
+                }
+                ("GET", "/drive/v3/changes") if dq.contains("pageToken=tok-20") => {
+                    MockResp::json(
+                        200,
+                        r#"{"newStartPageToken":"tok-21","changes":[
+                            {"fileId":"f-1","removed":true},
+                            {"fileId":"f-ghost","removed":false,"file":{"id":"f-ghost","name":"ghost.md","mimeType":"text/markdown","size":"3","md5Checksum":"mg","parents":["root-omn"]}},
+                            {"fileId":"f-ghost","removed":true},
+                            {"fileId":"d-moved","removed":false,"file":{"id":"d-moved","name":"moved","mimeType":"application/vnd.google-apps.folder","parents":["outside-parent"]}}
+                        ]}"#,
+                    )
+                }
+                _ => MockResp::json(404, "{}"),
+            }
+        });
+
+        let client = test_client("gd-snap-fix", GoogleDriveConfig { client_id: "cid".into(), ..Default::default() }, "tok-ok", &server);
+        let tok = client.begin_delta_snapshot().unwrap().unwrap();
+        let listed = client.list_dirs_shallow(&[String::new()]).unwrap();
+        assert_eq!(listed[""].files.len(), 1);
+        assert!(client.put_object_with_mtime_if_match("a.md", b"local", None, Some("m1")).unwrap_err().contains(PRECONDITION_FAILED_MARKER));
+        assert!(client.delete_object_if_match("a.md", Some("m1")).unwrap_err().contains(PRECONDITION_FAILED_MARKER));
+        client.delete_object("a.md").unwrap();
+        let cursor = client.finish_delta_snapshot(&tok).unwrap().unwrap();
+
+        let DeltaListing::Changes { changes, .. } = client.list_changes(Some(&cursor)).unwrap() else {
+            panic!("expected Changes");
+        };
+        assert!(changes.iter().any(|c| matches!(c, DeltaChange::Delete(k) if k == "a.md")));
+        assert!(!changes.iter().any(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "ghost.md")));
+        assert!(changes.iter().any(|c| matches!(c, DeltaChange::DeletePrefix(p) if p == "moved/")));
+        assert!(!client.cache().folder_ids.contains_key("moved"));
+    }
+
+    #[test]
+    fn gdrive_delta_external_folder_moved_into_root_discovers_preexisting_children_without_duplicating_pending_files() {
+        let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let reqs_bg = requests.clone();
+        let server = MockServer::start(move |req| {
+            let dq = percent_decode(&req.query().replace('+', " "));
+            reqs_bg.lock().unwrap().push((req.path().to_string(), dq.clone()));
+            match (req.method.as_str(), req.path()) {
+                ("GET", "/drive/v3/changes/startPageToken") => {
+                    MockResp::json(200, r#"{"startPageToken":"tok-100"}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'root' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"root-omn","name":"OhMyNotes","mimeType":"application/vnd.google-apps.folder"}]}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'root-omn' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"f-1","name":"a.md","mimeType":"text/markdown","size":"5","md5Checksum":"m1","parents":["root-omn"]}]}"#)
+                }
+                ("GET", "/drive/v3/changes") if dq.contains("pageToken=tok-100") => {
+                    MockResp::json(
+                        200,
+                        r#"{"newStartPageToken":"tok-101","changes":[
+                            {"fileId":"d-ext","removed":false,"file":{"id":"d-ext","name":"imported","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}},
+                            {"fileId":"f-mod","removed":false,"file":{"id":"f-mod","name":"edited.md","mimeType":"text/markdown","size":"9","md5Checksum":"m-mod","parents":["d-nested"]}}
+                        ]}"#,
+                    )
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'d-ext' in parents") => {
+                    MockResp::json(
+                        200,
+                        r#"{"files":[
+                            {"id":"f-pre1","name":"old.md","mimeType":"text/markdown","size":"4","md5Checksum":"m-pre1","parents":["d-ext"]},
+                            {"id":"d-nested","name":"nested","mimeType":"application/vnd.google-apps.folder","parents":["d-ext"]}
+                        ]}"#,
+                    )
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'d-nested' in parents") => {
+                    MockResp::json(
+                        200,
+                        r#"{"files":[
+                            {"id":"f-pre2","name":"deep.md","mimeType":"text/markdown","size":"6","md5Checksum":"m-pre2","parents":["d-nested"]},
+                            {"id":"f-mod","name":"edited.md","mimeType":"text/markdown","size":"9","md5Checksum":"m-mod","parents":["d-nested"]}
+                        ]}"#,
+                    )
+                }
+                ("GET", "/drive/v3/changes") if dq.contains("pageToken=tok-101") => {
+                    MockResp::json(
+                        200,
+                        r#"{"newStartPageToken":"tok-102","changes":[
+                            {"fileId":"f-pre1","removed":true},
+                            {"fileId":"f-pre2","removed":false,"file":{"id":"f-pre2","name":"deep.md","mimeType":"text/markdown","size":"12","md5Checksum":"m-pre2-v2","parents":["d-nested"]}}
+                        ]}"#,
+                    )
+                }
+                ("GET", "/drive/v3/changes") if dq.contains("pageToken=tok-102") => {
+                    MockResp::json(200, r#"{"newStartPageToken":"tok-103","changes":[]}"#)
+                }
+                _ => MockResp::json(404, "{}"),
+            }
+        });
+
+        let client = test_client("gd-ext-move", GoogleDriveConfig { client_id: "cid".into(), ..Default::default() }, "tok-ok", &server);
+        let tok = client.begin_delta_snapshot().unwrap().unwrap();
+        let objs = client.list_objects().unwrap();
+        assert_eq!(objs.len(), 1);
+        let cursor = client.finish_delta_snapshot(&tok).unwrap().unwrap();
+
+        let DeltaListing::Changes { changes, cursor: c2 } = client.list_changes(Some(&cursor)).unwrap() else {
+            panic!("expected Changes");
+        };
+        assert_eq!(
+            changes.iter().filter(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "imported/old.md" && o.etag == "m-pre1" && o.size == 4)).count(),
+            1
+        );
+        assert_eq!(
+            changes.iter().filter(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "imported/nested/deep.md" && o.etag == "m-pre2" && o.size == 6)).count(),
+            1
+        );
+        assert_eq!(
+            changes.iter().filter(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "imported/nested/edited.md" && o.etag == "m-mod" && o.size == 9)).count(),
+            1,
+            "pending file also visible in BFS must be emitted exactly once"
+        );
+        {
+            let cache = client.cache();
+            assert_eq!(cache.folder_ids.get("imported").map(String::as_str), Some("d-ext"));
+            assert_eq!(cache.folder_ids.get("imported/nested").map(String::as_str), Some("d-nested"));
+            assert_eq!(cache.file_ids.get("imported/old.md").map(Vec::as_slice), Some(&["f-pre1".to_string()][..]));
+            assert_eq!(cache.file_ids.get("imported/nested/deep.md").map(Vec::as_slice), Some(&["f-pre2".to_string()][..]));
+            assert_eq!(cache.file_ids.get("imported/nested/edited.md").map(Vec::as_slice), Some(&["f-mod".to_string()][..]));
+        }
+
+        requests.lock().unwrap().clear();
+        let DeltaListing::Changes { changes: changes2, cursor: c3 } = client.list_changes(Some(&c2)).unwrap() else {
+            panic!("expected Changes");
+        };
+        assert_eq!(requests.lock().unwrap().len(), 1, "repeat sync without newly entered folders must use 1 API call");
+        assert_eq!(requests.lock().unwrap()[0].0, "/drive/v3/changes");
+        assert!(changes2.iter().any(|c| matches!(c, DeltaChange::Delete(k) if k == "imported/old.md")));
+        assert!(changes2.iter().any(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "imported/nested/deep.md" && o.etag == "m-pre2-v2" && o.size == 12)));
+
+        requests.lock().unwrap().clear();
+        let DeltaListing::Changes { changes: changes3, .. } = client.list_changes(Some(&c3)).unwrap() else {
+            panic!("expected Changes");
+        };
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(changes3.is_empty());
+    }
+
+    #[test]
+    fn gdrive_delta_reset_clears_stale_cache_and_handles_tracked_folder_moved_into_external_folder() {
+        let renamed_mode = Arc::new(AtomicBool::new(false));
+        let rm_bg = renamed_mode.clone();
+        let server = MockServer::start(move |req| {
+            let dq = percent_decode(&req.query().replace('+', " "));
+            match (req.method.as_str(), req.path()) {
+                ("GET", "/drive/v3/changes/startPageToken") => {
+                    MockResp::json(200, r#"{"startPageToken":"tok-r1"}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'root' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"root-omn","name":"OhMyNotes","mimeType":"application/vnd.google-apps.folder"}]}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'root-omn' in parents") && dq.contains("name = 'work'") => {
+                    if rm_bg.load(Ordering::SeqCst) {
+                        MockResp::json(200, r#"{"files":[]}"#)
+                    } else {
+                        MockResp::json(200, r#"{"files":[{"id":"d-work","name":"work","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}]}"#)
+                    }
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'root-omn' in parents") && dq.contains("name = 'archive'") => {
+                    MockResp::json(200, r#"{"files":[{"id":"d-work","name":"archive","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}]}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'root-omn' in parents") => {
+                    if rm_bg.load(Ordering::SeqCst) {
+                        MockResp::json(200, r#"{"files":[{"id":"d-work","name":"archive","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}]}"#)
+                    } else {
+                        MockResp::json(200, r#"{"files":[{"id":"d-work","name":"work","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}]}"#)
+                    }
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'d-work' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"f-w1","name":"a.md","mimeType":"text/markdown","size":"5","md5Checksum":"mw1","parents":["d-work"]}]}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'d-ext' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"d-nested","name":"nested","mimeType":"application/vnd.google-apps.folder","parents":["d-ext"]}]}"#)
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'d-nested' in parents") => {
+                    MockResp::json(200, r#"{"files":[{"id":"d-work","name":"work","mimeType":"application/vnd.google-apps.folder","parents":["d-nested"]}]}"#)
+                }
+                ("GET", "/drive/v3/changes") if dq.contains("pageToken=tok-r1") => {
+                    MockResp::json(
+                        200,
+                        r#"{"newStartPageToken":"tok-r2","changes":[
+                            {"fileId":"d-work","removed":false,"file":{"id":"d-work","name":"archive","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}}
+                        ]}"#,
+                    )
+                }
+                ("GET", "/drive/v3/changes") if dq.contains("pageToken=tok-r2") => {
+                    MockResp::json(
+                        200,
+                        r#"{"newStartPageToken":"tok-r3","changes":[
+                            {"fileId":"d-ext","removed":false,"file":{"id":"d-ext","name":"imported","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}}
+                        ]}"#,
+                    )
+                }
+                _ => MockResp::json(404, "{}"),
+            }
+        });
+
+        let client = test_client("gd-reset-cache", GoogleDriveConfig { client_id: "cid".into(), ..Default::default() }, "tok-ok", &server);
+        let tok = client.begin_delta_snapshot().unwrap().unwrap();
+        let objs = client.list_objects().unwrap();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0].key, "work/a.md");
+        let cursor = client.finish_delta_snapshot(&tok).unwrap().unwrap();
+        assert_eq!(client.cache().folder_ids.get("work").map(String::as_str), Some("d-work"));
+
+        renamed_mode.store(true, Ordering::SeqCst);
+        assert!(matches!(client.list_changes(Some(&cursor)).unwrap(), DeltaListing::Reset));
+        assert!(client.cache().folder_ids.is_empty(), "Reset must clear stale folder_ids");
+        assert!(client.cache().file_ids.is_empty(), "Reset must clear stale file_ids");
+
+        let fallback = client.list_dirs_shallow(&["archive".into(), "work".into()]).unwrap();
+        assert!(!fallback["work"].dir_exists, "renamed folder must not reappear via stale cache");
+        assert!(fallback["archive"].dir_exists);
+        assert_eq!(fallback["archive"].files.len(), 1);
+        assert_eq!(fallback["archive"].files[0].key, "archive/a.md");
+
+        let nested_cursor = serde_json::to_string(&GDriveDeltaCursor {
+            v: 1,
+            page_token: "tok-r2".into(),
+            root_id: "root-omn".into(),
+            folders: BTreeMap::from([("root-omn".into(), String::new()), ("d-work".into(), "work".into())]),
+            files: BTreeMap::from([("f-w1".into(), "work/a.md".into())]),
+        })
+        .unwrap();
+        assert!(matches!(client.list_changes(Some(&nested_cursor)).unwrap(), DeltaListing::Reset));
+        assert!(client.cache().folder_ids.is_empty());
+        assert!(client.cache().file_ids.is_empty());
+    }
+
+    #[test]
+    fn gdrive_delta_handles_duplicate_sibling_folders_same_path_replacement_skipped_dirs_and_rename_recreate() {
+        let queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let q_bg = queries.clone();
+        let server = MockServer::start(move |req| {
+            let dq = percent_decode(&req.query().replace('+', " "));
+            if req.path() == "/drive/v3/files" {
+                q_bg.lock().unwrap().push(dq.clone());
+            }
+            match (req.method.as_str(), req.path()) {
+                ("GET", "/drive/v3/changes") if dq.contains("pageToken=tok-c1") => {
+                    MockResp::json(
+                        200,
+                        r#"{"newStartPageToken":"tok-c2","changes":[
+                            {"fileId":"d-ext1","removed":false,"file":{"id":"d-ext1","name":"dup","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}},
+                            {"fileId":"d-ext2","removed":false,"file":{"id":"d-ext2","name":"dup","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}},
+                            {"fileId":"d-new-sub","removed":false,"file":{"id":"d-new-sub","name":"sub","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}},
+                            {"fileId":"d-old-sub","removed":false,"file":{"id":"d-old-sub","name":"sub","mimeType":"application/vnd.google-apps.folder","parents":["outside"]}},
+                            {"fileId":"d-git","removed":false,"file":{"id":"d-git","name":".git","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}},
+                            {"fileId":"f-new-a","removed":false,"file":{"id":"f-new-a","name":"a.md","mimeType":"text/markdown","size":"8","md5Checksum":"m-new-a","parents":["root-omn"]}},
+                            {"fileId":"f-old-a","removed":false,"file":{"id":"f-old-a","name":"b.md","mimeType":"text/markdown","size":"5","md5Checksum":"m-old-a","parents":["root-omn"]}}
+                        ]}"#,
+                    )
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'d-ext1' in parents") && dq.contains("'d-ext2' in parents") && dq.contains("'d-new-sub' in parents") => {
+                    assert!(!dq.contains("'d-git' in parents"), "skipped .git folder must not be queried");
+                    MockResp::json(
+                        200,
+                        r#"{"files":[
+                            {"id":"f-dup1","name":"from1.md","mimeType":"text/markdown","size":"4","md5Checksum":"m-d1","parents":["d-ext1"]},
+                            {"id":"f-dup2","name":"from2.md","mimeType":"text/markdown","size":"5","md5Checksum":"m-d2","parents":["d-ext2"]},
+                            {"id":"f-sub-new","name":"new.md","mimeType":"text/markdown","size":"6","md5Checksum":"m-sn","parents":["d-new-sub"]}
+                        ]}"#,
+                    )
+                }
+                ("GET", "/drive/v3/changes") if dq.contains("pageToken=tok-c2") => {
+                    MockResp::json(
+                        200,
+                        r#"{"newStartPageToken":"tok-c3","changes":[
+                            {"fileId":"d-git","removed":false,"file":{"id":"d-git","name":"git-docs","mimeType":"application/vnd.google-apps.folder","parents":["root-omn"]}}
+                        ]}"#,
+                    )
+                }
+                ("GET", "/drive/v3/files") if dq.contains("'d-git' in parents") => {
+                    MockResp::json(
+                        200,
+                        r#"{"files":[{"id":"f-gd","name":"readme.md","mimeType":"text/markdown","size":"7","md5Checksum":"m-gd","parents":["d-git"]}]}"#,
+                    )
+                }
+                _ => MockResp::json(404, "{}"),
+            }
+        });
+
+        let client = test_client("gd-edge", GoogleDriveConfig { client_id: "cid".into(), ..Default::default() }, "tok-ok", &server);
+        let init_cursor = serde_json::to_string(&GDriveDeltaCursor {
+            v: 1,
+            page_token: "tok-c1".into(),
+            root_id: "root-omn".into(),
+            folders: BTreeMap::from([
+                ("root-omn".into(), String::new()),
+                ("d-old-sub".into(), "sub".into()),
+            ]),
+            files: BTreeMap::from([
+                ("f-sub-old".into(), "sub/old.md".into()),
+                ("f-old-a".into(), "a.md".into()),
+            ]),
+        })
+        .unwrap();
+
+        let DeltaListing::Changes { changes, cursor: c2 } = client.list_changes(Some(&init_cursor)).unwrap() else {
+            panic!("expected Changes");
+        };
+        assert!(changes.iter().any(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "dup/from1.md" && o.etag == "m-d1")));
+        assert!(changes.iter().any(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "dup/from2.md" && o.etag == "m-d2")));
+
+        let del_sub_idx = changes.iter().position(|c| matches!(c, DeltaChange::DeletePrefix(p) if p == "sub/")).unwrap();
+        let ups_sub_idx = changes.iter().position(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "sub/new.md" && o.etag == "m-sn")).unwrap();
+        assert!(del_sub_idx < ups_sub_idx, "DeletePrefix must precede replacement folder Upsert");
+
+        let del_a_idx = changes.iter().position(|c| matches!(c, DeltaChange::Delete(k) if k == "a.md")).unwrap();
+        let ups_a_idx = changes.iter().position(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "a.md" && o.etag == "m-new-a")).unwrap();
+        assert!(del_a_idx < ups_a_idx, "Delete of renamed file must precede Upsert of replacement at same path");
+        assert!(changes.iter().any(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "b.md" && o.etag == "m-old-a")));
+
+        let state2: GDriveDeltaCursor = serde_json::from_str(&c2).unwrap();
+        assert_eq!(state2.folders.get("d-new-sub").map(String::as_str), Some("sub"));
+        assert!(!state2.folders.contains_key("d-old-sub"));
+        assert!(!state2.folders.contains_key("d-git"));
+        assert_eq!(state2.files.get("f-sub-new").map(String::as_str), Some("sub/new.md"));
+        assert!(!state2.files.contains_key("f-sub-old"));
+        {
+            let cache = client.cache();
+            assert_eq!(cache.folder_ids.get("sub").map(String::as_str), Some("d-new-sub"));
+            assert_eq!(cache.file_ids.get("sub/new.md").map(Vec::as_slice), Some(&["f-sub-new".to_string()][..]));
+            assert!(!cache.file_ids.contains_key("sub/old.md"));
+        }
+
+        let DeltaListing::Changes { changes: changes2, .. } = client.list_changes(Some(&c2)).unwrap() else {
+            panic!("expected Changes when .git renamed to git-docs");
+        };
+        assert!(changes2.iter().any(|c| matches!(c, DeltaChange::Upsert(o) if o.key == "git-docs/readme.md" && o.etag == "m-gd")));
+    }
+
+    #[test]
+    fn gdrive_delta_external_folder_move_works_end_to_end_with_encrypted_backend() {
+        use super::super::crypt::{EncryptedBackend, KdfParams};
+        use super::super::storage_sync::{
+            BackendConfig, EncryptionConfig, EncryptionMode, GlobalSyncSettings, SyncProfile,
+            sync_profile_with_backend,
+        };
+
+        #[derive(Clone)]
+        struct Node {
+            id: String,
+            name: String,
+            mime_type: String,
+            parent: String,
+            bytes: Vec<u8>,
+            md5: String,
+        }
+
+        #[derive(Default)]
+        struct DriveMem {
+            nodes: HashMap<String, Node>,
+            next_id: usize,
+            change_log: Vec<(usize, String, bool)>,
+            changes_requests: usize,
+            total_requests: usize,
+        }
+
+        impl DriveMem {
+            fn new() -> Self {
+                let mut m = Self::default();
+                m.nodes.insert(
+                    "root-omn".into(),
+                    Node {
+                        id: "root-omn".into(),
+                        name: "OhMyNotes".into(),
+                        mime_type: FOLDER_MIME.into(),
+                        parent: "root".into(),
+                        bytes: Vec::new(),
+                        md5: String::new(),
+                    },
+                );
+                m
+            }
+
+            fn node_json(n: &Node) -> serde_json::Value {
+                if n.mime_type == FOLDER_MIME {
+                    serde_json::json!({
+                        "id": n.id,
+                        "name": n.name,
+                        "mimeType": n.mime_type,
+                        "parents": [n.parent],
+                        "trashed": false
+                    })
+                } else {
+                    serde_json::json!({
+                        "id": n.id,
+                        "name": n.name,
+                        "mimeType": n.mime_type,
+                        "size": n.bytes.len().to_string(),
+                        "md5Checksum": n.md5,
+                        "parents": [n.parent],
+                        "trashed": false
+                    })
+                }
+            }
+        }
+
+        let mem = Arc::new(Mutex::new(DriveMem::new()));
+        let mem_bg = mem.clone();
+        let server = MockServer::start(move |req| {
+            let dq = percent_decode(&req.query().replace('+', " "));
+            mem_bg.lock().unwrap().total_requests += 1;
+            match (req.method.as_str(), req.path()) {
+                ("GET", "/drive/v3/changes/startPageToken") => {
+                    let g = mem_bg.lock().unwrap();
+                    MockResp::json(200, format!(r#"{{"startPageToken":"{}"}}"#, g.change_log.len() + 1))
+                }
+                ("GET", "/drive/v3/changes") => {
+                    let mut g = mem_bg.lock().unwrap();
+                    g.changes_requests += 1;
+                    let since = dq
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("pageToken="))
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let mut out = Vec::new();
+                    for (seq, fid, removed) in &g.change_log {
+                        if *seq >= since {
+                            if *removed {
+                                out.push(serde_json::json!({"fileId": fid, "removed": true}));
+                            } else if let Some(n) = g.nodes.get(fid) {
+                                out.push(serde_json::json!({"fileId": fid, "removed": false, "file": DriveMem::node_json(n)}));
+                            }
+                        }
+                    }
+                    let next_tok = g.change_log.len() + 1;
+                    MockResp::json(
+                        200,
+                        serde_json::json!({"newStartPageToken": next_tok.to_string(), "changes": out}).to_string(),
+                    )
+                }
+                ("GET", "/drive/v3/files") => {
+                    let g = mem_bg.lock().unwrap();
+                    let name_filter = dq.split("name = '").nth(1).and_then(|r| r.split('\'').next());
+                    let only_folder = dq.contains(&format!("mimeType = '{FOLDER_MIME}'"));
+                    let only_file = dq.contains(&format!("mimeType != '{FOLDER_MIME}'"));
+                    let mut parents: Vec<&str> = Vec::new();
+                    let mut rest = dq.as_str();
+                    while let Some(idx) = rest.find("' in parents") {
+                        let before = &rest[..idx];
+                        if let Some(start) = before.rfind('\'') {
+                            parents.push(&before[start + 1..]);
+                        }
+                        rest = &rest[idx + "' in parents".len()..];
+                    }
+                    let items: Vec<serde_json::Value> = g
+                        .nodes
+                        .values()
+                        .filter(|n| {
+                            (parents.is_empty() || parents.contains(&n.parent.as_str()))
+                                && name_filter.is_none_or(|nf| n.name == nf)
+                                && (!only_folder || n.mime_type == FOLDER_MIME)
+                                && (!only_file || n.mime_type != FOLDER_MIME)
+                        })
+                        .map(DriveMem::node_json)
+                        .collect();
+                    MockResp::json(200, serde_json::json!({"files": items}).to_string())
+                }
+                ("POST", "/drive/v3/files") => {
+                    let meta: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    let name = meta["name"].as_str().unwrap().to_string();
+                    let parent = meta["parents"][0].as_str().unwrap().to_string();
+                    let mut g = mem_bg.lock().unwrap();
+                    g.next_id += 1;
+                    let id = format!("d-{}", g.next_id);
+                    let node = Node {
+                        id: id.clone(),
+                        name,
+                        mime_type: FOLDER_MIME.into(),
+                        parent,
+                        bytes: Vec::new(),
+                        md5: String::new(),
+                    };
+                    g.nodes.insert(id.clone(), node);
+                    let seq = g.change_log.len() + 1;
+                    g.change_log.push((seq, id.clone(), false));
+                    MockResp::json(200, serde_json::json!({"id": id}).to_string())
+                }
+                ("POST", "/upload/drive/v3/files") => {
+                    let ct = req.header("content-type").unwrap();
+                    let marker = format!("--{}", ct.split("boundary=").nth(1).unwrap()).into_bytes();
+                    let pos: Vec<usize> = req.body.windows(marker.len()).enumerate().filter(|(_, w)| *w == marker.as_slice()).map(|(i, _)| i).collect();
+                    let part1 = &req.body[pos[0] + marker.len()..pos[1]];
+                    let hdr1_end = part1.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let meta: serde_json::Value = serde_json::from_slice(&part1[hdr1_end..part1.len() - 2]).unwrap();
+                    let payload = multipart_payload(&req.body, ct);
+                    let md5 = md5_hex(&payload);
+                    let sz = payload.len();
+                    let mut g = mem_bg.lock().unwrap();
+                    g.next_id += 1;
+                    let id = format!("f-{}", g.next_id);
+                    g.nodes.insert(
+                        id.clone(),
+                        Node {
+                            id: id.clone(),
+                            name: meta["name"].as_str().unwrap().to_string(),
+                            mime_type: "application/octet-stream".into(),
+                            parent: meta["parents"][0].as_str().unwrap().to_string(),
+                            bytes: payload,
+                            md5: md5.clone(),
+                        },
+                    );
+                    let seq = g.change_log.len() + 1;
+                    g.change_log.push((seq, id.clone(), false));
+                    MockResp::json(200, serde_json::json!({"id": id, "size": sz.to_string(), "md5Checksum": md5}).to_string())
+                }
+                ("GET", p) if p.starts_with("/drive/v3/files/") && dq.contains("alt=media") => {
+                    let id = p.trim_start_matches("/drive/v3/files/");
+                    let g = mem_bg.lock().unwrap();
+                    g.nodes.get(id).map_or_else(|| MockResp::json(404, "{}"), |n| MockResp::bytes(200, n.bytes.clone()))
+                }
+                _ => MockResp::json(404, "{}"),
+            }
+        });
+
+        let root_tmp = std::env::temp_dir().join(format!("omn-gd-e2ee-delta-{}", uuid::Uuid::new_v4()));
+        let lib_dir = root_tmp.join("vault");
+        let state_dir = root_tmp.join("state");
+        std::fs::create_dir_all(lib_dir.join("notes")).unwrap();
+        std::fs::write(lib_dir.join("notes/secret.md"), b"hello encrypted world").unwrap();
+
+        let cfg = GoogleDriveConfig { client_id: "cid".into(), ..Default::default() };
+        let profile = SyncProfile {
+            id: "gd-e2ee".into(),
+            name: "GDrive E2EE".into(),
+            enabled: true,
+            backend: BackendConfig::GoogleDrive(cfg.clone()),
+        };
+        let settings = GlobalSyncSettings {
+            encryption: EncryptionConfig { mode: EncryptionMode::OmnE2ee, encrypt_filenames: true },
+            ..Default::default()
+        };
+
+        let client = test_client("gd-e2ee", cfg, "tok-ok", &server);
+        let backend = EncryptedBackend::with_params(client, "gdrive-e2ee-pass", true, KdfParams::fast_for_test()).unwrap();
+
+        let out1 = sync_profile_with_backend(&lib_dir, &state_dir, &profile, &settings, &backend, true).unwrap();
+        assert_eq!(out1.summary.uploaded, 1);
+
+        let folder_id = {
+            let mut g = mem.lock().unwrap();
+            let fid = g
+                .nodes
+                .values()
+                .find(|n| n.mime_type == FOLDER_MIME && n.parent == "root-omn")
+                .unwrap()
+                .id
+                .clone();
+            g.nodes.get_mut(&fid).unwrap().parent = "external-parent".into();
+            let seq = g.change_log.len() + 1;
+            g.change_log.push((seq, fid.clone(), false));
+            fid
+        };
+
+        let out2 = sync_profile_with_backend(&lib_dir, &state_dir, &profile, &settings, &backend, true).unwrap();
+        assert_eq!(out2.summary.deleted_local, 1);
+        assert!(!lib_dir.join("notes/secret.md").exists());
+
+        {
+            let mut g = mem.lock().unwrap();
+            g.nodes.get_mut(&folder_id).unwrap().parent = "root-omn".into();
+            let seq = g.change_log.len() + 1;
+            g.change_log.push((seq, folder_id, false));
+        }
+
+        let out3 = sync_profile_with_backend(&lib_dir, &state_dir, &profile, &settings, &backend, true).unwrap();
+        assert_eq!(out3.summary.downloaded, 1);
+        assert_eq!(std::fs::read(lib_dir.join("notes/secret.md")).unwrap(), b"hello encrypted world");
+
+        {
+            let mut g = mem.lock().unwrap();
+            g.changes_requests = 0;
+            g.total_requests = 0;
+        }
+        let out4 = sync_profile_with_backend(&lib_dir, &state_dir, &profile, &settings, &backend, true).unwrap();
+        assert_eq!(out4.summary.uploaded + out4.summary.downloaded + out4.summary.deleted_local + out4.summary.deleted_remote, 0);
+        assert_eq!(mem.lock().unwrap().changes_requests, 1);
+        assert_eq!(mem.lock().unwrap().total_requests, 1);
+
+        let _ = std::fs::remove_dir_all(&root_tmp);
     }
 }

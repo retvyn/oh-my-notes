@@ -133,6 +133,18 @@ export const App: React.FC = () => {
   const refreshSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
   const skipInitialRefreshRef = useRef(true);
+  const bgSyncBusyRef = useRef(false);
+  const pendingBgSyncRef = useRef(false);
+  const lastBgSyncAtRef = useRef(0);
+  const saveSyncTimerRef = useRef<number | null>(null);
+  const prevSaveStatusRef = useRef<'saved' | 'saving' | 'unsaved'>('saved');
+  const surfaceRef = useRef<ActiveSurface>(surface);
+  const saveStatusRef = useRef<'saved' | 'saving' | 'unsaved'>(saveStatus);
+  const syncOverviewRef = useRef<SyncOverviewDto | null>(syncOverview);
+  const refreshLibraryRef = useRef<() => Promise<void>>(async () => {});
+  surfaceRef.current = surface;
+  saveStatusRef.current = saveStatus;
+  syncOverviewRef.current = syncOverview;
 
   const isDark = prefs.canvas === 'obsidian-dark' || prefs.canvas === 'nocturne';
   const lang = resolveLang(prefs.language, env?.locale || navigator.language || 'en');
@@ -321,6 +333,148 @@ export const App: React.FC = () => {
     }
     void refreshLibrary(filterMode, folderId);
   }, [ready, filterMode, folderId]);
+
+  refreshLibraryRef.current = () => refreshLibrary();
+
+  const reloadActiveSurfaceIfClean = useCallback(async () => {
+    if (saveStatusRef.current !== 'saved') return;
+    const cur = surfaceRef.current;
+    if (cur.kind === 'gallery') return;
+    try {
+      if (cur.kind === 'doc') {
+        const fresh = await api.loadRichDocument(cur.doc.id);
+        setSurface((prev) =>
+          prev.kind === 'doc' && prev.doc.id === fresh.id ? { kind: 'doc', doc: fresh } : prev
+        );
+        setDocSyncNonce((n) => n + 1);
+      } else if (cur.kind === 'board') {
+        const fresh = await api.loadBoard(cur.board.id);
+        setSurface((prev) =>
+          prev.kind === 'board' && prev.board.id === fresh.id ? { kind: 'board', board: fresh } : prev
+        );
+      } else if (cur.kind === 'db') {
+        const fresh = await api.loadDatabase(cur.db.id);
+        setSurface((prev) =>
+          prev.kind === 'db' && prev.db.id === fresh.id ? { kind: 'db', db: fresh } : prev
+        );
+      }
+    } catch {
+    }
+  }, []);
+
+  const runBackgroundSync = useCallback(async () => {
+    if (!ready) return;
+    if (bgSyncBusyRef.current) {
+      pendingBgSyncRef.current = true;
+      return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const ov = syncOverviewRef.current;
+    if (!ov) return;
+    const hasStorage = ov.profiles.some((p) => p.enabled);
+    const hasCloud = Boolean(ov.cloud.connected && !ov.cloud.e2eeLocked);
+    if (!hasStorage && !hasCloud) return;
+
+    bgSyncBusyRef.current = true;
+    pendingBgSyncRef.current = false;
+    lastBgSyncAtRef.current = Date.now();
+    let mutated = false;
+    try {
+      if (hasStorage) {
+        try {
+          const res = await api.syncRunNow();
+          mutated = mutated || res.localMutated;
+        } catch {
+        }
+      }
+      if (hasCloud) {
+        try {
+          const cr = await api.cloudSyncNow();
+          mutated = mutated || cr.localMutated;
+        } catch {
+        }
+      }
+    } finally {
+      bgSyncBusyRef.current = false;
+      try {
+        const freshOv = await api.syncGetOverview();
+        setSyncOverview(freshOv);
+      } catch {
+      }
+      if (mutated) {
+        void refreshLibraryRef.current();
+        void reloadActiveSurfaceIfClean();
+      }
+      if (pendingBgSyncRef.current) {
+        pendingBgSyncRef.current = false;
+        const delayMs = Math.max(1, syncOverviewRef.current?.settings.syncOnSaveDelaySecs || 5) * 1000;
+        if (saveSyncTimerRef.current !== null) {
+          window.clearTimeout(saveSyncTimerRef.current);
+        }
+        saveSyncTimerRef.current = window.setTimeout(() => {
+          saveSyncTimerRef.current = null;
+          void runBackgroundSync();
+        }, delayMs);
+      }
+    }
+  }, [ready, reloadActiveSurfaceIfClean]);
+
+  const scheduleSaveSync = useCallback(() => {
+    const ov = syncOverviewRef.current;
+    if (!ready || !ov?.settings.syncOnSave) return;
+    const hasStorage = ov.profiles.some((p) => p.enabled);
+    const hasCloud = Boolean(ov.cloud.connected && !ov.cloud.e2eeLocked);
+    if (!hasStorage && !hasCloud) return;
+    if (bgSyncBusyRef.current) {
+      pendingBgSyncRef.current = true;
+      return;
+    }
+    if (saveSyncTimerRef.current !== null) {
+      window.clearTimeout(saveSyncTimerRef.current);
+    }
+    const delayMs = Math.max(1, ov.settings.syncOnSaveDelaySecs || 5) * 1000;
+    saveSyncTimerRef.current = window.setTimeout(() => {
+      saveSyncTimerRef.current = null;
+      void runBackgroundSync();
+    }, delayMs);
+  }, [ready, runBackgroundSync]);
+
+  useEffect(() => {
+    const prev = prevSaveStatusRef.current;
+    prevSaveStatusRef.current = saveStatus;
+    if (prev === 'saving' && saveStatus === 'saved') {
+      scheduleSaveSync();
+    }
+  }, [saveStatus, scheduleSaveSync]);
+
+  useEffect(() => {
+    return () => {
+      if (saveSyncTimerRef.current !== null) {
+        window.clearTimeout(saveSyncTimerRef.current);
+        saveSyncTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!ready) return;
+    const mins = syncOverview?.settings.autoSyncMins ?? 0;
+    if (mins <= 0) return;
+    const intervalMs = mins * 60_000;
+    const timer = window.setInterval(() => {
+      void runBackgroundSync();
+    }, intervalMs);
+    const onVisibility = () => {
+      if (!document.hidden && Date.now() - lastBgSyncAtRef.current >= intervalMs) {
+        void runBackgroundSync();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [ready, syncOverview?.settings.autoSyncMins, runBackgroundSync]);
 
   // Register Android back & flush hooks
   useEffect(() => {
@@ -1287,11 +1441,12 @@ export const App: React.FC = () => {
               dict={dict}
               isDark={isDark}
               haptics={prefs.haptics}
-              onDbUpdated={(next) =>
+              onDbUpdated={(next) => {
                 setSurface((prev) =>
                   prev.kind === 'db' && prev.db.id === next.id ? { kind: 'db', db: next } : prev
-                )
-              }
+                );
+                scheduleSaveSync();
+              }}
               onToast={showToast}
             />
           )}
@@ -1310,6 +1465,7 @@ export const App: React.FC = () => {
                   prev.kind === 'doc' && prev.doc.id === next.id ? { kind: 'doc', doc: next } : prev
                 );
                 setDocSyncNonce((n) => n + 1);
+                scheduleSaveSync();
               }}
               onTogglePin={() => void handleToggleCurrentPin()}
               onTrashCurrent={() => void handleTrashCurrent()}
@@ -1362,7 +1518,10 @@ export const App: React.FC = () => {
           libraryInfo={libraryInfo}
           initialTab={settingsTab}
           onUpdatePrefs={updatePrefs}
-          onRefreshLibrary={() => void refreshLibrary()}
+          onRefreshLibrary={() => {
+            void refreshLibrary();
+            void reloadActiveSurfaceIfClean();
+          }}
           onBackupRestored={() => {
             cancelPendingRef.current();
             ++openSeqRef.current;

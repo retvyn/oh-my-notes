@@ -175,6 +175,21 @@ interface MermaidBlockViewProps {
   onChangeSource: (next: string) => void;
 }
 
+function selectCodeLineOnDoubleClick(e: React.MouseEvent<HTMLTextAreaElement>) {
+  const el = e.currentTarget;
+  const val = el.value;
+  if (!val.includes('\n')) return;
+  const caret = el.selectionStart ?? 0;
+  const lineStart = caret === 0 ? 0 : val.lastIndexOf('\n', caret - 1) + 1;
+  const nextNl = val.indexOf('\n', caret);
+  let lineEnd = nextNl === -1 ? val.length : nextNl;
+  if (lineEnd > lineStart && val[lineEnd - 1] === '\r') {
+    lineEnd -= 1;
+  }
+  e.preventDefault();
+  el.setSelectionRange(lineStart, lineEnd);
+}
+
 const MermaidBlockView: React.FC<MermaidBlockViewProps> = ({
   source,
   isDark,
@@ -259,6 +274,7 @@ const MermaidBlockView: React.FC<MermaidBlockViewProps> = ({
           className="code-textarea"
           value={source}
           readOnly={readOnly}
+          onDoubleClick={selectCodeLineOnDoubleClick}
           onChange={(e) => onChangeSource(e.target.value)}
           rows={Math.max(4, source.split('\n').length)}
           spellCheck={false}
@@ -1154,6 +1170,7 @@ export const RichEditor: React.FC<RichEditorProps> = ({
                 readOnly={doc.readOnly}
                 spellCheck={false}
                 rows={Math.max(3, runsPlainText(b.runs).split('\n').length)}
+                onDoubleClick={selectCodeLineOnDoubleClick}
                 onChange={(e) => updateBlock(b.id, { runs: [{ text: e.target.value, marks: {} }] })}
               />
             </div>

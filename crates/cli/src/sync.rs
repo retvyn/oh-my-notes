@@ -1029,16 +1029,28 @@ fn storage_cmd_with(
     out: &mut String,
 ) -> R<()> {
     use fdl_core::remote::storage_sync::{
-        self, ConflictStrategy, EncryptionMode, ExportSelection, MultiSyncConfig, SyncDirection, SyncError,
-        SyncRunOptions,
+        self, ConflictStrategy, EncryptionMode, ExportSelection, MultiSyncConfig, SpaceBindings, SyncDirection,
+        SyncError, SyncRunOptions,
     };
     let json_out = a.has("json");
     let sub = a.pos.get(1).map(String::as_str).unwrap_or("status");
-    let state_root = storage_sync::vault_state_dir(library_dir);
+    let bindings_path = cfg_path
+        .parent()
+        .map(|p| p.join(storage_sync::SPACE_BINDINGS_FILE))
+        .unwrap_or_else(SpaceBindings::file_path);
+    let bindings = if bindings_path.is_file() {
+        SpaceBindings::load_from(&bindings_path)
+    } else if cfg_path == MultiSyncConfig::config_path() {
+        SpaceBindings::load()
+    } else {
+        SpaceBindings::default()
+    };
     match sub {
         "status" | "ls" => {
-            let cfg = MultiSyncConfig::load_from(cfg_path, secrets);
-            let states = storage_sync::load_all_backend_states(&state_root, library_dir, &cfg);
+            let cfg = MultiSyncConfig::try_load_from(cfg_path, secrets).map_err(|e| fail("config_invalid", e))?;
+            let mut resolved_cfg = cfg.clone();
+            let state_root = bindings.resolve_for_library_dir(library_dir, &mut resolved_cfg);
+            let states = storage_sync::load_all_backend_states(&state_root, library_dir, &resolved_cfg);
             let items: Vec<Value> = cfg.profiles.iter().map(|p| {
                 let st = states.get(&p.id);
                 json!({
@@ -1083,7 +1095,7 @@ fn storage_cmd_with(
             Ok(())
         }
         "settings" => {
-            let mut cfg = MultiSyncConfig::load_from(cfg_path, secrets);
+            let mut cfg = MultiSyncConfig::try_load_from(cfg_path, secrets).map_err(|e| fail("config_invalid", e))?;
             let mut changed = false;
             for kv in a.all("set") {
                 let (k, v) = kv
@@ -1196,11 +1208,11 @@ fn storage_cmd_with(
             Ok(())
         }
         "now" => {
-            let cfg = MultiSyncConfig::load_from(cfg_path, secrets);
+            let cfg = MultiSyncConfig::try_load_from(cfg_path, secrets).map_err(|e| fail("config_invalid", e))?;
             if cfg.profiles.is_empty() {
                 return Err(fail("not_configured", "no storage sync backends configured").hint("configure one in Settings › Sync or `omn sync storage import`"));
             }
-            if !a.has("force") && !cfg.matches_vault(library_dir) {
+            if !a.has("force") && !cfg.matches_vault(library_dir) && bindings.find_space_id_for_dir(library_dir).is_none() {
                 return Err(fail("vault_mismatch", format!("configured vault ({}) differs from active library ({})", cfg.vault_path, library_dir.display()))
                     .hint("pass --in FOLDER / --library DIR for that vault, or --force to sync anyway"));
             }
@@ -1216,6 +1228,7 @@ fn storage_cmd_with(
                 None => None,
             };
             let mut run_cfg = cfg.clone();
+            let state_root = bindings.resolve_for_library_dir(library_dir, &mut run_cfg);
             if let Some(ids) = &only_backends {
                 for p in &mut run_cfg.profiles {
                     if ids.contains(&p.id) { p.enabled = true; }
@@ -1260,19 +1273,28 @@ fn storage_cmd_with(
                 };
                 return Err(f);
             }
-            if !report.all_ok() && report.results.iter().all(|r| r.outcome.is_err()) {
+            if !report.all_ok() {
+                let failed = report.results.iter().filter(|r| r.outcome.is_err()).count();
+                let total = report.results.len();
                 let any_protect = report.results.iter().any(|r| matches!(r.outcome, Err(SyncError::ProtectAborted { .. })));
-                let mut f = fail("sync", "every storage backend failed to sync");
+                let msg = if failed == total {
+                    "every storage backend failed to sync".to_string()
+                } else {
+                    format!("{failed} of {total} storage backends failed to sync")
+                };
+                let mut f = fail("sync", msg);
                 if any_protect { f = f.hint("one or more backends tripped protect_modify_percentage; pass --override-protect to proceed once"); }
                 return Err(f);
             }
             Ok(())
         }
         "test" => {
-            let cfg = MultiSyncConfig::load_from(cfg_path, secrets);
+            let cfg = MultiSyncConfig::try_load_from(cfg_path, secrets).map_err(|e| fail("config_invalid", e))?;
+            let mut run_cfg = cfg.clone();
+            let _ = bindings.resolve_for_library_dir(library_dir, &mut run_cfg);
             let spec = a.pos.get(2).map(String::as_str).ok_or_else(|| fail("usage", "missing a backend id or name").hint("`omn sync storage status` lists them"))?;
-            let p = find_storage_profile(&cfg.profiles, spec)?;
-            storage_sync::test_profile(p, &cfg.settings, secrets).map_err(|e| fail("sync", e))?;
+            let p = find_storage_profile(&run_cfg.profiles, spec)?;
+            storage_sync::test_profile(p, &run_cfg.settings, secrets).map_err(|e| fail("sync", e))?;
             *out += &if json_out {
                 format!("{}\n", json!({ "id": p.id, "name": p.name, "ok": true }))
             } else {
@@ -1281,7 +1303,7 @@ fn storage_cmd_with(
             Ok(())
         }
         "export" => {
-            let cfg = MultiSyncConfig::load_from(cfg_path, secrets);
+            let cfg = MultiSyncConfig::try_load_from(cfg_path, secrets).map_err(|e| fail("config_invalid", e))?;
             let mut backend_ids = Vec::new();
             for spec in a.all("backend") {
                 backend_ids.push(find_storage_profile(&cfg.profiles, spec)?.id.clone());
@@ -1351,7 +1373,7 @@ fn storage_cmd_with(
                 }
                 return Ok(());
             }
-            let mut cfg = MultiSyncConfig::load_from(cfg_path, secrets);
+            let mut cfg = MultiSyncConfig::try_load_from(cfg_path, secrets).map_err(|e| fail("config_invalid", e))?;
             let report = storage_sync::apply_import(&mut cfg, secrets, &preview)
                 .map_err(|e| fail("sync", e))?;
             if cfg.vault_path.is_empty() {
@@ -1528,6 +1550,110 @@ mod tests {
         assert!(!reloaded.settings.sync_underscore_items);
         assert!(reloaded.settings.prefer_remote_history);
         assert_eq!(reloaded.settings.local_history_keep_count, 5);
+
+        let corrupt_cfg = tmp.join("corrupt-sync.json");
+        std::fs::write(&corrupt_cfg, b"{broken json").unwrap();
+        let mut corrupt_out = String::new();
+        let a_corrupt = crate::parse(["storage", "status"].into_iter().map(String::from).collect()).unwrap();
+        let err = super::storage_cmd_with(&a_corrupt, &corrupt_cfg, &vault, &secrets, &mut corrupt_out).unwrap_err();
+        assert_eq!(err.code, "config_invalid");
+        assert_eq!(std::fs::read(&corrupt_cfg).unwrap(), b"{broken json");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storage_cli_now_returns_error_on_partial_backend_failure_and_uses_space_bindings() {
+        use fdl_core::remote::storage_sync::{
+            BackendConfig, MULTI_CONFIG_VERSION, MultiSyncConfig, SPACE_BINDINGS_FILE, SecretStore, SpaceBindings,
+            SyncProfile,
+        };
+        use fdl_core::remote::webdav::WebDavConfig;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen_paths.clone();
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(false).unwrap();
+            for stream in listener.incoming().take(6) {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("").to_string();
+                seen_bg.lock().unwrap().push(format!("{method} {target}"));
+                let resp = match method {
+                    "REPORT" => "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "PROPFIND" => {
+                        let xml = format!(
+                            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>{target}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+                        );
+                        format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}", xml.len())
+                    }
+                    _ => "HTTP/1.1 201 Created\r\nETag: \"e1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("omn-cli-partial-{}", uuid::Uuid::new_v4()));
+        let vault = tmp.join("Research");
+        std::fs::create_dir_all(&vault).unwrap();
+        let cfg_path = tmp.join("storage-sync.json");
+        let secrets = SecretStore::memory();
+
+        let mut ok_p = SyncProfile::new(
+            "Local DAV",
+            BackendConfig::WebDav(WebDavConfig {
+                url: format!("http://127.0.0.1:{port}/dav"),
+                remote_path: String::new(),
+                username: "u".into(),
+                password: "p".into(),
+            }),
+        );
+        ok_p.id = "p-ok".into();
+        let mut bad_p = SyncProfile::new(
+            "Broken DAV",
+            BackendConfig::WebDav(WebDavConfig {
+                url: "not-a-valid-url".into(),
+                remote_path: String::new(),
+                username: String::new(),
+                password: String::new(),
+            }),
+        );
+        bad_p.id = "p-bad".into();
+
+        let mut bindings = SpaceBindings::default();
+        bindings.reconcile_space(&mut MultiSyncConfig::default(), "sp-cli", &vault);
+        bindings.sync_profile_bindings("sp-cli", "Notes", &vault, &[ok_p.clone(), bad_p.clone()]);
+        bindings.save_to(&tmp.join(SPACE_BINDINGS_FILE)).unwrap();
+
+        let cfg = MultiSyncConfig {
+            version: MULTI_CONFIG_VERSION,
+            vault_path: vault.display().to_string(),
+            profiles: vec![ok_p, bad_p],
+            ..Default::default()
+        };
+        cfg.save_to(&cfg_path, &secrets).unwrap();
+
+        let mut out = String::new();
+        let a_now = crate::parse(["storage", "now"].into_iter().map(String::from).collect()).unwrap();
+        let err = super::storage_cmd_with(&a_now, &cfg_path, &vault, &secrets, &mut out).unwrap_err();
+        assert!(err.message.contains("1 of 2"), "partial failure must return error: {err:?}");
+        assert!(
+            seen_paths.lock().unwrap().iter().any(|p| p.contains("/dav/Notes")),
+            "CLI must resolve SpaceBindings auto-bound remote folder 'Notes', saw: {:?}",
+            seen_paths.lock().unwrap()
+        );
+        drop(handle);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1035,8 +1035,8 @@ fn conflict_converges_in_two_syncs_and_remote_delete_is_safe() {
     assert_eq!(sync_v3(dev_d.path(), st_d.path(), &backend2).unwrap().uploaded, 1);
 
     *backend2.fail_put_key.lock().unwrap() = Some("note.md".into());
-    let c1 = sync_v3(dev_c.path(), st_c.path(), &backend2).unwrap();
-    assert_eq!(c1.conflicts, 1);
+    let c1 = sync_v3(dev_c.path(), st_c.path(), &backend2);
+    assert!(c1.is_err(), "conflict primary upload failure must propagate error: {c1:?}");
     assert_eq!(dev_c.read("note.md"), b"local only C");
     assert_eq!(backend2.read_remote("note.md").as_deref(), Some(b"remote only D".as_slice()));
 

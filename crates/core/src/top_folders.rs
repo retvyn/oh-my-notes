@@ -222,6 +222,28 @@ impl TopFolders {
         Self::read_folder_list(&Self::list_file()).or_else(|| Self::old_list_file().and_then(|p| Self::read_folder_list(&p)))
     }
 
+    pub fn find_space_for_dir(dir: &Path) -> Option<(String, String)> {
+        let target = canonical(dir);
+        let list = Self::stored_list_safe()?;
+        list.folders.into_iter().find(|s| canonical(&s.entry.path) == target).map(|s| {
+            let name = s
+                .space
+                .space_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    s.entry
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+            (s.entry.key, name)
+        })
+    }
+
     pub fn entries() -> (Vec<TopFolderEntry>, bool) {
         if crate::app_dirs::folders_env().is_some() {
             if let Some(v) = Self::read_list(&Self::list_file()) { return (v, false); }

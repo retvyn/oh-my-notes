@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use fdl_core::local_backup::{
     self, BackupSpaceInput, BackupTrigger, LocalBackupEntry, LocalRestoreOptions,
@@ -8,8 +10,8 @@ use fdl_core::remote::proxy;
 use fdl_core::remote::s3::S3Config;
 use fdl_core::remote::storage_sync::{
     self, BackendConfig, BackendState, ConflictStrategy, EncryptionConfig, EncryptionMode,
-    ExportSelection, GlobalSyncSettings, MultiSyncConfig, SecretStore, SyncDirection, SyncProfile,
-    SyncRunOptions, SyncSummary,
+    ExportSelection, GlobalSyncSettings, MultiSyncConfig, RemoteHistoryVersion, SecretStore,
+    SyncDirection, SyncProfile, SyncRunOptions, SyncSummary,
 };
 use fdl_core::remote::webdav::WebDavConfig;
 use fdl_core::store::{self, Store, device, set_device_name};
@@ -19,6 +21,14 @@ use crate::bridge::{BridgeError, BridgeResult};
 
 const PROXY_FILE: &str = "android-sync-proxy.txt";
 const CLOUD_LINK_KEY: &str = "android-main";
+pub const STORAGE_VERSION_PREFIX: &str = "storage:";
+
+static REMOTE_HISTORY_CACHE: OnceLock<Mutex<HashMap<String, Vec<RemoteHistoryVersion>>>> =
+    OnceLock::new();
+
+fn remote_history_cache() -> &'static Mutex<HashMap<String, Vec<RemoteHistoryVersion>>> {
+    REMOTE_HISTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -423,11 +433,23 @@ fn sync_paths(library_dir: &Path, app_data_dir: &Path) -> (PathBuf, PathBuf, Pat
     (config_path, secrets_path, state_root)
 }
 
-fn load_sync_cfg(app_data_dir: &Path) -> (MultiSyncConfig, SecretStore, PathBuf) {
+fn try_load_sync_cfg(app_data_dir: &Path) -> BridgeResult<(MultiSyncConfig, SecretStore, PathBuf)> {
     let (config_path, secrets_path) = sync_config_paths(app_data_dir);
     let secrets = SecretStore::file_only(secrets_path);
-    let cfg = MultiSyncConfig::load_from(&config_path, &secrets);
-    (cfg, secrets, config_path)
+    let cfg = MultiSyncConfig::try_load_from(&config_path, &secrets)
+        .map_err(|e| BridgeError::new("config_invalid", e))?;
+    Ok((cfg, secrets, config_path))
+}
+
+fn try_load_sync_cfg_with_state(
+    library_dir: &Path,
+    app_data_dir: &Path,
+) -> BridgeResult<(MultiSyncConfig, SecretStore, PathBuf, PathBuf)> {
+    let (config_path, secrets_path, state_root) = sync_paths(library_dir, app_data_dir);
+    let secrets = SecretStore::file_only(secrets_path);
+    let cfg = MultiSyncConfig::try_load_from(&config_path, &secrets)
+        .map_err(|e| BridgeError::new("config_invalid", e))?;
+    Ok((cfg, secrets, config_path, state_root))
 }
 
 fn load_sync_cfg_with_state(
@@ -654,7 +676,7 @@ pub fn sync_save_profile(
     app_data_dir: &Path,
     input: SaveSyncProfileInput,
 ) -> BridgeResult<SyncOverviewDto> {
-    let (mut cfg, secrets, config_path) = load_sync_cfg(app_data_dir);
+    let (mut cfg, secrets, config_path) = try_load_sync_cfg(app_data_dir)?;
     cfg.vault_path = library_dir.to_string_lossy().into_owned();
     let explicit_id = input
         .id
@@ -763,7 +785,7 @@ pub fn sync_toggle_profile(
     id: &str,
     enabled: bool,
 ) -> BridgeResult<SyncOverviewDto> {
-    let (mut cfg, secrets, config_path) = load_sync_cfg(app_data_dir);
+    let (mut cfg, secrets, config_path) = try_load_sync_cfg(app_data_dir)?;
     let profile = cfg
         .profile_mut(id)
         .ok_or_else(|| BridgeError::new("not_found", format!("Sync profile {id} not found")))?;
@@ -778,7 +800,7 @@ pub fn sync_delete_profile(
     app_data_dir: &Path,
     id: &str,
 ) -> BridgeResult<SyncOverviewDto> {
-    let (mut cfg, secrets, config_path) = load_sync_cfg(app_data_dir);
+    let (mut cfg, secrets, config_path) = try_load_sync_cfg(app_data_dir)?;
     cfg.remove_profile(id, &secrets)
         .map_err(|e| BridgeError::new("io_error", e))?;
     cfg.save_to(&config_path, &secrets)
@@ -791,7 +813,7 @@ pub fn sync_update_global_settings(
     app_data_dir: &Path,
     input: UpdateGlobalSyncInput,
 ) -> BridgeResult<SyncOverviewDto> {
-    let (mut cfg, secrets, config_path) = load_sync_cfg(app_data_dir);
+    let (mut cfg, secrets, config_path) = try_load_sync_cfg(app_data_dir)?;
     cfg.vault_path = library_dir.to_string_lossy().into_owned();
     let s: &mut GlobalSyncSettings = &mut cfg.settings;
     if let Some(d) = input.direction {
@@ -859,7 +881,7 @@ pub fn sync_update_global_settings(
 }
 
 pub fn sync_test_profile(app_data_dir: &Path, id: &str) -> BridgeResult<TestConnectionDto> {
-    let (cfg, secrets, _) = load_sync_cfg(app_data_dir);
+    let (cfg, secrets, _) = try_load_sync_cfg(app_data_dir)?;
     let profile = cfg
         .profile(id)
         .ok_or_else(|| BridgeError::new("not_found", format!("Sync profile {id} not found")))?;
@@ -881,7 +903,7 @@ pub fn sync_run_now(
     only_backends: Option<Vec<String>>,
     override_protect: bool,
 ) -> BridgeResult<SyncRunResultDto> {
-    let (cfg, secrets, _, state_root) = load_sync_cfg_with_state(library_dir, app_data_dir);
+    let (cfg, secrets, _, state_root) = try_load_sync_cfg_with_state(library_dir, app_data_dir)?;
     if cfg.enabled_profiles().is_empty() {
         return Err(BridgeError::new(
             "invalid_arg",
@@ -943,7 +965,7 @@ pub fn sync_export_bundle(
     include_secrets: bool,
     passphrase: Option<&str>,
 ) -> BridgeResult<ExportBundleDto> {
-    let (cfg, secrets, _) = load_sync_cfg(app_data_dir);
+    let (cfg, secrets, _) = try_load_sync_cfg(app_data_dir)?;
     let sel = ExportSelection {
         backend_ids: Vec::new(),
         include_backends: true,
@@ -969,7 +991,7 @@ pub fn sync_import_bundle(
     payload: &str,
     passphrase: Option<&str>,
 ) -> BridgeResult<ImportBundleResultDto> {
-    let (mut cfg, secrets, config_path) = load_sync_cfg(app_data_dir);
+    let (mut cfg, secrets, config_path) = try_load_sync_cfg(app_data_dir)?;
     cfg.vault_path = library_dir.to_string_lossy().into_owned();
     let preview = storage_sync::parse_import_payload(payload, passphrase)
         .map_err(|e| BridgeError::new("invalid_arg", e))?;
@@ -984,6 +1006,66 @@ pub fn sync_import_bundle(
         updated_global_settings: report.updated_global_settings,
         was_encrypted: preview.was_encrypted,
     })
+}
+
+pub fn list_remote_versions(
+    library_dir: &Path,
+    app_data_dir: &Path,
+    doc_id: &str,
+    doc_rel: &str,
+) -> BridgeResult<Vec<RemoteHistoryVersion>> {
+    let (cfg, secrets, _) = try_load_sync_cfg(app_data_dir)?;
+    if !cfg.settings.prefer_remote_history || cfg.enabled_profiles().is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = storage_sync::list_storage_history_versions(
+        library_dir,
+        &cfg,
+        &secrets,
+        doc_id,
+        doc_rel,
+    )
+    .map_err(|e| BridgeError::new("network", e))?;
+    if let Ok(mut cache) = remote_history_cache().lock() {
+        cache.insert(doc_id.to_string(), list.clone());
+    }
+    Ok(list)
+}
+
+pub fn fetch_remote_version_bytes(
+    library_dir: &Path,
+    app_data_dir: &Path,
+    doc_id: &str,
+    doc_rel: &str,
+    remote_id: &str,
+) -> BridgeResult<Vec<u8>> {
+    let (cfg, secrets, _) = try_load_sync_cfg(app_data_dir)?;
+    let cached = remote_history_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get(doc_id).and_then(|list| list.iter().find(|v| v.id == remote_id).cloned()));
+    let target = match cached {
+        Some(v) => v,
+        None => {
+            let fresh = storage_sync::list_storage_history_versions(
+                library_dir,
+                &cfg,
+                &secrets,
+                doc_id,
+                doc_rel,
+            )
+            .map_err(|e| BridgeError::new("network", e))?;
+            if let Ok(mut cache) = remote_history_cache().lock() {
+                cache.insert(doc_id.to_string(), fresh.clone());
+            }
+            fresh
+                .into_iter()
+                .find(|v| v.id == remote_id)
+                .ok_or_else(|| BridgeError::new("not_found", format!("Remote version {remote_id} not found")))?
+        }
+    };
+    storage_sync::fetch_storage_history_bytes(library_dir, &cfg, &secrets, &target)
+        .map_err(|e| BridgeError::new("network", e))
 }
 
 pub fn cloud_connect(
@@ -1414,5 +1496,182 @@ mod tests {
 
         let after_del = backup_delete(&app, &created.file_name).unwrap();
         assert!(after_del.is_empty());
+    }
+
+    #[test]
+    fn corrupt_sync_config_fails_loudly_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("library");
+        let app = dir.path().join("app_data");
+        std::fs::create_dir_all(&lib).unwrap();
+        let (cfg_path, _) = sync_config_paths(&app);
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_path, b"{not json").unwrap();
+
+        let err = sync_run_now(&lib, &app, None, false).unwrap_err();
+        assert_eq!(err.code, "config_invalid");
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), b"{not json");
+    }
+
+    #[test]
+    fn remote_storage_history_lists_and_fetches_trimmed_versions_on_android() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dav_files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let df_bg = dav_files.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut buf = vec![0u8; 65536];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("").to_string();
+                let rel = target.trim_start_matches("/dav/").trim_start_matches('/').to_string();
+                let resp = match method {
+                    "PROPFIND" => {
+                        let files = df_bg.lock().unwrap();
+                        let dir = rel.trim_matches('/');
+                        let base_href = if dir.is_empty() { "/dav/".to_string() } else { format!("/dav/{dir}/") };
+                        let mut xml = format!(
+                            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>{base_href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                        );
+                        let mut subdirs = std::collections::BTreeSet::new();
+                        for (k, v) in files.iter() {
+                            let rest = if dir.is_empty() {
+                                Some(k.as_str())
+                            } else {
+                                k.strip_prefix(&format!("{dir}/"))
+                            };
+                            let Some(rest) = rest else { continue };
+                            if let Some((sub, _)) = rest.split_once('/') {
+                                let child_href = if dir.is_empty() {
+                                    format!("/dav/{sub}/")
+                                } else {
+                                    format!("/dav/{dir}/{sub}/")
+                                };
+                                subdirs.insert(child_href);
+                            } else {
+                                xml.push_str(&format!(
+                                    "<d:response><d:href>/dav/{k}</d:href><d:propstat><d:prop><d:getetag>\"et-{}\"</d:getetag><d:getcontentlength>{}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                                    v.len(),
+                                    v.len()
+                                ));
+                            }
+                        }
+                        for sh in subdirs {
+                            xml.push_str(&format!(
+                                "<d:response><d:href>{sh}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                            ));
+                        }
+                        xml.push_str("</d:multistatus>");
+                        format!(
+                            "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                            xml.len()
+                        )
+                    }
+                    "GET" => {
+                        if let Some(body) = df_bg.lock().unwrap().get(&rel).cloned() {
+                            let mut hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                            .into_bytes();
+                            hdr.extend_from_slice(&body);
+                            let _ = s.write_all(&hdr);
+                            let _ = s.flush();
+                            continue;
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                    }
+                    _ => "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("library");
+        let app = dir.path().join("app_data");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+
+        sync_save_profile(
+            &lib,
+            &app,
+            SaveSyncProfileInput {
+                id: None,
+                name: "Local DAV".into(),
+                enabled: true,
+                kind: "webdav".into(),
+                endpoint: None,
+                bucket: None,
+                region: None,
+                prefix: None,
+                path_style: None,
+                access_key: None,
+                secret_key: None,
+                url: Some(format!("http://127.0.0.1:{port}/dav")),
+                remote_path: Some(String::new()),
+                username: Some("u".into()),
+                password: Some("p".into()),
+            },
+        )
+        .unwrap();
+        sync_update_global_settings(
+            &lib,
+            &app,
+            UpdateGlobalSyncInput {
+                direction: None,
+                conflict: None,
+                encryption_mode: None,
+                encrypt_filenames: None,
+                passphrase: None,
+                clear_passphrase: false,
+                protect_modify_percentage: None,
+                accurate_mtime: None,
+                sync_underscore_items: None,
+                auto_sync_mins: None,
+                sync_on_save: None,
+                sync_on_save_delay_secs: None,
+                show_status_bar: None,
+                prefer_remote_history: Some(true),
+                local_history_keep_count: Some(1),
+            },
+        )
+        .unwrap();
+
+        let snap_rel = format!(
+            "{}/history/doc-1/1700000000000-01.md",
+            fdl_core::store::INTERNAL
+        );
+        dav_files
+            .lock()
+            .unwrap()
+            .insert(snap_rel, b"# Old Remote Snapshot\n\nRestored from WebDAV.\n".to_vec());
+
+        let list = list_remote_versions(&lib, &app, "doc-1", "note.md").unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].local_available);
+        let bytes = fetch_remote_version_bytes(&lib, &app, "doc-1", "note.md", &list[0].id).unwrap();
+        assert_eq!(bytes, b"# Old Remote Snapshot\n\nRestored from WebDAV.\n");
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = handle.join();
     }
 }

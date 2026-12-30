@@ -176,27 +176,12 @@ fn is_skipped_internal_file(rel_parts: &[&str]) -> bool {
     }
 }
 
-fn checkpoint_or_snapshot_sqlite(path: &Path, temp_files: &mut Vec<PathBuf>) -> Option<PathBuf> {
-    crate::writers::unrecorded(|| {
-        if let Ok(conn) = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX) {
-            let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        }
-    });
-    let active = ["-wal", "-journal"].iter().any(|suf| {
-        let mut s = path.as_os_str().to_os_string();
-        s.push(suf);
-        Path::new(&s).metadata().is_ok_and(|m| m.len() > 0)
-    });
-    if !active { return None }
-    let tmp = crate::vfs::temp_dir().join(format!("omn-local-bak-sql-{}-{}.sqlite", std::process::id(), uuid::Uuid::new_v4()));
-    let ok = (|| -> Result<()> {
-        let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-        let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
-        conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])?;
-        Ok(())
-    })();
-    if ok.is_ok() && tmp.is_file() { temp_files.push(tmp.clone()); Some(tmp) } else { let _ = std::fs::remove_file(&tmp); None }
+fn checkpoint_or_snapshot_sqlite(path: &Path, temp_files: &mut Vec<PathBuf>) -> Result<Option<PathBuf>> {
+    let snap = crate::table::sqlite::checkpoint_or_snapshot_sqlite(path, &crate::vfs::temp_dir())?;
+    if let Some(ref tmp) = snap {
+        temp_files.push(tmp.clone());
+    }
+    Ok(snap)
 }
 
 struct TempGuard(Vec<PathBuf>);
@@ -236,7 +221,11 @@ fn walk_space_files(
             walk_space_files(space_canon, &path, &rel, backup_dir_canon, other_space_canons, now, temp_files, out)?;
         } else if ft.is_file() {
             if is_junk_file(&name) || is_skipped_internal_file(&rel_parts) || (dir_is_backup_root && is_backup_filename(&name)) { continue; }
-            let src_path = if sidecar_bases.contains(&name) { checkpoint_or_snapshot_sqlite(&path, temp_files).unwrap_or_else(|| path.clone()) } else { path.clone() };
+            let src_path = if sidecar_bases.contains(&name) {
+                checkpoint_or_snapshot_sqlite(&path, temp_files)?.unwrap_or_else(|| path.clone())
+            } else {
+                path.clone()
+            };
             let meta = if src_path == path { entry.metadata() } else { std::fs::metadata(&src_path) }
                 .with_context(|| format!("读取文件信息失败：{}", src_path.display()))?;
             let modified = if src_path == path { mtime_secs(&meta, now) } else { std::fs::metadata(&path).map_or(now, |m| mtime_secs(&m, now)) };
@@ -554,7 +543,9 @@ pub fn restore_backup_into(
     let safety_backup_path = if opts.create_safety_backup && let Some(sdir) = safety_backup_dir
         && (current_spaces.iter().any(|s| s.path.is_dir()) || has_existing_config(settings_dir, folders_file))
     {
-        create_backup_from(sdir, current_spaces, settings_dir, folders_file, BackupTrigger::Auto, Some(SAFETY_BACKUP_KEEP), app_version).ok().map(|r| r.path)
+        let rep = create_backup_from(sdir, current_spaces, settings_dir, folders_file, BackupTrigger::Auto, Some(SAFETY_BACKUP_KEEP), app_version)
+            .context("创建恢复前安全备份失败，已中止恢复以保护现有数据")?;
+        Some(rep.path)
     } else { None };
 
     let archive_canon = canonical_or_plain(archive_path);
@@ -929,5 +920,98 @@ mod tests {
         let listed = list_backups(&backup_dir).unwrap();
         assert_eq!(listed.len(), 3);
         assert!(listed.iter().all(|e| e.valid));
+    }
+
+    #[test]
+    fn restore_aborts_before_mutation_when_safety_backup_fails() {
+        let wrap = crate::vfs::TestDir::new("omn-local-bak-safety-fail");
+        let (space, settings_dir, folders_file, backup_dir) = (
+            wrap.join("Space"),
+            wrap.join("settings"),
+            wrap.join("folders.json"),
+            wrap.join("backups"),
+        );
+        seed_space(&space, "doc.md", "v1-archive");
+        let spaces = vec![BackupSpaceInput { key: "k".into(), name: "Space".into(), path: space.clone() }];
+        seed_settings(&settings_dir, &folders_file, &spaces, &backup_dir);
+        let created = create_backup_from(&backup_dir, &spaces, &settings_dir, &folders_file, BackupTrigger::Manual, None, "0.0.13").unwrap();
+
+        std::fs::write(space.join("doc.md"), "v2-live-must-survive").unwrap();
+        std::fs::write(space.join("extra.md"), "must-not-be-deleted").unwrap();
+        let bad_safety_dir = wrap.join("safety-is-a-file");
+        std::fs::write(&bad_safety_dir, b"blocking file").unwrap();
+
+        let err = restore_backup_into(
+            &created.path,
+            &settings_dir,
+            &folders_file,
+            &spaces,
+            &wrap.join("restored"),
+            Some(&bad_safety_dir),
+            Some(&backup_dir),
+            LocalRestoreOptions { restore_config: false, create_safety_backup: true },
+            "0.0.13",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("安全备份"));
+        assert_eq!(std::fs::read_to_string(space.join("doc.md")).unwrap(), "v2-live-must-survive");
+        assert_eq!(std::fs::read_to_string(space.join("extra.md")).unwrap(), "must-not-be-deleted");
+    }
+
+    #[test]
+    fn sqlite_active_wal_snapshots_or_fails_instead_of_copying_stale_db() {
+        let wrap = crate::vfs::TestDir::new("omn-local-bak-wal-strict");
+        let (space, settings_dir, folders_file, backup_dir) = (
+            wrap.join("Space"),
+            wrap.join("settings"),
+            wrap.join("folders.json"),
+            wrap.join("backups"),
+        );
+        seed_space(&space, "doc.md", "body");
+        let db_path = space.join("cards.sqlite");
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('initial');").unwrap();
+        writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+
+        let reader = rusqlite::Connection::open(&db_path).unwrap();
+        reader.execute_batch("BEGIN DEFERRED; SELECT count(*) FROM t;").unwrap();
+        writer.execute("INSERT INTO t VALUES ('only-in-wal')", []).unwrap();
+        assert!(crate::table::sqlite::has_active_wal_or_journal(&db_path));
+
+        let spaces = vec![BackupSpaceInput { key: "k".into(), name: "Space".into(), path: space.clone() }];
+        seed_settings(&settings_dir, &folders_file, &spaces, &backup_dir);
+        let bak = create_backup_from(&backup_dir, &spaces, &settings_dir, &folders_file, BackupTrigger::Manual, None, "0.0.13").unwrap();
+        drop(reader);
+        drop(writer);
+
+        let restored_parent = wrap.join("restored");
+        let rep = restore_backup_into(
+            &bak.path,
+            &wrap.join("s2"),
+            &wrap.join("f2.json"),
+            &[],
+            &restored_parent,
+            None,
+            None,
+            LocalRestoreOptions { restore_config: false, create_safety_backup: false },
+            "0.0.13",
+        )
+        .unwrap();
+        let restored_db = rep.spaces[0].restored_path.join("cards.sqlite");
+        let check = rusqlite::Connection::open(&restored_db).unwrap();
+        let rows: Vec<String> = check.prepare("SELECT v FROM t ORDER BY v").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(rows, vec!["initial".to_string(), "only-in-wal".to_string()]);
+
+        let locked_wal_space = wrap.join("LockedWalSpace");
+        seed_space(&locked_wal_space, "a.md", "ok");
+        let locked_db = locked_wal_space.join("locked.sqlite");
+        let lock_conn = rusqlite::Connection::open(&locked_db).unwrap();
+        lock_conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('a');").unwrap();
+        lock_conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; INSERT INTO t VALUES ('in-exclusive-wal');").unwrap();
+        assert!(crate::table::sqlite::has_active_wal_or_journal(&locked_db));
+        let bad_spaces = vec![BackupSpaceInput { key: "b".into(), name: "Locked".into(), path: locked_wal_space }];
+        let err = create_backup_from(&backup_dir, &bad_spaces, &settings_dir, &folders_file, BackupTrigger::Manual, None, "0.0.13").unwrap_err();
+        drop(lock_conn);
+        assert!(err.to_string().contains("snapshot sqlite"));
     }
 }

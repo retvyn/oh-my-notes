@@ -509,6 +509,8 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
     let started = crate::time::now_ms();
     let mut times = HashMap::new();
     let mut ours = scan_timed(folder, state, &mut times)?;
+    let scanned_disk = ours.clone();
+    let initial_writing = state.writing.clone();
     for p in &state.writing { ours.remove(p); }
     let head = remote.head(&state.branch)?;
     if head.is_none() { state.commit = None; state.files.clear(); state.sending.clear(); state.missing.clear(); state.strikes.clear() }
@@ -532,7 +534,17 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
         }
     }
     let base = state.files.clone();
-    let seen_there = { let mut t = base.clone(); for (p, m) in &state.missing { t.insert(p.clone(), m.sha.clone()); } t };
+    let seen_there = {
+        let mut t = base.clone();
+        for (p, m) in &state.missing {
+            if m.sha.is_empty() {
+                t.remove(p);
+            } else {
+                t.insert(p.clone(), m.sha.clone());
+            }
+        }
+        t
+    };
     let mut known: HashMap<Sha, Vec<u8>> = HashMap::new();
     let mut sizes: HashMap<Sha, u64> = HashMap::new();
     let mut theirs: BTreeMap<String, Sha> = BTreeMap::new();
@@ -576,9 +588,26 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
     out.skipped.extend(bad);
     let remote_files = theirs.clone();
     let now = crate::time::now_ms();
-    state.missing.retain(|p, m| remote_files.get(p) == Some(&m.sha) && !ours.contains_key(p));
+    state.missing.retain(|p, m| {
+        if m.sha.is_empty() {
+            !remote_files.contains_key(p) && ours.contains_key(p)
+        } else {
+            remote_files.get(p) == Some(&m.sha) && !ours.contains_key(p)
+        }
+    });
     state.strikes.retain(|p, _| remote_files.contains_key(p));
-    for (p, m) in &state.missing { if !m.due(now) { theirs.remove(p); } }
+    for (p, m) in &state.missing {
+        if m.sha.is_empty() {
+            let unlocked = folder.root().is_some_and(|r| !crate::lock::lock_flag(&r.join(p)));
+            if !m.due(now) && !unlocked
+                && let Some(prev_sha) = base.get(p)
+            {
+                theirs.insert(p.clone(), prev_sha.clone());
+            }
+        } else if !m.due(now) {
+            theirs.remove(p);
+        }
+    }
     let remote_moves = follow_moves(folder, &mut base, &mut ours, &mut theirs, out)?;
 
     let first = state.commit.is_none();
@@ -632,6 +661,14 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
     let fetch = |sha: &str, known: &mut HashMap<Sha, Vec<u8>>| -> Result<Vec<u8>> {
         match known.remove(sha) { Some(b) => Ok(b), None => remote.blob(sha) }
     };
+    let local_changed_since_scan = |path: &str, scanned: Option<&Sha>| -> Option<Vec<u8>> {
+        if marked_folder(path).is_some() || !folder.exists(path) {
+            return None;
+        }
+        let cur = folder.read(path).ok()?;
+        let cur_sha = blob_sha(&cur);
+        (scanned != Some(&cur_sha)).then_some(cur)
+    };
     let mut push: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
     let mut taken_copies = HashSet::new();
     let mut kept: Vec<String> = vec![];
@@ -654,146 +691,334 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
             state.writing = paths.into_iter().collect();
             state.save(dir)?;
         }
+        let mut diverted_merge: Option<(Sha, Vec<u8>, Vec<u8>)> = None;
         match act {
             Act::Take(Some(sha)) => {
                 written += 1;
                 written_bytes += sizes.get(&sha).copied().unwrap_or(0);
                 if let Some(f) = o.on_file { f(written, written_bytes) }
-                let took = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-                    if !known.contains_key(&sha) && !o.merger.mergeable(&p) && !(o.record_conflict.is_some() && state.mine.contains_key(&p)) {
-                        folder.write_parts(&p, &mut |put| remote.blob_parts(&sha, put))?;
-                        return Ok(())
+                let scanned_sha = if initial_writing.contains(&p) { scanned_disk.get(&p) } else { ours.get(&p) };
+                let pre_changed = local_changed_since_scan(&p, scanned_sha);
+                if let Some(mine) = pre_changed {
+                    let other = fetch(&sha, &mut known)?;
+                    if mine == other {
+                        state.strikes.remove(&p);
+                        state.missing.remove(&p);
+                        keep_base(dir, o, &p, &sha, &other);
+                        continue;
                     }
-                    let batched = known.contains_key(&sha) && state.writing.contains(&p);
-                    let bytes = fetch(&sha, &mut known)?;
-                    if let Some(root) = folder.root() && o.merger.mergeable(&p) && crate::objects::recording(root) && let Ok(here) = folder.read(&p) && here != bytes { crate::objects::before_sync(root, &p, &here) }
-                    if batched { folder.write_batched(&p, &bytes)?; keep_base_batched(dir, o, &p, &sha, &bytes) } else { folder.write(&p, &bytes)?; keep_base(dir, o, &p, &sha, &bytes) }
-                    if let (Some(record), Some((before, pushed))) = (o.record_conflict, state.mine.remove(&p))
-                        && base.get(&p) == Some(&pushed) && !merges_itself(&p) && overwritten.get_or_init(|| kept_mine(remote, state.commit.as_deref(), head.as_deref())).contains(&p) {
-                        let ours = base_blob(dir, remote, &pushed)?;
-                        let before = match &before { Some(b) if o.merger.mergeable(&p) => Some(base_blob(dir, remote, b)?), _ => None };
-                        let (merged, places) = match o.merger.merge(&p, before.as_deref(), &bytes, &ours) {
-                            Merged::Conflict { merged, places, .. } => (merged, places),
-                            Merged::Clean(_) => (vec![], vec![]),
+                    diverted_merge = Some((sha.clone(), mine, other));
+                } else {
+                    let can_stream = !known.contains_key(&sha)
+                        && marked_folder(&p).is_none()
+                        && !o.merger.mergeable(&p)
+                        && !(o.record_conflict.is_some() && state.mine.contains_key(&p));
+                    if can_stream {
+                        if let Some(root) = folder.root() {
+                            let dest = root.join(&p);
+                            if crate::lock::lock_flag(&dest) {
+                                let tries = state.missing.get(&p).map_or(0, |m| m.tries) + 1;
+                                state.strikes.remove(&p);
+                                state.missing.insert(p, Missing { sha, why: Why::Unwritable(format!("{}: file is locked", dest.display())), tries, at: crate::time::now_ms() });
+                                continue;
+                            }
+                            let mut stage_path = dest.with_file_name(format!(
+                                ".{}.sync-stage-{}-{}.tmp",
+                                dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+                                std::process::id(),
+                                crate::time::now_ms()
+                            ));
+                            if let Some(parent) = dest.parent() && let Err(e) = vfs::create_dir_all(parent) {
+                                let tries = state.missing.get(&p).map_or(0, |m| m.tries) + 1;
+                                state.strikes.remove(&p);
+                                state.missing.insert(p, Missing { sha, why: Why::Unwritable(format!("{}: {e}", parent.display())), tries, at: crate::time::now_ms() });
+                                continue;
+                            }
+                            let stream_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                                let mut f = vfs::File::create(&stage_path).map_err(|e| local(&stage_path, e))?;
+                                remote.blob_parts(&sha, &mut |chunk| {
+                                    use std::io::Write;
+                                    f.write_all(chunk).map_err(|e| local(&stage_path, e))
+                                })?;
+                                use std::io::Write;
+                                f.flush().map_err(|e| local(&stage_path, e))?;
+                                crate::store::sync_file(&f, crate::store::Flush::Ordered).map_err(|e| local(&stage_path, e))?;
+                                Ok(())
+                            }));
+                            let why = match stream_res {
+                                Ok(Ok(())) => {
+                                    if let Some(mine) = local_changed_since_scan(&p, scanned_sha) {
+                                        let other = vfs::read(&stage_path).map_err(|e| local(&stage_path, e))?;
+                                        let _ = vfs::remove_file(&stage_path);
+                                        if mine == other {
+                                            state.strikes.remove(&p);
+                                            state.missing.remove(&p);
+                                            continue;
+                                        }
+                                        diverted_merge = Some((sha.clone(), mine, other));
+                                        None
+                                    } else {
+                                        let stub = root.join(stub_of(&p));
+                                        let _ = vfs::remove_file(&stub);
+                                        match vfs::rename(&stage_path, &dest) {
+                                            Ok(()) => {
+                                                state.strikes.remove(&p);
+                                                state.missing.remove(&p);
+                                                out.downloaded.push(p);
+                                                continue;
+                                            }
+                                            Err(e) => {
+                                                let _ = vfs::remove_file(&stage_path);
+                                                Some(Why::Unwritable(format!("{}: {e}", dest.display())))
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(Err(Error::NotFound(_))) => {
+                                    let _ = vfs::remove_file(&stage_path);
+                                    Some(Why::Gone)
+                                }
+                                Ok(Err(Error::Local(m))) => {
+                                    let _ = vfs::remove_file(&stage_path);
+                                    Some(Why::Unwritable(m))
+                                }
+                                Ok(Err(e @ (Error::Other(_) | Error::Offline(_)))) if per_file(&e) && !o.stop.is_some_and(|f| f()) => {
+                                    let _ = vfs::remove_file(&stage_path);
+                                    let n = state.strikes.entry(p.clone()).or_default();
+                                    *n += 1;
+                                    if *n < STRIKES && !state.missing.contains_key(&p) { state.save(dir)?; return Err(e) }
+                                    let (Error::Other(m) | Error::Offline(m)) = e else { unreachable!() };
+                                    Some(Why::Failed(m))
+                                }
+                                Ok(Err(e)) => {
+                                    let _ = vfs::remove_file(&stage_path);
+                                    return Err(e);
+                                }
+                                Err(panic) => {
+                                    let _ = vfs::remove_file(&stage_path);
+                                    Some(Why::Failed(format!("panic: {}", panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default())))
+                                }
+                            };
+                            stage_path.clear();
+                            if let Some(why) = why {
+                                let tries = state.missing.get(&p).map_or(0, |m| m.tries) + 1;
+                                state.strikes.remove(&p);
+                                state.missing.insert(p, Missing { sha, why, tries, at: crate::time::now_ms() });
+                                continue;
+                            }
+                        } else {
+                            let mut collected = Vec::new();
+                            let stream_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                                remote.blob_parts(&sha, &mut |chunk| {
+                                    collected.extend_from_slice(chunk);
+                                    Ok(())
+                                })
+                            }));
+                            let why = match stream_res {
+                                Ok(Ok(())) => {
+                                    if let Some(mine) = local_changed_since_scan(&p, scanned_sha) {
+                                        if mine == collected {
+                                            state.strikes.remove(&p);
+                                            state.missing.remove(&p);
+                                            continue;
+                                        }
+                                        diverted_merge = Some((sha.clone(), mine, collected));
+                                        None
+                                    } else {
+                                        match folder.write(&p, &collected) {
+                                            Ok(()) => {
+                                                state.strikes.remove(&p);
+                                                state.missing.remove(&p);
+                                                out.downloaded.push(p);
+                                                continue;
+                                            }
+                                            Err(Error::Local(m)) => Some(Why::Unwritable(m)),
+                                            Err(e) => return Err(e),
+                                        }
+                                    }
+                                }
+                                Ok(Err(Error::NotFound(_))) => Some(Why::Gone),
+                                Ok(Err(Error::Local(m))) => Some(Why::Unwritable(m)),
+                                Ok(Err(e @ (Error::Other(_) | Error::Offline(_)))) if per_file(&e) && !o.stop.is_some_and(|f| f()) => {
+                                    let n = state.strikes.entry(p.clone()).or_default();
+                                    *n += 1;
+                                    if *n < STRIKES && !state.missing.contains_key(&p) { state.save(dir)?; return Err(e) }
+                                    let (Error::Other(m) | Error::Offline(m)) = e else { unreachable!() };
+                                    Some(Why::Failed(m))
+                                }
+                                Ok(Err(e)) => return Err(e),
+                                Err(panic) => Some(Why::Failed(format!("panic: {}", panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default()))),
+                            };
+                            if let Some(why) = why {
+                                let tries = state.missing.get(&p).map_or(0, |m| m.tries) + 1;
+                                state.strikes.remove(&p);
+                                state.missing.insert(p, Missing { sha, why, tries, at: crate::time::now_ms() });
+                                continue;
+                            }
+                        }
+                    } else {
+                        let took = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+                            let batched = known.contains_key(&sha) && state.writing.contains(&p);
+                            let bytes = fetch(&sha, &mut known)?;
+                            if let Some(mine) = local_changed_since_scan(&p, scanned_sha) {
+                                if mine == bytes {
+                                    keep_base(dir, o, &p, &sha, &bytes);
+                                    return Ok(None);
+                                }
+                                return Ok(Some((mine, bytes)));
+                            }
+                            if let Some(root) = folder.root() && o.merger.mergeable(&p) && crate::objects::recording(root) && let Ok(here) = folder.read(&p) && here != bytes { crate::objects::before_sync(root, &p, &here) }
+                            if batched { folder.write_batched(&p, &bytes)?; keep_base_batched(dir, o, &p, &sha, &bytes) } else { folder.write(&p, &bytes)?; keep_base(dir, o, &p, &sha, &bytes) }
+                            if let (Some(record), Some((before, pushed))) = (o.record_conflict, state.mine.remove(&p))
+                                && base.get(&p) == Some(&pushed) && !merges_itself(&p) && overwritten.get_or_init(|| kept_mine(remote, state.commit.as_deref(), head.as_deref())).contains(&p) {
+                                let ours = base_blob(dir, remote, &pushed)?;
+                                let before = match &before { Some(b) if o.merger.mergeable(&p) => Some(base_blob(dir, remote, b)?), _ => None };
+                                let (merged, places) = match o.merger.merge(&p, before.as_deref(), &bytes, &ours) {
+                                    Merged::Conflict { merged, places, .. } => (merged, places),
+                                    Merged::Clean(_) => (vec![], vec![]),
+                                };
+                                if !merged.is_empty() { record(&Found { path: &p, merged: &merged, theirs: &ours, places: &places, reverse: true, commit: head.as_deref() })? }
+                            }
+                            Ok(None)
+                        }));
+                        let why = match took {
+                            Ok(Ok(Some((mine, other)))) => {
+                                state.writing.remove(&p);
+                                diverted_merge = Some((sha.clone(), mine, other));
+                                None
+                            }
+                            Ok(Ok(None)) => { state.strikes.remove(&p); state.missing.remove(&p); out.downloaded.push(p); continue }
+                            Ok(Err(Error::NotFound(_))) => Some(Why::Gone),
+                            Ok(Err(Error::Local(m))) => Some(Why::Unwritable(m)),
+                            Ok(Err(e @ (Error::Other(_) | Error::Offline(_)))) if per_file(&e) && !o.stop.is_some_and(|f| f()) => {
+                                let n = state.strikes.entry(p.clone()).or_default();
+                                *n += 1;
+                                if *n < STRIKES && !state.missing.contains_key(&p) { state.save(dir)?; return Err(e) }
+                                let (Error::Other(m) | Error::Offline(m)) = e else { unreachable!() };
+                                Some(Why::Failed(m))
+                            }
+                            Ok(Err(e)) => return Err(e),
+                            Err(panic) => Some(Why::Failed(format!("panic: {}", panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default()))),
                         };
-                        if !merged.is_empty() { record(&Found { path: &p, merged: &merged, theirs: &ours, places: &places, reverse: true, commit: head.as_deref() })? }
+                        if let Some(why) = why {
+                            let tries = state.missing.get(&p).map_or(0, |m| m.tries) + 1;
+                            state.strikes.remove(&p);
+                            state.missing.insert(p, Missing { sha, why, tries, at: crate::time::now_ms() });
+                            continue;
+                        }
                     }
-                    Ok(())
-                }));
-                let why = match took {
-                    Ok(Ok(())) => { state.strikes.remove(&p); state.missing.remove(&p); out.downloaded.push(p); continue }
-                    Ok(Err(Error::NotFound(_))) => Why::Gone,
-                    Ok(Err(Error::Local(m))) => Why::Unwritable(m),
-                    Ok(Err(e @ (Error::Other(_) | Error::Offline(_)))) if per_file(&e) && !o.stop.is_some_and(|f| f()) => {
-                        let n = state.strikes.entry(p.clone()).or_default();
-                        *n += 1;
-                        if *n < STRIKES && !state.missing.contains_key(&p) { state.save(dir)?; return Err(e) }
-                        let (Error::Other(m) | Error::Offline(m)) = e else { unreachable!() };
-                        Why::Failed(m)
-                    }
-                    Ok(Err(e)) => return Err(e),
-                    Err(panic) => Why::Failed(format!("panic: {}", panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default())),
-                };
-                let tries = state.missing.get(&p).map_or(0, |m| m.tries) + 1;
-                state.strikes.remove(&p);
-                state.missing.insert(p, Missing { sha, why, tries, at: crate::time::now_ms() });
+                }
             }
             Act::Take(None) => {
+                let scanned_sha = if initial_writing.contains(&p) { scanned_disk.get(&p) } else { ours.get(&p) };
+                if let Some(cur) = local_changed_since_scan(&p, scanned_sha) {
+                    state.missing.remove(&p);
+                    push.insert(p, Some(cur));
+                    continue;
+                }
                 match folder.remove(&p) {
-                    Ok(()) => out.downloaded.push(p),
+                    Ok(()) => {
+                        state.missing.remove(&p);
+                        out.downloaded.push(p);
+                        continue;
+                    }
                     Err(Error::Local(msg)) => {
                         let tries = state.missing.get(&p).map_or(0, |m| m.tries) + 1;
                         state.missing.insert(p, Missing { sha: String::new(), why: Why::Unwritable(msg), tries, at: crate::time::now_ms() });
+                        continue;
                     }
                     Err(e) => return Err(e),
                 }
             }
-            Act::Push => { let bytes = if ours.contains_key(&p) { Some(folder.read(&p)?) } else { None }; push.insert(p, bytes); }
+            Act::Push => { let bytes = if ours.contains_key(&p) { Some(folder.read(&p)?) } else { None }; push.insert(p, bytes); continue; }
             Act::Merge(sha) => {
                 let mine = folder.read(&p)?;
                 let other = fetch(&sha, &mut known)?;
-                keep_base(dir, o, &p, &sha, &other);
-                let is_vault_manifest = p == crate::doc_crypto::FOLDER_MANIFEST_FILE
-                    || p.ends_with(&format!("/{}", crate::doc_crypto::FOLDER_MANIFEST_FILE));
-                let write_or_record = |folder: &dyn Folder, path: &str, bytes: &[u8], state: &mut State, sha: &str| -> Result<bool> {
-                    match folder.write(path, bytes) {
-                        Ok(()) => Ok(true),
-                        Err(Error::Local(msg)) => {
-                            let tries = state.missing.get(path).map_or(0, |m| m.tries) + 1;
-                            state.missing.insert(path.to_string(), Missing { sha: sha.to_string(), why: Why::Unwritable(msg), tries, at: crate::time::now_ms() });
-                            Ok(false)
-                        }
-                        Err(e) => Err(e),
+                diverted_merge = Some((sha.clone(), mine, other));
+            }
+        }
+        if let Some((sha, mine, other)) = diverted_merge {
+            keep_base(dir, o, &p, &sha, &other);
+            let is_vault_manifest = p == crate::doc_crypto::FOLDER_MANIFEST_FILE
+                || p.ends_with(&format!("/{}", crate::doc_crypto::FOLDER_MANIFEST_FILE));
+            let write_or_record = |folder: &dyn Folder, path: &str, bytes: &[u8], state: &mut State, sha: &str| -> Result<bool> {
+                match folder.write(path, bytes) {
+                    Ok(()) => Ok(true),
+                    Err(Error::Local(msg)) => {
+                        let tries = state.missing.get(path).map_or(0, |m| m.tries) + 1;
+                        state.missing.insert(path.to_string(), Missing { sha: sha.to_string(), why: Why::Unwritable(msg), tries, at: crate::time::now_ms() });
+                        Ok(false)
                     }
-                };
-                if is_vault_manifest {
-                    let copy = free_name(folder, &(o.conflict_copy)(&p), &taken_copies);
-                    state.held.insert(copy.clone());
-                    state.save(dir)?;
-                    if write_or_record(folder, &copy, &other, state, &sha)? {
-                        taken_copies.insert(copy.clone());
-                        out.conflicts.push((p, copy, 0));
-                    } else {
-                        state.held.remove(&copy);
-                    }
-                    continue;
+                    Err(e) => Err(e),
                 }
-                if let Some(name) = o.both_kept && first && !base.contains_key(&p) && !p.starts_with(".ohmynote/") && !merges_itself(&p) {
-                    let copy = free_name(folder, &name(&p), &taken_copies);
-                    if !write_or_record(folder, &copy, &mine, state, &sha)? { continue; }
-                    if !write_or_record(folder, &p, &other, state, &sha)? { continue; }
+            };
+            if is_vault_manifest {
+                let copy = free_name(folder, &(o.conflict_copy)(&p), &taken_copies);
+                state.held.insert(copy.clone());
+                state.save(dir)?;
+                if write_or_record(folder, &copy, &other, state, &sha)? {
                     taken_copies.insert(copy.clone());
-                    push.insert(copy.clone(), Some(mine));
-                    out.merged.push(p);
-                    continue;
+                    out.conflicts.push((p, copy, 0));
+                } else {
+                    state.held.remove(&copy);
                 }
-                if merges_itself(&p) {
-                    let m = merge_format(&mine, &other);
+                continue;
+            }
+            if let Some(name) = o.both_kept && first && !base.contains_key(&p) && !p.starts_with(".ohmynote/") && !merges_itself(&p) {
+                let copy = free_name(folder, &name(&p), &taken_copies);
+                if !write_or_record(folder, &copy, &mine, state, &sha)? { continue; }
+                if !write_or_record(folder, &p, &other, state, &sha)? { continue; }
+                taken_copies.insert(copy.clone());
+                push.insert(copy.clone(), Some(mine));
+                out.merged.push(p);
+                continue;
+            }
+            if merges_itself(&p) {
+                let m = merge_format(&mine, &other);
+                if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
+                if m != other { push.insert(p.clone(), Some(m)); }
+                out.merged.push(p);
+                continue;
+            }
+            let b = match base.get(&p) { Some(s) if o.merger.mergeable(&p) => Some(base_blob(dir, remote, s)?), _ => None };
+            match o.merger.merge(&p, b.as_deref(), &mine, &other) {
+                Merged::Clean(m) => {
                     if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
                     if m != other { push.insert(p.clone(), Some(m)); }
                     out.merged.push(p);
-                    continue;
                 }
-                let b = match base.get(&p) { Some(s) if o.merger.mergeable(&p) => Some(base_blob(dir, remote, s)?), _ => None };
-                match o.merger.merge(&p, b.as_deref(), &mine, &other) {
-                    Merged::Clean(m) => {
-                        if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
-                        if m != other { push.insert(p.clone(), Some(m)); }
-                        out.merged.push(p);
-                    }
-                    Merged::Conflict { merged: m, theirs: t, regions, places } if let Some(f) = o.other
-                        && !crate::doc_crypto::is_encrypted_bytes(&mine)
-                        && !crate::doc_crypto::is_encrypted_bytes(&other)
-                        && folder.root().is_some_and(|r| crate::objects::recording(r) && crate::objects::recorded(&p))
-                        && let Some(side) = later(*maker.get_or_init(|| f(head.as_deref())), times.get(&p).copied().unwrap_or(started), offline, || both_many(&p, b.as_deref(), &mine, &other)) => {
-                        let _ = (regions, places);
-                        let m = match side {
-                            Side::Ours => { if let Some(root) = folder.root() { crate::objects::lost_to_sync(root, &p, &t, &mine) } m }
-                            Side::Theirs => {
-                                if let Some(root) = folder.root() { crate::objects::before_sync(root, &p, &mine) }
-                                match o.merger.merge(&p, b.as_deref(), &other, &mine) { Merged::Clean(x) => x, Merged::Conflict { merged, .. } => merged }
-                            }
-                        };
-                        if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
-                        if m != other { push.insert(p.clone(), Some(m)); }
-                        out.merged.push(p);
-                    }
-                    Merged::Conflict { merged: m, theirs: t, regions, places } => {
-                        if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
-                        let copy = match o.record_conflict {
-                            Some(record) if !crate::doc_crypto::is_encrypted_bytes(&mine) && !crate::doc_crypto::is_encrypted_bytes(&t) => { record(&Found { path: &p, merged: &m, theirs: &t, places: &places, reverse: false, commit: head.as_deref() })?; kept.push(p.clone()); String::new() }
-                            _ => {
-                                let copy = free_name(folder, &(o.conflict_copy)(&p), &taken_copies);
-                                state.held.insert(copy.clone());
-                                state.save(dir)?;
-                                folder.write(&copy, &t)?;
-                                taken_copies.insert(copy.clone());
-                                copy
-                            }
-                        };
-                        if m != other { push.insert(p.clone(), Some(m)); }
-                        out.conflicts.push((p, copy, regions));
-                    }
+                Merged::Conflict { merged: m, theirs: t, regions, places } if let Some(f) = o.other
+                    && !crate::doc_crypto::is_encrypted_bytes(&mine)
+                    && !crate::doc_crypto::is_encrypted_bytes(&other)
+                    && folder.root().is_some_and(|r| crate::objects::recording(r) && crate::objects::recorded(&p))
+                    && let Some(side) = later(*maker.get_or_init(|| f(head.as_deref())), times.get(&p).copied().unwrap_or(started), offline, || both_many(&p, b.as_deref(), &mine, &other)) => {
+                    let _ = (regions, places);
+                    let m = match side {
+                        Side::Ours => { if let Some(root) = folder.root() { crate::objects::lost_to_sync(root, &p, &t, &mine) } m }
+                        Side::Theirs => {
+                            if let Some(root) = folder.root() { crate::objects::before_sync(root, &p, &mine) }
+                            match o.merger.merge(&p, b.as_deref(), &other, &mine) { Merged::Clean(x) => x, Merged::Conflict { merged, .. } => merged }
+                        }
+                    };
+                    if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
+                    if m != other { push.insert(p.clone(), Some(m)); }
+                    out.merged.push(p);
+                }
+                Merged::Conflict { merged: m, theirs: t, regions, places } => {
+                    if m != mine && !write_or_record(folder, &p, &m, state, &sha)? { continue; }
+                    let copy = match o.record_conflict {
+                        Some(record) if !crate::doc_crypto::is_encrypted_bytes(&mine) && !crate::doc_crypto::is_encrypted_bytes(&t) => { record(&Found { path: &p, merged: &m, theirs: &t, places: &places, reverse: false, commit: head.as_deref() })?; kept.push(p.clone()); String::new() }
+                        _ => {
+                            let copy = free_name(folder, &(o.conflict_copy)(&p), &taken_copies);
+                            state.held.insert(copy.clone());
+                            state.save(dir)?;
+                            folder.write(&copy, &t)?;
+                            taken_copies.insert(copy.clone());
+                            copy
+                        }
+                    };
+                    if m != other { push.insert(p.clone(), Some(m)); }
+                    out.conflicts.push((p, copy, regions));
                 }
             }
         }
@@ -808,7 +1033,15 @@ fn round(folder: &dyn Folder, remote: &dyn SyncRemote, dir: &Path, state: &mut S
 
     state.commit = head.clone();
     state.files = remote_files;
-    for p in state.missing.keys() { state.files.remove(p); }
+    for (p, m) in &state.missing {
+        if m.sha.is_empty() {
+            if let Some(prev_sha) = base.get(p) {
+                state.files.insert(p.clone(), prev_sha.clone());
+            }
+        } else {
+            state.files.remove(p);
+        }
+    }
     out.missing = state.missing.iter().map(|(p, m)| (p.clone(), m.why.clone())).collect();
     let mut changes = vec![];
     for (p, bytes) in push {

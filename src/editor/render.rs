@@ -1218,7 +1218,19 @@ impl R<'_> {
                                     rows_per_line
                                         .iter()
                                         .enumerate()
-                                        .map(|(i, n)| div().h(px(code_line * *n as f32)).child(format!("{}", i + 1))),
+                                        .map(|(i, n)| {
+                                            div()
+                                                .h(px(code_line * *n as f32))
+                                                .cursor_control()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+                                                        cx.stop_propagation();
+                                                        e.select_code_line(id, i, ev.modifiers.shift, window, cx);
+                                                    }),
+                                                )
+                                                .child(format!("{}", i + 1))
+                                        }),
                                 ),
                         ))
                         .child(self.code_column(id, wrap, el, if feishu { 14. } else { 12. })),

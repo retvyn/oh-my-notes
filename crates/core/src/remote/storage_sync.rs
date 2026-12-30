@@ -6,7 +6,7 @@ use super::s3::{S3Client, S3Config};
 use super::webdav::{WebDavClient, WebDavConfig};
 use super::safe_path;
 use super::ureq_http::extract_host_from_authority;
-pub(crate) use super::ureq_http::{HTTP_CANCELLED, HttpPool, HttpResp, HttpResponseMeta, HttpStreamResp, is_http_cancelled, with_http_cancel};
+pub(crate) use super::ureq_http::{HTTP_CANCELLED, HttpPool, HttpResp, HttpResponseMeta, HttpStreamResp, current_http_cancel, is_http_cancelled, with_http_cancel};
 use crate::merge_file::{FileMerge, Kind, merge_file};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -695,7 +695,43 @@ impl StorageSyncConfig {
     }
 }
 
+pub const PRECONDITION_FAILED_MARKER: &str = "precondition failed:";
+const SYNC_CONCURRENCY: usize = 6;
+const MAX_PHASE2_PREFETCH_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+const REMOTE_DELTA_CACHE_VERSION: u32 = 1;
+
+pub fn is_precondition_failed_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains(PRECONDITION_FAILED_MARKER) || low.contains("http 412")
+}
+
+pub fn is_weak_size_only_etag(etag: &str) -> bool {
+    etag.starts_with("sz:")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeltaChange {
+    Upsert(RemoteObject),
+    Delete(String),
+    DeletePrefix(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeltaListing {
+    Full {
+        objects: Vec<RemoteObject>,
+        cursor: String,
+    },
+    Changes {
+        changes: Vec<DeltaChange>,
+        cursor: String,
+    },
+    Reset,
+    Unsupported,
+    UnsupportedPermanent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteObject {
     pub key: String,
     pub etag: String,
@@ -710,7 +746,7 @@ pub struct RemoteDirListing {
     pub subdirs: Vec<String>,
 }
 
-pub trait RemoteBackend {
+pub trait RemoteBackend: Send + Sync {
     fn test_connection(&self) -> Result<(), String>;
     fn list_objects(&self) -> Result<Vec<RemoteObject>, String>;
     fn supports_shallow_dir_listing(&self) -> bool {
@@ -723,17 +759,94 @@ pub trait RemoteBackend {
         if !self.supports_shallow_dir_listing() {
             return None;
         }
-        let mut out = HashMap::with_capacity(rel_dirs.len());
-        for d in rel_dirs {
-            let res = self.list_dir_shallow(d)?;
-            match res {
-                Ok(listing) => {
-                    out.insert(d.clone(), listing);
+        if rel_dirs.len() <= 1 {
+            let mut out = HashMap::with_capacity(rel_dirs.len());
+            for d in rel_dirs {
+                let res = self.list_dir_shallow(d)?;
+                match res {
+                    Ok(listing) => {
+                        out.insert(d.clone(), listing);
+                    }
+                    Err(e) => return Some(Err(e)),
                 }
-                Err(e) => return Some(Err(e)),
             }
+            return Some(Ok(out));
         }
-        Some(Ok(out))
+        let workers = rel_dirs.len().min(SYNC_CONCURRENCY);
+        let next_idx = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let cancel_arc = current_http_cancel();
+        let out: Mutex<HashMap<String, RemoteDirListing>> = Mutex::new(HashMap::with_capacity(rel_dirs.len()));
+        let first_err: Mutex<Option<Option<String>>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let cancel_clone = cancel_arc.clone();
+                let next_idx = &next_idx;
+                let aborted = &aborted;
+                let out = &out;
+                let first_err = &first_err;
+                s.spawn(move || {
+                    with_http_cancel(cancel_clone, || {
+                        loop {
+                            if aborted.load(Ordering::Relaxed) || is_http_cancelled() {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= rel_dirs.len() {
+                                break;
+                            }
+                            let d = &rel_dirs[idx];
+                            match self.list_dir_shallow(d) {
+                                Some(Ok(listing)) => {
+                                    out.lock().unwrap_or_else(|e| e.into_inner()).insert(d.clone(), listing);
+                                }
+                                Some(Err(e)) => {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    let mut fe = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    if fe.is_none() {
+                                        *fe = Some(Some(e));
+                                    }
+                                    break;
+                                }
+                                None => {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    let mut fe = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    if fe.is_none() {
+                                        *fe = Some(None);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(err_opt) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return err_opt.map(Err);
+        }
+        if is_http_cancelled() {
+            return Some(Err(HTTP_CANCELLED.to_string()));
+        }
+        Some(Ok(out.into_inner().unwrap_or_else(|e| e.into_inner())))
+    }
+    fn supports_delta_sync(&self) -> bool {
+        false
+    }
+    fn uses_snapshot_delta_init(&self) -> bool {
+        false
+    }
+    fn case_insensitive_paths(&self) -> bool {
+        false
+    }
+    fn list_changes(&self, _cursor: Option<&str>) -> Result<DeltaListing, String> {
+        Ok(DeltaListing::Unsupported)
+    }
+    fn begin_delta_snapshot(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn finish_delta_snapshot(&self, _token: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
     fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String>;
     fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
@@ -750,12 +863,33 @@ pub trait RemoteBackend {
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], _mtime_ms: Option<u64>) -> Result<Option<String>, String> {
         self.put_object(rel_path, bytes)
     }
+    fn put_object_with_mtime_if_match(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        mtime_ms: Option<u64>,
+        _expected_etag: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        self.put_object_with_mtime(rel_path, bytes, mtime_ms)
+    }
     fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
         let bytes = std::fs::read(src_path)
             .map_err(|e| format!("read upload file {}: {e}", src_path.display()))?;
         self.put_object_with_mtime(rel_path, &bytes, mtime_ms)
     }
+    fn put_object_from_file_if_match(
+        &self,
+        rel_path: &str,
+        src_path: &Path,
+        mtime_ms: Option<u64>,
+        _expected_etag: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        self.put_object_from_file(rel_path, src_path, mtime_ms)
+    }
     fn delete_object(&self, rel_path: &str) -> Result<(), String>;
+    fn delete_object_if_match(&self, rel_path: &str, _expected_etag: Option<&str>) -> Result<(), String> {
+        self.delete_object(rel_path)
+    }
     fn head_mtime(&self, _rel_path: &str) -> Result<Option<u64>, String> {
         Ok(None)
     }
@@ -837,9 +971,374 @@ const EXPORT_BUNDLE_VERSION: u32 = 2;
 const PROTECT_MIN_TOTAL: usize = 10;
 const PROTECT_MIN_AFFECTED: usize = 5;
 const MAX_BASE_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PHASE2_VERIFY_BYTES: u64 = 16 * 1024 * 1024;
 const LEGACY_S3_ID: &str = "legacy-s3";
 const LEGACY_WEBDAV_ID: &str = "legacy-webdav";
+pub const SPACE_BINDINGS_FILE: &str = "storage-sync-spaces.json";
+const SPACE_BINDINGS_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteSpaceBinding {
+    pub remote_folder: String,
+    pub original_name: String,
+    pub connection_key: String,
+    #[serde(default)]
+    pub configured_folder: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpaceBinding {
+    pub space_id: String,
+    pub local_path: String,
+    pub state_key: String,
+    #[serde(default)]
+    pub remote_folders: BTreeMap<BackendId, RemoteSpaceBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpaceBindings {
+    pub version: u32,
+    pub spaces: BTreeMap<String, SpaceBinding>,
+}
+
+impl Default for SpaceBindings {
+    fn default() -> Self {
+        Self { version: SPACE_BINDINGS_VERSION, spaces: BTreeMap::new() }
+    }
+}
+
+pub fn backend_connection_key(backend: &BackendConfig) -> String {
+    match backend {
+        BackendConfig::S3(c) => format!("s3|{}|{}", c.endpoint.trim().trim_end_matches('/'), c.bucket.trim()),
+        BackendConfig::WebDav(c) => format!("webdav|{}", c.url.trim().trim_end_matches('/')),
+        BackendConfig::GoogleDrive(c) => format!("gdrive|{}|{}|{}", c.account_email.trim(), c.drive_id.trim(), c.use_app_data),
+        BackendConfig::OneDrive(c) => format!("onedrive|{}|{}|{}", c.account_email.trim(), c.effective_tenant(), c.use_app_folder),
+        BackendConfig::Dropbox(c) => format!("dropbox|{}", c.account_email.trim()),
+    }
+}
+
+pub fn backend_remote_folder(backend: &BackendConfig) -> String {
+    match backend {
+        BackendConfig::S3(c) => c.prefix.trim().trim_matches('/').to_string(),
+        BackendConfig::WebDav(c) => c.remote_path.trim().trim_matches('/').to_string(),
+        BackendConfig::GoogleDrive(c) => {
+            if c.use_app_data {
+                "appDataFolder".to_string()
+            } else if !c.root_folder_id.trim().is_empty() {
+                let sub = c.remote_path.trim().trim_matches('/');
+                if sub.is_empty() { format!("id:{}", c.root_folder_id.trim()) } else { format!("id:{}/{}", c.root_folder_id.trim(), sub) }
+            } else {
+                c.normalized_remote_path()
+            }
+        }
+        BackendConfig::OneDrive(c) => c.normalized_remote_path(),
+        BackendConfig::Dropbox(c) => c.remote_path.trim().trim_matches('/').to_string(),
+    }
+}
+
+pub fn apply_backend_remote_folder(backend: &mut BackendConfig, folder: &str) {
+    let trimmed = folder.trim().trim_matches('/');
+    match backend {
+        BackendConfig::S3(c) => {
+            if c.prefix.trim().trim_matches('/').is_empty() && !trimmed.is_empty() {
+                c.prefix = format!("{trimmed}/");
+            }
+        }
+        BackendConfig::WebDav(c) => {
+            if c.remote_path.trim().trim_matches('/').is_empty() && !trimmed.is_empty() {
+                c.remote_path = trimmed.to_string();
+            }
+        }
+        BackendConfig::GoogleDrive(c) => {
+            if !c.use_app_data && c.root_folder_id.trim().is_empty() && c.remote_path.trim().is_empty() && !trimmed.is_empty() && !trimmed.starts_with("id:") {
+                c.remote_path = trimmed.to_string();
+            }
+        }
+        BackendConfig::OneDrive(c) => {
+            if c.remote_path.trim().is_empty() && !trimmed.is_empty() {
+                c.remote_path = trimmed.to_string();
+            }
+        }
+        BackendConfig::Dropbox(c) => {
+            if c.remote_path.trim().is_empty() && !trimmed.is_empty() {
+                c.remote_path = trimmed.to_string();
+            }
+        }
+    }
+}
+
+fn same_vault_path(a: &str, b: &Path) -> bool {
+    let a = a.trim();
+    !a.is_empty() && crate::vault::canonical(Path::new(a)) == crate::vault::canonical(b)
+}
+
+fn short_space_suffix(space_id: &str) -> String {
+    let clean: String = space_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
+    if clean.is_empty() { "space".to_string() } else { clean }
+}
+
+impl SpaceBindings {
+    pub fn file_path() -> PathBuf {
+        crate::store::Store::settings_dir().join(SPACE_BINDINGS_FILE)
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::file_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<SpaceBindings>(&b).ok())
+            .map(|mut b| { b.version = SPACE_BINDINGS_VERSION; b })
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&Self::file_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create space bindings dir: {e}"))?;
+        }
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("serialize space bindings: {e}"))?;
+        crate::remote::write_atomic(path, &bytes).map_err(|e| format!("save space bindings: {e}"))
+    }
+
+    pub fn find_space_id_for_dir(&self, dir: &Path) -> Option<String> {
+        self.spaces
+            .iter()
+            .find(|(_, b)| same_vault_path(&b.local_path, dir))
+            .map(|(sid, _)| sid.clone())
+    }
+
+    pub fn reconcile_space(&mut self, cfg: &mut MultiSyncConfig, space_id: &str, dir: &Path) -> (String, bool, bool) {
+        let dir_str = dir.display().to_string();
+        if let Some(existing) = self.spaces.get_mut(space_id) {
+            let mut bindings_changed = false;
+            let mut cfg_changed = false;
+            if existing.state_key.trim().is_empty() {
+                existing.state_key = crate::store::library_key(dir);
+                bindings_changed = true;
+            }
+            if !same_vault_path(&existing.local_path, dir) {
+                if !existing.local_path.is_empty() && same_vault_path(&cfg.vault_path, Path::new(&existing.local_path)) {
+                    cfg.vault_path = dir_str.clone();
+                    cfg_changed = true;
+                }
+                existing.local_path = dir_str;
+                bindings_changed = true;
+            }
+            return (existing.state_key.clone(), bindings_changed, cfg_changed);
+        }
+        let state_key = crate::store::library_key(dir);
+        self.spaces.insert(space_id.to_string(), SpaceBinding {
+            space_id: space_id.to_string(),
+            local_path: dir_str,
+            state_key: state_key.clone(),
+            remote_folders: BTreeMap::new(),
+        });
+        (state_key, true, false)
+    }
+
+    pub fn sync_profile_bindings(&mut self, space_id: &str, space_name: &str, dir: &Path, profiles: &[SyncProfile]) -> bool {
+        let mut changed = false;
+        let had_spaces = !self.spaces.is_empty();
+        let active_ids: BTreeSet<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        let reserved: BTreeMap<BackendId, BTreeSet<String>> = {
+            let mut map: BTreeMap<BackendId, BTreeSet<String>> = BTreeMap::new();
+            for (sid, b) in &self.spaces {
+                if sid == space_id { continue }
+                for (bid, rb) in &b.remote_folders {
+                    if !rb.remote_folder.is_empty() {
+                        map.entry(bid.clone()).or_default().insert(rb.remote_folder.clone());
+                    }
+                }
+            }
+            map
+        };
+        let entry = self.spaces.entry(space_id.to_string()).or_insert_with(|| {
+            changed = true;
+            SpaceBinding {
+                space_id: space_id.to_string(),
+                local_path: dir.display().to_string(),
+                state_key: crate::store::library_key(dir),
+                remote_folders: BTreeMap::new(),
+            }
+        });
+        let before_len = entry.remote_folders.len();
+        entry.remote_folders.retain(|bid, _| active_ids.contains(bid.as_str()));
+        changed |= entry.remote_folders.len() != before_len;
+
+        for p in profiles {
+            let conn = backend_connection_key(&p.backend);
+            let configured = backend_remote_folder(&p.backend);
+            let existing = entry.remote_folders.get(&p.id).cloned();
+            match existing {
+                Some(prev) if prev.connection_key == conn => {
+                    if configured.is_empty() {
+                        if !prev.configured_folder.is_empty() {
+                            let base = space_name.trim();
+                            let candidate = if base.is_empty() {
+                                String::new()
+                            } else if reserved.get(&p.id).is_some_and(|set| set.contains(base)) {
+                                format!("{base}-{}", short_space_suffix(space_id))
+                            } else {
+                                base.to_string()
+                            };
+                            if candidate.is_empty() {
+                                entry.remote_folders.remove(&p.id);
+                            } else {
+                                entry.remote_folders.insert(p.id.clone(), RemoteSpaceBinding {
+                                    remote_folder: candidate,
+                                    original_name: space_name.to_string(),
+                                    connection_key: conn,
+                                    configured_folder: String::new(),
+                                });
+                            }
+                            changed = true;
+                        }
+                    } else if configured != prev.remote_folder || configured != prev.configured_folder {
+                        entry.remote_folders.insert(p.id.clone(), RemoteSpaceBinding {
+                            remote_folder: configured.clone(),
+                            original_name: space_name.to_string(),
+                            connection_key: conn,
+                            configured_folder: configured,
+                        });
+                        changed = true;
+                    }
+                }
+                _ => {
+                    let has_existing_root_state = configured.is_empty() && had_spaces && {
+                        let root_state_dir = vault_state_dir(dir);
+                        backend_state_path(&root_state_dir, &p.id).is_file()
+                    };
+                    let candidate = if !configured.is_empty() || has_existing_root_state {
+                        configured.clone()
+                    } else {
+                        let base = space_name.trim();
+                        if base.is_empty() {
+                            String::new()
+                        } else if reserved.get(&p.id).is_some_and(|set| set.contains(base)) {
+                            format!("{base}-{}", short_space_suffix(space_id))
+                        } else {
+                            base.to_string()
+                        }
+                    };
+                    if !candidate.is_empty() {
+                        entry.remote_folders.insert(p.id.clone(), RemoteSpaceBinding {
+                            remote_folder: candidate,
+                            original_name: space_name.to_string(),
+                            connection_key: conn,
+                            configured_folder: configured,
+                        });
+                        changed = true;
+                    } else if existing.is_some() {
+                        entry.remote_folders.remove(&p.id);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn effective_remote_folder(&self, space_id: &str, current_name: &str, profile: &SyncProfile) -> String {
+        let conn = backend_connection_key(&profile.backend);
+        let configured = backend_remote_folder(&profile.backend);
+        if let Some(prev) = self.spaces.get(space_id).and_then(|s| s.remote_folders.get(&profile.id))
+            && prev.connection_key == conn
+            && !prev.remote_folder.is_empty()
+        {
+            if !configured.is_empty() && configured != prev.remote_folder {
+                return configured;
+            }
+            return prev.remote_folder.clone();
+        }
+        if !configured.is_empty() {
+            return configured;
+        }
+        let base = current_name.trim();
+        if base.is_empty() {
+            return String::new();
+        }
+        let taken = self.spaces.iter().any(|(sid, s)| {
+            sid != space_id
+                && s.remote_folders
+                    .get(&profile.id)
+                    .is_some_and(|rb| rb.connection_key == conn && rb.remote_folder == base)
+        });
+        if taken { format!("{base}-{}", short_space_suffix(space_id)) } else { base.to_string() }
+    }
+
+    pub fn apply_to_run_config(&self, space_id: &str, current_name: &str, run_cfg: &mut MultiSyncConfig) {
+        for p in &mut run_cfg.profiles {
+            let folder = self.effective_remote_folder(space_id, current_name, p);
+            if !folder.is_empty() {
+                apply_backend_remote_folder(&mut p.backend, &folder);
+            }
+        }
+    }
+
+    pub fn retained_remote_label(&self, space_id: &str, current_name: &str, profile: &SyncProfile) -> Option<String> {
+        let conn = backend_connection_key(&profile.backend);
+        let rb = self.spaces.get(space_id)?.remote_folders.get(&profile.id)?;
+        if rb.connection_key != conn || rb.remote_folder.is_empty() { return None }
+        let renamed = !rb.original_name.is_empty() && rb.original_name != current_name;
+        renamed.then(|| rb.remote_folder.clone())
+    }
+
+    pub fn state_dir(&self, space_id: Option<&str>, dir: &Path) -> PathBuf {
+        if let Some(sid) = space_id
+            && let Some(b) = self.spaces.get(sid)
+            && !b.state_key.trim().is_empty()
+        {
+            return crate::store::local_data_dir().join("storage-sync").join(b.state_key.trim());
+        }
+        vault_state_dir(dir)
+    }
+
+    pub fn resolve_for_library_dir(&self, dir: &Path, run_cfg: &mut MultiSyncConfig) -> PathBuf {
+        let bound_id = self.find_space_id_for_dir(dir);
+        let (top_id, top_name) = crate::top_folders::TopFolders::find_space_for_dir(dir)
+            .map(|(id, name)| (Some(id), Some(name)))
+            .unwrap_or((None, None));
+        let space_id = bound_id.or(top_id);
+        let dir_name = top_name
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| dir.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .unwrap_or_default();
+        let state_dir = self.state_dir(space_id.as_deref(), dir);
+        if let Some(ref sid) = space_id {
+            for p in &mut run_cfg.profiles {
+                let configured = backend_remote_folder(&p.backend);
+                if !configured.is_empty() {
+                    continue;
+                }
+                let has_binding = self
+                    .spaces
+                    .get(sid)
+                    .and_then(|s| s.remote_folders.get(&p.id))
+                    .is_some_and(|rb| !rb.remote_folder.is_empty());
+                let has_root_state = !has_binding
+                    && backend_state_path(&vault_state_dir(dir), &p.id).is_file();
+                if has_root_state {
+                    continue;
+                }
+                let folder = self.effective_remote_folder(sid, &dir_name, p);
+                if !folder.is_empty() {
+                    apply_backend_remote_folder(&mut p.backend, &folder);
+                }
+            }
+        }
+        state_dir
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -866,29 +1365,41 @@ impl MultiSyncConfig {
         Self::load_from(&Self::config_path(), &secrets)
     }
 
+    pub fn try_load() -> Result<Self, String> {
+        let secrets = SecretStore::system();
+        Self::try_load_from(&Self::config_path(), &secrets)
+    }
+
     pub fn load_from(path: &Path, secrets: &SecretStore) -> Self {
-        let Ok(bytes) = std::fs::read(path) else {
-            return Self::default();
+        Self::try_load_from(path, secrets).unwrap_or_default()
+    }
+
+    pub fn try_load_from(path: &Path, secrets: &SecretStore) -> Result<Self, String> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("read storage sync config {}: {e}", path.display())),
         };
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return Self::default();
-        };
+        let val: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("corrupted storage sync config {}: {e}", path.display()))?;
         let is_multi = val.get("version").and_then(|v| v.as_u64()).is_some_and(|v| v >= 2)
             || val.get("profiles").is_some();
         let mut cfg = if is_multi {
             let has_global = val.get("settings").is_some();
-            let mut parsed = serde_json::from_value::<MultiSyncConfig>(val.clone()).unwrap_or_default();
+            let mut parsed = serde_json::from_value::<MultiSyncConfig>(val.clone())
+                .map_err(|e| format!("invalid storage sync config {}: {e}", path.display()))?;
             if !has_global {
                 Self::migrate_v2_settings(&val, &mut parsed);
             }
             parsed
         } else {
-            let v1 = serde_json::from_value::<StorageSyncConfig>(val).unwrap_or_default();
+            let v1 = serde_json::from_value::<StorageSyncConfig>(val)
+                .map_err(|e| format!("invalid legacy storage sync config {}: {e}", path.display()))?;
             Self::from_v1(&v1)
         };
         cfg.version = MULTI_CONFIG_VERSION;
         cfg.hydrate_secrets(secrets);
-        cfg
+        Ok(cfg)
     }
 
     fn migrate_v2_settings(val: &serde_json::Value, cfg: &mut MultiSyncConfig) {
@@ -1107,27 +1618,138 @@ pub fn backend_state_path(state_root: &Path, backend_id: &str) -> PathBuf {
     state_root.join("backends").join(format!("{}.json", safe_id_filename(backend_id)))
 }
 
+fn remote_delta_cache_path(state_root: &Path, backend_id: &str) -> PathBuf {
+    state_root.join("backends").join(format!("{}.remote-cache.json", safe_id_filename(backend_id)))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct RemoteDeltaCache {
+    version: u32,
+    target_fingerprint: String,
+    encryption_sig: String,
+    cursor: Option<String>,
+    delta_unsupported: bool,
+    entries: BTreeMap<String, RemoteObject>,
+}
+
+fn encryption_signature(cfg: &EncryptionConfig) -> String {
+    match cfg.mode {
+        EncryptionMode::None => "none".to_string(),
+        EncryptionMode::OmnE2ee => format!("e2ee:{}", cfg.encrypt_filenames),
+    }
+}
+
+fn load_remote_delta_cache(state_root: &Path, backend_id: &str) -> Option<RemoteDeltaCache> {
+    let path = remote_delta_cache_path(state_root, backend_id);
+    let bytes = std::fs::read(&path).ok()?;
+    let cache: RemoteDeltaCache = serde_json::from_slice(&bytes).ok()?;
+    (cache.version == REMOTE_DELTA_CACHE_VERSION).then_some(cache)
+}
+
+fn save_remote_delta_cache(state_root: &Path, backend_id: &str, cache: &RemoteDeltaCache) {
+    let _ = write_json_file(&remote_delta_cache_path(state_root, backend_id), cache, "remote delta cache", false);
+}
+
+fn clear_remote_delta_cache(state_root: &Path, backend_id: &str) {
+    let _ = std::fs::remove_file(remote_delta_cache_path(state_root, backend_id));
+}
+
+fn apply_delta_changes(
+    entries: &mut BTreeMap<String, RemoteObject>,
+    changes: Vec<DeltaChange>,
+    case_insensitive: bool,
+) -> bool {
+    let mut saw_crypt_header = false;
+    for ch in changes {
+        match ch {
+            DeltaChange::Upsert(obj) => {
+                let key = obj.key.trim_start_matches('/').to_string();
+                if key == CRYPT_HEADER_KEY {
+                    saw_crypt_header = true;
+                    continue;
+                }
+                if key.is_empty() {
+                    continue;
+                }
+                if case_insensitive && !entries.contains_key(&key) {
+                    let lower = key.to_lowercase();
+                    let stale: Vec<String> = entries
+                        .keys()
+                        .filter(|k| k.to_lowercase() == lower)
+                        .cloned()
+                        .collect();
+                    for k in stale {
+                        entries.remove(&k);
+                    }
+                }
+                let mut etag = normalize_etag(&obj.etag);
+                if etag.is_empty() {
+                    etag = format!("sz:{}", obj.size);
+                }
+                entries.insert(key.clone(), RemoteObject { key, etag, size: obj.size, mtime_ms: obj.mtime_ms });
+            }
+            DeltaChange::Delete(raw_key) => {
+                let key = raw_key.trim_start_matches('/');
+                if entries.remove(key).is_none() && case_insensitive {
+                    let lower = key.to_lowercase();
+                    let matched: Vec<String> = entries.keys().filter(|k| k.to_lowercase() == lower).cloned().collect();
+                    for k in matched {
+                        entries.remove(&k);
+                    }
+                }
+            }
+            DeltaChange::DeletePrefix(raw_prefix) => {
+                let pref = raw_prefix.trim_start_matches('/');
+                let pref_slash = if pref.ends_with('/') { pref.to_string() } else { format!("{pref}/") };
+                if case_insensitive {
+                    let pref_lower = pref_slash.to_lowercase();
+                    entries.retain(|k, _| !k.starts_with(&pref_slash) && !k.to_lowercase().starts_with(&pref_lower));
+                } else {
+                    entries.retain(|k, _| !k.starts_with(&pref_slash));
+                }
+            }
+        }
+    }
+    saw_crypt_header
+}
+
 fn bases_dir(state_root: &Path) -> PathBuf {
     state_root.join("bases")
 }
 
 pub fn load_backend_state(state_root: &Path, library_dir: &Path, backend_id: &str) -> BackendState {
+    try_load_backend_state(state_root, library_dir, backend_id).unwrap_or_default()
+}
+
+pub fn try_load_backend_state(state_root: &Path, library_dir: &Path, backend_id: &str) -> Result<BackendState, String> {
     let path = backend_state_path(state_root, backend_id);
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(st) = serde_json::from_slice::<BackendState>(&bytes)
-    {
-        return st;
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            return serde_json::from_slice::<BackendState>(&bytes)
+                .map_err(|e| format!("corrupted backend sync state {}: {e}", path.display()));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("read backend sync state {}: {e}", path.display())),
     }
     if matches!(backend_id, LEGACY_S3_ID | LEGACY_WEBDAV_ID) {
-        let legacy = load_state(library_dir);
-        if !legacy.is_empty() {
-            return BackendState {
-                files: legacy.into_iter().collect(),
-                ..Default::default()
-            };
+        let legacy_path = state_path(library_dir);
+        match std::fs::read(&legacy_path) {
+            Ok(bytes) => {
+                let legacy: HashMap<String, SyncedFile> = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("corrupted legacy sync state {}: {e}", legacy_path.display()))?;
+                if !legacy.is_empty() {
+                    return Ok(BackendState {
+                        files: legacy.into_iter().collect(),
+                        ..Default::default()
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("read legacy sync state {}: {e}", legacy_path.display())),
         }
     }
-    BackendState::default()
+    Ok(BackendState::default())
 }
 
 pub fn save_backend_state(state_root: &Path, backend_id: &str, state: &BackendState) -> Result<(), String> {
@@ -1137,7 +1759,16 @@ pub fn save_backend_state(state_root: &Path, backend_id: &str, state: &BackendSt
 pub fn load_all_backend_states(state_root: &Path, library_dir: &Path, cfg: &MultiSyncConfig) -> BTreeMap<BackendId, BackendState> {
     cfg.profiles
         .iter()
-        .map(|p| (p.id.clone(), load_backend_state(state_root, library_dir, &p.id)))
+        .map(|p| {
+            let st = match try_load_backend_state(state_root, library_dir, &p.id) {
+                Ok(s) => s,
+                Err(e) => BackendState {
+                    last_error: Some(e),
+                    ..Default::default()
+                },
+            };
+            (p.id.clone(), st)
+        })
         .collect()
 }
 
@@ -1301,6 +1932,26 @@ pub fn plan_sync_with_options(
     prefer_remote_history: bool,
     offloaded_history: &BTreeSet<String>,
 ) -> SyncPlan {
+    plan_sync_full(
+        local_files,
+        remote_files,
+        prev_state,
+        direction,
+        prefer_remote_history,
+        offloaded_history,
+        &BTreeSet::new(),
+    )
+}
+
+fn plan_sync_full(
+    local_files: &BTreeMap<String, LocalEntry>,
+    remote_files: &BTreeMap<String, RemoteObject>,
+    prev_state: &BTreeMap<String, SyncedFile>,
+    direction: SyncDirection,
+    prefer_remote_history: bool,
+    offloaded_history: &BTreeSet<String>,
+    placeholders: &BTreeSet<String>,
+) -> SyncPlan {
     let mut all_keys: BTreeSet<&String> = BTreeSet::new();
     all_keys.extend(local_files.keys());
     all_keys.extend(remote_files.keys());
@@ -1314,7 +1965,9 @@ pub fn plan_sync_with_options(
         let is_hist = is_history_rel(rel);
         let is_offloaded = is_hist && offloaded_history.contains(rel);
 
-        let kind = if is_hist && local.is_none() && remote.is_some() && (prefer_remote_history || is_offloaded) {
+        let kind = if local.is_none() && placeholders.contains(rel) {
+            SyncOpKind::Skip
+        } else if is_hist && local.is_none() && remote.is_some() && (prefer_remote_history || is_offloaded) {
             let push_only = matches!(direction, SyncDirection::IncrementalPushOnly | SyncDirection::IncrementalPushAndDelete);
             if push_only || (prefer_remote_history && (prev.is_some() || is_offloaded)) {
                 SyncOpKind::Skip
@@ -1324,6 +1977,11 @@ pub fn plan_sync_with_options(
         } else if is_immutable_object_rel(rel) && local.is_some() && remote.is_some() {
             SyncOpKind::Unchanged
         } else {
+            let etag_reliable_match = |r: &RemoteObject, p: &SyncedFile| -> bool {
+                !is_weak_size_only_etag(&r.etag)
+                    && !is_weak_size_only_etag(&p.remote_etag)
+                    && etag_matches(&r.etag, &p.remote_etag)
+            };
             match direction {
                 SyncDirection::Bidirectional => match (local, remote, prev) {
                     (Some(_), None, None) => SyncOpKind::Upload { overwrite: false },
@@ -1337,7 +1995,7 @@ pub fn plan_sync_with_options(
                         }
                     }
                     (None, Some(r), Some(p)) => {
-                        if etag_matches(&r.etag, &p.remote_etag) {
+                        if etag_reliable_match(r, p) {
                             SyncOpKind::DeleteRemote
                         } else {
                             SyncOpKind::Download { overwrite: false }
@@ -1345,7 +2003,7 @@ pub fn plan_sync_with_options(
                     }
                     (Some(l), Some(r), Some(p)) => {
                         let lc = l.sha256 != p.local_sha256;
-                        let rc = !etag_matches(&r.etag, &p.remote_etag);
+                        let rc = !etag_reliable_match(r, p);
                         match (lc, rc) {
                             (false, false) => SyncOpKind::Unchanged,
                             (true, false) => SyncOpKind::Upload { overwrite: true },
@@ -1360,7 +2018,7 @@ pub fn plan_sync_with_options(
                     match (local, remote, prev) {
                         (Some(_), None, _) => SyncOpKind::Upload { overwrite: false },
                         (None, Some(_), _) if delete => SyncOpKind::DeleteRemote,
-                        (Some(l), Some(r), Some(p)) if l.sha256 == p.local_sha256 && etag_matches(&r.etag, &p.remote_etag) => SyncOpKind::Unchanged,
+                        (Some(l), Some(r), Some(p)) if l.sha256 == p.local_sha256 && etag_reliable_match(r, p) => SyncOpKind::Unchanged,
                         (Some(_), Some(_), _) => SyncOpKind::Upload { overwrite: true },
                         _ => SyncOpKind::Skip,
                     }
@@ -1370,7 +2028,7 @@ pub fn plan_sync_with_options(
                     match (local, remote, prev) {
                         (None, Some(_), _) => SyncOpKind::Download { overwrite: false },
                         (Some(_), None, _) if delete => SyncOpKind::DeleteLocal,
-                        (Some(l), Some(r), Some(p)) if l.sha256 == p.local_sha256 && etag_matches(&r.etag, &p.remote_etag) => SyncOpKind::Unchanged,
+                        (Some(l), Some(r), Some(p)) if l.sha256 == p.local_sha256 && etag_reliable_match(r, p) => SyncOpKind::Unchanged,
                         (Some(_), Some(_), _) => SyncOpKind::Download { overwrite: true },
                         _ => SyncOpKind::Skip,
                     }
@@ -1393,9 +2051,6 @@ pub fn check_protect_threshold(plan: &SyncPlan, threshold: u8, override_protect:
     if override_protect || threshold >= 100 {
         return Ok(());
     }
-    if plan.prev_count == 0 && (plan.local_count == 0 || plan.remote_count == 0) {
-        return Ok(());
-    }
     let mut local_deletes = 0usize;
     let mut local_overwrites = 0usize;
     let mut remote_deletes = 0usize;
@@ -1415,6 +2070,15 @@ pub fn check_protect_threshold(plan: &SyncPlan, threshold: u8, override_protect:
             | SyncOpKind::Unchanged
             | SyncOpKind::Skip => {}
         }
+    }
+    if plan.prev_count == 0
+        && (plan.local_count == 0 || plan.remote_count == 0)
+        && local_deletes == 0
+        && local_overwrites == 0
+        && remote_deletes == 0
+        && remote_overwrites == 0
+    {
+        return Ok(());
     }
     let local_affected = local_deletes + local_overwrites;
     if plan.local_count >= PROTECT_MIN_TOTAL && local_affected >= PROTECT_MIN_AFFECTED {
@@ -1594,6 +2258,7 @@ struct LocalMeta {
 struct LocalTreeMeta {
     files_by_dir: HashMap<String, BTreeMap<String, LocalMeta>>,
     subdirs_by_dir: HashMap<String, BTreeSet<String>>,
+    placeholders: BTreeSet<String>,
     total_files: usize,
     est_work_by_dir: HashMap<String, usize>,
     total_est_work: usize,
@@ -1602,10 +2267,51 @@ struct LocalTreeMeta {
     max_remote_overwrites: usize,
 }
 
+fn prepare_sqlite_snapshots(
+    root: &Path,
+    snap_dir: &Path,
+    sync_underscore: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<HashMap<String, TempFileGuard>, SyncError> {
+    let mut out = HashMap::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir_path, dir_rel)) = stack.pop() {
+        check_cancelled(cancel)?;
+        let entries = std::fs::read_dir(&dir_path)
+            .map_err(|e| SyncError::Local(format!("read dir {}: {e}", dir_path.display())))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| SyncError::Local(format!("read dir entry in {}: {e}", dir_path.display())))?;
+            let ft = entry
+                .file_type()
+                .map_err(|e| SyncError::Local(format!("file type {}: {e}", entry.path().display())))?;
+            if ft.is_symlink() { continue; }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            let rel = if dir_rel.is_empty() { name.clone() } else { format!("{dir_rel}/{name}") };
+            if ft.is_dir() {
+                if !should_skip_dir_with(&rel, sync_underscore) {
+                    stack.push((entry.path(), rel));
+                }
+            } else if ft.is_file()
+                && is_syncable_rel_with(&rel, sync_underscore)
+                && Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("sqlite"))
+                && crate::table::sqlite::has_active_wal_or_journal(&entry.path())
+            {
+                let snap = crate::table::sqlite::checkpoint_or_snapshot_sqlite(&entry.path(), snap_dir)
+                    .map_err(|e| SyncError::Local(format!("sqlite {rel} has unmerged WAL and could not be snapshotted: {e}")))?;
+                if let Some(tmp_path) = snap {
+                    out.insert(rel, TempFileGuard::from_existing(tmp_path));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn scan_local_tree_meta(
     root: &Path,
     prev: &BTreeMap<String, SyncedFile>,
     offloaded_history: &BTreeSet<String>,
+    sqlite_snapshots: &HashMap<String, TempFileGuard>,
     direction: SyncDirection,
     sync_underscore: bool,
     cancel: Option<&AtomicBool>,
@@ -1619,6 +2325,7 @@ fn scan_local_tree_meta(
 
     let mut files_by_dir: HashMap<String, BTreeMap<String, LocalMeta>> = HashMap::new();
     let mut subdirs_by_dir: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut placeholders: BTreeSet<String> = BTreeSet::new();
     let mut est_work_by_dir: HashMap<String, usize> = HashMap::new();
     let mut dirty_dirs: HashSet<String> = HashSet::new();
     let mut total_files = 0usize;
@@ -1659,38 +2366,56 @@ fn scan_local_tree_meta(
                     subdirs_by_dir.entry(dir_rel.clone()).or_default().insert(rel.clone());
                     stack.push((entry.path(), rel));
                 }
-            } else if ft.is_file() && is_syncable_rel_with(&rel, sync_underscore) {
-                let meta = entry
+            } else if ft.is_file() {
+                if let Some(real_rel) = super::engine::placeholder(&rel) {
+                    if is_syncable_rel_with(&real_rel, sync_underscore) {
+                        placeholders.insert(real_rel);
+                    }
+                    continue;
+                }
+                if !is_syncable_rel_with(&rel, sync_underscore) {
+                    continue;
+                }
+                let live_meta = entry
                     .metadata()
                     .map_err(|e| SyncError::Local(format!("stat local file {rel}: {e}")))?;
-                let size = meta.len();
-                let mtime_ms = meta
+                let mtime_ms = live_meta
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_millis() as u64);
-                let mut precomputed_sha256: Option<String> = None;
+                let (size, mut precomputed_sha256) = if let Some(snap) = sqlite_snapshots.get(&rel) {
+                    let (sha, snap_sz) = sha256_file(snap.path())
+                        .map_err(|e| SyncError::Local(format!("read sqlite snapshot {rel}: {e}")))?;
+                    (snap_sz, Some(sha))
+                } else {
+                    (live_meta.len(), None)
+                };
                 let changed_or_new = match prev.get(&rel) {
                     Some(p) => {
-                        let same_stat = p.local_size == size
-                            && p.local_mtime_ms == mtime_ms
-                            && mtime_ms > 0
-                            && !p.local_sha256.is_empty();
-                        let unchanged = if same_stat && now_ms.saturating_sub(mtime_ms) > 2_000 {
-                            precomputed_sha256 = Some(p.local_sha256.clone());
-                            true
-                        } else if same_stat && size <= 4 * 1024 * 1024 && recent_checked < 64 {
-                            recent_checked += 1;
-                            match sha256_file(&entry.path()) {
-                                Ok((sha, _)) => {
-                                    let eq = sha == p.local_sha256;
-                                    precomputed_sha256 = Some(sha);
-                                    eq
-                                }
-                                Err(_) => false,
-                            }
+                        let unchanged = if let Some(ref snap_sha) = precomputed_sha256 {
+                            *snap_sha == p.local_sha256
                         } else {
-                            false
+                            let same_stat = p.local_size == size
+                                && p.local_mtime_ms == mtime_ms
+                                && mtime_ms > 0
+                                && !p.local_sha256.is_empty();
+                            if same_stat && now_ms.saturating_sub(mtime_ms) > 2_000 {
+                                precomputed_sha256 = Some(p.local_sha256.clone());
+                                true
+                            } else if same_stat && size <= 4 * 1024 * 1024 && recent_checked < 64 {
+                                recent_checked += 1;
+                                match sha256_file(&entry.path()) {
+                                    Ok((sha, _)) => {
+                                        let eq = sha == p.local_sha256;
+                                        precomputed_sha256 = Some(sha);
+                                        eq
+                                    }
+                                    Err(_) => false,
+                                }
+                            } else {
+                                false
+                            }
                         };
                         if !unchanged {
                             max_remote_overwrites += 1;
@@ -1718,9 +2443,17 @@ fn scan_local_tree_meta(
         }
     }
 
+    placeholders.retain(|rel| {
+        let parent = dir_parent(rel);
+        !files_by_dir.get(parent).is_some_and(|m| m.contains_key(rel))
+    });
+
     let mut max_remote_deletes = 0usize;
     for k in prev.keys() {
-        if !is_syncable_rel_with(k, sync_underscore) || offloaded_history.contains(k) {
+        if !is_syncable_rel_with(k, sync_underscore)
+            || offloaded_history.contains(k)
+            || placeholders.contains(k)
+        {
             continue;
         }
         let parent = dir_parent(k);
@@ -1738,6 +2471,7 @@ fn scan_local_tree_meta(
     Ok(LocalTreeMeta {
         files_by_dir,
         subdirs_by_dir,
+        placeholders,
         total_files,
         est_work_by_dir,
         total_est_work,
@@ -1751,6 +2485,7 @@ fn materialize_local_dir_entries(
     library_dir: &Path,
     metas: Option<&BTreeMap<String, LocalMeta>>,
     prev: &BTreeMap<String, SyncedFile>,
+    sqlite_snapshots: &HashMap<String, TempFileGuard>,
     now_ms: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, LocalEntry>, SyncError> {
@@ -1760,6 +2495,11 @@ fn materialize_local_dir_entries(
         check_cancelled(cancel)?;
         let sha256 = if let Some(sha) = &m.precomputed_sha256 {
             sha.clone()
+        } else if let Some(snap) = sqlite_snapshots.get(rel) {
+            match sha256_file_cancellable(snap.path(), cancel)? {
+                Some((sha, _)) => sha,
+                None => continue,
+            }
         } else {
             let cached = prev.get(rel).filter(|p| {
                 p.local_size == m.size
@@ -1787,10 +2527,12 @@ fn materialize_local_dir_entries(
 fn scan_local_files_fast(
     root: &Path,
     prev: &BTreeMap<String, SyncedFile>,
+    sqlite_snapshots: &HashMap<String, TempFileGuard>,
     sync_underscore: bool,
-) -> Result<BTreeMap<String, LocalEntry>, String> {
+) -> Result<(BTreeMap<String, LocalEntry>, BTreeSet<String>), String> {
     let now_ms = crate::time::now_ms();
     let mut out = BTreeMap::new();
+    let mut placeholders = BTreeSet::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let entries = std::fs::read_dir(&dir).map_err(|e| format!("read dir {}: {e}", dir.display()))?;
@@ -1804,32 +2546,48 @@ fn scan_local_files_fast(
                 if !should_skip_dir_with(&rel, sync_underscore) {
                     stack.push((entry.path(), rel));
                 }
-            } else if ft.is_file() && is_syncable_rel_with(&rel, sync_underscore) {
+            } else if ft.is_file() {
+                if let Some(real_rel) = super::engine::placeholder(&rel) {
+                    if is_syncable_rel_with(&real_rel, sync_underscore) {
+                        placeholders.insert(real_rel);
+                    }
+                    continue;
+                }
+                if !is_syncable_rel_with(&rel, sync_underscore) {
+                    continue;
+                }
                 let meta = entry.metadata().map_err(|e| format!("stat local file {rel}: {e}"))?;
-                let size = meta.len();
                 let mtime_ms = meta
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_millis() as u64);
-                let cached = prev.get(&rel).filter(|p| {
-                    p.local_size == size
-                        && p.local_mtime_ms == mtime_ms
-                        && mtime_ms > 0
-                        && now_ms.saturating_sub(mtime_ms) > 2_000
-                        && !p.local_sha256.is_empty()
-                });
-                let sha256 = match cached {
-                    Some(p) => p.local_sha256.clone(),
-                    None => sha256_file(&entry.path())
-                        .map_err(|e| format!("read local file {rel}: {e}"))?
-                        .0,
+                let (sha256, size) = if let Some(snap) = sqlite_snapshots.get(&rel) {
+                    sha256_file(snap.path())
+                        .map_err(|e| format!("read sqlite snapshot {rel}: {e}"))?
+                } else {
+                    let size = meta.len();
+                    let cached = prev.get(&rel).filter(|p| {
+                        p.local_size == size
+                            && p.local_mtime_ms == mtime_ms
+                            && mtime_ms > 0
+                            && now_ms.saturating_sub(mtime_ms) > 2_000
+                            && !p.local_sha256.is_empty()
+                    });
+                    let sha = match cached {
+                        Some(p) => p.local_sha256.clone(),
+                        None => sha256_file(&entry.path())
+                            .map_err(|e| format!("read local file {rel}: {e}"))?
+                            .0,
+                    };
+                    (sha, size)
                 };
                 out.insert(rel, LocalEntry { sha256, size, mtime_ms });
             }
         }
     }
-    Ok(out)
+    placeholders.retain(|rel| !out.contains_key(rel));
+    Ok((out, placeholders))
 }
 
 static IN_PROC_SYNC_LOCKS: LazyLock<(Mutex<BTreeSet<PathBuf>>, Condvar)> =
@@ -1969,6 +2727,28 @@ pub fn sync_profile_with_backend(
         None,
         None,
     )
+    .0
+}
+
+fn check_plaintext_vs_encrypted_remote(settings: &GlobalSyncSettings, has_crypt_header: bool) -> Result<(), SyncError> {
+    if settings.encryption.mode == EncryptionMode::None && has_crypt_header {
+        return Err(SyncError::EncryptionMismatch(format!(
+            "encryption mismatch: remote vault is encrypted ({CRYPT_HEADER_KEY} exists) while local encryption is disabled"
+        )));
+    }
+    Ok(())
+}
+
+fn upload_file_timed_if_match(
+    backend: &dyn RemoteBackend,
+    rel: &str,
+    src_path: &Path,
+    mtime_ms: u64,
+    accurate_mtime: bool,
+    expected_etag: Option<&str>,
+) -> Result<Option<String>, String> {
+    let m = if accurate_mtime && mtime_ms > 0 { Some(mtime_ms) } else { None };
+    backend.put_object_from_file_if_match(rel, src_path, m, expected_etag)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1981,27 +2761,50 @@ fn sync_profile_with_backend_unlocked(
     override_protect: bool,
     cancel: Option<&AtomicBool>,
     progress: Option<&(dyn Fn(SyncProgress) + Send + Sync)>,
-) -> Result<SyncOutcome, SyncError> {
-    check_cancelled(cancel)?;
-    if !library_dir.is_dir() {
-        return Err(SyncError::Local(format!("library directory does not exist: {}", library_dir.display())));
+) -> (Result<SyncOutcome, SyncError>, bool) {
+    if let Err(e) = check_cancelled(cancel) {
+        return (Err(e), false);
     }
-    settings.validate().map_err(SyncError::ConfigInvalid)?;
+    if !library_dir.is_dir() {
+        return (
+            Err(SyncError::Local(format!("library directory does not exist: {}", library_dir.display()))),
+            false,
+        );
+    }
+    if let Err(e) = settings.validate() {
+        return (Err(SyncError::ConfigInvalid(e)), false);
+    }
     crate::writers::flush(library_dir);
     crate::table::sqlite::checkpoint_wal_dir(library_dir);
 
-    let mut bstate = load_backend_state(state_root, library_dir, &profile.id);
+    let mut bstate = match try_load_backend_state(state_root, library_dir, &profile.id) {
+        Ok(s) => s,
+        Err(e) => return (Err(SyncError::Local(e)), false),
+    };
     let cur_fp = profile_target_fingerprint(profile);
+    let enc_sig = encryption_signature(&settings.encryption);
     let mut target_changed = false;
     if let Some(ref prev_fp) = bstate.target_fingerprint && prev_fp != &cur_fp {
         bstate.files.clear();
         bstate.offloaded_history.clear();
+        bstate.remote_cursor = None;
+        clear_remote_delta_cache(state_root, &profile.id);
         target_changed = true;
     }
     let prev_state = bstate.files.clone();
     let mut offloaded_history = bstate.offloaded_history.clone();
     let sync_underscore = settings.sync_underscore_items;
+    let allow_remote_writes = !matches!(
+        settings.direction,
+        SyncDirection::IncrementalPullOnly | SyncDirection::IncrementalPullAndDelete
+    );
     let record_err = |bstate: &mut BackendState, e: SyncError, save_progress: bool| -> SyncError {
+        if matches!(e, SyncError::EncryptionMismatch(_)) {
+            bstate.last_error = Some(e.to_string());
+            bstate.last_error_at = Some(crate::time::now());
+            let _ = save_backend_state(state_root, &profile.id, bstate);
+            return e;
+        }
         bstate.target_fingerprint = Some(cur_fp.clone());
         if matches!(e, SyncError::Cancelled) {
             if save_progress {
@@ -2015,6 +2818,12 @@ fn sync_profile_with_backend_unlocked(
         e
     };
 
+    let p2_tmp_dir = state_root.join("tmp");
+    let sqlite_snapshots = match prepare_sqlite_snapshots(library_dir, &p2_tmp_dir, sync_underscore, cancel) {
+        Ok(s) => s,
+        Err(e) => return (Err(record_err(&mut bstate, e, false)), false),
+    };
+
     let mut next_files: BTreeMap<String, SyncedFile> = prev_state
         .iter()
         .filter(|(k, _)| is_syncable_rel_with(k, sync_underscore))
@@ -2024,7 +2833,7 @@ fn sync_profile_with_backend_unlocked(
     let mut outcome = SyncOutcome::default();
     let mut missing_etag_uploads: Vec<(String, String, u64, u64, Option<u64>)> = Vec::new();
     let mut prefetched_remote: HashMap<String, (TempFileGuard, String, u64)> = HashMap::new();
-    let p2_tmp_dir = state_root.join("tmp");
+    let mut updated_delta_cursor: Option<String> = None;
 
     let download_to_temp = |rel: &str, tmp_dir: &Path| -> Result<(TempFileGuard, String, u64), SyncError> {
         let tmp = TempFileGuard::in_dir(tmp_dir, "dl").map_err(SyncError::Local)?;
@@ -2073,7 +2882,8 @@ fn sync_profile_with_backend_unlocked(
                            write_primary: Option<&[u8]>,
                            outcome: &mut SyncOutcome,
                            next_files: &mut BTreeMap<String, SyncedFile>,
-                           missing: &mut Vec<(String, String, u64, u64, Option<u64>)>|
+                           missing: &mut Vec<(String, String, u64, u64, Option<u64>)>,
+                           state_dirty: &mut bool|
      -> Result<(), SyncError> {
         let crel = write_conflict_copy(library_dir, rel, remote_bytes).map_err(SyncError::Local)?;
         let cmtime = rel_to_path(library_dir, &crel)
@@ -2091,7 +2901,13 @@ fn sync_profile_with_backend_unlocked(
         };
         outcome.summary.conflicts += 1;
         outcome.local_mutated = true;
-        let conflict_uploaded = match upload_bytes_timed(backend, &crel, remote_bytes, cmtime, settings.accurate_mtime) {
+        let restore_prev = |next_files: &mut BTreeMap<String, SyncedFile>| {
+            match prev_state.get(rel) {
+                Some(p) => { next_files.insert(rel.to_string(), p.clone()); }
+                None => { next_files.remove(rel); }
+            }
+        };
+        match upload_bytes_timed(backend, &crel, remote_bytes, cmtime, settings.accurate_mtime) {
             Ok(etag) => {
                 outcome.summary.uploaded += 1;
                 outcome.remote_mutated = true;
@@ -2106,49 +2922,36 @@ fn sync_profile_with_backend_unlocked(
                     next_files,
                     missing,
                 );
-                true
+                *state_dirty = true;
             }
             Err(e) => {
-                if matches!(classify_backend_error(e), SyncError::Cancelled) {
-                    return Err(SyncError::Cancelled);
-                }
-                false
+                restore_prev(next_files);
+                return Err(classify_backend_error(e));
             }
-        };
-        let restore_prev = |next_files: &mut BTreeMap<String, SyncedFile>| {
-            match prev_state.get(rel) {
-                Some(p) => { next_files.insert(rel.to_string(), p.clone()); }
-                None => { next_files.remove(rel); }
-            }
-        };
-        if conflict_uploaded {
-            match upload_bytes_timed(backend, rel, &primary_bytes, primary_mtime, settings.accurate_mtime) {
-                Ok(etag) => {
-                    outcome.summary.uploaded += 1;
-                    outcome.remote_mutated = true;
-                    save_base(state_root, rel, &primary_sha, &primary_bytes);
-                    record_upload(
-                        rel.to_string(),
-                        primary_sha,
-                        primary_bytes.len() as u64,
-                        primary_mtime,
-                        Some(primary_mtime),
-                        etag,
-                        next_files,
-                        missing,
-                    );
-                }
-                Err(e) => {
-                    restore_prev(next_files);
-                    if matches!(classify_backend_error(e), SyncError::Cancelled) {
-                        return Err(SyncError::Cancelled);
-                    }
-                }
-            }
-        } else {
-            restore_prev(next_files);
         }
-        Ok(())
+        match upload_bytes_timed(backend, rel, &primary_bytes, primary_mtime, settings.accurate_mtime) {
+            Ok(etag) => {
+                outcome.summary.uploaded += 1;
+                outcome.remote_mutated = true;
+                save_base(state_root, rel, &primary_sha, &primary_bytes);
+                record_upload(
+                    rel.to_string(),
+                    primary_sha,
+                    primary_bytes.len() as u64,
+                    primary_mtime,
+                    Some(primary_mtime),
+                    etag,
+                    next_files,
+                    missing,
+                );
+                *state_dirty = true;
+                Ok(())
+            }
+            Err(e) => {
+                restore_prev(next_files);
+                Err(classify_backend_error(e))
+            }
+        }
     };
 
     let resolve_conflict = |rel: &str,
@@ -2162,7 +2965,8 @@ fn sync_profile_with_backend_unlocked(
                             prev: Option<&SyncedFile>,
                             outcome: &mut SyncOutcome,
                             next_files: &mut BTreeMap<String, SyncedFile>,
-                            missing: &mut Vec<(String, String, u64, u64, Option<u64>)>|
+                            missing: &mut Vec<(String, String, u64, u64, Option<u64>)>,
+                            state_dirty: &mut bool|
      -> Result<(), SyncError> {
         if remote_sha == local_sha {
             outcome.summary.unchanged += 1;
@@ -2202,7 +3006,7 @@ fn sync_profile_with_backend_unlocked(
         let is_vault_manifest = rel == crate::doc_crypto::FOLDER_MANIFEST_FILE
             || rel.ends_with(&format!("/{}", crate::doc_crypto::FOLDER_MANIFEST_FILE));
         if is_vault_manifest {
-            return apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing);
+            return apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing, state_dirty);
         }
         match settings.conflict {
             ConflictStrategy::SmartMerge => {
@@ -2249,22 +3053,22 @@ fn sync_profile_with_backend_unlocked(
                         }
                         FileMerge::Conflicts { merged, regions, .. } => {
                             let write_primary = (!regions.is_empty()).then_some(merged.as_slice());
-                            apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, write_primary, outcome, next_files, missing)
+                            apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, write_primary, outcome, next_files, missing, state_dirty)
                         }
                     }
                 } else {
-                    apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing)
+                    apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing, state_dirty)
                 }
             }
             ConflictStrategy::KeepBoth => {
-                apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing)
+                apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing, state_dirty)
             }
             ConflictStrategy::KeepNewer => {
                 let rm = resolve_remote_mtime(backend, rel, r, settings.accurate_mtime);
                 match rm {
                     Some(rt) if rt > local_mtime => pull_remote_win(Some(rt), outcome, next_files),
                     Some(rt) if local_mtime > rt => push_local_win(outcome, next_files, missing),
-                    _ => apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing),
+                    _ => apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing, state_dirty),
                 }
             }
             ConflictStrategy::KeepLarger => {
@@ -2277,7 +3081,7 @@ fn sync_profile_with_backend_unlocked(
                     match rm {
                         Some(rt) if rt > local_mtime => pull_remote_win(rm, outcome, next_files),
                         Some(rt) if local_mtime > rt => push_local_win(outcome, next_files, missing),
-                        _ => apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing),
+                        _ => apply_keep_both(rel, local_sha, local_mtime, local_bytes, r, remote_bytes, remote_sha, None, outcome, next_files, missing, state_dirty),
                     }
                 }
             }
@@ -2298,7 +3102,8 @@ fn sync_profile_with_backend_unlocked(
                                  remote_size: u64,
                                  outcome: &mut SyncOutcome,
                                  next_files: &mut BTreeMap<String, SyncedFile>,
-                                 missing: &mut Vec<(String, String, u64, u64, Option<u64>)>|
+                                 missing: &mut Vec<(String, String, u64, u64, Option<u64>)>,
+                                 state_dirty: &mut bool|
      -> Result<(), SyncError> {
         let crel = write_conflict_copy_from_temp(library_dir, rel, remote_tmp, remote_sha, remote_size)
             .map_err(SyncError::Local)?;
@@ -2306,7 +3111,13 @@ fn sync_profile_with_backend_unlocked(
         let cmtime = crate::vfs::modified_ms(&cpath).unwrap_or_else(crate::time::now_ms);
         outcome.summary.conflicts += 1;
         outcome.local_mutated = true;
-        let conflict_uploaded = match upload_file_timed(backend, &crel, &cpath, cmtime, settings.accurate_mtime) {
+        let restore_prev = |next_files: &mut BTreeMap<String, SyncedFile>| {
+            match prev_state.get(rel) {
+                Some(p) => { next_files.insert(rel.to_string(), p.clone()); }
+                None => { next_files.remove(rel); }
+            }
+        };
+        match upload_file_timed(backend, &crel, &cpath, cmtime, settings.accurate_mtime) {
             Ok(etag) => {
                 outcome.summary.uploaded += 1;
                 outcome.remote_mutated = true;
@@ -2321,49 +3132,36 @@ fn sync_profile_with_backend_unlocked(
                     next_files,
                     missing,
                 );
-                true
+                *state_dirty = true;
             }
             Err(e) => {
-                if matches!(classify_backend_error(e), SyncError::Cancelled) {
-                    return Err(SyncError::Cancelled);
-                }
-                false
+                restore_prev(next_files);
+                return Err(classify_backend_error(e));
             }
-        };
-        let restore_prev = |next_files: &mut BTreeMap<String, SyncedFile>| {
-            match prev_state.get(rel) {
-                Some(p) => { next_files.insert(rel.to_string(), p.clone()); }
-                None => { next_files.remove(rel); }
-            }
-        };
-        if conflict_uploaded {
-            match upload_file_timed(backend, rel, local_path, local_mtime, settings.accurate_mtime) {
-                Ok(etag) => {
-                    outcome.summary.uploaded += 1;
-                    outcome.remote_mutated = true;
-                    save_base_from_file(state_root, rel, local_sha, local_path, local_size);
-                    record_upload(
-                        rel.to_string(),
-                        local_sha.to_string(),
-                        local_size,
-                        local_mtime,
-                        Some(local_mtime),
-                        etag,
-                        next_files,
-                        missing,
-                    );
-                }
-                Err(e) => {
-                    restore_prev(next_files);
-                    if matches!(classify_backend_error(e), SyncError::Cancelled) {
-                        return Err(SyncError::Cancelled);
-                    }
-                }
-            }
-        } else {
-            restore_prev(next_files);
         }
-        Ok(())
+        match upload_file_timed(backend, rel, local_path, local_mtime, settings.accurate_mtime) {
+            Ok(etag) => {
+                outcome.summary.uploaded += 1;
+                outcome.remote_mutated = true;
+                save_base_from_file(state_root, rel, local_sha, local_path, local_size);
+                record_upload(
+                    rel.to_string(),
+                    local_sha.to_string(),
+                    local_size,
+                    local_mtime,
+                    Some(local_mtime),
+                    etag,
+                    next_files,
+                    missing,
+                );
+                *state_dirty = true;
+                Ok(())
+            }
+            Err(e) => {
+                restore_prev(next_files);
+                Err(classify_backend_error(e))
+            }
+        }
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -2379,7 +3177,8 @@ fn sync_profile_with_backend_unlocked(
                                   prev: Option<&SyncedFile>,
                                   outcome: &mut SyncOutcome,
                                   next_files: &mut BTreeMap<String, SyncedFile>,
-                                  missing: &mut Vec<(String, String, u64, u64, Option<u64>)>|
+                                  missing: &mut Vec<(String, String, u64, u64, Option<u64>)>,
+                                  state_dirty: &mut bool|
      -> Result<(), SyncError> {
         if remote_sha == local_sha {
             outcome.summary.unchanged += 1;
@@ -2417,6 +3216,7 @@ fn sync_profile_with_backend_unlocked(
                 outcome,
                 next_files,
                 missing,
+                state_dirty,
             );
         }
         let push_local_win = |outcome: &mut SyncOutcome, next_files: &mut BTreeMap<String, SyncedFile>, missing: &mut Vec<(String, String, u64, u64, Option<u64>)>| -> Result<(), SyncError> {
@@ -2443,18 +3243,18 @@ fn sync_profile_with_backend_unlocked(
             Ok(())
         };
         if is_vault_manifest {
-            return apply_keep_both_files(rel, local_path, local_sha, local_size, local_mtime, r, remote_tmp, remote_sha, remote_size, outcome, next_files, missing);
+            return apply_keep_both_files(rel, local_path, local_sha, local_size, local_mtime, r, remote_tmp, remote_sha, remote_size, outcome, next_files, missing, state_dirty);
         }
         match settings.conflict {
             ConflictStrategy::SmartMerge | ConflictStrategy::KeepBoth => {
-                apply_keep_both_files(rel, local_path, local_sha, local_size, local_mtime, r, remote_tmp, remote_sha, remote_size, outcome, next_files, missing)
+                apply_keep_both_files(rel, local_path, local_sha, local_size, local_mtime, r, remote_tmp, remote_sha, remote_size, outcome, next_files, missing, state_dirty)
             }
             ConflictStrategy::KeepNewer => {
                 let rm = resolve_remote_mtime(backend, rel, r, settings.accurate_mtime);
                 match rm {
                     Some(rt) if rt > local_mtime => pull_remote_win(remote_tmp, Some(rt), outcome, next_files),
                     Some(rt) if local_mtime > rt => push_local_win(outcome, next_files, missing),
-                    _ => apply_keep_both_files(rel, local_path, local_sha, local_size, local_mtime, r, remote_tmp, remote_sha, remote_size, outcome, next_files, missing),
+                    _ => apply_keep_both_files(rel, local_path, local_sha, local_size, local_mtime, r, remote_tmp, remote_sha, remote_size, outcome, next_files, missing, state_dirty),
                 }
             }
             ConflictStrategy::KeepLarger => {
@@ -2467,7 +3267,7 @@ fn sync_profile_with_backend_unlocked(
                     match rm {
                         Some(rt) if rt > local_mtime => pull_remote_win(remote_tmp, rm, outcome, next_files),
                         Some(rt) if local_mtime > rt => push_local_win(outcome, next_files, missing),
-                        _ => apply_keep_both_files(rel, local_path, local_sha, local_size, local_mtime, r, remote_tmp, remote_sha, remote_size, outcome, next_files, missing),
+                        _ => apply_keep_both_files(rel, local_path, local_sha, local_size, local_mtime, r, remote_tmp, remote_sha, remote_size, outcome, next_files, missing, state_dirty),
                     }
                 }
             }
@@ -2493,11 +3293,32 @@ fn sync_profile_with_backend_unlocked(
         }
     };
 
+    let resolve_pull_only_mid_sync_conflict = |rel: &str,
+                                               remote_tmp: TempFileGuard,
+                                               remote_sha: &str,
+                                               remote_size: u64,
+                                               outcome: &mut SyncOutcome,
+                                               next_files: &mut BTreeMap<String, SyncedFile>,
+                                               state_dirty: &mut bool|
+     -> Result<(), SyncError> {
+        let _ = write_conflict_copy_from_temp(library_dir, rel, remote_tmp, remote_sha, remote_size)
+            .map_err(SyncError::Local)?;
+        outcome.summary.conflicts += 1;
+        outcome.local_mutated = true;
+        match prev_state.get(rel) {
+            Some(p) => { next_files.insert(rel.to_string(), p.clone()); }
+            None => { next_files.remove(rel); }
+        }
+        *state_dirty = true;
+        Ok(())
+    };
+
     #[allow(clippy::too_many_arguments)]
     let execute_single_op = |op: &PlannedOp,
                              local: Option<&LocalEntry>,
                              remote: Option<&RemoteObject>,
                              prev: Option<&SyncedFile>,
+                             placeholders: &BTreeSet<String>,
                              outcome: &mut SyncOutcome,
                              next_files: &mut BTreeMap<String, SyncedFile>,
                              offloaded_history: &mut BTreeSet<String>,
@@ -2509,7 +3330,11 @@ fn sync_profile_with_backend_unlocked(
         let rel = &op.rel;
         match op.kind {
             SyncOpKind::Skip => {
-                if local.is_none() && remote.is_none() && next_files.remove(rel).is_some() {
+                if local.is_none()
+                    && remote.is_none()
+                    && !placeholders.contains(rel)
+                    && next_files.remove(rel).is_some()
+                {
                     *state_dirty = true;
                 }
                 outcome.skipped += 1;
@@ -2526,32 +3351,83 @@ fn sync_profile_with_backend_unlocked(
                     });
                 }
             }
-            SyncOpKind::Upload { .. } => {
+            SyncOpKind::Upload { overwrite } => {
                 let Some(l) = local else { return Ok(()) };
-                let path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
-                let Some((actual_sha, actual_size)) = sha256_file_cancellable(&path, cancel)? else {
+                let live_path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
+                let read_path = sqlite_snapshots.get(rel).map(|g| g.path()).unwrap_or(live_path.as_path());
+                let Some((actual_sha, actual_size)) = sha256_file_cancellable(read_path, cancel)? else {
                     outcome.skipped += 1;
                     return Ok(());
                 };
-                let actual_mtime = crate::vfs::modified_ms(&path).unwrap_or(l.mtime_ms);
-                let etag = upload_file_timed(backend, rel, &path, actual_mtime, settings.accurate_mtime)
-                    .map_err(classify_backend_error)?;
-                save_base_from_file(state_root, rel, &actual_sha, &path, actual_size);
-                outcome.summary.uploaded += 1;
-                outcome.remote_mutated = true;
-                record_upload(
-                    rel.clone(),
-                    actual_sha,
-                    actual_size,
-                    actual_mtime,
-                    settings.accurate_mtime.then_some(actual_mtime),
-                    etag,
-                    next_files,
-                    missing_etag_uploads,
-                );
-                offloaded_history.remove(rel);
-                *state_dirty = true;
-                *mutated_since_ckpt += 1;
+                let actual_mtime = crate::vfs::modified_ms(&live_path).unwrap_or(l.mtime_ms);
+                let expected_etag = if overwrite && settings.direction == SyncDirection::Bidirectional {
+                    remote.map(|r| r.etag.as_str()).filter(|e| !e.is_empty() && !is_weak_size_only_etag(e))
+                } else {
+                    None
+                };
+                match upload_file_timed_if_match(backend, rel, read_path, actual_mtime, settings.accurate_mtime, expected_etag) {
+                    Ok(etag) => {
+                        save_base_from_file(state_root, rel, &actual_sha, read_path, actual_size);
+                        outcome.summary.uploaded += 1;
+                        outcome.remote_mutated = true;
+                        record_upload(
+                            rel.clone(),
+                            actual_sha,
+                            actual_size,
+                            actual_mtime,
+                            settings.accurate_mtime.then_some(actual_mtime),
+                            etag,
+                            next_files,
+                            missing_etag_uploads,
+                        );
+                        offloaded_history.remove(rel);
+                        *state_dirty = true;
+                        *mutated_since_ckpt += 1;
+                    }
+                    Err(e) if expected_etag.is_some() && is_precondition_failed_error(&e) => {
+                        let tmp_dir = live_path.parent().unwrap_or(library_dir);
+                        let (remote_tmp, remote_sha, remote_size) = download_to_temp(rel, tmp_dir)?;
+                        let fresh_rmtime = backend.head_mtime(rel).ok().flatten();
+                        let fresh_r = RemoteObject {
+                            key: rel.clone(),
+                            etag: String::new(),
+                            size: remote_size,
+                            mtime_ms: fresh_rmtime,
+                        };
+                        resolve_conflict_files(
+                            rel,
+                            read_path,
+                            &actual_sha,
+                            actual_size,
+                            actual_mtime,
+                            &fresh_r,
+                            remote_tmp,
+                            &remote_sha,
+                            remote_size,
+                            prev,
+                            outcome,
+                            next_files,
+                            missing_etag_uploads,
+                            state_dirty,
+                        )?;
+                        if let Some(entry) = next_files.get(rel).cloned()
+                            && (entry.remote_etag.is_empty() || is_weak_size_only_etag(&entry.remote_etag))
+                            && !missing_etag_uploads.iter().any(|(k, ..)| k == rel)
+                        {
+                            missing_etag_uploads.push((
+                                rel.clone(),
+                                entry.local_sha256,
+                                entry.local_size,
+                                entry.local_mtime_ms,
+                                entry.remote_mtime_ms,
+                            ));
+                        }
+                        offloaded_history.remove(rel);
+                        *state_dirty = true;
+                        *mutated_since_ckpt += 1;
+                    }
+                    Err(e) => return Err(classify_backend_error(e)),
+                }
             }
             SyncOpKind::Download { overwrite } => {
                 let Some(r) = remote else { return Ok(()) };
@@ -2580,22 +3456,35 @@ fn sync_profile_with_backend_unlocked(
                     }
                     let edited_mid_sync = local.is_none_or(|l| disk_sha != l.sha256);
                     if edited_mid_sync {
-                        let disk_mtime = crate::vfs::modified_ms(&path).unwrap_or_else(crate::time::now_ms);
-                        resolve_conflict_files(
-                            rel,
-                            &path,
-                            &disk_sha,
-                            disk_size,
-                            disk_mtime,
-                            r,
-                            remote_tmp,
-                            &remote_sha,
-                            remote_size,
-                            prev,
-                            outcome,
-                            next_files,
-                            missing_etag_uploads,
-                        )?;
+                        if !allow_remote_writes {
+                            resolve_pull_only_mid_sync_conflict(
+                                rel,
+                                remote_tmp,
+                                &remote_sha,
+                                remote_size,
+                                outcome,
+                                next_files,
+                                state_dirty,
+                            )?;
+                        } else {
+                            let disk_mtime = crate::vfs::modified_ms(&path).unwrap_or_else(crate::time::now_ms);
+                            resolve_conflict_files(
+                                rel,
+                                &path,
+                                &disk_sha,
+                                disk_size,
+                                disk_mtime,
+                                r,
+                                remote_tmp,
+                                &remote_sha,
+                                remote_size,
+                                prev,
+                                outcome,
+                                next_files,
+                                missing_etag_uploads,
+                                state_dirty,
+                            )?;
+                        }
                         offloaded_history.remove(rel);
                         *state_dirty = true;
                         *mutated_since_ckpt += 1;
@@ -2641,30 +3530,63 @@ fn sync_profile_with_backend_unlocked(
                 *mutated_since_ckpt += 1;
             }
             SyncOpKind::DeleteRemote => {
-                backend.delete_object(rel).map_err(classify_backend_error)?;
-                outcome.summary.deleted_remote += 1;
-                outcome.remote_mutated = true;
-                next_files.remove(rel);
-                *state_dirty = true;
-                *mutated_since_ckpt += 1;
+                let expected_etag = if settings.direction == SyncDirection::Bidirectional {
+                    remote.map(|r| r.etag.as_str()).filter(|e| !e.is_empty() && !is_weak_size_only_etag(e))
+                } else {
+                    None
+                };
+                match backend.delete_object_if_match(rel, expected_etag) {
+                    Ok(()) => {
+                        outcome.summary.deleted_remote += 1;
+                        outcome.remote_mutated = true;
+                        next_files.remove(rel);
+                        *state_dirty = true;
+                        *mutated_since_ckpt += 1;
+                    }
+                    Err(e) if expected_etag.is_some() && is_precondition_failed_error(&e) => {
+                        let path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
+                        let tmp_dir = path.parent().unwrap_or(library_dir);
+                        let (remote_tmp, remote_sha, remote_size) = download_to_temp(rel, tmp_dir)?;
+                        let rmtime = backend.head_mtime(rel).ok().flatten();
+                        let lmtime = commit_temp_file_timed(library_dir, rel, remote_tmp, rmtime, settings.accurate_mtime)
+                            .map_err(SyncError::Local)?;
+                        save_base_from_file(state_root, rel, &remote_sha, &path, remote_size);
+                        outcome.summary.downloaded += 1;
+                        outcome.local_mutated = true;
+                        record_upload(
+                            rel.clone(),
+                            remote_sha,
+                            remote_size,
+                            lmtime,
+                            rmtime,
+                            None,
+                            next_files,
+                            missing_etag_uploads,
+                        );
+                        *state_dirty = true;
+                        *mutated_since_ckpt += 1;
+                    }
+                    Err(e) => return Err(classify_backend_error(e)),
+                }
             }
             SyncOpKind::Conflict => {
                 let (Some(l), Some(r)) = (local, remote) else { return Ok(()) };
-                let path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
-                let Some((actual_local_sha, actual_local_size)) = sha256_file_cancellable(&path, cancel)? else {
+                let live_path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
+                let read_path = sqlite_snapshots.get(rel).map(|g| g.path()).unwrap_or(live_path.as_path());
+                let Some((actual_local_sha, actual_local_size)) = sha256_file_cancellable(read_path, cancel)? else {
                     outcome.skipped += 1;
                     return Ok(());
                 };
-                let actual_local_mtime = crate::vfs::modified_ms(&path).unwrap_or(l.mtime_ms);
+                let actual_local_mtime = crate::vfs::modified_ms(&live_path).unwrap_or(l.mtime_ms);
                 let is_vault_manifest = rel == crate::doc_crypto::FOLDER_MANIFEST_FILE
                     || rel.ends_with(&format!("/{}", crate::doc_crypto::FOLDER_MANIFEST_FILE));
                 if !prefetched_remote.contains_key(rel)
                     && !is_vault_manifest
                     && settings.conflict == ConflictStrategy::KeepLocal
                 {
-                    if backend.remote_content_matches_file(r, &path, actual_local_size, &actual_local_sha) == Some(true) {
+                    if backend.remote_content_matches_file(r, read_path, actual_local_size, &actual_local_sha) == Some(true) {
                         outcome.summary.unchanged += 1;
-                        save_base_from_file(state_root, rel, &actual_local_sha, &path, actual_local_size);
+                        save_base_from_file(state_root, rel, &actual_local_sha, read_path, actual_local_size);
                         next_files.insert(rel.clone(), SyncedFile {
                             local_sha256: actual_local_sha,
                             remote_etag: r.etag.clone(),
@@ -2677,9 +3599,9 @@ fn sync_profile_with_backend_unlocked(
                         *mutated_since_ckpt += 1;
                         return Ok(());
                     }
-                    let etag = upload_file_timed(backend, rel, &path, actual_local_mtime, settings.accurate_mtime)
+                    let etag = upload_file_timed(backend, rel, read_path, actual_local_mtime, settings.accurate_mtime)
                         .map_err(classify_backend_error)?;
-                    save_base_from_file(state_root, rel, &actual_local_sha, &path, actual_local_size);
+                    save_base_from_file(state_root, rel, &actual_local_sha, read_path, actual_local_size);
                     outcome.summary.uploaded += 1;
                     outcome.remote_mutated = true;
                     record_upload(
@@ -2697,14 +3619,14 @@ fn sync_profile_with_backend_unlocked(
                     *mutated_since_ckpt += 1;
                     return Ok(());
                 }
-                let tmp_dir = path.parent().unwrap_or(library_dir);
+                let tmp_dir = live_path.parent().unwrap_or(library_dir);
                 let (remote_tmp, remote_sha, remote_size) = match prefetched_remote.remove(rel) {
                     Some(v) => v,
                     None => download_to_temp(rel, tmp_dir)?,
                 };
                 resolve_conflict_files(
                     rel,
-                    &path,
+                    read_path,
                     &actual_local_sha,
                     actual_local_size,
                     actual_local_mtime,
@@ -2716,6 +3638,7 @@ fn sync_profile_with_backend_unlocked(
                     outcome,
                     next_files,
                     missing_etag_uploads,
+                    state_dirty,
                 )?;
                 offloaded_history.remove(rel);
                 *state_dirty = true;
@@ -2725,14 +3648,701 @@ fn sync_profile_with_backend_unlocked(
         Ok(())
     };
 
-    let streaming_mode = backend.supports_shallow_dir_listing();
-    let loop_res: Result<(), SyncError> = if streaming_mode {
+    struct WorkItem {
+        op: PlannedOp,
+        local: Option<LocalEntry>,
+        remote: Option<RemoteObject>,
+        prefetched: Option<(TempFileGuard, String, u64)>,
+    }
+
+    enum FollowUpKind {
+        Conflict,
+        MidSyncDownload,
+        Redownload,
+    }
+
+    enum WorkerDone {
+        Uploaded { rel: String, sha: String, size: u64, mtime_ms: u64, etag: Option<String> },
+        Downloaded { rel: String, sha: String, size: u64, lmtime: u64, remote_etag: String, remote_mtime: Option<u64> },
+        UnchangedAfterDownload { rel: String, sha: String, size: u64, lmtime: u64, remote_etag: String, remote_mtime: Option<u64> },
+        DeletedRemote { rel: String },
+        Skipped,
+        FollowUp {
+            kind: FollowUpKind,
+            op: PlannedOp,
+            local: Option<LocalEntry>,
+            remote: Option<RemoteObject>,
+            prefetched: Option<(TempFileGuard, String, u64)>,
+        },
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    let execute_batch = |items: Vec<(PlannedOp, Option<LocalEntry>, Option<RemoteObject>)>,
+                         placeholders: &BTreeSet<String>,
+                         total_for_progress: usize,
+                         done_work: &mut usize,
+                         outcome: &mut SyncOutcome,
+                         next_files: &mut BTreeMap<String, SyncedFile>,
+                         offloaded_history: &mut BTreeSet<String>,
+                         missing_etag_uploads: &mut Vec<(String, String, u64, u64, Option<u64>)>,
+                         prefetched_remote: &mut HashMap<String, (TempFileGuard, String, u64)>,
+                         state_dirty: &mut bool,
+                         mutated_since_ckpt: &mut usize,
+                         last_ckpt: &mut Instant|
+     -> Result<(), SyncError> {
+        let mut parallel_items: Vec<WorkItem> = Vec::new();
+        let mut serial_items: Vec<(PlannedOp, Option<LocalEntry>, Option<RemoteObject>)> = Vec::new();
+
+        for (op, local, remote) in items {
+            check_cancelled(cancel)?;
+            match op.kind {
+                SyncOpKind::Unchanged | SyncOpKind::Skip => {
+                    execute_single_op(
+                        &op,
+                        local.as_ref(),
+                        remote.as_ref(),
+                        prev_state.get(&op.rel),
+                        placeholders,
+                        outcome,
+                        next_files,
+                        offloaded_history,
+                        missing_etag_uploads,
+                        prefetched_remote,
+                        state_dirty,
+                        mutated_since_ckpt,
+                    )?;
+                }
+                SyncOpKind::Upload { .. } | SyncOpKind::Download { .. } | SyncOpKind::DeleteRemote => {
+                    let pref = prefetched_remote.remove(&op.rel);
+                    parallel_items.push(WorkItem { op, local, remote, prefetched: pref });
+                }
+                SyncOpKind::Conflict | SyncOpKind::DeleteLocal => {
+                    serial_items.push((op, local, remote));
+                }
+            }
+        }
+
+        if parallel_items.len() <= 1 {
+            for item in parallel_items {
+                check_cancelled(cancel)?;
+                if let Some(p) = item.prefetched {
+                    prefetched_remote.insert(item.op.rel.clone(), p);
+                }
+                execute_single_op(
+                    &item.op,
+                    item.local.as_ref(),
+                    item.remote.as_ref(),
+                    prev_state.get(&item.op.rel),
+                    placeholders,
+                    outcome,
+                    next_files,
+                    offloaded_history,
+                    missing_etag_uploads,
+                    prefetched_remote,
+                    state_dirty,
+                    mutated_since_ckpt,
+                )?;
+                *done_work += 1;
+                emit_progress(*done_work, total_for_progress.max(*done_work));
+                if *state_dirty && (*mutated_since_ckpt >= 5 || last_ckpt.elapsed() >= Duration::from_secs(2)) {
+                    checkpoint_state(next_files, offloaded_history);
+                    *mutated_since_ckpt = 0;
+                    *last_ckpt = Instant::now();
+                }
+            }
+        } else {
+            let workers = parallel_items.len().min(SYNC_CONCURRENCY);
+            let queue_items: Mutex<Vec<Option<WorkItem>>> = Mutex::new(parallel_items.into_iter().map(Some).collect());
+            let next_idx = AtomicUsize::new(0);
+            let total_parallel = queue_items.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let stop_workers = AtomicBool::new(false);
+            let cancel_arc = current_http_cancel();
+            struct SharedExec<'a> {
+                outcome: &'a mut SyncOutcome,
+                next_files: &'a mut BTreeMap<String, SyncedFile>,
+                offloaded_history: &'a mut BTreeSet<String>,
+                missing_etag_uploads: &'a mut Vec<(String, String, u64, u64, Option<u64>)>,
+                state_dirty: &'a mut bool,
+                mutated_since_ckpt: &'a mut usize,
+                last_ckpt: &'a mut Instant,
+                done_work: &'a mut usize,
+                follow_up: Vec<(FollowUpKind, PlannedOp, Option<LocalEntry>, Option<RemoteObject>, Option<(TempFileGuard, String, u64)>)>,
+                first_err: Option<SyncError>,
+            }
+            let shared = Mutex::new(SharedExec {
+                outcome,
+                next_files,
+                offloaded_history,
+                missing_etag_uploads,
+                state_dirty,
+                mutated_since_ckpt,
+                last_ckpt,
+                done_work,
+                follow_up: Vec::new(),
+                first_err: None,
+            });
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let cancel_clone = cancel_arc.clone();
+                    let queue_items = &queue_items;
+                    let next_idx = &next_idx;
+                    let stop_workers = &stop_workers;
+                    let shared = &shared;
+                    let sqlite_snapshots = &sqlite_snapshots;
+                    s.spawn(move || {
+                        with_http_cancel(cancel_clone, || {
+                            loop {
+                                if stop_workers.load(Ordering::Relaxed) || check_cancelled(cancel).is_err() {
+                                    break;
+                                }
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= total_parallel {
+                                    break;
+                                }
+                                let Some(item) = queue_items.lock().unwrap_or_else(|e| e.into_inner())[idx].take() else {
+                                    continue;
+                                };
+                                let rel = item.op.rel.clone();
+                                let res: Result<WorkerDone, SyncError> = match item.op.kind {
+                                    SyncOpKind::Upload { overwrite } => {
+                                        (|| -> Result<WorkerDone, SyncError> {
+                                            let Some(ref l) = item.local else { return Ok(WorkerDone::Skipped) };
+                                            let live_path = rel_to_path(library_dir, &rel).map_err(SyncError::Local)?;
+                                            let read_path = sqlite_snapshots.get(&rel).map(|g| g.path()).unwrap_or(live_path.as_path());
+                                            let Some((actual_sha, actual_size)) = sha256_file_cancellable(read_path, cancel)? else {
+                                                return Ok(WorkerDone::Skipped);
+                                            };
+                                            let actual_mtime = crate::vfs::modified_ms(&live_path).unwrap_or(l.mtime_ms);
+                                            let expected_etag = if overwrite && settings.direction == SyncDirection::Bidirectional {
+                                                item.remote.as_ref().map(|r| r.etag.as_str()).filter(|e| !e.is_empty() && !is_weak_size_only_etag(e))
+                                            } else {
+                                                None
+                                            };
+                                            check_cancelled(cancel)?;
+                                            match upload_file_timed_if_match(backend, &rel, read_path, actual_mtime, settings.accurate_mtime, expected_etag) {
+                                                Ok(etag) => {
+                                                    save_base_from_file(state_root, &rel, &actual_sha, read_path, actual_size);
+                                                    Ok(WorkerDone::Uploaded { rel, sha: actual_sha, size: actual_size, mtime_ms: actual_mtime, etag })
+                                                }
+                                                Err(e) if expected_etag.is_some() && is_precondition_failed_error(&e) => {
+                                                    Ok(WorkerDone::FollowUp {
+                                                        kind: FollowUpKind::Conflict,
+                                                        op: item.op,
+                                                        local: item.local,
+                                                        remote: item.remote,
+                                                        prefetched: None,
+                                                    })
+                                                }
+                                                Err(e) => Err(classify_backend_error(e)),
+                                            }
+                                        })()
+                                    }
+                                    SyncOpKind::Download { overwrite } => {
+                                        (|| -> Result<WorkerDone, SyncError> {
+                                            let Some(ref r) = item.remote else { return Ok(WorkerDone::Skipped) };
+                                            let path = rel_to_path(library_dir, &rel).map_err(SyncError::Local)?;
+                                            let tmp_dir = path.parent().unwrap_or(library_dir);
+                                            check_cancelled(cancel)?;
+                                            let (remote_tmp, remote_sha, remote_size) = match item.prefetched {
+                                                Some(v) => v,
+                                                None => download_to_temp(&rel, tmp_dir)?,
+                                            };
+                                            if let Some((disk_sha, disk_size)) = sha256_file_cancellable(&path, cancel)? {
+                                                if disk_sha == remote_sha {
+                                                    let disk_mtime = crate::vfs::modified_ms(&path).unwrap_or_else(|| item.local.as_ref().map_or(0, |l| l.mtime_ms));
+                                                    save_base_from_file(state_root, &rel, &remote_sha, &path, disk_size);
+                                                    return Ok(WorkerDone::UnchangedAfterDownload {
+                                                        rel,
+                                                        sha: remote_sha,
+                                                        size: disk_size,
+                                                        lmtime: disk_mtime,
+                                                        remote_etag: r.etag.clone(),
+                                                        remote_mtime: r.mtime_ms,
+                                                    });
+                                                }
+                                                let edited_mid_sync = item.local.as_ref().is_none_or(|l| disk_sha != l.sha256);
+                                                if edited_mid_sync {
+                                                    return Ok(WorkerDone::FollowUp {
+                                                        kind: FollowUpKind::MidSyncDownload,
+                                                        op: item.op,
+                                                        local: item.local,
+                                                        remote: item.remote,
+                                                        prefetched: Some((remote_tmp, remote_sha, remote_size)),
+                                                    });
+                                                }
+                                                if overwrite {
+                                                    snapshot_before_overwrite_file(library_dir, &rel, &path);
+                                                }
+                                            }
+                                            check_cancelled(cancel)?;
+                                            let lmtime = commit_temp_file_timed(library_dir, &rel, remote_tmp, r.mtime_ms, settings.accurate_mtime)
+                                                .map_err(SyncError::Local)?;
+                                            save_base_from_file(state_root, &rel, &remote_sha, &path, remote_size);
+                                            Ok(WorkerDone::Downloaded {
+                                                rel,
+                                                sha: remote_sha,
+                                                size: remote_size,
+                                                lmtime,
+                                                remote_etag: r.etag.clone(),
+                                                remote_mtime: r.mtime_ms,
+                                            })
+                                        })()
+                                    }
+                                    SyncOpKind::DeleteRemote => {
+                                        (|| -> Result<WorkerDone, SyncError> {
+                                            let expected_etag = if settings.direction == SyncDirection::Bidirectional {
+                                                item.remote.as_ref().map(|r| r.etag.as_str()).filter(|e| !e.is_empty() && !is_weak_size_only_etag(e))
+                                            } else {
+                                                None
+                                            };
+                                            check_cancelled(cancel)?;
+                                            match backend.delete_object_if_match(&rel, expected_etag) {
+                                                Ok(()) => Ok(WorkerDone::DeletedRemote { rel }),
+                                                Err(e) if expected_etag.is_some() && is_precondition_failed_error(&e) => {
+                                                    Ok(WorkerDone::FollowUp {
+                                                        kind: FollowUpKind::Redownload,
+                                                        op: item.op,
+                                                        local: item.local,
+                                                        remote: item.remote,
+                                                        prefetched: None,
+                                                    })
+                                                }
+                                                Err(e) => Err(classify_backend_error(e)),
+                                            }
+                                        })()
+                                    }
+                                    _ => Ok(WorkerDone::Skipped),
+                                };
+                                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let sh = &mut *sh;
+                                match res {
+                                    Ok(WorkerDone::Uploaded { rel, sha, size, mtime_ms, etag }) => {
+                                        sh.outcome.summary.uploaded += 1;
+                                        sh.outcome.remote_mutated = true;
+                                        record_upload(
+                                            rel.clone(),
+                                            sha,
+                                            size,
+                                            mtime_ms,
+                                            settings.accurate_mtime.then_some(mtime_ms),
+                                            etag,
+                                            sh.next_files,
+                                            sh.missing_etag_uploads,
+                                        );
+                                        sh.offloaded_history.remove(&rel);
+                                        *sh.state_dirty = true;
+                                        *sh.mutated_since_ckpt += 1;
+                                        *sh.done_work += 1;
+                                        emit_progress(*sh.done_work, total_for_progress.max(*sh.done_work));
+                                    }
+                                    Ok(WorkerDone::Downloaded { rel, sha, size, lmtime, remote_etag, remote_mtime }) => {
+                                        sh.outcome.summary.downloaded += 1;
+                                        sh.outcome.local_mutated = true;
+                                        sh.next_files.insert(rel.clone(), SyncedFile {
+                                            local_sha256: sha,
+                                            remote_etag,
+                                            local_size: size,
+                                            local_mtime_ms: lmtime,
+                                            remote_mtime_ms: remote_mtime,
+                                        });
+                                        sh.offloaded_history.remove(&rel);
+                                        *sh.state_dirty = true;
+                                        *sh.mutated_since_ckpt += 1;
+                                        *sh.done_work += 1;
+                                        emit_progress(*sh.done_work, total_for_progress.max(*sh.done_work));
+                                    }
+                                    Ok(WorkerDone::UnchangedAfterDownload { rel, sha, size, lmtime, remote_etag, remote_mtime }) => {
+                                        sh.outcome.summary.unchanged += 1;
+                                        sh.next_files.insert(rel.clone(), SyncedFile {
+                                            local_sha256: sha,
+                                            remote_etag,
+                                            local_size: size,
+                                            local_mtime_ms: lmtime,
+                                            remote_mtime_ms: remote_mtime,
+                                        });
+                                        sh.offloaded_history.remove(&rel);
+                                        *sh.state_dirty = true;
+                                        *sh.mutated_since_ckpt += 1;
+                                        *sh.done_work += 1;
+                                        emit_progress(*sh.done_work, total_for_progress.max(*sh.done_work));
+                                    }
+                                    Ok(WorkerDone::DeletedRemote { rel }) => {
+                                        sh.outcome.summary.deleted_remote += 1;
+                                        sh.outcome.remote_mutated = true;
+                                        sh.next_files.remove(&rel);
+                                        *sh.state_dirty = true;
+                                        *sh.mutated_since_ckpt += 1;
+                                        *sh.done_work += 1;
+                                        emit_progress(*sh.done_work, total_for_progress.max(*sh.done_work));
+                                    }
+                                    Ok(WorkerDone::Skipped) => {
+                                        sh.outcome.skipped += 1;
+                                        *sh.done_work += 1;
+                                        emit_progress(*sh.done_work, total_for_progress.max(*sh.done_work));
+                                    }
+                                    Ok(WorkerDone::FollowUp { kind, op, local, remote, prefetched }) => {
+                                        sh.follow_up.push((kind, op, local, remote, prefetched));
+                                    }
+                                    Err(e) => {
+                                        stop_workers.store(true, Ordering::Relaxed);
+                                        if sh.first_err.is_none() {
+                                            sh.first_err = Some(e);
+                                        }
+                                    }
+                                }
+                                if *sh.state_dirty && (*sh.mutated_since_ckpt >= 5 || sh.last_ckpt.elapsed() >= Duration::from_secs(2)) {
+                                    checkpoint_state(sh.next_files, sh.offloaded_history);
+                                    *sh.mutated_since_ckpt = 0;
+                                    *sh.last_ckpt = Instant::now();
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+            let sh = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = sh.first_err {
+                return Err(e);
+            }
+            check_cancelled(cancel)?;
+            for (kind, op, local, remote, pref) in sh.follow_up {
+                match kind {
+                    FollowUpKind::Conflict => {
+                        let rel = &op.rel;
+                        let live_path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
+                        let read_path = sqlite_snapshots.get(rel).map(|g| g.path()).unwrap_or(live_path.as_path());
+                        if let Some((actual_sha, actual_size)) = sha256_file_cancellable(read_path, cancel)? {
+                            let actual_mtime = crate::vfs::modified_ms(&live_path)
+                                .unwrap_or_else(|| local.as_ref().map_or(0, |l| l.mtime_ms));
+                            let tmp_dir = live_path.parent().unwrap_or(library_dir);
+                            let (remote_tmp, remote_sha, remote_size) = download_to_temp(rel, tmp_dir)?;
+                            let fresh_rmtime = backend.head_mtime(rel).ok().flatten();
+                            let fresh_r = RemoteObject {
+                                key: rel.clone(),
+                                etag: String::new(),
+                                size: remote_size,
+                                mtime_ms: fresh_rmtime,
+                            };
+                            resolve_conflict_files(
+                                rel,
+                                read_path,
+                                &actual_sha,
+                                actual_size,
+                                actual_mtime,
+                                &fresh_r,
+                                remote_tmp,
+                                &remote_sha,
+                                remote_size,
+                                prev_state.get(rel),
+                                outcome,
+                                next_files,
+                                missing_etag_uploads,
+                                state_dirty,
+                            )?;
+                            if let Some(entry) = next_files.get(rel).cloned()
+                                && (entry.remote_etag.is_empty() || is_weak_size_only_etag(&entry.remote_etag))
+                                && !missing_etag_uploads.iter().any(|(k, ..)| k == rel)
+                            {
+                                missing_etag_uploads.push((
+                                    rel.clone(),
+                                    entry.local_sha256,
+                                    entry.local_size,
+                                    entry.local_mtime_ms,
+                                    entry.remote_mtime_ms,
+                                ));
+                            }
+                            offloaded_history.remove(rel);
+                            *state_dirty = true;
+                            *mutated_since_ckpt += 1;
+                        } else {
+                            outcome.skipped += 1;
+                        }
+                        *done_work += 1;
+                        emit_progress(*done_work, total_for_progress.max(*done_work));
+                        if *state_dirty && (*mutated_since_ckpt >= 5 || last_ckpt.elapsed() >= Duration::from_secs(2)) {
+                            checkpoint_state(next_files, offloaded_history);
+                            *mutated_since_ckpt = 0;
+                            *last_ckpt = Instant::now();
+                        }
+                    }
+                    FollowUpKind::MidSyncDownload => {
+                        if let Some(p) = pref {
+                            prefetched_remote.insert(op.rel.clone(), p);
+                        }
+                        serial_items.push((op, local, remote));
+                    }
+                    FollowUpKind::Redownload => {
+                        let rel = &op.rel;
+                        let path = rel_to_path(library_dir, rel).map_err(SyncError::Local)?;
+                        let tmp_dir = path.parent().unwrap_or(library_dir);
+                        let (remote_tmp, remote_sha, remote_size) = download_to_temp(rel, tmp_dir)?;
+                        let rmtime = backend.head_mtime(rel).ok().flatten();
+                        let lmtime = commit_temp_file_timed(library_dir, rel, remote_tmp, rmtime, settings.accurate_mtime)
+                            .map_err(SyncError::Local)?;
+                        save_base_from_file(state_root, rel, &remote_sha, &path, remote_size);
+                        outcome.summary.downloaded += 1;
+                        outcome.local_mutated = true;
+                        record_upload(
+                            rel.clone(),
+                            remote_sha,
+                            remote_size,
+                            lmtime,
+                            rmtime,
+                            None,
+                            next_files,
+                            missing_etag_uploads,
+                        );
+                        *state_dirty = true;
+                        *mutated_since_ckpt += 1;
+                        *done_work += 1;
+                        emit_progress(*done_work, total_for_progress.max(*done_work));
+                    }
+                }
+            }
+        }
+
+        for (op, local, remote) in serial_items {
+            check_cancelled(cancel)?;
+            let is_work = !matches!(op.kind, SyncOpKind::Unchanged | SyncOpKind::Skip);
+            execute_single_op(
+                &op,
+                local.as_ref(),
+                remote.as_ref(),
+                prev_state.get(&op.rel),
+                placeholders,
+                outcome,
+                next_files,
+                offloaded_history,
+                missing_etag_uploads,
+                prefetched_remote,
+                state_dirty,
+                mutated_since_ckpt,
+            )?;
+            if is_work {
+                *done_work += 1;
+                emit_progress(*done_work, total_for_progress.max(*done_work));
+            }
+            if *state_dirty && (*mutated_since_ckpt >= 5 || last_ckpt.elapsed() >= Duration::from_secs(2)) {
+                checkpoint_state(next_files, offloaded_history);
+                *mutated_since_ckpt = 0;
+                *last_ckpt = Instant::now();
+            }
+        }
+        Ok(())
+    };
+
+    let reconcile_weak_size_etags = |ops: &mut [PlannedOp],
+                                     local_map: &BTreeMap<String, LocalEntry>,
+                                     remote_map: &BTreeMap<String, RemoteObject>,
+                                     prefetched_remote: &mut HashMap<String, (TempFileGuard, String, u64)>|
+     -> Result<(), SyncError> {
+        let mut prefetch_budget_used: u64 = prefetched_remote.values().map(|(_, _, sz)| *sz).sum();
+        for op in ops.iter_mut() {
+            check_cancelled(cancel)?;
+            if matches!(op.kind, SyncOpKind::Skip) || is_immutable_object_rel(&op.rel) {
+                continue;
+            }
+            let (Some(r), Some(p)) = (remote_map.get(&op.rel), prev_state.get(&op.rel)) else {
+                continue;
+            };
+            if !is_weak_size_only_etag(&r.etag) && !is_weak_size_only_etag(&p.remote_etag) {
+                continue;
+            }
+            let (tmp, remote_sha, remote_size) = download_to_temp(&op.rel, &p2_tmp_dir)?;
+            let remote_unchanged = remote_sha == p.local_sha256;
+            let local = local_map.get(&op.rel);
+            if remote_unchanged {
+                let lc = local.is_some_and(|l| l.sha256 != p.local_sha256);
+                match settings.direction {
+                    SyncDirection::Bidirectional => {
+                        op.kind = match local {
+                            Some(_) if !lc => SyncOpKind::Unchanged,
+                            Some(_) => SyncOpKind::Upload { overwrite: true },
+                            None => SyncOpKind::DeleteRemote,
+                        };
+                    }
+                    SyncDirection::IncrementalPushOnly => {
+                        op.kind = match local {
+                            Some(_) if !lc => SyncOpKind::Unchanged,
+                            Some(_) => SyncOpKind::Upload { overwrite: true },
+                            None => SyncOpKind::Skip,
+                        };
+                    }
+                    SyncDirection::IncrementalPushAndDelete => {
+                        op.kind = match local {
+                            Some(_) if !lc => SyncOpKind::Unchanged,
+                            Some(_) => SyncOpKind::Upload { overwrite: true },
+                            None => SyncOpKind::DeleteRemote,
+                        };
+                    }
+                    SyncDirection::IncrementalPullOnly | SyncDirection::IncrementalPullAndDelete => {
+                        if local.is_some() && !lc {
+                            op.kind = SyncOpKind::Unchanged;
+                        } else if local.is_some()
+                            && prefetch_budget_used.saturating_add(remote_size) <= MAX_PHASE2_PREFETCH_BUDGET_BYTES
+                        {
+                            prefetch_budget_used = prefetch_budget_used.saturating_add(remote_size);
+                            prefetched_remote.insert(op.rel.clone(), (tmp, remote_sha, remote_size));
+                        }
+                    }
+                }
+            } else if let Some(l) = local && l.sha256 == remote_sha {
+                op.kind = SyncOpKind::Unchanged;
+            } else if matches!(op.kind, SyncOpKind::Download { .. } | SyncOpKind::Conflict)
+                && prefetch_budget_used.saturating_add(remote_size) <= MAX_PHASE2_PREFETCH_BUDGET_BYTES
+            {
+                prefetch_budget_used = prefetch_budget_used.saturating_add(remote_size);
+                prefetched_remote.insert(op.rel.clone(), (tmp, remote_sha, remote_size));
+            }
+        }
+        Ok(())
+    };
+
+    let existing_delta_cache = load_remote_delta_cache(state_root, &profile.id)
+        .filter(|c| c.target_fingerprint == cur_fp && c.encryption_sig == enc_sig);
+    let mut preloaded_remote: Option<BTreeMap<String, RemoteObject>> = None;
+    let mut delta_unsupported_flag = existing_delta_cache.as_ref().is_some_and(|c| c.delta_unsupported);
+
+    let delta_attempt: Result<(), SyncError> = (|| {
+        if !backend.supports_delta_sync() || delta_unsupported_flag {
+            return Ok(());
+        }
+        if let Some(mut cache) = existing_delta_cache.clone()
+            && let Some(cursor) = cache.cursor.clone()
+        {
+            match backend.list_changes(Some(&cursor)).map_err(classify_backend_error)? {
+                DeltaListing::Changes { changes, cursor: next_cursor } => {
+                    let saw_crypt = apply_delta_changes(&mut cache.entries, changes, backend.case_insensitive_paths());
+                    check_plaintext_vs_encrypted_remote(settings, saw_crypt)?;
+                    cache.cursor = Some(next_cursor.clone());
+                    save_remote_delta_cache(state_root, &profile.id, &cache);
+                    updated_delta_cursor = Some(next_cursor);
+                    preloaded_remote = Some(
+                        cache
+                            .entries
+                            .into_iter()
+                            .filter(|(k, _)| is_syncable_rel_with(k, sync_underscore))
+                            .collect(),
+                    );
+                    return Ok(());
+                }
+                DeltaListing::Full { objects, cursor: next_cursor } => {
+                    let has_crypt = objects.iter().any(|o| o.key.trim_start_matches('/') == CRYPT_HEADER_KEY);
+                    check_plaintext_vs_encrypted_remote(settings, has_crypt)?;
+                    let mut raw_entries = BTreeMap::new();
+                    for obj in objects {
+                        let key = obj.key.trim_start_matches('/').to_string();
+                        if key.is_empty() || key == CRYPT_HEADER_KEY { continue; }
+                        let mut etag = normalize_etag(&obj.etag);
+                        if etag.is_empty() { etag = format!("sz:{}", obj.size); }
+                        raw_entries.insert(key.clone(), RemoteObject { key, etag, size: obj.size, mtime_ms: obj.mtime_ms });
+                    }
+                    let new_cache = RemoteDeltaCache {
+                        version: REMOTE_DELTA_CACHE_VERSION,
+                        target_fingerprint: cur_fp.clone(),
+                        encryption_sig: enc_sig.clone(),
+                        cursor: Some(next_cursor.clone()),
+                        delta_unsupported: false,
+                        entries: raw_entries.clone(),
+                    };
+                    save_remote_delta_cache(state_root, &profile.id, &new_cache);
+                    updated_delta_cursor = Some(next_cursor);
+                    preloaded_remote = Some(
+                        raw_entries
+                            .into_iter()
+                            .filter(|(k, _)| is_syncable_rel_with(k, sync_underscore))
+                            .collect(),
+                    );
+                    return Ok(());
+                }
+                DeltaListing::Reset => {
+                    clear_remote_delta_cache(state_root, &profile.id);
+                }
+                DeltaListing::Unsupported => {
+                    clear_remote_delta_cache(state_root, &profile.id);
+                    return Ok(());
+                }
+                DeltaListing::UnsupportedPermanent => {
+                    delta_unsupported_flag = true;
+                    let new_cache = RemoteDeltaCache {
+                        version: REMOTE_DELTA_CACHE_VERSION,
+                        target_fingerprint: cur_fp.clone(),
+                        encryption_sig: enc_sig.clone(),
+                        cursor: None,
+                        delta_unsupported: true,
+                        entries: BTreeMap::new(),
+                    };
+                    save_remote_delta_cache(state_root, &profile.id, &new_cache);
+                    return Ok(());
+                }
+            }
+        }
+        if backend.uses_snapshot_delta_init() {
+            return Ok(());
+        }
+        match backend.list_changes(None).map_err(classify_backend_error)? {
+            DeltaListing::Full { objects, cursor: next_cursor } => {
+                let has_crypt = objects.iter().any(|o| o.key.trim_start_matches('/') == CRYPT_HEADER_KEY);
+                check_plaintext_vs_encrypted_remote(settings, has_crypt)?;
+                let mut raw_entries = BTreeMap::new();
+                for obj in objects {
+                    let key = obj.key.trim_start_matches('/').to_string();
+                    if key.is_empty() || key == CRYPT_HEADER_KEY { continue; }
+                    let mut etag = normalize_etag(&obj.etag);
+                    if etag.is_empty() { etag = format!("sz:{}", obj.size); }
+                    raw_entries.insert(key.clone(), RemoteObject { key, etag, size: obj.size, mtime_ms: obj.mtime_ms });
+                }
+                let new_cache = RemoteDeltaCache {
+                    version: REMOTE_DELTA_CACHE_VERSION,
+                    target_fingerprint: cur_fp.clone(),
+                    encryption_sig: enc_sig.clone(),
+                    cursor: Some(next_cursor.clone()),
+                    delta_unsupported: false,
+                    entries: raw_entries.clone(),
+                };
+                save_remote_delta_cache(state_root, &profile.id, &new_cache);
+                updated_delta_cursor = Some(next_cursor);
+                preloaded_remote = Some(
+                    raw_entries
+                        .into_iter()
+                        .filter(|(k, _)| is_syncable_rel_with(k, sync_underscore))
+                        .collect(),
+                );
+            }
+            DeltaListing::UnsupportedPermanent => {
+                delta_unsupported_flag = true;
+                let new_cache = RemoteDeltaCache {
+                    version: REMOTE_DELTA_CACHE_VERSION,
+                    target_fingerprint: cur_fp.clone(),
+                    encryption_sig: enc_sig.clone(),
+                    cursor: None,
+                    delta_unsupported: true,
+                    entries: BTreeMap::new(),
+                };
+                save_remote_delta_cache(state_root, &profile.id, &new_cache);
+            }
+            DeltaListing::Unsupported | DeltaListing::Changes { .. } | DeltaListing::Reset => {}
+        }
+        Ok(())
+    })();
+
+    let streaming_mode = preloaded_remote.is_none() && backend.supports_shallow_dir_listing();
+    let loop_res: Result<(), SyncError> = if let Err(e) = delta_attempt {
+        Err(e)
+    } else if streaming_mode {
         (|| -> Result<(), SyncError> {
+            let snapshot_token = if backend.supports_delta_sync() && !delta_unsupported_flag {
+                backend.begin_delta_snapshot().ok().flatten()
+            } else {
+                None
+            };
+            let mut snapshot_entries: BTreeMap<String, RemoteObject> = BTreeMap::new();
             let now_ms = crate::time::now_ms();
             let tree_meta = scan_local_tree_meta(
                 library_dir,
                 &prev_state,
                 &offloaded_history,
+                &sqlite_snapshots,
                 settings.direction,
                 sync_underscore,
                 cancel,
@@ -2776,7 +4386,7 @@ fn sync_profile_with_backend_unlocked(
             let max_remote_affected = tree_meta.max_remote_deletes.saturating_add(tree_meta.max_remote_overwrites);
             let remote_overwrite_can_eager = |remote_seen: usize| -> bool {
                 protect_disabled
-                    || (settings.direction != SyncDirection::IncrementalPushAndDelete
+                    || (settings.direction == SyncDirection::Bidirectional
                         && (max_remote_affected < PROTECT_MIN_AFFECTED
                             || (remote_seen >= PROTECT_MIN_TOTAL
                                 && max_remote_affected.saturating_mul(100) / remote_seen
@@ -2796,11 +4406,23 @@ fn sync_profile_with_backend_unlocked(
 
             while let Some(first) = queue.pop_first() {
                 check_cancelled(cancel)?;
+                let first_tier = first.0;
+                let first_depth = first.2;
                 let mut batch_dirs = vec![first.3];
                 if batch_dirs[0].starts_with(&obj_bucket_prefix) {
                     while batch_dirs.len() < 20
                         && let Some(peek) = queue.first()
                         && peek.3.starts_with(&obj_bucket_prefix)
+                    {
+                        let next = queue.pop_first().unwrap();
+                        batch_dirs.push(next.3);
+                    }
+                } else if !batch_dirs[0].is_empty() {
+                    while batch_dirs.len() < SYNC_CONCURRENCY
+                        && let Some(peek) = queue.first()
+                        && peek.0 == first_tier
+                        && peek.2 == first_depth
+                        && !peek.3.starts_with(&obj_bucket_prefix)
                     {
                         let next = queue.pop_first().unwrap();
                         batch_dirs.push(next.3);
@@ -2831,6 +4453,10 @@ fn sync_profile_with_backend_unlocked(
                 for dir in batch_dirs {
                     check_cancelled(cancel)?;
                     let listing = listed_map.remove(&dir).unwrap_or_default();
+                    if dir.is_empty() {
+                        let has_crypt = listing.files.iter().any(|o| o.key.trim_start_matches('/') == CRYPT_HEADER_KEY);
+                        check_plaintext_vs_encrypted_remote(settings, has_crypt)?;
+                    }
                     if !listing.dir_exists {
                         remote_absent_dirs.insert(dir.clone());
                     }
@@ -2852,12 +4478,17 @@ fn sync_profile_with_backend_unlocked(
                     let mut dir_remote: BTreeMap<String, RemoteObject> = BTreeMap::new();
                     for obj in listing.files {
                         let key = obj.key.trim_start_matches('/').to_string();
-                        if !is_syncable_rel_with(&key, sync_underscore) { continue; }
+                        if key == CRYPT_HEADER_KEY || key.is_empty() { continue; }
                         let mut etag = normalize_etag(&obj.etag);
                         if etag.is_empty() {
                             etag = format!("sz:{}", obj.size);
                         }
-                        dir_remote.insert(key.clone(), RemoteObject { key, etag, size: obj.size, mtime_ms: obj.mtime_ms });
+                        let norm = RemoteObject { key: key.clone(), etag, size: obj.size, mtime_ms: obj.mtime_ms };
+                        if snapshot_token.is_some() {
+                            snapshot_entries.insert(key.clone(), norm.clone());
+                        }
+                        if !is_syncable_rel_with(&key, sync_underscore) { continue; }
+                        dir_remote.insert(key, norm);
                     }
                     total_remote_count += dir_remote.len();
 
@@ -2865,6 +4496,7 @@ fn sync_profile_with_backend_unlocked(
                         library_dir,
                         tree_meta.files_by_dir.get(&dir),
                         &prev_state,
+                        &sqlite_snapshots,
                         now_ms,
                         cancel,
                     )?;
@@ -2886,43 +4518,48 @@ fn sync_profile_with_backend_unlocked(
                         }
                     }
 
-                    let mut dir_plan = plan_sync_with_options(
+                    let mut dir_plan = plan_sync_full(
                         &dir_local,
                         &dir_remote,
                         &dir_prev,
                         settings.direction,
                         settings.prefer_remote_history,
                         &offloaded_history,
+                        &tree_meta.placeholders,
                     );
+
+                    reconcile_weak_size_etags(&mut dir_plan.ops, &dir_local, &dir_remote, &mut prefetched_remote)?;
 
                     for op in &mut dir_plan.ops {
                         check_cancelled(cancel)?;
                         let candidate = matches!(op.kind, SyncOpKind::Conflict)
                             || (matches!(op.kind, SyncOpKind::Download { overwrite: true })
-                                && prev_state.get(&op.rel).is_some_and(|p| p.remote_etag.starts_with("sz:")));
+                                && prev_state.get(&op.rel).is_some_and(|p| is_weak_size_only_etag(&p.remote_etag)));
                         if !candidate { continue; }
                         let (Some(_), Some(r)) = (dir_local.get(&op.rel), dir_remote.get(&op.rel)) else { continue };
-                        if let Ok(path) = rel_to_path(library_dir, &op.rel)
-                            && let Some((actual_sha, actual_size)) = sha256_file_cancellable(&path, cancel)?
-                            && backend.remote_content_matches_file(r, &path, actual_size, &actual_sha) == Some(true)
-                        {
-                            op.kind = SyncOpKind::Unchanged;
-                            let actual_mtime = crate::vfs::modified_ms(&path)
-                                .unwrap_or_else(|| dir_local[&op.rel].mtime_ms);
-                            dir_local.insert(op.rel.clone(), LocalEntry {
-                                sha256: actual_sha.clone(),
-                                size: actual_size,
-                                mtime_ms: actual_mtime,
-                            });
-                            next_files.insert(op.rel.clone(), SyncedFile {
-                                local_sha256: actual_sha.clone(),
-                                remote_etag: r.etag.clone(),
-                                local_size: actual_size,
-                                local_mtime_ms: actual_mtime,
-                                remote_mtime_ms: r.mtime_ms.or_else(|| prev_state.get(&op.rel).and_then(|p| p.remote_mtime_ms)),
-                            });
-                            save_base_from_file(state_root, &op.rel, &actual_sha, &path, actual_size);
-                            state_dirty = true;
+                        if let Ok(live_path) = rel_to_path(library_dir, &op.rel) {
+                            let read_path = sqlite_snapshots.get(&op.rel).map(|g| g.path()).unwrap_or(live_path.as_path());
+                            if let Some((actual_sha, actual_size)) = sha256_file_cancellable(read_path, cancel)?
+                                && backend.remote_content_matches_file(r, read_path, actual_size, &actual_sha) == Some(true)
+                            {
+                                op.kind = SyncOpKind::Unchanged;
+                                let actual_mtime = crate::vfs::modified_ms(&live_path)
+                                    .unwrap_or_else(|| dir_local[&op.rel].mtime_ms);
+                                dir_local.insert(op.rel.clone(), LocalEntry {
+                                    sha256: actual_sha.clone(),
+                                    size: actual_size,
+                                    mtime_ms: actual_mtime,
+                                });
+                                next_files.insert(op.rel.clone(), SyncedFile {
+                                    local_sha256: actual_sha.clone(),
+                                    remote_etag: r.etag.clone(),
+                                    local_size: actual_size,
+                                    local_mtime_ms: actual_mtime,
+                                    remote_mtime_ms: r.mtime_ms.or_else(|| prev_state.get(&op.rel).and_then(|p| p.remote_mtime_ms)),
+                                });
+                                save_base_from_file(state_root, &op.rel, &actual_sha, read_path, actual_size);
+                                state_dirty = true;
+                            }
                         }
                     }
 
@@ -2939,6 +4576,7 @@ fn sync_profile_with_backend_unlocked(
                         emit_progress(done_work, reported_total);
                     }
 
+                    let mut immediate_items = Vec::new();
                     for op in dir_plan.ops {
                         check_cancelled(cancel)?;
                         let is_immediate = match op.kind {
@@ -2961,32 +4599,41 @@ fn sync_profile_with_backend_unlocked(
                         if matches!(op.kind, SyncOpKind::Upload { overwrite: true } | SyncOpKind::Download { overwrite: true }) {
                             eager_guarded_ops.push(op.clone());
                         }
-                        let is_work = !matches!(op.kind, SyncOpKind::Unchanged | SyncOpKind::Skip);
-                        execute_single_op(
-                            &op,
-                            dir_local.get(&op.rel),
-                            dir_remote.get(&op.rel),
-                            prev_state.get(&op.rel),
-                            &mut outcome,
-                            &mut next_files,
-                            &mut offloaded_history,
-                            &mut missing_etag_uploads,
-                            &mut prefetched_remote,
-                            &mut state_dirty,
-                            &mut mutated_since_ckpt,
-                        )?;
-                        if is_work {
-                            done_work += 1;
-                            let cur_total = (discovered_work + remaining_est_work).max(done_work);
-                            emit_progress(done_work, cur_total);
-                        }
-                        if state_dirty && (mutated_since_ckpt >= 5 || last_ckpt.elapsed() >= Duration::from_secs(2)) {
-                            checkpoint_state(&next_files, &offloaded_history);
-                            mutated_since_ckpt = 0;
-                            last_ckpt = Instant::now();
-                        }
+                        let loc = dir_local.get(&op.rel).cloned();
+                        let rem = dir_remote.get(&op.rel).cloned();
+                        immediate_items.push((op, loc, rem));
                     }
+                    let cur_total = (discovered_work + remaining_est_work).max(done_work);
+                    execute_batch(
+                        immediate_items,
+                        &tree_meta.placeholders,
+                        cur_total,
+                        &mut done_work,
+                        &mut outcome,
+                        &mut next_files,
+                        &mut offloaded_history,
+                        &mut missing_etag_uploads,
+                        &mut prefetched_remote,
+                        &mut state_dirty,
+                        &mut mutated_since_ckpt,
+                        &mut last_ckpt,
+                    )?;
                 }
+            }
+
+            if let Some(tok) = snapshot_token
+                && let Ok(Some(final_cursor)) = backend.finish_delta_snapshot(&tok)
+            {
+                let new_cache = RemoteDeltaCache {
+                    version: REMOTE_DELTA_CACHE_VERSION,
+                    target_fingerprint: cur_fp.clone(),
+                    encryption_sig: enc_sig.clone(),
+                    cursor: Some(final_cursor.clone()),
+                    delta_unsupported: false,
+                    entries: snapshot_entries,
+                };
+                save_remote_delta_cache(state_root, &profile.id, &new_cache);
+                updated_delta_cursor = Some(final_cursor);
             }
 
             if !deferred_ops.is_empty() {
@@ -3002,81 +4649,109 @@ fn sync_profile_with_backend_unlocked(
                     }
                 };
                 if check_protect_threshold(&build_check_plan(&deferred_ops), settings.protect_modify_percentage, override_protect).is_err() {
-                    for d in &mut deferred_ops {
+                    let mut prefetch_budget_used = 0u64;
+                    let mut verified_indices: HashSet<usize> = HashSet::new();
+                    for idx in 0..deferred_ops.len() {
                         check_cancelled(cancel)?;
-                        let phase2_candidate = (d.op.kind == SyncOpKind::Conflict && !prev_state.contains_key(&d.op.rel))
-                            || (matches!(d.op.kind, SyncOpKind::Download { overwrite: true })
-                                && prev_state.get(&d.op.rel).is_some_and(|p| p.remote_etag.starts_with("sz:")));
+                        let phase2_candidate = (deferred_ops[idx].op.kind == SyncOpKind::Conflict
+                            && !prev_state.contains_key(&deferred_ops[idx].op.rel))
+                            || (matches!(deferred_ops[idx].op.kind, SyncOpKind::Download { overwrite: true })
+                                && prev_state.get(&deferred_ops[idx].op.rel).is_some_and(|p| is_weak_size_only_etag(&p.remote_etag)));
                         if !phase2_candidate {
                             continue;
                         }
-                        let (Some(l), Some(r)) = (d.local.as_ref(), d.remote.as_ref()) else { continue };
-                        if !backend.remote_size_compatible(r, l.size)
-                            || l.size > MAX_PHASE2_VERIFY_BYTES
-                            || r.size > MAX_PHASE2_VERIFY_BYTES
-                        {
+                        let (Some(l), Some(r)) = (deferred_ops[idx].local.as_ref(), deferred_ops[idx].remote.as_ref()) else { continue };
+                        if !backend.remote_size_compatible(r, l.size) {
                             continue;
                         }
-                        let (remote_tmp, remote_sha, remote_size) = download_to_temp(&d.op.rel, &p2_tmp_dir)?;
-                        let disk_info = rel_to_path(library_dir, &d.op.rel)
+                        let rel = deferred_ops[idx].op.rel.clone();
+                        let r_clone = r.clone();
+                        let l_clone = l.clone();
+                        let (remote_tmp, remote_sha, remote_size) = match prefetched_remote.remove(&rel) {
+                            Some(v) => v,
+                            None => download_to_temp(&rel, &p2_tmp_dir)?,
+                        };
+                        let disk_info = rel_to_path(library_dir, &rel)
                             .ok()
-                            .and_then(|p| {
-                                let (sha, sz) = sha256_file(&p).ok()?;
-                                let m = crate::vfs::modified_ms(&p).unwrap_or(l.mtime_ms);
+                            .and_then(|live_p| {
+                                let read_p = sqlite_snapshots.get(&rel).map(|g| g.path()).unwrap_or(live_p.as_path());
+                                let (sha, sz) = sha256_file(read_p).ok()?;
+                                let m = crate::vfs::modified_ms(&live_p).unwrap_or(l_clone.mtime_ms);
                                 Some((sha, sz, m))
                             });
                         let (local_sha, local_size, local_mtime) = disk_info
                             .clone()
-                            .unwrap_or_else(|| (l.sha256.clone(), l.size, l.mtime_ms));
+                            .unwrap_or_else(|| (l_clone.sha256.clone(), l_clone.size, l_clone.mtime_ms));
+                        verified_indices.insert(idx);
                         if remote_sha == local_sha {
-                            d.op.kind = SyncOpKind::Unchanged;
+                            deferred_ops[idx].op.kind = SyncOpKind::Unchanged;
                             discovered_work = discovered_work.saturating_sub(1);
                             if let Some((sha, size, mtime_ms)) = disk_info {
-                                d.local = Some(LocalEntry { sha256: sha, size, mtime_ms });
+                                deferred_ops[idx].local = Some(LocalEntry { sha256: sha, size, mtime_ms });
                             }
-                            next_files.insert(d.op.rel.clone(), SyncedFile {
+                            next_files.insert(rel.clone(), SyncedFile {
                                 local_sha256: local_sha,
-                                remote_etag: r.etag.clone(),
+                                remote_etag: r_clone.etag.clone(),
                                 local_size,
                                 local_mtime_ms: local_mtime,
-                                remote_mtime_ms: r.mtime_ms.or_else(|| prev_state.get(&d.op.rel).and_then(|p| p.remote_mtime_ms)),
+                                remote_mtime_ms: r_clone.mtime_ms.or_else(|| prev_state.get(&rel).and_then(|p| p.remote_mtime_ms)),
                             });
-                            save_base_from_file(state_root, &d.op.rel, &remote_sha, remote_tmp.path(), remote_size);
+                            save_base_from_file(state_root, &rel, &remote_sha, remote_tmp.path(), remote_size);
                             state_dirty = true;
                         } else {
-                            prefetched_remote.insert(d.op.rel.clone(), (remote_tmp, remote_sha, remote_size));
+                            if prefetch_budget_used.saturating_add(remote_size) <= MAX_PHASE2_PREFETCH_BUDGET_BYTES {
+                                prefetch_budget_used = prefetch_budget_used.saturating_add(remote_size);
+                                prefetched_remote.insert(rel, (remote_tmp, remote_sha, remote_size));
+                            }
+                            let optimistic_ops: Vec<PlannedOp> = eager_guarded_ops
+                                .iter()
+                                .cloned()
+                                .chain(deferred_ops.iter().enumerate().map(|(j, d)| {
+                                    let is_rem_cand = j > idx
+                                        && !verified_indices.contains(&j)
+                                        && ((d.op.kind == SyncOpKind::Conflict && !prev_state.contains_key(&d.op.rel))
+                                            || (matches!(d.op.kind, SyncOpKind::Download { overwrite: true })
+                                                && prev_state.get(&d.op.rel).is_some_and(|p| is_weak_size_only_etag(&p.remote_etag))))
+                                        && d.local.as_ref().zip(d.remote.as_ref()).is_some_and(|(dl, dr)| backend.remote_size_compatible(dr, dl.size));
+                                    if is_rem_cand {
+                                        PlannedOp { rel: d.op.rel.clone(), kind: SyncOpKind::Unchanged }
+                                    } else {
+                                        d.op.clone()
+                                    }
+                                }))
+                                .collect();
+                            let optimistic = SyncPlan {
+                                ops: optimistic_ops,
+                                local_count: tree_meta.total_files,
+                                remote_count: total_remote_count,
+                                prev_count: prev_state.len(),
+                            };
+                            if check_protect_threshold(&optimistic, settings.protect_modify_percentage, override_protect).is_err() {
+                                break;
+                            }
                         }
                     }
                     check_protect_threshold(&build_check_plan(&deferred_ops), settings.protect_modify_percentage, override_protect)?;
                 }
 
-                for d in &deferred_ops {
-                    check_cancelled(cancel)?;
-                    let is_work = !matches!(d.op.kind, SyncOpKind::Unchanged | SyncOpKind::Skip);
-                    execute_single_op(
-                        &d.op,
-                        d.local.as_ref(),
-                        d.remote.as_ref(),
-                        prev_state.get(&d.op.rel),
-                        &mut outcome,
-                        &mut next_files,
-                        &mut offloaded_history,
-                        &mut missing_etag_uploads,
-                        &mut prefetched_remote,
-                        &mut state_dirty,
-                        &mut mutated_since_ckpt,
-                    )?;
-                    if is_work {
-                        done_work += 1;
-                        let cur_total = discovered_work.max(done_work);
-                        emit_progress(done_work, cur_total);
-                    }
-                    if state_dirty && (mutated_since_ckpt >= 5 || last_ckpt.elapsed() >= Duration::from_secs(2)) {
-                        checkpoint_state(&next_files, &offloaded_history);
-                        mutated_since_ckpt = 0;
-                        last_ckpt = Instant::now();
-                    }
-                }
+                let deferred_batch: Vec<_> = deferred_ops
+                    .into_iter()
+                    .map(|d| (d.op, d.local, d.remote))
+                    .collect();
+                execute_batch(
+                    deferred_batch,
+                    &tree_meta.placeholders,
+                    discovered_work.max(done_work),
+                    &mut done_work,
+                    &mut outcome,
+                    &mut next_files,
+                    &mut offloaded_history,
+                    &mut missing_etag_uploads,
+                    &mut prefetched_remote,
+                    &mut state_dirty,
+                    &mut mutated_since_ckpt,
+                    &mut last_ckpt,
+                )?;
             }
 
             if discovered_work > 0 && done_work < discovered_work {
@@ -3086,110 +4761,183 @@ fn sync_profile_with_backend_unlocked(
         })()
     } else {
         (|| -> Result<(), SyncError> {
-            let mut local_files = scan_local_files_fast(library_dir, &prev_state, sync_underscore)
+            let (mut local_files, placeholders) = scan_local_files_fast(library_dir, &prev_state, &sqlite_snapshots, sync_underscore)
                 .map_err(SyncError::Local)?;
             check_cancelled(cancel)?;
-            let remote_list = backend.list_objects().map_err(classify_backend_error)?;
-            check_cancelled(cancel)?;
-            let mut remote_files: BTreeMap<String, RemoteObject> = BTreeMap::new();
-            for obj in remote_list {
-                let key = obj.key.trim_start_matches('/').to_string();
-                if !is_syncable_rel_with(&key, sync_underscore) { continue; }
-                let mut etag = normalize_etag(&obj.etag);
-                if etag.is_empty() {
-                    etag = format!("sz:{}", obj.size);
+            let mut snapshot_token = None;
+            let remote_files: BTreeMap<String, RemoteObject> = match preloaded_remote {
+                Some(m) => m,
+                None => {
+                    if backend.supports_delta_sync() && !delta_unsupported_flag {
+                        snapshot_token = backend.begin_delta_snapshot().ok().flatten();
+                    }
+                    let remote_list = backend.list_objects().map_err(classify_backend_error)?;
+                    check_cancelled(cancel)?;
+                    let has_crypt = remote_list.iter().any(|o| o.key.trim_start_matches('/') == CRYPT_HEADER_KEY);
+                    check_plaintext_vs_encrypted_remote(settings, has_crypt)?;
+                    let mut all_raw = BTreeMap::new();
+                    let mut map: BTreeMap<String, RemoteObject> = BTreeMap::new();
+                    for obj in remote_list {
+                        let key = obj.key.trim_start_matches('/').to_string();
+                        if key.is_empty() || key == CRYPT_HEADER_KEY { continue; }
+                        let mut etag = normalize_etag(&obj.etag);
+                        if etag.is_empty() {
+                            etag = format!("sz:{}", obj.size);
+                        }
+                        let norm = RemoteObject { key: key.clone(), etag, size: obj.size, mtime_ms: obj.mtime_ms };
+                        if snapshot_token.is_some() {
+                            all_raw.insert(key.clone(), norm.clone());
+                        }
+                        if !is_syncable_rel_with(&key, sync_underscore) { continue; }
+                        map.insert(key, norm);
+                    }
+                    if let Some(tok) = snapshot_token.take()
+                        && let Ok(Some(final_cursor)) = backend.finish_delta_snapshot(&tok)
+                    {
+                        let new_cache = RemoteDeltaCache {
+                            version: REMOTE_DELTA_CACHE_VERSION,
+                            target_fingerprint: cur_fp.clone(),
+                            encryption_sig: enc_sig.clone(),
+                            cursor: Some(final_cursor.clone()),
+                            delta_unsupported: false,
+                            entries: all_raw,
+                        };
+                        save_remote_delta_cache(state_root, &profile.id, &new_cache);
+                        updated_delta_cursor = Some(final_cursor);
+                    }
+                    map
                 }
-                remote_files.insert(key.clone(), RemoteObject { key, etag, size: obj.size, mtime_ms: obj.mtime_ms });
-            }
+            };
             let offloaded_before = offloaded_history.len();
             offloaded_history.retain(|k| remote_files.contains_key(k) && !local_files.contains_key(k));
             if offloaded_history.len() != offloaded_before {
                 state_dirty = true;
             }
 
-            let mut plan = plan_sync_with_options(
+            let mut plan = plan_sync_full(
                 &local_files,
                 &remote_files,
                 &prev_state,
                 settings.direction,
                 settings.prefer_remote_history,
                 &offloaded_history,
+                &placeholders,
             );
             plan.ops.sort_by(|a, b| sync_path_tier(&a.rel).cmp(&sync_path_tier(&b.rel)).then_with(|| a.rel.cmp(&b.rel)));
+
+            reconcile_weak_size_etags(&mut plan.ops, &local_files, &remote_files, &mut prefetched_remote)?;
 
             for op in &mut plan.ops {
                 check_cancelled(cancel)?;
                 let candidate = matches!(op.kind, SyncOpKind::Conflict)
                     || (matches!(op.kind, SyncOpKind::Download { overwrite: true })
-                        && prev_state.get(&op.rel).is_some_and(|p| p.remote_etag.starts_with("sz:")));
+                        && prev_state.get(&op.rel).is_some_and(|p| is_weak_size_only_etag(&p.remote_etag)));
                 if !candidate { continue; }
                 let (Some(_), Some(r)) = (local_files.get(&op.rel), remote_files.get(&op.rel)) else { continue };
-                if let Ok(path) = rel_to_path(library_dir, &op.rel)
-                    && let Some((actual_sha, actual_size)) = sha256_file_cancellable(&path, cancel)?
-                    && backend.remote_content_matches_file(r, &path, actual_size, &actual_sha) == Some(true)
-                {
-                    op.kind = SyncOpKind::Unchanged;
-                    let actual_mtime = crate::vfs::modified_ms(&path).unwrap_or_else(|| local_files[&op.rel].mtime_ms);
-                    local_files.insert(op.rel.clone(), LocalEntry {
-                        sha256: actual_sha.clone(),
-                        size: actual_size,
-                        mtime_ms: actual_mtime,
-                    });
-                    next_files.insert(op.rel.clone(), SyncedFile {
-                        local_sha256: actual_sha.clone(),
-                        remote_etag: r.etag.clone(),
-                        local_size: actual_size,
-                        local_mtime_ms: actual_mtime,
-                        remote_mtime_ms: r.mtime_ms.or_else(|| prev_state.get(&op.rel).and_then(|p| p.remote_mtime_ms)),
-                    });
-                    save_base_from_file(state_root, &op.rel, &actual_sha, &path, actual_size);
-                    state_dirty = true;
+                if let Ok(live_path) = rel_to_path(library_dir, &op.rel) {
+                    let read_path = sqlite_snapshots.get(&op.rel).map(|g| g.path()).unwrap_or(live_path.as_path());
+                    if let Some((actual_sha, actual_size)) = sha256_file_cancellable(read_path, cancel)?
+                        && backend.remote_content_matches_file(r, read_path, actual_size, &actual_sha) == Some(true)
+                    {
+                        op.kind = SyncOpKind::Unchanged;
+                        let actual_mtime = crate::vfs::modified_ms(&live_path).unwrap_or_else(|| local_files[&op.rel].mtime_ms);
+                        local_files.insert(op.rel.clone(), LocalEntry {
+                            sha256: actual_sha.clone(),
+                            size: actual_size,
+                            mtime_ms: actual_mtime,
+                        });
+                        next_files.insert(op.rel.clone(), SyncedFile {
+                            local_sha256: actual_sha.clone(),
+                            remote_etag: r.etag.clone(),
+                            local_size: actual_size,
+                            local_mtime_ms: actual_mtime,
+                            remote_mtime_ms: r.mtime_ms.or_else(|| prev_state.get(&op.rel).and_then(|p| p.remote_mtime_ms)),
+                        });
+                        save_base_from_file(state_root, &op.rel, &actual_sha, read_path, actual_size);
+                        state_dirty = true;
+                    }
                 }
             }
 
             if check_protect_threshold(&plan, settings.protect_modify_percentage, override_protect).is_err() {
-                for op in &mut plan.ops {
+                let mut prefetch_budget_used = 0u64;
+                let mut verified_indices: HashSet<usize> = HashSet::new();
+                for idx in 0..plan.ops.len() {
                     check_cancelled(cancel)?;
-                    let phase2_candidate = (op.kind == SyncOpKind::Conflict && !prev_state.contains_key(&op.rel))
-                        || (matches!(op.kind, SyncOpKind::Download { overwrite: true })
-                            && prev_state.get(&op.rel).is_some_and(|p| p.remote_etag.starts_with("sz:")));
+                    let phase2_candidate = (plan.ops[idx].kind == SyncOpKind::Conflict
+                        && !prev_state.contains_key(&plan.ops[idx].rel))
+                        || (matches!(plan.ops[idx].kind, SyncOpKind::Download { overwrite: true })
+                            && prev_state.get(&plan.ops[idx].rel).is_some_and(|p| is_weak_size_only_etag(&p.remote_etag)));
                     if !phase2_candidate {
                         continue;
                     }
-                    let (Some(l), Some(r)) = (local_files.get(&op.rel).cloned(), remote_files.get(&op.rel)) else { continue };
-                    if !backend.remote_size_compatible(r, l.size)
-                        || l.size > MAX_PHASE2_VERIFY_BYTES
-                        || r.size > MAX_PHASE2_VERIFY_BYTES
-                    {
+                    let rel = plan.ops[idx].rel.clone();
+                    let (Some(l), Some(r)) = (local_files.get(&rel).cloned(), remote_files.get(&rel)) else { continue };
+                    if !backend.remote_size_compatible(r, l.size) {
                         continue;
                     }
-                    let (remote_tmp, remote_sha, remote_size) = download_to_temp(&op.rel, &p2_tmp_dir)?;
-                    let disk_info = rel_to_path(library_dir, &op.rel)
+                    let (remote_tmp, remote_sha, remote_size) = match prefetched_remote.remove(&rel) {
+                        Some(v) => v,
+                        None => download_to_temp(&rel, &p2_tmp_dir)?,
+                    };
+                    let disk_info = rel_to_path(library_dir, &rel)
                         .ok()
-                        .and_then(|p| {
-                            let (sha, sz) = sha256_file(&p).ok()?;
-                            let m = crate::vfs::modified_ms(&p).unwrap_or(l.mtime_ms);
+                        .and_then(|live_p| {
+                            let read_p = sqlite_snapshots.get(&rel).map(|g| g.path()).unwrap_or(live_p.as_path());
+                            let (sha, sz) = sha256_file(read_p).ok()?;
+                            let m = crate::vfs::modified_ms(&live_p).unwrap_or(l.mtime_ms);
                             Some((sha, sz, m))
                         });
                     let (local_sha, local_size, local_mtime) = disk_info
                         .clone()
                         .unwrap_or_else(|| (l.sha256.clone(), l.size, l.mtime_ms));
+                    verified_indices.insert(idx);
                     if remote_sha == local_sha {
-                        op.kind = SyncOpKind::Unchanged;
+                        plan.ops[idx].kind = SyncOpKind::Unchanged;
                         if let Some((sha, size, mtime_ms)) = disk_info {
-                            local_files.insert(op.rel.clone(), LocalEntry { sha256: sha, size, mtime_ms });
+                            local_files.insert(rel.clone(), LocalEntry { sha256: sha, size, mtime_ms });
                         }
-                        next_files.insert(op.rel.clone(), SyncedFile {
+                        next_files.insert(rel.clone(), SyncedFile {
                             local_sha256: local_sha,
                             remote_etag: r.etag.clone(),
                             local_size,
                             local_mtime_ms: local_mtime,
-                            remote_mtime_ms: r.mtime_ms.or_else(|| prev_state.get(&op.rel).and_then(|p| p.remote_mtime_ms)),
+                            remote_mtime_ms: r.mtime_ms.or_else(|| prev_state.get(&rel).and_then(|p| p.remote_mtime_ms)),
                         });
-                        save_base_from_file(state_root, &op.rel, &remote_sha, remote_tmp.path(), remote_size);
+                        save_base_from_file(state_root, &rel, &remote_sha, remote_tmp.path(), remote_size);
                         state_dirty = true;
                     } else {
-                        prefetched_remote.insert(op.rel.clone(), (remote_tmp, remote_sha, remote_size));
+                        if prefetch_budget_used.saturating_add(remote_size) <= MAX_PHASE2_PREFETCH_BUDGET_BYTES {
+                            prefetch_budget_used = prefetch_budget_used.saturating_add(remote_size);
+                            prefetched_remote.insert(rel, (remote_tmp, remote_sha, remote_size));
+                        }
+                        let optimistic_ops: Vec<PlannedOp> = plan
+                            .ops
+                            .iter()
+                            .enumerate()
+                            .map(|(j, op)| {
+                                let is_rem_cand = j > idx
+                                    && !verified_indices.contains(&j)
+                                    && ((op.kind == SyncOpKind::Conflict && !prev_state.contains_key(&op.rel))
+                                        || (matches!(op.kind, SyncOpKind::Download { overwrite: true })
+                                            && prev_state.get(&op.rel).is_some_and(|p| is_weak_size_only_etag(&p.remote_etag))))
+                                    && local_files.get(&op.rel).zip(remote_files.get(&op.rel)).is_some_and(|(dl, dr)| backend.remote_size_compatible(dr, dl.size));
+                                if is_rem_cand {
+                                    PlannedOp { rel: op.rel.clone(), kind: SyncOpKind::Unchanged }
+                                } else {
+                                    op.clone()
+                                }
+                            })
+                            .collect();
+                        let optimistic = SyncPlan {
+                            ops: optimistic_ops,
+                            local_count: plan.local_count,
+                            remote_count: plan.remote_count,
+                            prev_count: plan.prev_count,
+                        };
+                        if check_protect_threshold(&optimistic, settings.protect_modify_percentage, override_protect).is_err() {
+                            break;
+                        }
                     }
                 }
                 check_protect_threshold(&plan, settings.protect_modify_percentage, override_protect)?;
@@ -3202,39 +4950,36 @@ fn sync_profile_with_backend_unlocked(
                 .count();
             emit_progress(0, total_work);
 
-            for op in &plan.ops {
-                check_cancelled(cancel)?;
-                let is_work = !matches!(op.kind, SyncOpKind::Unchanged | SyncOpKind::Skip);
-                execute_single_op(
-                    op,
-                    local_files.get(&op.rel),
-                    remote_files.get(&op.rel),
-                    prev_state.get(&op.rel),
-                    &mut outcome,
-                    &mut next_files,
-                    &mut offloaded_history,
-                    &mut missing_etag_uploads,
-                    &mut prefetched_remote,
-                    &mut state_dirty,
-                    &mut mutated_since_ckpt,
-                )?;
-                if is_work {
-                    done_work += 1;
-                    emit_progress(done_work, total_work);
-                }
-                if state_dirty && (mutated_since_ckpt >= 5 || last_ckpt.elapsed() >= Duration::from_secs(2)) {
-                    checkpoint_state(&next_files, &offloaded_history);
-                    mutated_since_ckpt = 0;
-                    last_ckpt = Instant::now();
-                }
-            }
+            let batch_items: Vec<_> = plan
+                .ops
+                .into_iter()
+                .map(|op| {
+                    let loc = local_files.get(&op.rel).cloned();
+                    let rem = remote_files.get(&op.rel).cloned();
+                    (op, loc, rem)
+                })
+                .collect();
+            execute_batch(
+                batch_items,
+                &placeholders,
+                total_work,
+                &mut done_work,
+                &mut outcome,
+                &mut next_files,
+                &mut offloaded_history,
+                &mut missing_etag_uploads,
+                &mut prefetched_remote,
+                &mut state_dirty,
+                &mut mutated_since_ckpt,
+                &mut last_ckpt,
+            )?;
             Ok(())
         })()
     };
 
     let refresh_missing = |missing: &[(String, String, u64, u64, Option<u64>)], state: &mut BTreeMap<String, SyncedFile>| -> Result<(), String> {
         if missing.is_empty() { return Ok(()); }
-        let mut refreshed: HashMap<String, (String, Option<u64>)> = if streaming_mode {
+        let mut refreshed: HashMap<String, (String, Option<u64>)> = if backend.supports_shallow_dir_listing() {
             let dirs: Vec<String> = missing
                 .iter()
                 .map(|(rel, ..)| dir_parent(rel).to_string())
@@ -3287,6 +5032,7 @@ fn sync_profile_with_backend_unlocked(
     };
 
     let now_secs = crate::time::now();
+    let local_mutated = outcome.local_mutated;
     match loop_res {
         Ok(()) => {
             if let Err(e) = refresh_missing(&missing_etag_uploads, &mut next_files) {
@@ -3295,10 +5041,13 @@ fn sync_profile_with_backend_unlocked(
                     bstate.files = next_files;
                     bstate.offloaded_history = offloaded_history;
                 }
-                return Err(record_err(&mut bstate, err, state_dirty));
+                return (Err(record_err(&mut bstate, err, state_dirty)), local_mutated);
             }
+            let cursor_changed = updated_delta_cursor.is_some()
+                && bstate.remote_cursor.as_deref() != updated_delta_cursor.as_deref();
             let needs_save = outcome_had_changes(&outcome)
                 || state_dirty
+                || cursor_changed
                 || bstate.files != next_files
                 || bstate.target_fingerprint.as_deref() != Some(cur_fp.as_str())
                 || bstate.offloaded_history != offloaded_history
@@ -3308,23 +5057,28 @@ fn sync_profile_with_backend_unlocked(
                 bstate.files = next_files;
                 bstate.target_fingerprint = Some(cur_fp);
                 bstate.offloaded_history = offloaded_history;
+                if let Some(cur) = updated_delta_cursor {
+                    bstate.remote_cursor = Some(cur);
+                }
                 bstate.last_success_at = Some(now_secs);
                 bstate.last_error = None;
                 bstate.last_error_at = None;
                 bstate.last_summary = Some(outcome.summary.clone());
-                save_backend_state(state_root, &profile.id, &bstate).map_err(SyncError::Local)?;
+                if let Err(e) = save_backend_state(state_root, &profile.id, &bstate) {
+                    return (Err(SyncError::Local(e)), local_mutated);
+                }
             }
-            Ok(outcome)
+            (Ok(outcome), local_mutated)
         }
         Err(e) => {
-            if !missing_etag_uploads.is_empty() && !matches!(e, SyncError::Cancelled) {
+            if !missing_etag_uploads.is_empty() && !matches!(e, SyncError::Cancelled | SyncError::EncryptionMismatch(_)) {
                 let _ = refresh_missing(&missing_etag_uploads, &mut next_files);
             }
-            if state_dirty {
+            if state_dirty && !matches!(e, SyncError::EncryptionMismatch(_)) {
                 bstate.files = next_files;
                 bstate.offloaded_history = offloaded_history;
             }
-            Err(record_err(&mut bstate, e, state_dirty))
+            (Err(record_err(&mut bstate, e, state_dirty)), local_mutated)
         }
     }
 }
@@ -3408,6 +5162,12 @@ impl RemoteBackend for BoxedBackend {
     fn list_dirs_shallow(&self, rel_dirs: &[String]) -> Option<Result<HashMap<String, RemoteDirListing>, String>> {
         self.0.list_dirs_shallow(rel_dirs)
     }
+    fn supports_delta_sync(&self) -> bool { self.0.supports_delta_sync() }
+    fn uses_snapshot_delta_init(&self) -> bool { self.0.uses_snapshot_delta_init() }
+    fn case_insensitive_paths(&self) -> bool { self.0.case_insensitive_paths() }
+    fn list_changes(&self, cursor: Option<&str>) -> Result<DeltaListing, String> { self.0.list_changes(cursor) }
+    fn begin_delta_snapshot(&self) -> Result<Option<String>, String> { self.0.begin_delta_snapshot() }
+    fn finish_delta_snapshot(&self, token: &str) -> Result<Option<String>, String> { self.0.finish_delta_snapshot(token) }
     fn get_object(&self, rel_path: &str) -> Result<Vec<u8>, String> { self.0.get_object(rel_path) }
     fn get_object_to_file(&self, rel_path: &str, dest_path: &Path) -> Result<u64, String> {
         self.0.get_object_to_file(rel_path, dest_path)
@@ -3416,10 +5176,31 @@ impl RemoteBackend for BoxedBackend {
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
         self.0.put_object_with_mtime(rel_path, bytes, mtime_ms)
     }
+    fn put_object_with_mtime_if_match(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        mtime_ms: Option<u64>,
+        expected_etag: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        self.0.put_object_with_mtime_if_match(rel_path, bytes, mtime_ms, expected_etag)
+    }
     fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
         self.0.put_object_from_file(rel_path, src_path, mtime_ms)
     }
+    fn put_object_from_file_if_match(
+        &self,
+        rel_path: &str,
+        src_path: &Path,
+        mtime_ms: Option<u64>,
+        expected_etag: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        self.0.put_object_from_file_if_match(rel_path, src_path, mtime_ms, expected_etag)
+    }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { self.0.delete_object(rel_path) }
+    fn delete_object_if_match(&self, rel_path: &str, expected_etag: Option<&str>) -> Result<(), String> {
+        self.0.delete_object_if_match(rel_path, expected_etag)
+    }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { self.0.head_mtime(rel_path) }
     fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], local_sha256: &str) -> Option<bool> {
         self.0.remote_content_matches(obj, local_bytes, local_sha256)
@@ -3434,7 +5215,20 @@ impl RemoteBackend for BoxedBackend {
 
 pub fn test_profile(profile: &SyncProfile, settings: &GlobalSyncSettings, secrets: &SecretStore) -> Result<(), String> {
     let backend = build_concrete_backend(profile, settings, secrets).map_err(|e| e.to_string())?;
-    backend.test_connection()
+    backend.test_connection()?;
+    if settings.encryption.mode == EncryptionMode::None {
+        let has_crypt = if let Some(Ok(root)) = backend.list_dir_shallow("") {
+            root.files.iter().any(|o| o.key.trim_start_matches('/') == CRYPT_HEADER_KEY)
+        } else {
+            backend.get_object(CRYPT_HEADER_KEY).is_ok()
+        };
+        if has_crypt {
+            return Err(format!(
+                "encryption mismatch: remote vault is encrypted ({CRYPT_HEADER_KEY} exists) while local encryption is disabled"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn sync_profile(
@@ -3447,7 +5241,7 @@ pub fn sync_profile(
 ) -> Result<SyncOutcome, SyncError> {
     let backend = build_concrete_backend(profile, settings, secrets)?;
     let _lock = SyncLockGuard::acquire(state_root)?;
-    let res = sync_profile_with_backend_unlocked(
+    let (res, _) = sync_profile_with_backend_unlocked(
         library_dir,
         state_root,
         profile,
@@ -3508,6 +5302,8 @@ pub struct BackendSyncResult {
     pub backend_id: BackendId,
     pub backend_name: String,
     pub outcome: Result<SyncOutcome, SyncError>,
+    #[serde(default)]
+    pub local_mutated: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3518,7 +5314,9 @@ pub struct MultiSyncReport {
 
 impl MultiSyncReport {
     pub fn any_local_mutated(&self) -> bool {
-        self.results.iter().any(|r| r.outcome.as_ref().is_ok_and(|o| o.local_mutated))
+        self.results
+            .iter()
+            .any(|r| r.local_mutated || r.outcome.as_ref().is_ok_and(|o| o.local_mutated))
     }
 
     pub fn all_ok(&self) -> bool {
@@ -3573,6 +5371,7 @@ where
                         backend_id: p.id.clone(),
                         backend_name: p.name.clone(),
                         outcome: Err(e.clone()),
+                        local_mutated: false,
                     })
                     .collect(),
                 passes: 0,
@@ -3590,10 +5389,11 @@ where
                     backend_id: profile.id.clone(),
                     backend_name: profile.name.clone(),
                     outcome: Err(SyncError::Cancelled),
+                    local_mutated: false,
                 });
                 continue;
             }
-            let res = match factory(profile) {
+            let (res, mutated) = match factory(profile) {
                 Ok(backend) => sync_profile_with_backend_unlocked(
                     library_dir,
                     state_root,
@@ -3605,22 +5405,24 @@ where
                     progress_ref,
                 ),
                 Err(e) => {
-                    if !matches!(e, SyncError::Cancelled) {
-                        let mut st = load_backend_state(state_root, library_dir, &profile.id);
+                    if !matches!(e, SyncError::Cancelled)
+                        && let Ok(mut st) = try_load_backend_state(state_root, library_dir, &profile.id)
+                    {
                         st.last_error = Some(e.to_string());
                         st.last_error_at = Some(crate::time::now());
                         let _ = save_backend_state(state_root, &profile.id, &st);
                     }
-                    Err(e)
+                    (Err(e), false)
                 }
             };
-            if res.as_ref().is_ok_and(|o| o.local_mutated) {
+            if mutated {
                 last_mutator = Some(idx);
             }
             report.results.push(BackendSyncResult {
                 backend_id: profile.id.clone(),
                 backend_name: profile.name.clone(),
                 outcome: res,
+                local_mutated: mutated,
             });
         }
 
@@ -3637,7 +5439,7 @@ where
                 if report.results[idx].outcome.is_err() { continue; }
                 let profile = targets[idx];
                 ran_second = true;
-                let res2 = match factory(profile) {
+                let (res2, mutated2) = match factory(profile) {
                     Ok(backend) => sync_profile_with_backend_unlocked(
                         library_dir,
                         state_root,
@@ -3648,8 +5450,9 @@ where
                         cancel_ref,
                         progress_ref,
                     ),
-                    Err(e) => Err(e),
+                    Err(e) => (Err(e), false),
                 };
+                report.results[idx].local_mutated |= mutated2;
                 match (&mut report.results[idx].outcome, res2) {
                     (Ok(first), Ok(second)) => merge_outcomes(first, &second),
                     (slot, Err(e)) => *slot = Err(e),
@@ -4649,15 +6452,8 @@ pub fn apply_import(
     Ok(report)
 }
 
-fn load_state(library_dir: &Path) -> HashMap<String, SyncedFile> {
-    std::fs::read(state_path(library_dir))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
-}
-
 pub fn is_syncable_rel_with(rel: &str, sync_underscore: bool) -> bool {
-    if !safe_path(rel) || rel == CRYPT_HEADER_KEY { return false; }
+    if !safe_path(rel) || rel == CRYPT_HEADER_KEY || super::engine::placeholder(rel).is_some() { return false; }
     let mut iter = rel.split('/');
     let first = iter.next().unwrap_or("");
     let second = iter.next();
@@ -4905,6 +6701,10 @@ impl TempFileGuard {
             .map_err(|e| format!("create temp dir {}: {e}", dir.display()))?;
         let name = format!(".omn-sync-{tag}-{}.tmp", uuid::Uuid::new_v4());
         Ok(Self { path: dir.join(name), armed: true })
+    }
+
+    pub(crate) fn from_existing(path: PathBuf) -> Self {
+        Self { path, armed: true }
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -5681,17 +7481,22 @@ mod tests {
         assert_eq!(noop.summary.unchanged, 1);
         assert_eq!(crate::vfs::modified_ms(&state_file).unwrap() / 1000, old_ms / 1000);
 
-        let base_entry = load_backend_state(sa.path(), va.path(), &profile.id).files.get("doc.md").cloned().unwrap();
+        let base_state = load_backend_state(sa.path(), va.path(), &profile.id);
+        let base_entry = base_state.files.get("doc.md").cloned().unwrap();
+        let prev_success_at = base_state.last_success_at;
         va.write("doc.md", b"local edit");
         remote.inner.insert("doc.md", b"remote edit", None);
         *remote.fail_key.lock().unwrap() = Some("doc.md".into());
 
-        let r1 = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
-        assert_eq!(r1.summary.conflicts, 1);
-        assert_eq!(load_backend_state(sa.path(), va.path(), &profile.id).files.get("doc.md"), Some(&base_entry));
+        let r1 = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false);
+        assert!(matches!(r1, Err(SyncError::Backend(ref m)) if m.contains("injected fail on doc.md")), "got {r1:?}");
+        let st1 = load_backend_state(sa.path(), va.path(), &profile.id);
+        assert_eq!(st1.files.get("doc.md"), Some(&base_entry));
+        assert!(st1.last_error.is_some());
+        assert_eq!(st1.last_success_at, prev_success_at);
 
-        let r2 = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
-        assert_eq!(r2.summary.conflicts, 1);
+        let r2 = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false);
+        assert!(matches!(r2, Err(SyncError::Backend(ref m)) if m.contains("injected fail on doc.md")), "got {r2:?}");
         let conflicts: Vec<String> = std::fs::read_dir(va.path())
             .unwrap()
             .flatten()
@@ -5705,6 +7510,7 @@ mod tests {
         let r3 = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
         assert_eq!(r3.summary.conflicts, 1);
         assert_eq!(remote.inner.read("doc.md").as_deref(), Some(b"local edit".as_slice()));
+        assert!(load_backend_state(sa.path(), va.path(), &profile.id).last_error.is_none());
         let conflicts_after: Vec<String> = std::fs::read_dir(va.path())
             .unwrap()
             .flatten()
@@ -6356,18 +8162,18 @@ mod tests {
             }
             fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
                 let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
-                let res = self.inner.put_object_with_mtime(rel, bytes, mtime_ms);
-                if n == 2 {
+                if n >= 2 {
                     self.cancel.store(true, Ordering::SeqCst);
                 }
-                res
+                self.inner.put_object_with_mtime(rel, bytes, mtime_ms)
             }
             fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
         }
 
         let (vault, state) = (TmpDir::new("cancel-v"), TmpDir::new("cancel-s"));
-        for i in 0..8 {
-            vault.write(&format!("f{i}.md"), format!("content {i}").as_bytes());
+        let total = 24usize;
+        for i in 0..total {
+            vault.write(&format!("f{i:02}.md"), format!("content {i}").as_bytes());
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let backend = Arc::new(CancelAfterTwo {
@@ -6400,11 +8206,15 @@ mod tests {
 
         let rep = sync_multi_with_factory(vault.path(), state.path(), &cfg, &opts, |_| Ok(Box::new(SharedRef(backend.clone()))));
         assert!(matches!(rep.results[0].outcome, Err(SyncError::Cancelled)));
-        assert_eq!(backend.puts.load(Ordering::SeqCst), 2, "must stop promptly after cancel flag is raised");
+        let done_puts = backend.puts.load(Ordering::SeqCst);
+        assert!(
+            (2..total).contains(&done_puts),
+            "must stop promptly after cancel flag is raised (done_puts={done_puts}, total={total})"
+        );
         assert!(!progress_events.lock().unwrap().is_empty(), "progress callback should emit updates");
 
         let saved = load_backend_state(state.path(), vault.path(), "bk-c");
-        assert_eq!(saved.files.len(), 2);
+        assert_eq!(saved.files.len(), done_puts);
         assert!(saved.last_error.is_none(), "cancelling sync must not persist a failure error on disk");
 
         cancel.store(false, Ordering::SeqCst);
@@ -6413,7 +8223,7 @@ mod tests {
         });
         assert!(rep2.all_ok());
         let o2 = rep2.results[0].outcome.as_ref().unwrap();
-        assert_eq!((o2.summary.uploaded, o2.summary.unchanged, o2.summary.conflicts), (6, 2, 0));
+        assert_eq!((o2.summary.uploaded, o2.summary.unchanged, o2.summary.conflicts), (total - done_puts, done_puts, 0));
     }
 
     #[test]
@@ -6607,73 +8417,74 @@ mod tests {
         assert_eq!(import_target.settings.local_history_keep_count, DEFAULT_LOCAL_HISTORY_KEEP_COUNT);
     }
 
+    #[derive(Clone, Default)]
+    struct HierarchicalRemote {
+        inner: TestRemote,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+    impl HierarchicalRemote {
+        fn take_events(&self) -> Vec<String> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+    impl RemoteBackend for HierarchicalRemote {
+        fn test_connection(&self) -> Result<(), String> { Ok(()) }
+        fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+        fn supports_shallow_dir_listing(&self) -> bool { true }
+        fn list_dir_shallow(&self, rel_dir: &str) -> Option<Result<RemoteDirListing, String>> {
+            let dir = rel_dir.trim_matches('/').to_string();
+            self.events.lock().unwrap().push(format!("list:{dir}"));
+            let map = self.inner.files.lock().unwrap();
+            let mut dir_exists = dir.is_empty() && !map.is_empty();
+            let mut files = Vec::new();
+            let mut subdirs: BTreeSet<String> = BTreeSet::new();
+            for (k, (b, m, v)) in map.iter() {
+                let rest = if dir.is_empty() {
+                    Some(k.as_str())
+                } else {
+                    k.strip_prefix(&format!("{dir}/"))
+                };
+                let Some(rest) = rest else { continue };
+                dir_exists = true;
+                if let Some((child_dir, _)) = rest.split_once('/') {
+                    let full_sub = if dir.is_empty() {
+                        child_dir.to_string()
+                    } else {
+                        format!("{dir}/{child_dir}")
+                    };
+                    subdirs.insert(full_sub);
+                } else {
+                    files.push(RemoteObject {
+                        key: k.clone(),
+                        etag: format!("e-{v}"),
+                        size: b.len() as u64,
+                        mtime_ms: *m,
+                    });
+                }
+            }
+            files.sort_by(|a, b| a.key.cmp(&b.key));
+            Some(Ok(RemoteDirListing {
+                dir_exists,
+                files,
+                subdirs: subdirs.into_iter().collect(),
+            }))
+        }
+        fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel) }
+        fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+            self.put_object_with_mtime(rel, bytes, None)
+        }
+        fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+            self.events.lock().unwrap().push(format!("put:{rel}"));
+            self.inner.put_object_with_mtime(rel, bytes, mtime_ms)
+        }
+        fn delete_object(&self, rel: &str) -> Result<(), String> {
+            self.events.lock().unwrap().push(format!("del:{rel}"));
+            self.inner.delete_object(rel)
+        }
+    }
+
     #[test]
     fn streaming_dir_sync_uploads_user_docs_before_listing_history_and_preserves_protect_atomicity() {
-        #[derive(Clone, Default)]
-        struct HierarchicalRemote {
-            inner: TestRemote,
-            events: Arc<Mutex<Vec<String>>>,
-        }
-        impl HierarchicalRemote {
-            fn take_events(&self) -> Vec<String> {
-                std::mem::take(&mut *self.events.lock().unwrap())
-            }
-        }
-        impl RemoteBackend for HierarchicalRemote {
-            fn test_connection(&self) -> Result<(), String> { Ok(()) }
-            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
-            fn supports_shallow_dir_listing(&self) -> bool { true }
-            fn list_dir_shallow(&self, rel_dir: &str) -> Option<Result<RemoteDirListing, String>> {
-                let dir = rel_dir.trim_matches('/').to_string();
-                self.events.lock().unwrap().push(format!("list:{dir}"));
-                let map = self.inner.files.lock().unwrap();
-                let mut dir_exists = dir.is_empty() && !map.is_empty();
-                let mut files = Vec::new();
-                let mut subdirs: BTreeSet<String> = BTreeSet::new();
-                for (k, (b, m, v)) in map.iter() {
-                    let rest = if dir.is_empty() {
-                        Some(k.as_str())
-                    } else {
-                        k.strip_prefix(&format!("{dir}/"))
-                    };
-                    let Some(rest) = rest else { continue };
-                    dir_exists = true;
-                    if let Some((child_dir, _)) = rest.split_once('/') {
-                        let full_sub = if dir.is_empty() {
-                            child_dir.to_string()
-                        } else {
-                            format!("{dir}/{child_dir}")
-                        };
-                        subdirs.insert(full_sub);
-                    } else {
-                        files.push(RemoteObject {
-                            key: k.clone(),
-                            etag: format!("e-{v}"),
-                            size: b.len() as u64,
-                            mtime_ms: *m,
-                        });
-                    }
-                }
-                files.sort_by(|a, b| a.key.cmp(&b.key));
-                Some(Ok(RemoteDirListing {
-                    dir_exists,
-                    files,
-                    subdirs: subdirs.into_iter().collect(),
-                }))
-            }
-            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel) }
-            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
-                self.put_object_with_mtime(rel, bytes, None)
-            }
-            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
-                self.events.lock().unwrap().push(format!("put:{rel}"));
-                self.inner.put_object_with_mtime(rel, bytes, mtime_ms)
-            }
-            fn delete_object(&self, rel: &str) -> Result<(), String> {
-                self.events.lock().unwrap().push(format!("del:{rel}"));
-                self.inner.delete_object(rel)
-            }
-        }
 
         let (vault, state) = (TmpDir::new("stream-v"), TmpDir::new("stream-s"));
         vault.write("root.md", b"root note");
@@ -6704,6 +8515,7 @@ mod tests {
             None,
             Some(&*cb),
         )
+        .0
         .unwrap();
         assert_eq!(out1.summary.uploaded, 15);
         let ev1 = remote.take_events();
@@ -6730,6 +8542,7 @@ mod tests {
             None,
             None,
         )
+        .0
         .unwrap();
         assert_eq!(out2.summary.uploaded, 1);
         let ev2 = remote.take_events();
@@ -6748,6 +8561,7 @@ mod tests {
             None,
             None,
         )
+        .0
         .unwrap_err();
         assert!(matches!(err, SyncError::ProtectAborted { side: ProtectSide::Local, .. }), "got {err:?}");
         assert!(vault.path().join("root.md").is_file(), "ProtectAborted must not delete root.md");
@@ -6799,5 +8613,795 @@ mod tests {
         }
         assert_eq!(mp_parts, 3);
         assert_eq!(mp_etag, format!("{}-3", md5_hex(&concat_md5)));
+    }
+
+    #[test]
+    fn review_01_plaintext_rejects_encrypted_remote_and_preserves_state() {
+        let (vault, state) = (TmpDir::new("r01-v"), TmpDir::new("r01-s"));
+        vault.write("a.md", b"hello");
+        let remote = TestRemote::default();
+        let profile = SyncProfile { id: "p-r01".into(), name: "R01".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { protect_modify_percentage: 100, ..Default::default() };
+        sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+        let before = load_backend_state(state.path(), vault.path(), &profile.id).files;
+        assert_eq!(before.len(), 1);
+
+        remote.insert(CRYPT_HEADER_KEY, b"{\"version\":1}", None);
+        let err = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap_err();
+        assert!(matches!(err, SyncError::EncryptionMismatch(_)), "got {err:?}");
+        assert_eq!(load_backend_state(state.path(), vault.path(), &profile.id).files, before);
+
+        let stream_remote = HierarchicalRemote::default();
+        stream_remote.inner.insert(CRYPT_HEADER_KEY, b"{\"version\":1}", None);
+        let err_s = sync_profile_with_backend_unlocked(vault.path(), state.path(), &profile, &settings, &stream_remote, false, None, None).0.unwrap_err();
+        assert!(matches!(err_s, SyncError::EncryptionMismatch(_)), "got {err_s:?}");
+        assert_eq!(load_backend_state(state.path(), vault.path(), &profile.id).files, before);
+    }
+
+    #[test]
+    fn review_02_protect_threshold_blocks_empty_target_wipe_in_pull_and_push_delete() {
+        let (vault, state) = (TmpDir::new("r02-v"), TmpDir::new("r02-s"));
+        for i in 0..12 {
+            vault.write(&format!("doc{i:02}.md"), format!("body {i}").as_bytes());
+        }
+        let remote = TestRemote::default();
+        let profile = SyncProfile { id: "p-r02".into(), name: "R02".into(), enabled: true, backend: BackendConfig::default() };
+        let pull_del = GlobalSyncSettings {
+            direction: SyncDirection::IncrementalPullAndDelete,
+            protect_modify_percentage: 50,
+            ..Default::default()
+        };
+        let err = sync_profile_with_backend(vault.path(), state.path(), &profile, &pull_del, &remote, false).unwrap_err();
+        assert!(matches!(err, SyncError::ProtectAborted { side: ProtectSide::Local, .. }), "got {err:?}");
+        assert!(vault.path().join("doc00.md").is_file());
+
+        let (v_empty, s_empty) = (TmpDir::new("r02-ve"), TmpDir::new("r02-se"));
+        for i in 0..12 {
+            remote.insert(&format!("r{i:02}.md"), format!("remote {i}").as_bytes(), None);
+        }
+        let push_del = GlobalSyncSettings {
+            direction: SyncDirection::IncrementalPushAndDelete,
+            protect_modify_percentage: 50,
+            ..Default::default()
+        };
+        let err2 = sync_profile_with_backend(v_empty.path(), s_empty.path(), &profile, &push_del, &remote, false).unwrap_err();
+        assert!(matches!(err2, SyncError::ProtectAborted { side: ProtectSide::Remote, .. }), "got {err2:?}");
+        assert_eq!(remote.list_objects().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn review_03_streaming_push_only_defers_overwrites_until_protect_check() {
+        let (vault, state) = (TmpDir::new("r03-v"), TmpDir::new("r03-s"));
+        for i in 0..10 {
+            vault.write(&format!("notes/n{i:02}.md"), format!("v1-{i}").as_bytes());
+        }
+        let remote = HierarchicalRemote::default();
+        let profile = SyncProfile { id: "p-r03".into(), name: "R03".into(), enabled: true, backend: BackendConfig::default() };
+        let seed_settings = GlobalSyncSettings { protect_modify_percentage: 50, ..Default::default() };
+        sync_profile_with_backend_unlocked(vault.path(), state.path(), &profile, &seed_settings, &remote, false, None, None).0.unwrap();
+        let _ = remote.take_events();
+
+        for i in 0..6 {
+            let rel = format!("notes/n{i:02}.md");
+            vault.write(&rel, format!("local-v2-{i}").as_bytes());
+            remote.inner.insert(&rel, format!("remote-v2-{i}").as_bytes(), None);
+        }
+        let push_only = GlobalSyncSettings {
+            direction: SyncDirection::IncrementalPushOnly,
+            protect_modify_percentage: 50,
+            ..Default::default()
+        };
+        let err = sync_profile_with_backend_unlocked(vault.path(), state.path(), &profile, &push_only, &remote, false, None, None).0.unwrap_err();
+        assert!(matches!(err, SyncError::ProtectAborted { side: ProtectSide::Remote, .. }), "got {err:?}");
+        let evs = remote.take_events();
+        assert!(!evs.iter().any(|e| e.starts_with("put:")), "must not overwrite any remote file before protect check: {evs:?}");
+        assert_eq!(remote.inner.files.lock().unwrap().get("notes/n00.md").unwrap().0, b"remote-v2-0");
+    }
+
+    #[test]
+    fn review_04_precondition_failed_upload_and_delete_divert_to_conflict_and_redownload() {
+        struct RacingRemote {
+            inner: TestRemote,
+            race_on_put: Mutex<Option<(String, Vec<u8>)>>,
+            race_on_del: Mutex<Option<(String, Vec<u8>)>>,
+        }
+        impl RemoteBackend for RacingRemote {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel) }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> { self.inner.put_object(rel, bytes) }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                self.inner.put_object_with_mtime(rel, bytes, mtime_ms)
+            }
+            fn put_object_with_mtime_if_match(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>, expected_etag: Option<&str>) -> Result<Option<String>, String> {
+                if expected_etag.is_some()
+                    && let Some((target, concurrent)) = self.race_on_put.lock().unwrap().take()
+                {
+                    if target == rel {
+                        self.inner.insert(rel, &concurrent, None);
+                        return Err(format!("{PRECONDITION_FAILED_MARKER} concurrent put on {rel}"));
+                    }
+                    *self.race_on_put.lock().unwrap() = Some((target, concurrent));
+                }
+                self.inner.put_object_with_mtime(rel, bytes, mtime_ms)
+            }
+            fn put_object_from_file_if_match(&self, rel: &str, src: &Path, mtime_ms: Option<u64>, expected_etag: Option<&str>) -> Result<Option<String>, String> {
+                let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+                self.put_object_with_mtime_if_match(rel, &bytes, mtime_ms, expected_etag)
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
+            fn delete_object_if_match(&self, rel: &str, expected_etag: Option<&str>) -> Result<(), String> {
+                if expected_etag.is_some()
+                    && let Some((target, concurrent)) = self.race_on_del.lock().unwrap().take()
+                {
+                    if target == rel {
+                        self.inner.insert(rel, &concurrent, None);
+                        return Err(format!("{PRECONDITION_FAILED_MARKER} concurrent del on {rel}"));
+                    }
+                    *self.race_on_del.lock().unwrap() = Some((target, concurrent));
+                }
+                self.inner.delete_object(rel)
+            }
+        }
+
+        let (vault, state) = (TmpDir::new("r04-v"), TmpDir::new("r04-s"));
+        vault.write("a.md", b"v1");
+        vault.write("b.md", b"v1-b");
+        let remote = RacingRemote {
+            inner: TestRemote::default(),
+            race_on_put: Mutex::new(None),
+            race_on_del: Mutex::new(None),
+        };
+        let profile = SyncProfile { id: "p-r04".into(), name: "R04".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { conflict: ConflictStrategy::KeepBoth, protect_modify_percentage: 100, ..Default::default() };
+        sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+
+        vault.write("a.md", b"local-edit");
+        std::fs::remove_file(vault.path().join("b.md")).unwrap();
+        *remote.race_on_put.lock().unwrap() = Some(("a.md".into(), b"remote-concurrent-a".to_vec()));
+        *remote.race_on_del.lock().unwrap() = Some(("b.md".into(), b"remote-concurrent-b".to_vec()));
+
+        let out = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(out.summary.conflicts, 1);
+        assert_eq!(out.summary.deleted_remote, 0);
+        assert_eq!(out.summary.downloaded, 1);
+        assert_eq!(std::fs::read(vault.path().join("b.md")).unwrap(), b"remote-concurrent-b");
+        let conflict_files: Vec<String> = std::fs::read_dir(vault.path())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.starts_with("a.conflict-"))
+            .collect();
+        assert_eq!(conflict_files.len(), 1);
+        assert_eq!(std::fs::read(vault.path().join(&conflict_files[0])).unwrap(), b"remote-concurrent-a");
+    }
+
+    #[test]
+    fn review_05_weak_size_etag_equal_length_remote_edit_detected_and_not_deleted() {
+        struct WeakSizeRemote {
+            files: Mutex<BTreeMap<String, Vec<u8>>>,
+        }
+        impl RemoteBackend for WeakSizeRemote {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
+                Ok(self
+                    .files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| RemoteObject {
+                        key: k.clone(),
+                        etag: format!("sz:{}", v.len()),
+                        size: v.len() as u64,
+                        mtime_ms: None,
+                    })
+                    .collect())
+            }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.files.lock().unwrap().get(rel).cloned().ok_or_else(|| "missing".into())
+            }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                self.files.lock().unwrap().insert(rel.to_string(), bytes.to_vec());
+                Ok(None)
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> {
+                self.files.lock().unwrap().remove(rel);
+                Ok(())
+            }
+        }
+
+        let (vault, state) = (TmpDir::new("r05-v"), TmpDir::new("r05-s"));
+        vault.write("a.md", b"abc");
+        vault.write("b.md", b"123");
+        let remote = WeakSizeRemote { files: Mutex::new(BTreeMap::new()) };
+        let profile = SyncProfile { id: "p-r05".into(), name: "R05".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { protect_modify_percentage: 100, ..Default::default() };
+        sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+
+        remote.files.lock().unwrap().insert("a.md".into(), b"xyz".to_vec());
+        remote.files.lock().unwrap().insert("b.md".into(), b"999".to_vec());
+        std::fs::remove_file(vault.path().join("b.md")).unwrap();
+
+        let out = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(out.summary.downloaded, 2);
+        assert_eq!(out.summary.deleted_remote, 0);
+        assert_eq!(std::fs::read(vault.path().join("a.md")).unwrap(), b"xyz");
+        assert_eq!(std::fs::read(vault.path().join("b.md")).unwrap(), b"999");
+        assert_eq!(remote.files.lock().unwrap().get("b.md").unwrap(), b"999");
+    }
+
+    #[test]
+    fn review_06_icloud_placeholder_ignored_and_preserves_remote_and_state() {
+        let (vault, state) = (TmpDir::new("r06-v"), TmpDir::new("r06-s"));
+        vault.write("note.md", b"important");
+        let remote = TestRemote::default();
+        let profile = SyncProfile { id: "p-r06".into(), name: "R06".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { protect_modify_percentage: 100, ..Default::default() };
+        sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+        let before = load_backend_state(state.path(), vault.path(), &profile.id).files.get("note.md").cloned().unwrap();
+
+        std::fs::remove_file(vault.path().join("note.md")).unwrap();
+        vault.write(".note.md.icloud", b"icloud-stub");
+
+        let out = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(out.summary.uploaded, 0);
+        assert_eq!(out.summary.deleted_remote, 0);
+        assert_eq!(remote.read("note.md").as_deref(), Some(b"important".as_slice()));
+        assert!(remote.read(".note.md.icloud").is_none());
+        assert_eq!(load_backend_state(state.path(), vault.path(), &profile.id).files.get("note.md"), Some(&before));
+    }
+
+    #[test]
+    fn review_07_pull_only_mid_sync_local_edit_never_writes_remote() {
+        struct MidEditRemote {
+            inner: TestRemote,
+            edit_on_get: Mutex<Option<(PathBuf, Vec<u8>)>>,
+            writes: AtomicUsize,
+            deletes: AtomicUsize,
+        }
+        impl RemoteBackend for MidEditRemote {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> {
+                if let Some((path, data)) = self.edit_on_get.lock().unwrap().take() {
+                    std::fs::write(&path, &data).unwrap();
+                }
+                self.inner.get_object(rel)
+            }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                self.inner.put_object(rel, bytes)
+            }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                self.inner.put_object_with_mtime(rel, bytes, mtime_ms)
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> {
+                self.deletes.fetch_add(1, Ordering::SeqCst);
+                self.inner.delete_object(rel)
+            }
+        }
+
+        for dir_mode in [SyncDirection::IncrementalPullOnly, SyncDirection::IncrementalPullAndDelete] {
+            for strategy in [ConflictStrategy::KeepBoth, ConflictStrategy::KeepLocal] {
+                let (vault, state) = (TmpDir::new("r07-v"), TmpDir::new("r07-s"));
+                vault.write("doc.md", b"v1");
+                let remote = MidEditRemote {
+                    inner: TestRemote::default(),
+                    edit_on_get: Mutex::new(None),
+                    writes: AtomicUsize::new(0),
+                    deletes: AtomicUsize::new(0),
+                };
+                let profile = SyncProfile { id: "p-r07".into(), name: "R07".into(), enabled: true, backend: BackendConfig::default() };
+                let seed = GlobalSyncSettings { protect_modify_percentage: 100, ..Default::default() };
+                sync_profile_with_backend(vault.path(), state.path(), &profile, &seed, &remote, false).unwrap();
+
+                remote.writes.store(0, Ordering::SeqCst);
+                remote.deletes.store(0, Ordering::SeqCst);
+                remote.inner.insert("doc.md", b"remote-v2", None);
+                *remote.edit_on_get.lock().unwrap() = Some((vault.path().join("doc.md"), b"local-mid-sync-edit".to_vec()));
+
+                let pull_settings = GlobalSyncSettings {
+                    direction: dir_mode,
+                    conflict: strategy,
+                    protect_modify_percentage: 100,
+                    ..Default::default()
+                };
+                let out = sync_profile_with_backend(vault.path(), state.path(), &profile, &pull_settings, &remote, false).unwrap();
+                assert_eq!(remote.writes.load(Ordering::SeqCst), 0, "pull-only must NEVER write remote ({dir_mode:?}, {strategy:?})");
+                assert_eq!(remote.deletes.load(Ordering::SeqCst), 0, "pull-only must NEVER delete remote ({dir_mode:?}, {strategy:?})");
+                assert_eq!(out.summary.conflicts, 1);
+                assert_eq!(std::fs::read(vault.path().join("doc.md")).unwrap(), b"local-mid-sync-edit");
+                assert_eq!(remote.inner.read("doc.md").as_deref(), Some(b"remote-v2".as_slice()));
+                if strategy == ConflictStrategy::KeepBoth {
+                    let cfiles: Vec<_> = std::fs::read_dir(vault.path())
+                        .unwrap()
+                        .flatten()
+                        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("doc.conflict-")))
+                        .collect();
+                    assert_eq!(cfiles.len(), 1);
+                    assert_eq!(std::fs::read(cfiles[0].path()).unwrap(), b"remote-v2");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_11_space_bindings_preserves_autobound_folder_across_rename_and_rebind() {
+        let dir = TmpDir::new("r11-v");
+        let mut bindings = SpaceBindings::default();
+        let profile = SyncProfile {
+            id: "p-s3".into(),
+            name: "S3".into(),
+            enabled: true,
+            backend: BackendConfig::S3(S3Config {
+                endpoint: "https://s3.example.com".into(),
+                bucket: "vault".into(),
+                prefix: String::new(),
+                ..Default::default()
+            }),
+        };
+        assert!(bindings.sync_profile_bindings("sp-1", "Notes", dir.path(), std::slice::from_ref(&profile)));
+        assert_eq!(bindings.effective_remote_folder("sp-1", "Notes", &profile), "Notes");
+
+        assert!(!bindings.sync_profile_bindings("sp-1", "Research", dir.path(), std::slice::from_ref(&profile)));
+        assert_eq!(bindings.effective_remote_folder("sp-1", "Research", &profile), "Notes");
+        assert_eq!(bindings.retained_remote_label("sp-1", "Research", &profile).as_deref(), Some("Notes"));
+
+        assert!(!bindings.sync_profile_bindings("sp-1", "Research", dir.path(), std::slice::from_ref(&profile)));
+        assert_eq!(bindings.effective_remote_folder("sp-1", "Research", &profile), "Notes");
+
+        let mut explicit_profile = profile.clone();
+        apply_backend_remote_folder(&mut explicit_profile.backend, "CustomDir");
+        assert!(bindings.sync_profile_bindings("sp-1", "Research", dir.path(), std::slice::from_ref(&explicit_profile)));
+        assert_eq!(bindings.effective_remote_folder("sp-1", "Research", &explicit_profile), "CustomDir");
+
+        assert!(bindings.sync_profile_bindings("sp-1", "Research", dir.path(), std::slice::from_ref(&profile)));
+        assert_eq!(bindings.effective_remote_folder("sp-1", "Research", &profile), "Research");
+    }
+
+    #[test]
+    fn review_12_storage_sync_active_wal_sqlite_uploads_wal_commit_and_errors_on_exclusive_lock() {
+        let (vault, state) = (TmpDir::new("r12-v"), TmpDir::new("r12-s"));
+        let db_path = vault.path().join("tables/data.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE items(v TEXT); INSERT INTO items VALUES ('v1');").unwrap();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        let reader = rusqlite::Connection::open(&db_path).unwrap();
+        reader.execute_batch("BEGIN DEFERRED; SELECT count(*) FROM items;").unwrap();
+        conn.execute("INSERT INTO items VALUES ('wal-only-row');", []).unwrap();
+        assert!(db_path.with_file_name("data.sqlite-wal").metadata().map(|m| m.len()).unwrap_or(0) > 0);
+
+        let remote = TestRemote::default();
+        let profile = SyncProfile { id: "p-r12".into(), name: "R12".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { protect_modify_percentage: 100, ..Default::default() };
+        sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+
+        let uploaded = remote.read("tables/data.sqlite").expect("sqlite must upload");
+        let check_dir = TmpDir::new("r12-check");
+        let check_db = check_dir.path().join("restored.sqlite");
+        std::fs::write(&check_db, &uploaded).unwrap();
+        let c2 = rusqlite::Connection::open(&check_db).unwrap();
+        let rows: Vec<String> = c2
+            .prepare("SELECT v FROM items ORDER BY v")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows, vec!["v1".to_string(), "wal-only-row".to_string()]);
+        drop(reader);
+        drop(conn);
+
+        let locker = rusqlite::Connection::open(&db_path).unwrap();
+        locker.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; INSERT INTO items VALUES ('locked-row'); COMMIT;").unwrap();
+        assert!(db_path.with_file_name("data.sqlite-wal").metadata().map(|m| m.len()).unwrap_or(0) > 0);
+        let err = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap_err();
+        assert!(matches!(err, SyncError::Local(_)), "locked active-WAL sqlite must error instead of uploading stale bytes: {err:?}");
+        let _ = locker.execute_batch("PRAGMA locking_mode=NORMAL; SELECT count(*) FROM items;");
+    }
+
+    #[test]
+    fn review_14_phase2_streaming_verifies_files_over_16mib_without_protect_abort() {
+        let (vault, state) = (TmpDir::new("r14-v"), TmpDir::new("r14-s"));
+        let remote = TestRemote::default();
+        let big = vec![0x5Au8; 17 * 1024 * 1024];
+        for i in 0..10 {
+            let rel = format!("big{i:02}.bin");
+            vault.write(&rel, &big);
+            remote.insert(&rel, &big, None);
+        }
+        let profile = SyncProfile { id: "p-r14".into(), name: "R14".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { protect_modify_percentage: 50, ..Default::default() };
+        let out = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(out.summary.unchanged, 10);
+        assert_eq!(out.summary.conflicts, 0);
+        assert_eq!(out.summary.uploaded, 0);
+        assert_eq!(out.summary.downloaded, 0);
+    }
+
+    #[test]
+    fn review_15_partial_error_and_cancel_report_local_mutated_true() {
+        struct FailSecondGet {
+            inner: TestRemote,
+            gets: AtomicUsize,
+        }
+        impl RemoteBackend for FailSecondGet {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> {
+                if self.gets.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    return Err("boom on second get".into());
+                }
+                self.inner.get_object(rel)
+            }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> { self.inner.put_object(rel, bytes) }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
+        }
+
+        let (vault, state) = (TmpDir::new("r15-v"), TmpDir::new("r15-s"));
+        let inner = TestRemote::default();
+        inner.insert("a.md", b"alpha", None);
+        inner.insert("b.md", b"beta", None);
+        let cfg = MultiSyncConfig {
+            version: MULTI_CONFIG_VERSION,
+            vault_path: vault.path().display().to_string(),
+            settings: GlobalSyncSettings { protect_modify_percentage: 100, ..Default::default() },
+            profiles: vec![SyncProfile { id: "p-r15".into(), name: "R15".into(), enabled: true, backend: BackendConfig::default() }],
+        };
+        let rep = sync_multi_with_factory(vault.path(), state.path(), &cfg, &SyncRunOptions::default(), |_| {
+            Ok(Box::new(FailSecondGet { inner: inner.clone(), gets: AtomicUsize::new(0) }))
+        });
+        assert!(!rep.all_ok());
+        assert!(rep.results[0].local_mutated);
+        assert!(rep.any_local_mutated());
+    }
+
+    #[test]
+    fn review_19_corrupted_config_and_state_fail_loudly_without_overwriting() {
+        let dir = TmpDir::new("r19-cfg");
+        let cfg_path = dir.path().join("storage-sync.json");
+        std::fs::write(&cfg_path, b"{not valid json").unwrap();
+        let secrets = SecretStore::memory();
+        assert!(MultiSyncConfig::try_load_from(&cfg_path, &secrets).is_err());
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), b"{not valid json");
+
+        let (vault, state) = (TmpDir::new("r19-v"), TmpDir::new("r19-s"));
+        vault.write("a.md", b"hello");
+        let profile = SyncProfile { id: "p-r19".into(), name: "R19".into(), enabled: true, backend: BackendConfig::default() };
+        let st_path = backend_state_path(state.path(), &profile.id);
+        std::fs::create_dir_all(st_path.parent().unwrap()).unwrap();
+        std::fs::write(&st_path, b"{corrupt state").unwrap();
+        let remote = TestRemote::default();
+        let err = sync_profile_with_backend(vault.path(), state.path(), &profile, &GlobalSyncSettings::default(), &remote, false).unwrap_err();
+        assert!(matches!(err, SyncError::Local(_)), "got {err:?}");
+        assert_eq!(std::fs::read(&st_path).unwrap(), b"{corrupt state");
+    }
+
+    #[test]
+    fn delta_sync_repeat_sync_uses_single_change_request_handles_upsert_delete_and_reset() {
+        struct MockDeltaRemote {
+            inner: TestRemote,
+            list_calls: AtomicUsize,
+            delta_calls: AtomicUsize,
+            changelog: Mutex<Vec<Vec<DeltaChange>>>,
+            force_reset: AtomicBool,
+        }
+        impl MockDeltaRemote {
+            fn push_change(&self, ch: DeltaChange) {
+                self.changelog.lock().unwrap().push(vec![ch]);
+            }
+        }
+        impl RemoteBackend for MockDeltaRemote {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_objects()
+            }
+            fn supports_delta_sync(&self) -> bool { true }
+            fn list_changes(&self, cursor: Option<&str>) -> Result<DeltaListing, String> {
+                self.delta_calls.fetch_add(1, Ordering::SeqCst);
+                let log = self.changelog.lock().unwrap();
+                match cursor {
+                    None => Ok(DeltaListing::Full {
+                        objects: self.inner.list_objects()?,
+                        cursor: log.len().to_string(),
+                    }),
+                    Some(tok) => {
+                        if self.force_reset.swap(false, Ordering::SeqCst) {
+                            return Ok(DeltaListing::Reset);
+                        }
+                        let idx: usize = tok.parse().unwrap_or(usize::MAX);
+                        if idx > log.len() {
+                            return Ok(DeltaListing::Reset);
+                        }
+                        let mut changes = Vec::new();
+                        for batch in &log[idx..] {
+                            changes.extend(batch.iter().cloned());
+                        }
+                        Ok(DeltaListing::Changes { changes, cursor: log.len().to_string() })
+                    }
+                }
+            }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel) }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                let etag = self.inner.put_object(rel, bytes)?;
+                self.push_change(DeltaChange::Upsert(RemoteObject {
+                    key: rel.to_string(),
+                    etag: etag.clone().unwrap_or_default(),
+                    size: bytes.len() as u64,
+                    mtime_ms: None,
+                }));
+                Ok(etag)
+            }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                let etag = self.inner.put_object_with_mtime(rel, bytes, mtime_ms)?;
+                self.push_change(DeltaChange::Upsert(RemoteObject {
+                    key: rel.to_string(),
+                    etag: etag.clone().unwrap_or_default(),
+                    size: bytes.len() as u64,
+                    mtime_ms,
+                }));
+                Ok(etag)
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> {
+                self.inner.delete_object(rel)?;
+                self.push_change(DeltaChange::Delete(rel.to_string()));
+                Ok(())
+            }
+        }
+
+        let (vault, state) = (TmpDir::new("delta-v"), TmpDir::new("delta-s"));
+        let remote = MockDeltaRemote {
+            inner: TestRemote::default(),
+            list_calls: AtomicUsize::new(0),
+            delta_calls: AtomicUsize::new(0),
+            changelog: Mutex::new(Vec::new()),
+            force_reset: AtomicBool::new(false),
+        };
+        for d in 0..10 {
+            for f in 0..5 {
+                let rel = format!("dir{d}/doc{f}.md");
+                remote.inner.insert(&rel, format!("init-{d}-{f}").as_bytes(), None);
+            }
+        }
+        let profile = SyncProfile { id: "p-delta".into(), name: "Delta".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { protect_modify_percentage: 100, ..Default::default() };
+
+        let out1 = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(out1.summary.downloaded, 50);
+        assert_eq!(remote.list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(remote.delta_calls.load(Ordering::SeqCst), 1);
+
+        remote.delta_calls.store(0, Ordering::SeqCst);
+        let etag_edit = remote.inner.put_object("dir3/doc2.md", b"updated-remote").unwrap().unwrap();
+        remote.push_change(DeltaChange::Upsert(RemoteObject {
+            key: "dir3/doc2.md".into(),
+            etag: etag_edit,
+            size: 14,
+            mtime_ms: None,
+        }));
+        remote.inner.delete_object("dir7/doc4.md").unwrap();
+        remote.push_change(DeltaChange::Delete("dir7/doc4.md".into()));
+
+        let out2 = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(remote.delta_calls.load(Ordering::SeqCst), 1, "repeat sync must take exactly 1 delta request");
+        assert_eq!(remote.list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(out2.summary.downloaded, 1);
+        assert_eq!(out2.summary.deleted_local, 1);
+        assert_eq!(out2.summary.unchanged, 48);
+        assert_eq!(std::fs::read(vault.path().join("dir3/doc2.md")).unwrap(), b"updated-remote");
+        assert!(!vault.path().join("dir7/doc4.md").exists());
+
+        remote.delta_calls.store(0, Ordering::SeqCst);
+        remote.force_reset.store(true, Ordering::SeqCst);
+        let out3 = sync_profile_with_backend(vault.path(), state.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(out3.summary.unchanged, 49);
+        assert_eq!(remote.delta_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn parallel_sync_executes_uploads_and_downloads_concurrently() {
+        struct ConcurrencyProbeRemote {
+            inner: TestRemote,
+            in_flight_put: AtomicUsize,
+            max_put: AtomicUsize,
+            in_flight_get: AtomicUsize,
+            max_get: AtomicUsize,
+        }
+        impl RemoteBackend for ConcurrencyProbeRemote {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> {
+                let cur = self.in_flight_get.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_get.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                let res = self.inner.get_object(rel);
+                self.in_flight_get.fetch_sub(1, Ordering::SeqCst);
+                res
+            }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                self.put_object_with_mtime(rel, bytes, None)
+            }
+            fn put_object_with_mtime(&self, rel: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> {
+                let cur = self.in_flight_put.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_put.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                let res = self.inner.put_object_with_mtime(rel, bytes, mtime_ms);
+                self.in_flight_put.fetch_sub(1, Ordering::SeqCst);
+                res
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
+        }
+
+        let (va, sa) = (TmpDir::new("par-a"), TmpDir::new("par-sa"));
+        let (vb, sb) = (TmpDir::new("par-b"), TmpDir::new("par-sb"));
+        for i in 0..8 {
+            va.write(&format!("f{i}.md"), format!("payload {i}").as_bytes());
+        }
+        let remote = ConcurrencyProbeRemote {
+            inner: TestRemote::default(),
+            in_flight_put: AtomicUsize::new(0),
+            max_put: AtomicUsize::new(0),
+            in_flight_get: AtomicUsize::new(0),
+            max_get: AtomicUsize::new(0),
+        };
+        let profile = SyncProfile { id: "p-par".into(), name: "Par".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings { protect_modify_percentage: 100, ..Default::default() };
+
+        let up = sync_profile_with_backend(va.path(), sa.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(up.summary.uploaded, 8);
+        assert!(remote.max_put.load(Ordering::SeqCst) >= 2, "expected concurrent uploads, got max={}", remote.max_put.load(Ordering::SeqCst));
+
+        let dl = sync_profile_with_backend(vb.path(), sb.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(dl.summary.downloaded, 8);
+        assert!(remote.max_get.load(Ordering::SeqCst) >= 2, "expected concurrent downloads, got max={}", remote.max_get.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn delta_case_sensitivity_permanent_unsupported_and_e2ee_corrupted_delete_reset() {
+        let mut entries = BTreeMap::new();
+        entries.insert("Dir/a.md".into(), RemoteObject { key: "Dir/a.md".into(), etag: "e1".into(), size: 1, mtime_ms: None });
+        entries.insert("dir/keep.md".into(), RemoteObject { key: "dir/keep.md".into(), etag: "e2".into(), size: 1, mtime_ms: None });
+        apply_delta_changes(&mut entries, vec![DeltaChange::DeletePrefix("Dir/".into())], false);
+        assert!(!entries.contains_key("Dir/a.md"));
+        assert!(entries.contains_key("dir/keep.md"));
+
+        apply_delta_changes(&mut entries, vec![DeltaChange::DeletePrefix("DIR/".into())], true);
+        assert!(entries.is_empty());
+
+        struct PermanentUnsupRemote {
+            inner: TestRemote,
+            delta_calls: AtomicUsize,
+        }
+        impl RemoteBackend for PermanentUnsupRemote {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn supports_delta_sync(&self) -> bool { true }
+            fn list_changes(&self, _cursor: Option<&str>) -> Result<DeltaListing, String> {
+                self.delta_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DeltaListing::UnsupportedPermanent)
+            }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel) }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> { self.inner.put_object(rel, bytes) }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
+        }
+
+        let (v, s) = (TmpDir::new("perm-unsup-v"), TmpDir::new("perm-unsup-s"));
+        v.write("a.md", b"hello");
+        let remote = PermanentUnsupRemote { inner: TestRemote::default(), delta_calls: AtomicUsize::new(0) };
+        let profile = SyncProfile { id: "p-perm".into(), name: "Perm".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings::default();
+        sync_profile_with_backend(v.path(), s.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(remote.delta_calls.load(Ordering::SeqCst), 1);
+        sync_profile_with_backend(v.path(), s.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(remote.delta_calls.load(Ordering::SeqCst), 1);
+
+        struct LowercaseDeleteRemote {
+            inner: TestRemote,
+            enc_key: Mutex<String>,
+        }
+        impl RemoteBackend for LowercaseDeleteRemote {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn supports_delta_sync(&self) -> bool { true }
+            fn list_changes(&self, cursor: Option<&str>) -> Result<DeltaListing, String> {
+                if cursor.is_none() {
+                    Ok(DeltaListing::Full { objects: self.inner.list_objects()?, cursor: "c1".into() })
+                } else {
+                    let lowered = self.enc_key.lock().unwrap().to_lowercase();
+                    Ok(DeltaListing::Changes { changes: vec![DeltaChange::Delete(lowered)], cursor: "c2".into() })
+                }
+            }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> { self.inner.get_object(rel) }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                if rel != CRYPT_HEADER_KEY {
+                    *self.enc_key.lock().unwrap() = rel.to_string();
+                }
+                self.inner.put_object(rel, bytes)
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
+        }
+
+        let raw = LowercaseDeleteRemote { inner: TestRemote::default(), enc_key: Mutex::new(String::new()) };
+        let enc = EncryptedBackend::new(raw, "pass-123", true).unwrap();
+        enc.put_object("Secret.md", b"classified").unwrap();
+        let DeltaListing::Full { cursor, .. } = enc.list_changes(None).unwrap() else {
+            panic!("expected Full");
+        };
+        assert!(matches!(enc.list_changes(Some(&cursor)).unwrap(), DeltaListing::Reset));
+    }
+
+    #[test]
+    fn parallel_upload_precondition_conflict_keep_remote_refreshes_strong_etag() {
+        struct RaceRemote {
+            inner: TestRemote,
+            fail_first_cond_put: AtomicBool,
+            gets: AtomicUsize,
+        }
+        impl RemoteBackend for RaceRemote {
+            fn test_connection(&self) -> Result<(), String> { Ok(()) }
+            fn list_objects(&self) -> Result<Vec<RemoteObject>, String> { self.inner.list_objects() }
+            fn get_object(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_object(rel)
+            }
+            fn put_object(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+                self.inner.put_object(rel, bytes)
+            }
+            fn put_object_from_file_if_match(
+                &self,
+                rel: &str,
+                src: &Path,
+                mtime: Option<u64>,
+                expected_etag: Option<&str>,
+            ) -> Result<Option<String>, String> {
+                if rel == "a.md"
+                    && expected_etag.is_some()
+                    && self.fail_first_cond_put.swap(false, Ordering::SeqCst)
+                {
+                    self.inner.put_object("a.md", b"device-b-winner")?;
+                    return Err(format!("{PRECONDITION_FAILED_MARKER} concurrent update (HTTP 412)"));
+                }
+                let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+                self.inner.put_object_with_mtime(rel, &bytes, mtime)
+            }
+            fn delete_object(&self, rel: &str) -> Result<(), String> { self.inner.delete_object(rel) }
+        }
+
+        let (v, s) = (TmpDir::new("par-precond-v"), TmpDir::new("par-precond-s"));
+        v.write("a.md", b"v1");
+        v.write("b.md", b"v1");
+        let remote = RaceRemote {
+            inner: TestRemote::default(),
+            fail_first_cond_put: AtomicBool::new(false),
+            gets: AtomicUsize::new(0),
+        };
+        let profile = SyncProfile { id: "p-race".into(), name: "Race".into(), enabled: true, backend: BackendConfig::default() };
+        let settings = GlobalSyncSettings {
+            conflict: ConflictStrategy::KeepRemote,
+            ..Default::default()
+        };
+        sync_profile_with_backend(v.path(), s.path(), &profile, &settings, &remote, false).unwrap();
+
+        v.write("a.md", b"device-a-edit");
+        v.write("b.md", b"device-a-edit-b");
+        remote.fail_first_cond_put.store(true, Ordering::SeqCst);
+        let out = sync_profile_with_backend(v.path(), s.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(out.summary.downloaded, 1);
+        assert_eq!(out.summary.uploaded, 1);
+        assert_eq!(std::fs::read(v.path().join("a.md")).unwrap(), b"device-b-winner");
+
+        let saved = try_load_backend_state(s.path(), v.path(), &profile.id).unwrap();
+        let etag = &saved.files["a.md"].remote_etag;
+        assert!(!etag.is_empty() && !is_weak_size_only_etag(etag), "expected refreshed strong ETag, got {etag:?}");
+
+        let gets_before = remote.gets.load(Ordering::SeqCst);
+        let out2 = sync_profile_with_backend(v.path(), s.path(), &profile, &settings, &remote, false).unwrap();
+        assert_eq!(out2.summary.unchanged, 2);
+        assert_eq!(out2.summary.downloaded, 0);
+        assert_eq!(remote.gets.load(Ordering::SeqCst), gets_before);
     }
 }

@@ -3890,22 +3890,22 @@ impl Editor {
         self.core.clear_block_sel();
         self.goal_x = None;
         let text = self.core.text_of(pos.block).map(|t| t.text.clone()).unwrap_or_default();
+        let is_code = matches!(self.core.kind_of(pos.block), Some(BlockKind::Code { .. }));
         if ev.modifiers.shift {
             self.set_caret(pos, true);
             self.cell_drag_to(ev.position, cx);
-        } else if ev.click_count == 2 && !text.is_empty() {
-            let r = core::word_at(&text, pos.offset);
+        } else if let Some(r) = click_selection_range(&text, pos.offset, ev.click_count, is_code) {
             self.set_caret(Pos::new(pos.block, r.start), false);
             self.core.sel.head = Pos::new(pos.block, r.end);
-        } else if ev.click_count >= 3 {
-            self.set_caret(Pos::new(pos.block, 0), false);
-            self.core.sel.head = Pos::new(pos.block, text.len());
         } else {
             self.set_caret(pos, false);
             self.caret_row_end = at_row_end.then_some((pos.block, pos.offset));
         }
         if self.core.equation_on_leave() { self.changed_preserving_viewport(window, cx); }
         self.dragging = ev.click_count == 1;
+        if !self.dragging {
+            self.vim_after_pointer();
+        }
         if ev.click_count >= 2 && self.format_painter.is_some() {
             self.apply_format_painter(window, cx);
             return;
@@ -3913,6 +3913,42 @@ impl Editor {
         if self.dragging && !ev.modifiers.shift && self.beside_column(ev.position) {
             self.marquee = self.top_block_near(ev.position.y).map(|anchor| Marquee { from: ev.position, scroll: self.list.scroll_px_offset_for_scrollbar().y, anchor, on: false, at: ev.position });
         }
+        self.restart_blink(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn select_code_line(&mut self, block: BlockId, line_idx: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.cm.text_sel = None;
+        self.hide_peek(cx);
+        self.reminder_blur(window, cx);
+        self.menu = None;
+        self.slash = None;
+        self.col_sel_drag = None;
+        self.tables.danger = false;
+        self.hide_link_card(cx);
+        self.marquee = None;
+        self.finish_marked();
+        self.core.clear_block_sel();
+        self.goal_x = None;
+        self.dragging = false;
+        let Some(text) = self.core.text_of(block).map(|t| t.text.clone()) else { return };
+        let Some(r) = hard_line_range(&text, line_idx) else { return };
+        if extend && self.core.sel.anchor.block == block {
+            let anchor_line = line_range_at(&text, self.core.sel.anchor.offset);
+            if r.start < anchor_line.start {
+                self.set_caret(Pos::new(block, anchor_line.end), false);
+                self.core.sel.head = Pos::new(block, r.start);
+            } else {
+                self.set_caret(Pos::new(block, anchor_line.start), false);
+                self.core.sel.head = Pos::new(block, r.end);
+            }
+        } else {
+            self.set_caret(Pos::new(block, r.start), false);
+            self.core.sel.head = Pos::new(block, r.end);
+        }
+        if self.core.equation_on_leave() { self.changed_preserving_viewport(window, cx); }
+        self.vim_after_pointer();
         self.restart_blink(window, cx);
         cx.notify();
     }
@@ -5903,6 +5939,43 @@ pub(super) fn clamp_code_viewport_x(x: Pixels, viewport: Bounds<Pixels>) -> Pixe
     x.clamp(viewport.left(), viewport.right())
 }
 
+pub(super) fn line_range_at(text: &str, offset: usize) -> Range<usize> {
+    let off = text.floor_char_boundary(offset.min(text.len()));
+    let (start, end) = fdl_core::editor::vim::line_bounds(text, off);
+    start..end
+}
+
+pub(super) fn hard_line_range(text: &str, line_idx: usize) -> Option<Range<usize>> {
+    let mut start = 0usize;
+    for (i, part) in text.split('\n').enumerate() {
+        let end = start + part.len();
+        if i == line_idx {
+            return Some(start..end);
+        }
+        start = end + 1;
+    }
+    None
+}
+
+pub(super) fn click_selection_range(text: &str, offset: usize, click_count: usize, is_code: bool) -> Option<Range<usize>> {
+    if text.is_empty() || click_count < 2 {
+        return None;
+    }
+    let off = text.floor_char_boundary(offset.min(text.len()));
+    let multiline = text.contains('\n');
+    match click_count {
+        2 => {
+            if is_code && (multiline || off == text.len() || text.as_bytes().get(off) == Some(&b'\n')) {
+                Some(line_range_at(text, off))
+            } else {
+                Some(core::word_at(text, off))
+            }
+        }
+        3 if multiline => Some(line_range_at(text, off)),
+        _ => Some(0..text.len()),
+    }
+}
+
 pub(super) fn code_hscroll_drag_step(
     at_x: f32,
     left: f32,
@@ -6210,5 +6283,41 @@ mod wave3_wiring_tests {
             escape_step_scroll_intent(EditorEscapeStep::CancelFormatPainter, false, false),
             ScrollIntent::PreserveViewport
         );
+    }
+
+    #[test]
+    fn multiline_code_click_selects_clicked_line_not_entire_block() {
+        use super::{click_selection_range, hard_line_range};
+        let code = "cargo test --workspace\ncargo clippy --all-targets\npython3 scripts/lint.py";
+        let line2_start = code.find("cargo clippy").unwrap();
+        let line2_end = line2_start + "cargo clippy --all-targets".len();
+        let inside_line2 = line2_start + 8;
+
+        assert_eq!(click_selection_range(code, inside_line2, 1, true), None);
+        assert_eq!(click_selection_range(code, inside_line2, 2, true), Some(line2_start..line2_end));
+        assert_eq!(click_selection_range(code, line2_end, 2, true), Some(line2_start..line2_end));
+        assert_eq!(click_selection_range(code, inside_line2, 3, true), Some(line2_start..line2_end));
+        assert_eq!(click_selection_range(code, inside_line2, 4, true), Some(0..code.len()));
+
+        let single_code = "cargo test --workspace";
+        assert_eq!(click_selection_range(single_code, 7, 2, true), Some(6..10));
+        assert_eq!(click_selection_range(single_code, single_code.len(), 2, true), Some(0..single_code.len()));
+        assert_eq!(click_selection_range(single_code, 7, 3, true), Some(0..single_code.len()));
+
+        let para = "first line\nsecond line";
+        assert_eq!(click_selection_range(para, 13, 2, false), Some(11..17));
+        assert_eq!(click_selection_range(para, para.len(), 2, false), Some(para.len()..para.len()));
+        assert_eq!(click_selection_range(para, 13, 3, false), Some(11..para.len()));
+        assert_eq!(click_selection_range(para, 13, 4, false), Some(0..para.len()));
+
+        let single_para = "hello world";
+        assert_eq!(click_selection_range(single_para, single_para.len(), 2, false), Some(single_para.len()..single_para.len()));
+
+        let cjk_code = "echo 你好世界\necho 再见";
+        let line1_end = "echo 你好世界".len();
+        assert_eq!(click_selection_range(cjk_code, 6, 2, true), Some(0..line1_end));
+        assert_eq!(hard_line_range(cjk_code, 0), Some(0..line1_end));
+        assert_eq!(hard_line_range(cjk_code, 1), Some(line1_end + 1..cjk_code.len()));
+        assert_eq!(hard_line_range(cjk_code, 2), None);
     }
 }

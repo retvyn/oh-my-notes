@@ -240,23 +240,42 @@ fn attr(n: &Handle, key: &str) -> Option<String> {
 }
 
 fn find(n: &Handle, name: &str) -> Option<Handle> {
-    if tag(n).as_deref() == Some(name) {
-        return Some(n.clone());
+    let mut stack = vec![n.clone()];
+    while let Some(cur) = stack.pop() {
+        if tag(&cur).as_deref() == Some(name) {
+            return Some(cur);
+        }
+        let kids = cur.children.borrow();
+        for c in kids.iter().rev() {
+            stack.push(c.clone());
+        }
     }
-    n.children.borrow().iter().find_map(|c| find(c, name))
+    None
 }
 
 fn all_in_code(n: &Handle) -> bool {
     let mut code = false;
-    fn walk(n: &Handle, code: &mut bool) -> bool {
-        n.children.borrow().iter().all(|c| match &c.data {
-            NodeData::Text { contents } => contents.borrow().trim().is_empty(),
-            NodeData::Element { .. } if tag(c).as_deref() == Some("code") => { *code = true; true }
-            NodeData::Element { .. } => walk(c, code),
-            _ => true,
-        })
+    let mut stack: Vec<Handle> = n.children.borrow().iter().rev().cloned().collect();
+    while let Some(c) = stack.pop() {
+        match &c.data {
+            NodeData::Text { contents } => {
+                if !contents.borrow().trim().is_empty() {
+                    return false;
+                }
+            }
+            NodeData::Element { .. } if tag(&c).as_deref() == Some("code") => {
+                code = true;
+            }
+            NodeData::Element { .. } => {
+                let kids = c.children.borrow();
+                for ch in kids.iter().rev() {
+                    stack.push(ch.clone());
+                }
+            }
+            _ => {}
+        }
     }
-    walk(n, &mut code) && code
+    code
 }
 
 fn editor_code(st: &[(String, String)]) -> bool {
@@ -786,190 +805,255 @@ pub fn relative_link(s: &str) -> bool {
         && (s.starts_with(['.', '#']) || s.contains('/') || s.split('#').next().and_then(|p| std::path::Path::new(p).extension()).is_some())
 }
 
+enum WalkStep {
+    Node(Handle, Ctx),
+    CloseSupSub(Marks),
+    Flush(Ctx),
+    FinishHeading { level: u8, align: Option<Align>, prev_out: Vec<Block> },
+    FinishQuote { prev_out: Vec<Block> },
+    FinishBlock {
+        node: Handle,
+        tag: String,
+        before: usize,
+        parent_font: Option<f32>,
+        bctx: Ctx,
+    },
+}
+
 fn container(n: &Handle, ctx: &Ctx, out: &mut Vec<Block>) {
     let mut para = RichText::default();
-    for c in n.children.borrow().iter() {
-        node(c, ctx, out, &mut para);
-    }
+    let kids: Vec<Handle> = n.children.borrow().clone();
+    walk_nodes(kids, ctx, out, &mut para);
     flush(&mut para, ctx, out);
 }
 
 fn node(n: &Handle, ctx: &Ctx, out: &mut Vec<Block>, para: &mut RichText) {
-    match &n.data {
-        NodeData::Text { contents } => push_text(para, &contents.borrow(), &ctx.marks),
-        NodeData::Element { .. } => {
-            let t = tag(n).unwrap_or_default();
-            let st = style(n);
-            if let Some((src, display)) = tex(n, &t) {
-                let mut eq = RichText::default();
-                eq.push(crate::editor::core::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(src))), ..ctx.marks.clone() });
-                if display {
-                    flush(para, ctx, out);
-                    let mut b = Block::new(BlockKind::Text, eq);
-                    b.align = Align::Center;
-                    out.push(b);
-                } else {
-                    para.append(&eq);
-                }
-                return;
+    walk_nodes(vec![n.clone()], ctx, out, para);
+}
+
+fn walk_nodes(initial: Vec<Handle>, init_ctx: &Ctx, out: &mut Vec<Block>, para: &mut RichText) {
+    let mut stack: Vec<WalkStep> = Vec::with_capacity(initial.len());
+    for h in initial.into_iter().rev() {
+        stack.push(WalkStep::Node(h, init_ctx.clone()));
+    }
+    while let Some(step) = stack.pop() {
+        match step {
+            WalkStep::CloseSupSub(marks) => {
+                para.push(")", marks);
             }
-            if SKIP.contains(&t.as_str()) || hidden(&st) {
-                return;
+            WalkStep::Flush(ctx) => {
+                flush(para, &ctx, out);
             }
-            let mut bctx = ctx.clone();
-            if let Some(a) = align_of(n, &st) {
-                bctx.align = Some(a);
-            }
-            bctx.font = font_size(&st, ctx.font).or(ctx.font);
-            match t.as_str() {
-                "br" => {
-                    trim_end_spaces(para);
-                    para.push("\n", ctx.marks.clone());
-                }
-                "sup" | "sub" if { let mut t = String::new(); raw_text(n, &mut t); t.trim().is_empty() } => {}
-                "sup" | "sub" => {
-                    let c = inline_ctx(n, &t, &st, ctx);
-                    para.push("(", c.marks.clone());
-                    for ch in n.children.borrow().iter() {
-                        node(ch, &c, out, para);
-                    }
-                    para.push(")", c.marks.clone());
-                }
-                "img" => {
-                    flush(para, ctx, out);
-                    out.extend(image(n));
-                }
-                "hr" => {
-                    flush(para, ctx, out);
-                    out.push(Block::new(BlockKind::Divider, RichText::default()));
-                }
-                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    flush(para, ctx, out);
-                    let level = t[1..].parse().unwrap_or(1);
-                    let inner_ctx = Ctx { font: None, ..bctx.clone() };
-                    let mut kids = vec![];
-                    container(n, &inner_ctx, &mut kids);
-                    let mut headed = false;
-                    for mut k in kids {
-                        if !headed && matches!(k.kind, BlockKind::Text | BlockKind::Heading { .. }) {
-                            if k.text.is_empty() && k.children.is_empty() {
-                                continue;
-                            }
-                            k.kind = BlockKind::Heading { level, seq_auto: false };
-                            if k.align == Align::Left {
-                                k.align = bctx.align.unwrap_or_default();
-                            }
-                            out.push(k);
-                            headed = true;
+            WalkStep::FinishHeading { level, align, prev_out } => {
+                let kids = std::mem::replace(out, prev_out);
+                let mut headed = false;
+                for mut k in kids {
+                    if !headed && matches!(k.kind, BlockKind::Text | BlockKind::Heading { .. }) {
+                        if k.text.is_empty() && k.children.is_empty() {
                             continue;
                         }
+                        k.kind = BlockKind::Heading { level, seq_auto: false };
+                        if k.align == Align::Left {
+                            k.align = align.unwrap_or_default();
+                        }
                         out.push(k);
+                        headed = true;
+                        continue;
                     }
+                    out.push(k);
                 }
-                "ul" | "ol" | "menu" => {
-                    flush(para, ctx, out);
-                    list(n, &bctx, out, t == "ol");
+            }
+            WalkStep::FinishQuote { prev_out } => {
+                let kids = std::mem::replace(out, prev_out);
+                if !kids.is_empty() {
+                    out.push(Block::new(BlockKind::Quote, RichText::default()).with_children(kids));
                 }
-                "li" => {
-                    flush(para, ctx, out);
-                    out.push(item(n, &bctx, false, None));
-                }
-                "blockquote" => {
-                    flush(para, ctx, out);
-                    let mut kids = vec![];
-                    container(n, &bctx, &mut kids);
-                    if !kids.is_empty() {
-                        out.push(Block::new(BlockKind::Quote, RichText::default()).with_children(kids));
-                    }
-                }
-                "pre" if code_pre(n) => {
-                    flush(para, ctx, out);
-                    out.push(code(n, None));
-                }
-                "pre" => {
-                    flush(para, ctx, out);
-                    let mut text = String::new();
-                    raw_text(n, &mut text);
-                    for line in text.replace("\r\n", "\n").trim_end_matches('\n').split('\n') {
-                        let mut b = Block::new(BlockKind::Text, RichText::default());
-                        b.text.push(&line.replace('\t', " "), ctx.marks.clone());
-                        b.align = bctx.align.unwrap_or_default();
-                        out.push(b);
-                    }
-                }
-                "div" if editor_code(&st) => {
-                    flush(para, ctx, out);
-                    out.push(code(n, None));
-                }
-                "figure" if let Some(b) = figure(n) => {
-                    flush(para, ctx, out);
-                    out.push(b);
-                }
-                "div" | "section" | "figure" if let Some((pre, lang)) = code_box(n) => {
-                    flush(para, ctx, out);
-                    out.push(code(&pre, lang));
-                }
-                "table" => {
-                    flush(para, ctx, out);
-                    out.extend(table(n, &bctx));
-                }
-                _ if t == "p" && word_list_level(&st).is_some() => {
-                    flush(para, ctx, out);
-                    let ordered = word_marker(n).is_some_and(|m| m.ends_with(['.', ')', '、', '）']));
-                    let b = item(n, &bctx, ordered, None);
-                    let (mut depth, mut list) = (0, &*out);
-                    while depth + 1 < word_list_level(&st).unwrap_or(1)
-                        && let Some(l) = list.last().filter(|l| matches!(l.kind, BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. }))
-                    {
-                        (depth, list) = (depth + 1, &l.children);
-                    }
-                    let mut list = &mut *out;
-                    for _ in 0..depth {
-                        list = &mut list.last_mut().unwrap().children;
-                    }
-                    list.push(b);
-                }
-                _ if has_own_class(n, "markdown-alert") && let Some(b) = html_alert(n, &bctx) => {
-                    flush(para, ctx, out);
-                    out.push(b);
-                }
-                _ if has_own_class(n, "callout-block") => {
-                    flush(para, ctx, out);
-                    out.push(callout(n, &bctx));
-                }
-                _ if BLOCK.contains(&t.as_str()) && !st.iter().any(|(k, v)| k == "display" && v.starts_with("inline")) => {
-                    flush(para, ctx, out);
-                    let before = out.len();
-                    if matches!(t.as_str(), "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" | "caption") {
-                        bctx.in_table = true;
-                    }
-                    container(n, &bctx, out);
-                    if !bctx.in_table && out.len() == before + 1 && let Some(level) = heading_for_size(n, ctx.font) {
-                        for b in &mut out[before..] {
-                            if matches!(b.kind, BlockKind::Text) && b.children.is_empty() {
-                                b.kind = BlockKind::Heading { level, seq_auto: false };
-                            }
+            }
+            WalkStep::FinishBlock { node: n, tag: t, before, parent_font, bctx } => {
+                if !bctx.in_table && out.len() == before + 1 && let Some(level) = heading_for_size(&n, parent_font) {
+                    for b in &mut out[before..] {
+                        if matches!(b.kind, BlockKind::Text) && b.children.is_empty() {
+                            b.kind = BlockKind::Heading { level, seq_auto: false };
                         }
                     }
-                    let stray = n.children.borrow().is_empty() && prev_element(n).is_some_and(|p| tag(&p).as_deref() == Some("div") && { let mut t = String::new(); raw_text(&p, &mut t); t.trim().is_empty() } && find(&p, "img").is_none());
-                    if out.len() == before && t == "p" && !stray {
-                        let mut b = Block::text("");
-                        b.align = bctx.align.unwrap_or_default();
-                        out.push(b);
+                }
+                let stray = n.children.borrow().is_empty() && prev_element(&n).is_some_and(|p| tag(&p).as_deref() == Some("div") && { let mut txt = String::new(); raw_text(&p, &mut txt); txt.trim().is_empty() } && find(&p, "img").is_none());
+                if out.len() == before && t == "p" && !stray {
+                    let mut b = Block::text("");
+                    b.align = bctx.align.unwrap_or_default();
+                    out.push(b);
+                }
+            }
+            WalkStep::Node(n, ctx) => match &n.data {
+                NodeData::Text { contents } => push_text(para, &contents.borrow(), &ctx.marks),
+                NodeData::Element { .. } => {
+                    let t = tag(&n).unwrap_or_default();
+                    let st = style(&n);
+                    if let Some((src, display)) = tex(&n, &t) {
+                        let mut eq = RichText::default();
+                        eq.push(crate::editor::core::EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(src))), ..ctx.marks.clone() });
+                        if display {
+                            flush(para, &ctx, out);
+                            let mut b = Block::new(BlockKind::Text, eq);
+                            b.align = Align::Center;
+                            out.push(b);
+                        } else {
+                            para.append(&eq);
+                        }
+                        continue;
+                    }
+                    if SKIP.contains(&t.as_str()) || hidden(&st) {
+                        continue;
+                    }
+                    let mut bctx = ctx.clone();
+                    if let Some(a) = align_of(&n, &st) {
+                        bctx.align = Some(a);
+                    }
+                    bctx.font = font_size(&st, ctx.font).or(ctx.font);
+                    match t.as_str() {
+                        "br" => {
+                            trim_end_spaces(para);
+                            para.push("\n", ctx.marks.clone());
+                        }
+                        "sup" | "sub" if { let mut txt = String::new(); raw_text(&n, &mut txt); txt.trim().is_empty() } => {}
+                        "sup" | "sub" => {
+                            let c = inline_ctx(&n, &t, &st, &ctx);
+                            para.push("(", c.marks.clone());
+                            stack.push(WalkStep::CloseSupSub(c.marks.clone()));
+                            let kids = n.children.borrow();
+                            for ch in kids.iter().rev() {
+                                stack.push(WalkStep::Node(ch.clone(), c.clone()));
+                            }
+                        }
+                        "img" => {
+                            flush(para, &ctx, out);
+                            out.extend(image(&n));
+                        }
+                        "hr" => {
+                            flush(para, &ctx, out);
+                            out.push(Block::new(BlockKind::Divider, RichText::default()));
+                        }
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            flush(para, &ctx, out);
+                            let level = t[1..].parse().unwrap_or(1);
+                            let inner_ctx = Ctx { font: None, ..bctx.clone() };
+                            let prev_out = std::mem::take(out);
+                            stack.push(WalkStep::FinishHeading { level, align: bctx.align, prev_out });
+                            stack.push(WalkStep::Flush(inner_ctx.clone()));
+                            let kids = n.children.borrow();
+                            for ch in kids.iter().rev() {
+                                stack.push(WalkStep::Node(ch.clone(), inner_ctx.clone()));
+                            }
+                        }
+                        "ul" | "ol" | "menu" => {
+                            flush(para, &ctx, out);
+                            list(&n, &bctx, out, t == "ol");
+                        }
+                        "li" => {
+                            flush(para, &ctx, out);
+                            out.push(item(&n, &bctx, false, None));
+                        }
+                        "blockquote" => {
+                            flush(para, &ctx, out);
+                            let prev_out = std::mem::take(out);
+                            stack.push(WalkStep::FinishQuote { prev_out });
+                            stack.push(WalkStep::Flush(bctx.clone()));
+                            let kids = n.children.borrow();
+                            for ch in kids.iter().rev() {
+                                stack.push(WalkStep::Node(ch.clone(), bctx.clone()));
+                            }
+                        }
+                        "pre" if code_pre(&n) => {
+                            flush(para, &ctx, out);
+                            out.push(code(&n, None));
+                        }
+                        "pre" => {
+                            flush(para, &ctx, out);
+                            let mut text = String::new();
+                            raw_text(&n, &mut text);
+                            for line in text.replace("\r\n", "\n").trim_end_matches('\n').split('\n') {
+                                let mut b = Block::new(BlockKind::Text, RichText::default());
+                                b.text.push(&line.replace('\t', " "), ctx.marks.clone());
+                                b.align = bctx.align.unwrap_or_default();
+                                out.push(b);
+                            }
+                        }
+                        "div" if editor_code(&st) => {
+                            flush(para, &ctx, out);
+                            out.push(code(&n, None));
+                        }
+                        "figure" if let Some(b) = figure(&n) => {
+                            flush(para, &ctx, out);
+                            out.push(b);
+                        }
+                        "div" | "section" | "figure" if let Some((pre, lang)) = code_box(&n) => {
+                            flush(para, &ctx, out);
+                            out.push(code(&pre, lang));
+                        }
+                        "table" => {
+                            flush(para, &ctx, out);
+                            out.extend(table(&n, &bctx));
+                        }
+                        _ if t == "p" && word_list_level(&st).is_some() => {
+                            flush(para, &ctx, out);
+                            let ordered = word_marker(&n).is_some_and(|m| m.ends_with(['.', ')', '、', '）']));
+                            let b = item(&n, &bctx, ordered, None);
+                            let (mut depth, mut list) = (0, &*out);
+                            while depth + 1 < word_list_level(&st).unwrap_or(1)
+                                && let Some(l) = list.last().filter(|l| matches!(l.kind, BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. }))
+                            {
+                                (depth, list) = (depth + 1, &l.children);
+                            }
+                            let mut list = &mut *out;
+                            for _ in 0..depth {
+                                list = &mut list.last_mut().unwrap().children;
+                            }
+                            list.push(b);
+                        }
+                        _ if has_own_class(&n, "markdown-alert") && let Some(b) = html_alert(&n, &bctx) => {
+                            flush(para, &ctx, out);
+                            out.push(b);
+                        }
+                        _ if has_own_class(&n, "callout-block") => {
+                            flush(para, &ctx, out);
+                            out.push(callout(&n, &bctx));
+                        }
+                        _ if BLOCK.contains(&t.as_str()) && !st.iter().any(|(k, v)| k == "display" && v.starts_with("inline")) => {
+                            flush(para, &ctx, out);
+                            let before = out.len();
+                            if matches!(t.as_str(), "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" | "caption") {
+                                bctx.in_table = true;
+                            }
+                            let parent_font = ctx.font;
+                            stack.push(WalkStep::FinishBlock {
+                                node: n.clone(),
+                                tag: t,
+                                before,
+                                parent_font,
+                                bctx: bctx.clone(),
+                            });
+                            stack.push(WalkStep::Flush(bctx.clone()));
+                            let kids = n.children.borrow();
+                            for ch in kids.iter().rev() {
+                                stack.push(WalkStep::Node(ch.clone(), bctx.clone()));
+                            }
+                        }
+                        _ => {
+                            let c = inline_ctx(&n, &t, &st, &ctx);
+                            let kids = n.children.borrow();
+                            for ch in kids.iter().rev() {
+                                stack.push(WalkStep::Node(ch.clone(), c.clone()));
+                            }
+                        }
                     }
                 }
                 _ => {
-                    let c = inline_ctx(n, &t, &st, ctx);
-                    for ch in n.children.borrow().iter() {
-                        node(ch, &c, out, para);
+                    let kids = n.children.borrow();
+                    for ch in kids.iter().rev() {
+                        stack.push(WalkStep::Node(ch.clone(), ctx.clone()));
                     }
                 }
-            }
-        }
-        _ => {
-            for ch in n.children.borrow().iter() {
-                node(ch, ctx, out, para);
-            }
+            },
         }
     }
 }
@@ -1222,37 +1306,53 @@ fn checkbox(li: &Handle) -> Option<bool> {
 }
 
 fn raw_text(n: &Handle, out: &mut String) {
-    match &n.data {
-        NodeData::Text { contents } => out.push_str(&contents.borrow().replace('\u{a0}', " ")),
-        NodeData::Element { .. } => match tag(n).as_deref() {
-            Some("br") => out.push('\n'),
-            Some(t) if SKIP.contains(&t) => {}
-            Some(t) => {
-                let block = matches!(t, "div" | "p" | "li" | "tr");
-                if block && !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                for c in n.children.borrow().iter() {
-                    raw_text(c, out);
-                }
-                if block && !out.is_empty() && !out.ends_with('\n') {
+    enum Step {
+        Node(Handle),
+        BlockEnd,
+    }
+    let mut stack = vec![Step::Node(n.clone())];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::BlockEnd => {
+                if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
             }
-            None => {}
-        },
-        NodeData::Comment { contents } => {
-            let trimmed = contents.trim_start();
-            if trimmed.starts_with("?php") || trimmed.starts_with("?=") {
-                out.push('<');
-                out.push_str(contents);
-                out.push('>');
-            }
-        }
-        _ => {
-            for c in n.children.borrow().iter() {
-                raw_text(c, out);
-            }
+            Step::Node(cur) => match &cur.data {
+                NodeData::Text { contents } => out.push_str(&contents.borrow().replace('\u{a0}', " ")),
+                NodeData::Element { .. } => match tag(&cur).as_deref() {
+                    Some("br") => out.push('\n'),
+                    Some(t) if SKIP.contains(&t) => {}
+                    Some(t) => {
+                        let block = matches!(t, "div" | "p" | "li" | "tr");
+                        if block && !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        if block {
+                            stack.push(Step::BlockEnd);
+                        }
+                        let kids = cur.children.borrow();
+                        for c in kids.iter().rev() {
+                            stack.push(Step::Node(c.clone()));
+                        }
+                    }
+                    None => {}
+                },
+                NodeData::Comment { contents } => {
+                    let trimmed = contents.trim_start();
+                    if trimmed.starts_with("?php") || trimmed.starts_with("?=") {
+                        out.push('<');
+                        out.push_str(contents);
+                        out.push('>');
+                    }
+                }
+                _ => {
+                    let kids = cur.children.borrow();
+                    for c in kids.iter().rev() {
+                        stack.push(Step::Node(c.clone()));
+                    }
+                }
+            },
         }
     }
 }

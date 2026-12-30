@@ -857,3 +857,139 @@ fn held_conflict_path_is_persisted_before_writing_conflict_file() {
     assert_eq!(out.conflicts.len(), 1);
     assert!(wrapped.saw_held_on_disk.get());
 }
+
+#[test]
+fn pull_checks_local_state_before_overwrite_or_delete_during_sync() {
+    struct EditOnFetch<'a> {
+        inner: &'a FakeRemote,
+        target_dir: PathBuf,
+        edit_path: String,
+        new_content: Vec<u8>,
+        fired: std::cell::Cell<bool>,
+    }
+    impl SyncRemote for EditOnFetch<'_> {
+        fn head(&self, b: &str) -> Result<Option<Sha>> { self.inner.head(b) }
+        fn tree(&self, c: &str) -> Result<Vec<super::super::Entry>> { self.inner.tree(c) }
+        fn changed(&self, from: &str, to: &str) -> Result<Vec<super::super::Change>> { self.inner.changed(from, to) }
+        fn snapshot(&self, commit: &str) -> Result<Vec<(String, Vec<u8>)>> { self.inner.snapshot(commit) }
+        fn blob(&self, sha: &str) -> Result<Vec<u8>> {
+            if !self.fired.replace(true) {
+                vfs::write(self.target_dir.join(&self.edit_path), &self.new_content).unwrap();
+            }
+            self.inner.blob(sha)
+        }
+        fn blob_parts(&self, sha: &str, put: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+            if !self.fired.replace(true) {
+                vfs::write(self.target_dir.join(&self.edit_path), &self.new_content).unwrap();
+            }
+            self.inner.blob_parts(sha, put)
+        }
+        fn commit(&self, branch: &str, parent: Option<&str>, changes: &[(String, Option<Vec<u8>>)], msg: &str) -> Result<Sha> {
+            self.inner.commit(branch, parent, changes, msg)
+        }
+    }
+
+    let (r, a, b) = (FakeRemote::new(), Device::new("MacBook"), Device::new("iPad"));
+    a.write("note.md", "base");
+    a.write(".assets/pic.bin", "v1");
+    a.write("victim.md", "old");
+    a.sync(&r);
+    b.sync(&r);
+
+    a.write("note.md", "remote edit");
+    a.write(".assets/pic.bin", "remote bin");
+    a.sync(&r);
+
+    let r_edit_md = EditOnFetch {
+        inner: &r,
+        target_dir: b.root.to_path_buf(),
+        edit_path: "note.md".into(),
+        new_content: b"local concurrent edit".to_vec(),
+        fired: std::cell::Cell::new(false),
+    };
+    let copy = |p: &str| copy_name(b.name, p);
+    let message = |paths: &[String]| titles(paths).join("、");
+    let mut o = Options::new(&copy, &message);
+    o.merger = &KeepBoth;
+    o.first = First::Merge;
+    let out = sync(&b.folder(), &r_edit_md, &b.state, &o).unwrap();
+    assert_eq!(out.conflicts.len(), 1);
+    assert_eq!(b.read("note.md").as_deref(), Some("local concurrent edit"));
+    assert_eq!(b.read(&out.conflicts[0].1).as_deref(), Some("remote edit"));
+
+    a.write(".assets/pic.bin", "remote bin 2");
+    a.sync(&r);
+    let r_edit_bin = EditOnFetch {
+        inner: &r,
+        target_dir: b.root.to_path_buf(),
+        edit_path: ".assets/pic.bin".into(),
+        new_content: b"local bin concurrent".to_vec(),
+        fired: std::cell::Cell::new(false),
+    };
+    let out2 = sync(&b.folder(), &r_edit_bin, &b.state, &o).unwrap();
+    assert_eq!(out2.conflicts.len(), 1);
+    assert_eq!(b.read(".assets/pic.bin").as_deref(), Some("local bin concurrent"));
+    assert_eq!(b.read(&out2.conflicts[0].1).as_deref(), Some("remote bin 2"));
+
+    struct EditBeforeRemove {
+        inner: Dir,
+        edit_path: String,
+        new_content: Vec<u8>,
+        fired: std::cell::Cell<bool>,
+    }
+    impl Folder for EditBeforeRemove {
+        fn list(&self) -> Result<Vec<Local>> {
+            let out = self.inner.list()?;
+            if !self.fired.replace(true) {
+                vfs::write(self.inner.0.join(&self.edit_path), &self.new_content).unwrap();
+            }
+            Ok(out)
+        }
+        fn read(&self, path: &str) -> Result<Vec<u8>> { self.inner.read(path) }
+        fn write(&self, path: &str, bytes: &[u8]) -> Result<()> { self.inner.write(path, bytes) }
+        fn remove(&self, path: &str) -> Result<()> { self.inner.remove(path) }
+        fn exists(&self, path: &str) -> bool { self.inner.exists(path) }
+        fn root(&self) -> Option<&Path> { self.inner.root() }
+    }
+    a.remove("victim.md");
+    a.sync(&r);
+    let folder = EditBeforeRemove {
+        inner: b.folder(),
+        edit_path: "victim.md".into(),
+        new_content: b"saved after scan".to_vec(),
+        fired: std::cell::Cell::new(false),
+    };
+    let _ = sync(&folder, &r, &b.state, &o).unwrap();
+    assert_eq!(b.read("victim.md").as_deref(), Some("saved after scan"));
+    assert_eq!(remote_text(&r).get("victim.md").map(String::as_str), Some("saved after scan"));
+}
+
+#[test]
+fn failed_local_delete_retries_cleanly_after_unlock_without_empty_sha_fetch() {
+    let (r, a, b) = (FakeRemote::new(), Device::new("MacBook"), Device::new("iPad"));
+    a.write("locked.md", "hello");
+    a.sync(&r);
+    b.sync(&r);
+
+    let b_file = b.root.join("locked.md");
+    crate::lock::set_lock_flag(&b_file, true).unwrap();
+    a.remove("locked.md");
+    a.sync(&r);
+
+    let o1 = b.sync(&r);
+    assert_eq!(o1.missing.len(), 1);
+    assert!(b_file.exists());
+
+    let o2 = b.sync(&r);
+    assert_eq!(o2.missing.len(), 1);
+    assert!(b_file.exists());
+    assert!(!remote_text(&r).contains_key("locked.md"));
+
+    crate::lock::set_lock_flag(&b_file, false).unwrap();
+    let o3 = b.sync(&r);
+    assert!(o3.missing.is_empty());
+    assert!(!b_file.exists());
+    assert!(!remote_text(&r).contains_key("locked.md"));
+    assert!(b.state().missing.is_empty());
+    assert!(!b.state().files.contains_key("locked.md"));
+}

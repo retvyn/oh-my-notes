@@ -1,6 +1,6 @@
 [package]
 name = "oh_my_notes_android"
-version = "0.0.13"
+version = "0.0.14"
 edition = "2024"
 
 [lib]

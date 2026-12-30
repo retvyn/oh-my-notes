@@ -1,7 +1,8 @@
 use super::storage_sync::{
-    HttpPool, HttpStreamResp, RemoteBackend, RemoteObject, encode_uri_path, encode_uri_segment, hex_lower, is_hex_len,
-    md5_bytes, md5_file, md5_hex, normalize_etag, parse_http_date_ms, parse_rfc3339_ms, parse_url_origin,
-    s3_multipart_etag_file, sha256_and_md5_file_range, sha256_hex, utc_parts,
+    HttpPool, HttpStreamResp, PRECONDITION_FAILED_MARKER, RemoteBackend, RemoteObject, encode_uri_path,
+    encode_uri_segment, hex_lower, is_hex_len, is_weak_size_only_etag, md5_bytes, md5_file, md5_hex, normalize_etag,
+    parse_http_date_ms, parse_rfc3339_ms, parse_url_origin, s3_multipart_etag_file, sha256_and_md5_file_range,
+    sha256_hex, utc_parts,
 };
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -356,7 +357,7 @@ impl S3Client {
     }
 
     pub fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
-        self.put_object_from_file_with_limits(rel_path, src_path, mtime_ms, MULTIPART_THRESHOLD, MULTIPART_PART_SIZE)
+        self.put_object_from_file_with_limits(rel_path, src_path, mtime_ms, MULTIPART_THRESHOLD, MULTIPART_PART_SIZE, None)
     }
 
     fn put_object_from_file_with_limits(
@@ -366,13 +367,14 @@ impl S3Client {
         mtime_ms: Option<u64>,
         multipart_threshold: u64,
         part_size: u64,
+        expected_etag: Option<&str>,
     ) -> Result<Option<String>, String> {
         let uri = self.object_uri(rel_path)?;
         let total = std::fs::metadata(src_path)
             .map_err(|e| format!("stat upload file {}: {e}", src_path.display()))?
             .len();
         if total > multipart_threshold {
-            match self.put_multipart_from_file(rel_path, &uri, src_path, total, mtime_ms, part_size.max(1)) {
+            match self.put_multipart_from_file(rel_path, &uri, src_path, total, mtime_ms, part_size.max(1), expected_etag) {
                 Ok(etag) => return Ok(etag),
                 Err(MultipartErr::Unsupported) => {}
                 Err(MultipartErr::Fatal(e)) => return Err(e),
@@ -425,6 +427,7 @@ impl S3Client {
         total: u64,
         mtime_ms: Option<u64>,
         part_size: u64,
+        expected_etag: Option<&str>,
     ) -> Result<Option<String>, MultipartErr> {
         let mtime_str = mtime_ms.map(|ms| ms.to_string());
         let mut init_extra: Vec<(&str, &str)> = vec![("Content-Type", "application/octet-stream")];
@@ -519,12 +522,19 @@ impl S3Client {
             xml.push_str("&quot;</ETag></Part>");
         }
         xml.push_str("</CompleteMultipartUpload>");
-        let comp = match self.signed_send(
+        let cond_if_match = expected_etag
+            .filter(|e| !e.is_empty() && !is_weak_size_only_etag(e))
+            .map(|e| format!("\"{}\"", normalize_etag(e)));
+        let mut comp_headers: Vec<(&str, &str)> = vec![("Content-Type", "application/xml")];
+        if let Some(ref im) = cond_if_match {
+            comp_headers.push(("If-Match", im.as_str()));
+        }
+        let mut comp = match self.signed_send(
             "POST",
             uri,
             &[("uploadId", upload_id.as_str())],
             Some(xml.as_bytes()),
-            &[("Content-Type", "application/xml")],
+            &comp_headers,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -532,6 +542,34 @@ impl S3Client {
                 return Err(MultipartErr::Fatal(e));
             }
         };
+        if cond_if_match.is_some() && is_s3_precondition_status(comp.status, &comp.body) {
+            abort(&upload_id);
+            return Err(MultipartErr::Fatal(format!(
+                "{PRECONDITION_FAILED_MARKER} S3 multipart '{rel_path}' modified concurrently (HTTP {})",
+                comp.status
+            )));
+        }
+        if cond_if_match.is_some() && matches!(comp.status, 400 | 501) {
+            if let Some(exp) = expected_etag
+                && let Err(e) = self.verify_head_etag(rel_path, uri, exp)
+            {
+                abort(&upload_id);
+                return Err(MultipartErr::Fatal(e));
+            }
+            comp = match self.signed_send(
+                "POST",
+                uri,
+                &[("uploadId", upload_id.as_str())],
+                Some(xml.as_bytes()),
+                &[("Content-Type", "application/xml")],
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    abort(&upload_id);
+                    return Err(MultipartErr::Fatal(e));
+                }
+            };
+        }
         if !(200..300).contains(&comp.status) {
             abort(&upload_id);
             return Err(MultipartErr::Fatal(s3_error(
@@ -595,7 +633,170 @@ impl S3Client {
     }
 
     pub fn delete_object(&self, rel_path: &str) -> Result<(), String> {
+        self.delete_object_if_match(rel_path, None)
+    }
+
+    fn verify_head_etag(&self, rel_path: &str, uri: &str, expected_etag: &str) -> Result<bool, String> {
+        let exp = normalize_etag(expected_etag);
+        if exp.is_empty() || is_weak_size_only_etag(&exp) {
+            return Ok(true);
+        }
+        let head = self.signed_send("HEAD", uri, &[], None, &[])?;
+        if head.status == 404 {
+            return Ok(false);
+        }
+        if matches!(head.status, 405 | 501) {
+            return Ok(true);
+        }
+        if !(200..300).contains(&head.status) {
+            return Err(s3_error(&format!("S3 head '{rel_path}' failed"), head.status, &head.body));
+        }
+        if let Some(cur) = head.etag {
+            let cur_norm = normalize_etag(&cur);
+            if !cur_norm.is_empty() && !cur_norm.eq_ignore_ascii_case(&exp) {
+                return Err(format!(
+                    "{PRECONDITION_FAILED_MARKER} S3 '{rel_path}' modified concurrently (expected {exp}, found {cur_norm})"
+                ));
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn put_object_from_file_if_match(
+        &self,
+        rel_path: &str,
+        src_path: &Path,
+        mtime_ms: Option<u64>,
+        expected_etag: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        if let Some(exp) = expected_etag.filter(|e| !e.is_empty() && !is_weak_size_only_etag(e)) {
+            let uri = self.object_uri(rel_path)?;
+            if self.verify_head_etag(rel_path, &uri, exp)? {
+                let total = std::fs::metadata(src_path)
+                    .map_err(|e| format!("stat upload file {}: {e}", src_path.display()))?
+                    .len();
+                if total <= MULTIPART_THRESHOLD {
+                    let (payload_sha256, expected_md5_hex, md5_raw) = sha256_and_md5_file_range(src_path, 0, total)
+                        .map_err(|e| format!("hash upload file {}: {e}", src_path.display()))?;
+                    let mtime_str = mtime_ms.map(|ms| ms.to_string());
+                    let content_md5 = base64::engine::general_purpose::STANDARD.encode(md5_raw);
+                    let if_match = format!("\"{}\"", normalize_etag(exp));
+                    let mut extra: Vec<(&str, &str)> = vec![
+                        ("Content-Type", "application/octet-stream"),
+                        ("Content-MD5", content_md5.as_str()),
+                        ("If-Match", if_match.as_str()),
+                    ];
+                    if let Some(ref v) = mtime_str {
+                        extra.push(("x-amz-meta-mtime", v.as_str()));
+                    }
+                    let resp = self.signed_send_file("PUT", &uri, &[], src_path, 0, total, &payload_sha256, &extra)?;
+                    if (200..300).contains(&resp.status) {
+                        if !is_non_md5_sse(&resp)
+                            && let Some(ref etag) = resp.etag
+                            && is_hex_len(etag, 32)
+                            && !etag.eq_ignore_ascii_case(&expected_md5_hex)
+                        {
+                            return Err(format!(
+                                "S3 upload '{rel_path}' integrity check failed: remote ETag {etag} != expected MD5 {expected_md5_hex}"
+                            ));
+                        }
+                        return Ok(resp.etag);
+                    }
+                    if is_s3_precondition_status(resp.status, &resp.body) {
+                        return Err(format!(
+                            "{PRECONDITION_FAILED_MARKER} S3 '{rel_path}' modified concurrently (HTTP {})",
+                            resp.status
+                        ));
+                    }
+                    if !matches!(resp.status, 400 | 501) {
+                        return Err(s3_error(&format!("S3 upload '{rel_path}' failed"), resp.status, &resp.body));
+                    }
+                } else {
+                    return self.put_object_from_file_with_limits(
+                        rel_path,
+                        src_path,
+                        mtime_ms,
+                        MULTIPART_THRESHOLD,
+                        MULTIPART_PART_SIZE,
+                        Some(exp),
+                    );
+                }
+            }
+        }
+        self.put_object_from_file(rel_path, src_path, mtime_ms)
+    }
+
+    pub fn put_object_with_mtime_if_match(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        mtime_ms: Option<u64>,
+        expected_etag: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        if let Some(exp) = expected_etag.filter(|e| !e.is_empty() && !is_weak_size_only_etag(e)) {
+            let uri = self.object_uri(rel_path)?;
+            if self.verify_head_etag(rel_path, &uri, exp)? {
+                let mtime_str = mtime_ms.map(|ms| ms.to_string());
+                let content_md5 = base64::engine::general_purpose::STANDARD.encode(md5_bytes(bytes));
+                let if_match = format!("\"{}\"", normalize_etag(exp));
+                let mut extra: Vec<(&str, &str)> = vec![
+                    ("Content-Type", "application/octet-stream"),
+                    ("Content-MD5", content_md5.as_str()),
+                    ("If-Match", if_match.as_str()),
+                ];
+                if let Some(ref v) = mtime_str {
+                    extra.push(("x-amz-meta-mtime", v.as_str()));
+                }
+                let resp = self.signed_send("PUT", &uri, &[], Some(bytes), &extra)?;
+                if (200..300).contains(&resp.status) {
+                    if !is_non_md5_sse(&resp)
+                        && let Some(ref etag) = resp.etag
+                        && is_hex_len(etag, 32)
+                    {
+                        let expected = md5_hex(bytes);
+                        if !etag.eq_ignore_ascii_case(&expected) {
+                            return Err(format!(
+                                "S3 upload '{rel_path}' integrity check failed: remote ETag {etag} != expected MD5 {expected}"
+                            ));
+                        }
+                    }
+                    return Ok(resp.etag);
+                }
+                if is_s3_precondition_status(resp.status, &resp.body) {
+                    return Err(format!(
+                        "{PRECONDITION_FAILED_MARKER} S3 '{rel_path}' modified concurrently (HTTP {})",
+                        resp.status
+                    ));
+                }
+                if !matches!(resp.status, 400 | 501) {
+                    return Err(s3_error(&format!("S3 upload '{rel_path}' failed"), resp.status, &resp.body));
+                }
+            }
+        }
+        self.put_object_with_mtime(rel_path, bytes, mtime_ms)
+    }
+
+    pub fn delete_object_if_match(&self, rel_path: &str, expected_etag: Option<&str>) -> Result<(), String> {
         let uri = self.object_uri(rel_path)?;
+        if let Some(exp) = expected_etag.filter(|e| !e.is_empty() && !is_weak_size_only_etag(e)) {
+            if !self.verify_head_etag(rel_path, &uri, exp)? {
+                return Ok(());
+            }
+            let if_match = format!("\"{}\"", normalize_etag(exp));
+            let resp = self.signed_send("DELETE", &uri, &[], None, &[("If-Match", if_match.as_str())])?;
+            if (200..300).contains(&resp.status) || resp.status == 404 {
+                return Ok(());
+            }
+            if is_s3_precondition_status(resp.status, &resp.body) {
+                return Err(format!(
+                    "{PRECONDITION_FAILED_MARKER} S3 '{rel_path}' modified concurrently (HTTP {})",
+                    resp.status
+                ));
+            }
+            if !matches!(resp.status, 400 | 501) {
+                return Err(s3_error(&format!("S3 delete '{rel_path}' failed"), resp.status, &resp.body));
+            }
+        }
         let resp = self.signed_send("DELETE", &uri, &[], None, &[])?;
         if (200..300).contains(&resp.status) || resp.status == 404 {
             Ok(())
@@ -614,10 +815,19 @@ impl RemoteBackend for S3Client {
     }
     fn put_object(&self, rel_path: &str, bytes: &[u8]) -> Result<Option<String>, String> { S3Client::put_object(self, rel_path, bytes) }
     fn put_object_with_mtime(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>) -> Result<Option<String>, String> { S3Client::put_object_with_mtime(self, rel_path, bytes, mtime_ms) }
+    fn put_object_with_mtime_if_match(&self, rel_path: &str, bytes: &[u8], mtime_ms: Option<u64>, expected_etag: Option<&str>) -> Result<Option<String>, String> {
+        S3Client::put_object_with_mtime_if_match(self, rel_path, bytes, mtime_ms, expected_etag)
+    }
     fn put_object_from_file(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>) -> Result<Option<String>, String> {
         S3Client::put_object_from_file(self, rel_path, src_path, mtime_ms)
     }
+    fn put_object_from_file_if_match(&self, rel_path: &str, src_path: &Path, mtime_ms: Option<u64>, expected_etag: Option<&str>) -> Result<Option<String>, String> {
+        S3Client::put_object_from_file_if_match(self, rel_path, src_path, mtime_ms, expected_etag)
+    }
     fn delete_object(&self, rel_path: &str) -> Result<(), String> { S3Client::delete_object(self, rel_path) }
+    fn delete_object_if_match(&self, rel_path: &str, expected_etag: Option<&str>) -> Result<(), String> {
+        S3Client::delete_object_if_match(self, rel_path, expected_etag)
+    }
     fn head_mtime(&self, rel_path: &str) -> Result<Option<u64>, String> { S3Client::head_mtime(self, rel_path) }
     fn remote_content_matches(&self, obj: &RemoteObject, local_bytes: &[u8], local_sha256: &str) -> Option<bool> {
         if obj.size != local_bytes.len() as u64 {
@@ -967,6 +1177,17 @@ fn parse_list_objects_v2(xml: &[u8]) -> Result<ListPage, String> {
     Ok(page)
 }
 
+fn is_s3_precondition_status(status: u16, body: &[u8]) -> bool {
+    if status == 412 {
+        return true;
+    }
+    if status == 409 {
+        let code = parse_s3_tag_xml(body, "Code").unwrap_or_default();
+        return matches!(code.as_str(), "ConditionalRequestConflict" | "PreconditionFailed");
+    }
+    false
+}
+
 fn s3_error(action: &str, status: u16, body: &[u8]) -> String {
     let (code, message) = parse_s3_error_xml(body);
     match (status, code.as_deref(), message.as_deref()) {
@@ -1199,7 +1420,7 @@ mod tests {
         std::fs::write(&src, &payload).unwrap();
 
         let etag = client
-            .put_object_from_file_with_limits(".assets/big.bin", &src, Some(1_700_000_000_000), 64 * 1024, 64 * 1024)
+            .put_object_from_file_with_limits(".assets/big.bin", &src, Some(1_700_000_000_000), 64 * 1024, 64 * 1024, None)
             .unwrap();
         assert_eq!(etag.as_deref(), Some("deadbeef-3"));
         assert_eq!(parts_store.lock().unwrap().len(), 3);
@@ -1209,15 +1430,106 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), payload);
 
         reject_part2.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(client.put_object_from_file_with_limits(".assets/fail.bin", &src, None, 64 * 1024, 64 * 1024).is_err());
+        assert!(client.put_object_from_file_with_limits(".assets/fail.bin", &src, None, 64 * 1024, 64 * 1024, None).is_err());
         assert_eq!(aborted.lock().unwrap().len(), 1);
         reject_part2.store(false, std::sync::atomic::Ordering::SeqCst);
 
         unsupported_mp.store(true, std::sync::atomic::Ordering::SeqCst);
         let fallback_etag = client
-            .put_object_from_file_with_limits(".assets/fallback.bin", &src, None, 64 * 1024, 64 * 1024)
+            .put_object_from_file_with_limits(".assets/fallback.bin", &src, None, 64 * 1024, 64 * 1024, None)
             .unwrap();
         assert_eq!(fallback_etag.as_deref(), Some(md5_hex(&payload).as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s3_multipart_complete_enforces_if_match_and_aborts_on_412() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let saw_if_match = Arc::new(AtomicBool::new(false));
+        let saw_abort = Arc::new(AtomicBool::new(false));
+        let sim = saw_if_match.clone();
+        let sab = saw_abort.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(5) {
+                let Ok(mut s) = stream else { break };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut clen = 0usize;
+                loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&buf[..n]);
+                    if hdr_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        hdr_end = Some(pos + 4);
+                        let hdr_s = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr_s.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                clen = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = hdr_end && raw.len() >= he + clen { break; }
+                }
+                let he = hdr_end.unwrap_or(raw.len());
+                let hdr_s = String::from_utf8_lossy(&raw[..he]).to_string();
+                let first = hdr_s.lines().next().unwrap_or("");
+                let resp = if first.starts_with("POST ") && first.contains("uploads") {
+                    let xml = "<InitiateMultipartUploadResult><UploadId>up-cond</UploadId></InitiateMultipartUploadResult>";
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}", xml.len())
+                } else if first.starts_with("PUT ") && first.contains("partNumber=") {
+                    let part_md5 = md5_hex(&raw[he..he + clen]);
+                    format!("HTTP/1.1 200 OK\r\nETag: \"{part_md5}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else if first.starts_with("POST ") && first.contains("uploadId=up-cond") {
+                    if hdr_s.to_ascii_lowercase().contains("if-match: \"old-etag\"") {
+                        sim.store(true, Ordering::SeqCst);
+                    }
+                    "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if first.starts_with("DELETE ") && first.contains("uploadId=up-cond") {
+                    sab.store(true, Ordering::SeqCst);
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let client = S3Client::new(S3Config {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            bucket: "bkt".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            prefix: String::new(),
+            path_style: true,
+        })
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("omn-s3-mp-cond-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("big.bin");
+        std::fs::write(&src, vec![b'z'; 100_000]).unwrap();
+
+        let err = client
+            .put_object_from_file_with_limits("big.bin", &src, None, 64 * 1024, 64 * 1024, Some("old-etag"))
+            .unwrap_err();
+        assert!(err.contains(PRECONDITION_FAILED_MARKER), "got: {err}");
+        assert!(saw_if_match.load(Ordering::SeqCst));
+        assert!(saw_abort.load(Ordering::SeqCst));
+        let _ = handle.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
