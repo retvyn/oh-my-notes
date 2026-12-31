@@ -119,7 +119,15 @@ impl KindExt for FileType {
     fn fs_is_file(&self) -> bool { self.is_file() }
 }
 
-pub fn temp_dir() -> PathBuf { std::env::temp_dir() }
+pub fn temp_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(cache) = crate::app_dirs::cache() {
+        let tmp = cache.join("tmp");
+        let _ = std::fs::create_dir_all(&tmp);
+        return tmp;
+    }
+    std::env::temp_dir()
+}
 
 pub struct TestDir { root: PathBuf, path: PathBuf, owned: bool }
 impl TestDir {

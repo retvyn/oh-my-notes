@@ -44,7 +44,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const XLINK_NS = 'http://www.w3.org/1999/xlink';
 const FRAGMENT_ID_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
 const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
-const UNSAFE_CSS_RE = /url\s*\(|expression\s*\(|@import|javascript:|vbscript:|behavior\s*:|-moz-binding/i;
+const UNSAFE_CSS_RE = /url\s*\(|expression\s*\(|@import|javascript:|vbscript:|behavior\s*:|-moz-binding|\\/i;
 
 const ALLOWED_SVG_TAGS = new Set([
   'svg', 'g', 'defs', 'symbol', 'use', 'title', 'desc',
@@ -367,6 +367,20 @@ export function domToRuns(root: HTMLElement): RichRunDto[] {
         }
       } catch {
         // ignore malformed comment ids
+      }
+    }
+
+    const isBlockTag =
+      tag === 'div' ||
+      tag === 'p' ||
+      tag === 'li' ||
+      tag === 'blockquote' ||
+      tag === 'pre' ||
+      /^h[1-6]$/.test(tag);
+    if (isBlockTag && out.length > 0) {
+      const prev = out[out.length - 1];
+      if (prev && !prev.text.endsWith('\n')) {
+        pushRun('\n', inherited);
       }
     }
 

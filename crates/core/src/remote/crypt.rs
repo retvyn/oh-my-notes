@@ -220,7 +220,7 @@ fn decrypt_content(key: &[u8; 32], rel_path: &str, sealed: &[u8]) -> Result<Vec<
         }
         let ct_len = u32::from_be_bytes(sealed[pos..pos + 4].try_into().expect("4 bytes")) as usize;
         pos += 4;
-        if ct_len < 16 || pos + ct_len > sealed.len() {
+        if ct_len < 16 || sealed.len().saturating_sub(pos) < ct_len {
             return Err(format!("truncated encrypted frame for '{rel_path}'"));
         }
         let ct = &sealed[pos..pos + ct_len];
@@ -904,7 +904,7 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
         let keys = self.ensure_keys()?;
         let clean = rel_path.trim_start_matches('/');
         let remote_key = self.remote_key_for(&keys, clean)?;
-        let tmp_enc = TempFileGuard::in_dir(&std::env::temp_dir(), "crypt-dl")?;
+        let tmp_enc = TempFileGuard::in_dir(&crate::vfs::temp_dir(), "crypt-dl")?;
         self.inner.get_object_to_file(&remote_key, tmp_enc.path())?;
         decrypt_file_to_file(&keys.content, clean, tmp_enc.path(), dest_path)
     }
@@ -945,7 +945,7 @@ impl<B: RemoteBackend> RemoteBackend for EncryptedBackend<B> {
         let keys = self.ensure_keys()?;
         let clean = rel_path.trim_start_matches('/');
         let remote_key = self.remote_key_for(&keys, clean)?;
-        let tmp_enc = TempFileGuard::in_dir(&std::env::temp_dir(), "crypt-ul")?;
+        let tmp_enc = TempFileGuard::in_dir(&crate::vfs::temp_dir(), "crypt-ul")?;
         encrypt_file_to_file(&keys.content, clean, src_path, tmp_enc.path(), DEFAULT_CHUNK_SIZE)?;
         self.inner.put_object_from_file_if_match(&remote_key, tmp_enc.path(), mtime_ms, expected_etag)
     }

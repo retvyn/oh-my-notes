@@ -72,12 +72,38 @@ impl Args {
     fn nth(&self, i: usize, what: &str) -> R<&str> { self.pos.get(i).map(String::as_str).ok_or_else(|| fail("usage", format!("missing {what}")).hint("`omn help COMMAND` shows how to call it")) }
 }
 
-pub struct Input(Option<String>);
+pub struct Input {
+    buffered: Option<String>,
+    allow_stdin: bool,
+}
 
 impl Input {
-    fn text(&mut self) -> R<String> {
-        if let Some(s) = self.0.take() { return Ok(s); }
+    pub fn stdin() -> Self { Self { buffered: None, allow_stdin: true } }
+    pub fn buffered(s: Option<String>) -> Self { Self { buffered: s, allow_stdin: false } }
+    pub(crate) fn is_interactive(&self) -> bool { self.allow_stdin && std::io::stdin().is_terminal() }
+
+    pub(crate) fn text(&mut self) -> R<String> {
+        if let Some(s) = self.buffered.take() { return Ok(s); }
+        if !self.allow_stdin {
+            return Err(fail("usage", "`-` requires input via the `stdin` parameter (standard input is unavailable in MCP mode)"));
+        }
         if std::io::stdin().is_terminal() { return Err(fail("usage", "`-` reads standard input, and nothing is piped in")); }
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        Ok(s)
+    }
+
+    pub(crate) fn prompt_or_stdin(&mut self, what: &str) -> R<String> {
+        if let Some(s) = self.buffered.take() { return Ok(s); }
+        if !self.allow_stdin {
+            return Err(fail("usage", format!("reading {what} from stdin is unavailable in MCP mode; pass the `stdin` parameter or a direct argument")));
+        }
+        if std::io::stdin().is_terminal() {
+            eprintln!("Paste {what}, then press Return:");
+            let mut l = String::new();
+            std::io::stdin().read_line(&mut l)?;
+            return Ok(l);
+        }
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s)?;
         Ok(s)
@@ -507,7 +533,7 @@ pub fn main(mut raw: Vec<String>) -> ! {
     let kind = if raw.first().map(String::as_str) == Some("run") { fdl_core::provenance::ActorKind::Script } else { fdl_core::provenance::ActorKind::Cli };
     fdl_core::provenance::set_actor(fdl_core::provenance::Actor::cli(kind));
     let mut out = String::new();
-    let r = execute(raw, Input(None), &mut out);
+    let r = execute(raw, Input::stdin(), &mut out);
     print!("{out}");
     if let Err(e) = r {
         if json_out { eprintln!("{}", e.json()); } else { eprintln!("{}", e.text()); }
@@ -532,7 +558,7 @@ pub fn execute(raw: Vec<String>, mut input: Input, out: &mut String) -> R<()> {
         "version" => { *out += &format!("omn {}\n", env!("CARGO_PKG_VERSION")); return Ok(()); }
         _ if a.has("help") => { *out += &help::of(Some(&cmd))?; return Ok(()); }
         "folders" => return app_control::folders(&a, out),
-        "sync" => return sync::sync(&a, out),
+        "sync" => return sync::sync(&a, &mut input, out),
         "export" if a.get("git").is_some() => return history::export_git(&a, out),
         "log" => return history::log(&a, out),
         "show" => return history::show(&a, out),
@@ -585,12 +611,23 @@ pub fn execute(raw: Vec<String>, mut input: Input, out: &mut String) -> R<()> {
     } else if !json_out {
         *out += &step_out;
     }
-    if json_out { *out += &format!("{v}\n"); }
-    if cmd == "new" && a.has("open") && !dry && let Some(path) = v.get("path").and_then(Value::as_str) {
+    if cmd == "new" && a.has("open") && !dry && let Some(path) = v.get("path").and_then(Value::as_str).map(str::to_string) {
         let mut s = Session::open(a.get("library"))?;
-        let mut how = parse(vec![path.to_string()])?;
-        how.flags.extend(a.flags.iter().filter(|f| *f == "json").cloned());
-        app_control::open(&mut s, &how, out)?;
+        let mut how = parse(vec!["--".to_string(), path])?;
+        if json_out {
+            how.flags.push("json".into());
+            let mut open_out = String::new();
+            app_control::open(&mut s, &how, &mut open_out)?;
+            if !v.is_object() { v = json!({ "result": v }); }
+            if let Ok(parsed) = serde_json::from_str::<Value>(open_out.trim()) {
+                v["opened"] = parsed;
+            }
+            *out += &format!("{v}\n");
+        } else {
+            app_control::open(&mut s, &how, out)?;
+        }
+    } else if json_out {
+        *out += &format!("{v}\n");
     }
     Ok(())
 }

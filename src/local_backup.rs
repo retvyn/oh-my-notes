@@ -443,6 +443,7 @@ impl Workspace {
         (self.folder_current, self.preloaded, self.opening, self.downloading) = (None, None, None, None);
         if self.view != View::Settings { self.view = View::Default; } else { self.settings_from = View::Default; }
         self.clear_all_tabs_for_restore();
+        self.folder_page.tables.clear();
         *self.search_cache.borrow_mut() = Default::default();
         self.history_retention_days = self.store.history_retention_days();
         cx.notify();

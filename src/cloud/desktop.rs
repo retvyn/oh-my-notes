@@ -156,7 +156,10 @@ fn apply(e: Event, cx: &mut App) {
             rt.stop_all();
         }
         Event::Account { token, usage, sign_ins, libraries, sessions, deleted, export } => rt.took_account(token.as_deref(), usage, sign_ins, libraries, sessions, deleted, export),
-        Event::Space(s) => {
+        Event::Space { base, token, space: s } => {
+            if rt.home.base != base || rt.token.as_deref() != Some(token.as_str()) {
+                return;
+            }
             rt.usage = Some(s.usage);
             rt.deleted.retain(|d| s.deleted.iter().any(|x| x.id == d.library.id));
             let was = rt.space.take().unwrap_or_default();
@@ -165,7 +168,29 @@ fn apply(e: Event, cx: &mut App) {
             rt.space = Some(SpaceView { space: Some(s), busy: None, open, unused: was.unused });
             if let Some((lib, list, kind, sort, all)) = reopen { space_list(&lib, list, kind, sort, all, cx) }
         }
+        Event::RemovedFromCloud { key, result } => {
+            match result {
+                Ok(()) => {
+                    rt.stop(&key);
+                    rt.states.insert(key, SyncState::Off);
+                    rt.refresh_account(true);
+                }
+                Err(e) => {
+                    let prev = rt.states.get(&key).cloned().unwrap_or(SyncState::Off);
+                    rt.states.insert(key, local::folder_state(&prev, &Err(e)));
+                    rt.reconcile();
+                }
+            }
+        }
         Event::ExportLink(Ok(url)) => {
+            let expected_prefix = format!("{}/v1/exports/", rt.home.base.trim_end_matches('/'));
+            let safe_scheme = url.starts_with("https://")
+                || (rt.home.base.starts_with("http://") && url.starts_with("http://"));
+            let valid = safe_scheme && url.starts_with(&expected_prefix) && !url.chars().any(char::is_control);
+            if !valid {
+                toast(cx, crate::design::ToastTone::Error, crate::settings::tr("导出的下载链接无效，已拒绝打开", "Invalid export download link refused").into());
+                return;
+            }
             if crate::devtools::scripted() { eprintln!("devtools: open {url}") } else { cx.open_url(&url) }
             if let Some(rt) = the(cx) { rt.refresh_account(true) }
         }
@@ -555,20 +580,22 @@ pub fn remove_from_cloud(key: &str, cx: &mut App) {
     let Some(rt) = the(cx) else { return };
     let Some(link) = rt.home.load().link(key).cloned() else { return };
     let Some(token) = rt.token.clone() else { return };
-    rt.stop(key);
     let (home, http, tx) = (rt.home.clone(), rt.http.clone(), rt.events.clone());
     runtime::background("cloud-remove", move || {
         let mut api = home.api(http, local::platform());
         api.token = Some(token);
         match api.remove(&link.library) {
             Ok(()) => {
-                let _ = local::turn_off(&home, &link.key); let _ = home.update(|c| { c.former.remove(&link.key); }); home.set_last_state(&link.key, &SyncState::Off);
-                let _ = tx.send(Event::Folder(link.key.clone(), SyncState::Off));
+                let _ = local::turn_off(&home, &link.key);
+                let _ = home.update(|c| { c.former.remove(&link.key); });
+                home.set_last_state(&link.key, &SyncState::Off);
+                let _ = tx.send(Event::RemovedFromCloud { key: link.key.clone(), result: Ok(()) });
             }
-            Err(e) => { let _ = tx.send(Event::Folder(link.key.clone(), local::folder_state(&SyncState::Off, &Err(e)))); }
+            Err(e) => {
+                let _ = tx.send(Event::RemovedFromCloud { key: link.key.clone(), result: Err(e) });
+            }
         }
     });
-    rt.refresh_account(true);
     changed(cx)
 }
 
@@ -576,7 +603,10 @@ pub fn load_space(cx: &mut App) {
     let Some(rt) = the(cx) else { return };
     let Some(token) = rt.token.clone() else { return };
     if rt.space.is_none() { rt.space = Some(SpaceView::default()) }
-    runtime::account_action(rt.home.clone(), rt.http.clone(), token, rt.events.clone(), "cloud-space", |api| Ok(Some(Event::Space(api.space()?))));
+    let (base, tok) = (rt.home.base.clone(), token.clone());
+    runtime::account_action(rt.home.clone(), rt.http.clone(), token, rt.events.clone(), "cloud-space", move |api| {
+        Ok(Some(Event::Space { base, token: tok, space: api.space()? }))
+    });
     changed(cx)
 }
 

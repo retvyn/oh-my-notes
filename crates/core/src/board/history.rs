@@ -1119,6 +1119,8 @@ impl Store {
     pub fn clear(&mut self) { self.snapshot = StoreSnapshot::empty(); self.scheduled_macro.clear(); }
 }
 
+const MAX_HISTORY_DEPTH: usize = 200;
+
 #[derive(Clone, Debug, Default)]
 pub struct History { pub undo_stack: Vec<StoreDelta>, pub redo_stack: Vec<StoreDelta> }
 
@@ -1132,6 +1134,9 @@ impl History {
         if delta.is_empty() || delta.is_history { return; }
         let entry = StoreDelta { is_history: true, ..delta.inverse() };
         let clears = !entry.elements.is_empty();
+        if self.undo_stack.len() >= MAX_HISTORY_DEPTH {
+            self.undo_stack.remove(0);
+        }
         self.undo_stack.push(entry);
         if clears { self.redo_stack.clear(); }
     }

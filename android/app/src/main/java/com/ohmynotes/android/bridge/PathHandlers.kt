@@ -30,10 +30,9 @@ object SafePathUtils {
         return String(out.toByteArray(), Charsets.UTF_8)
     }
 
-    fun sanitizeRelativePath(rawPath: String): String? {
-        val decoded = percentDecode(rawPath)
-        if (decoded.contains('\u0000')) return null
-        val trimmed = decoded.trimStart('/')
+    fun sanitizeDecodedPath(rawPath: String): String? {
+        if (rawPath.contains('\u0000')) return null
+        val trimmed = rawPath.trimStart('/')
         if (trimmed.isEmpty()) return null
         val parts = trimmed.split('/')
         for (part in parts) {
@@ -44,8 +43,21 @@ object SafePathUtils {
         return parts.joinToString("/")
     }
 
+    fun sanitizeRelativePath(rawPath: String): String? {
+        return sanitizeDecodedPath(percentDecode(rawPath))
+    }
+
     fun resolveContainedFile(baseDir: File, rawPath: String): File? {
         val safeRel = sanitizeRelativePath(rawPath) ?: return null
+        return resolveContainedSanitized(baseDir, safeRel)
+    }
+
+    fun resolveContainedDecodedFile(baseDir: File, rawPath: String): File? {
+        val safeRel = sanitizeDecodedPath(rawPath) ?: return null
+        return resolveContainedSanitized(baseDir, safeRel)
+    }
+
+    private fun resolveContainedSanitized(baseDir: File, safeRel: String): File? {
         return try {
             val baseCanon = baseDir.canonicalFile
             val target = File(baseCanon, safeRel).canonicalFile
@@ -93,9 +105,7 @@ object SafePathUtils {
         if (!scheme.equals("https", ignoreCase = true)) return false
         if (!host.equals("appassets.androidplatform.net", ignoreCase = true)) return false
         val p = path ?: return false
-        if (p != "/web" && !p.startsWith("/web/")) return false
-        val sub = p.removePrefix("/web").trimStart('/')
-        return sub.isEmpty() || sanitizeRelativePath(sub) != null
+        return p == "/web" || p == "/web/" || p == "/web/index.html"
     }
 }
 
@@ -105,17 +115,21 @@ class AssetsSubdirHandler(
 ) : WebViewAssetLoader.PathHandler {
     override fun handle(path: String): WebResourceResponse? {
         val targetRel = if (path.isEmpty() || path == "/") "index.html" else path
-        val safeRel = SafePathUtils.sanitizeRelativePath(targetRel) ?: return notFound()
+        val safeRel = SafePathUtils.sanitizeDecodedPath(targetRel) ?: return notFound()
         val assetPath = if (subdir.isEmpty()) safeRel else "$subdir/$safeRel"
         return try {
             val stream = assets.open(assetPath)
             val mime = SafePathUtils.inferMimeType(assetPath)
             val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime == "application/json" || mime == "image/svg+xml") "UTF-8" else null
-            val headers = mapOf(
+            val headers = mutableMapOf(
                 "Cache-Control" to "no-cache",
                 "X-Content-Type-Options" to "nosniff",
                 "Access-Control-Allow-Origin" to "https://appassets.androidplatform.net"
             )
+            if (subdir == "web" && safeRel == "index.html") {
+                headers["Content-Security-Policy"] =
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            }
             WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
         } catch (_: IOException) {
             notFound()
@@ -136,7 +150,7 @@ class LibraryAssetsHandler(
     private val libraryDir: File
 ) : WebViewAssetLoader.PathHandler {
     override fun handle(path: String): WebResourceResponse {
-        val file = SafePathUtils.resolveContainedFile(libraryDir, path)
+        val file = SafePathUtils.resolveContainedDecodedFile(libraryDir, path)
             ?: return WebResourceResponse(
                 "text/plain",
                 "UTF-8",

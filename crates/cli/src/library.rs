@@ -442,8 +442,23 @@ fn editing_keys() -> String {
 
 fn prefs_path() -> std::path::PathBuf { fdl_core::store::Store::settings_dir().join("preferences.json") }
 
+fn try_read_prefs() -> anyhow::Result<serde_json::Map<String, Value>> {
+    let path = prefs_path();
+    match std::fs::read(&path) {
+        Ok(b) => {
+            let v: Value = serde_json::from_slice(&b)
+                .map_err(|e| anyhow::anyhow!("preferences.json is corrupted ({}): {e}", path.display()))?;
+            v.as_object()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("preferences.json root is not a JSON object"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+        Err(e) => Err(anyhow::anyhow!("failed to read {}: {e}", path.display())),
+    }
+}
+
 fn read_prefs() -> serde_json::Map<String, Value> {
-    std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
+    try_read_prefs().unwrap_or_default()
 }
 
 fn apply_pref_updates(p: &mut serde_json::Map<String, Value>, set: &[(&'static str, Value)]) {
@@ -456,7 +471,7 @@ fn apply_pref_updates(p: &mut serde_json::Map<String, Value>, set: &[(&'static s
 }
 
 pub(crate) fn write_prefs(set: &[(&'static str, Value)]) -> anyhow::Result<()> {
-    let mut p = read_prefs();
+    let mut p = try_read_prefs()?;
     apply_pref_updates(&mut p, set);
     let path = prefs_path();
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }

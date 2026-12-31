@@ -104,7 +104,7 @@
 - **macOS：** 打开对应 `.dmg` 并将 **Oh My Notes** 拖入「应用程序」（`.zip` 包含同一个 `.app`）。
 - **Windows 安装版（`-setup.exe`）：** 默认仅安装至当前用户、自动将 `omn.exe` 加入 `PATH`，卸载不删笔记（如遇 SmartScreen 请点 **更多信息 → 仍要运行**）。
 - **Windows 便携版（`-portable.zip`）：** 解压后直接运行 `oh_my_notes.exe`，配置与缓存保存在程序旁的 `data/` 目录。
-- **Android（`.apk`）：** 现代 64 位 ARM 手机与平板推荐安装精简版 `android-arm64-v8a.apk`（约 8.7 MB）；旧 32 位 ARM 或 `x86_64` 设备/模拟器可安装 `android-universal.apk`（约 21 MB）。与桌面端共用 `fdl_core` Rust 引擎，自适应平板横竖屏与手机布局，支持富文档、画板、SQLite 数据库、WebDAV/S3/Cloudflare 同步与本地 Zip64 备份。
+- **Android（`.apk`）：** 现代 64 位 ARM 手机与平板推荐安装精简版 `android-arm64-v8a.apk`（约 8.7 MB）；旧 32 位 ARM 或 `x86_64` 设备/模拟器可安装 `android-universal.apk`（约 21 MB）。与桌面端共用 `fdl_core` Rust 引擎，自适应平板横竖屏与手机布局，配备立体感口袋文件夹卡片、GPU 加速分段控件、惯性可拖拽底部抽屉与边缘滑出导航栏、LIFO 返回/Escape 栈、自适应深色 120 Hz 画板、无损保留桌面元数据的富文档编辑、SQLite 数据库、WebDAV/S3/Cloudflare 同步与本地 Zip64 备份。
 
 发行版与 `SHA256SUMS.txt` 见 [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases)。桌面版（macOS `.app`、Windows 安装版与便携版）支持直接从 GitHub Releases 进行 SHA-256 校验的**应用内自动/手动更新**，可在设置中开关**自动更新**（`设置 › 关于` 与 `设置 › 网络与隐私`），更新下载完成后会等待你手动点击**重启以更新**（先保存已打开文档，绝不自动重启）。首次启动会打开「文稿」中的 **Oh My Notes** 文件夹并附带交互式**开始指南**，绝不覆盖已有笔记。
 
@@ -158,7 +158,7 @@ claude plugin install oh-my-notes@oh-my-notes
 
 **体量：** macOS `arm64` DMG 约 26 MB · Windows `x64` 安装包约 27 MB · Android `arm64-v8a` APK 约 8.7 MB · 无后台常驻服务。
 
-**核心引擎与验证：** 零分配 SIMD 检索（1.35 MB 文档约 0.09–0.11 ms，CJK 提速 26× / ASCII 提速 5×）、Myers 差异计算（最高提速 35×）、单块格式切换（提速 >1,000×）、约 1.3 GB/s 本地 Zip64 备份，内置白名单式 Android WebView XSS/SVG 净化、沙箱隔离本地附件与竞态安全保存/版本恢复链路，以及 MCP 固定文档库隔离，并配备 **115 项 Z3 形式化不变量证明**（`formal/z3/verify.sh`）、幂等性与历史缺陷属性测试以及 15 项静态卫生门禁（`python3 scripts/lint.py`）。
+**核心引擎与验证：** 零分配 SIMD 检索（1.35 MB 文档约 0.09–0.11 ms，CJK 提速 26× / ASCII 提速 5×）、Myers 差异计算（最高提速 35×）、单块格式切换（提速 >1,000×）、约 1.3 GB/s 本地 Zip64 备份（含路径/符号链接安全恢复隔离与 SQLite WAL 附属文件清理）、有界 XML 嵌套深度与表格跨度解析、非阻塞 MCP 标准输入隔离与固定文档库沙箱、桌面端签名更新与外部应用/捆绑包确认防护，以及严格 CSP 与白名单式 Android WebView XSS/SVG 净化、沙箱隔离本地附件与竞态安全编辑/版本恢复链路，并配备 **115 项 Z3 形式化不变量证明**（`formal/z3/verify.sh`）、幂等性与历史缺陷属性测试以及 15 项静态卫生门禁（`python3 scripts/lint.py`）。
 
 <sub>测试环境：Apple M5 Pro / 48 GiB，macOS 26.5，Release 构建。确定性核心分配与延迟预算门禁：`python3 tools/perf/check_core_budget.py`；全量验证套件：`python3 scripts/check.py --full`。</sub>
 

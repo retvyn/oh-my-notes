@@ -20,9 +20,14 @@ import com.ohmynotes.android.core.NativeCore
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class WebBridge(
     private val context: Context,
@@ -35,17 +40,31 @@ class WebBridge(
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "omn-bridge-io").apply { isDaemon = true }
     }
-    private val syncExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "omn-sync-net").apply { isDaemon = true }
+    private val syncThreadIdx = AtomicInteger(1)
+    private val syncExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "omn-sync-net-${syncThreadIdx.getAndIncrement()}").apply { isDaemon = true }
     }
-    private val destroyed = AtomicBoolean(false)
+    private val uiDestroyed = AtomicBoolean(false)
+    @Volatile
+    private var remoteImagesEnabled: Boolean = readSavedRemoteImages()
+
+    private fun readSavedRemoteImages(): Boolean {
+        val raw = prefs.getString(KEY_STUDIO_PREFS, null) ?: return true
+        return try {
+            JSONObject(raw).optBoolean("remoteImages", true)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun isRemoteImagesEnabled(): Boolean = remoteImagesEnabled
 
     @JavascriptInterface
     fun invoke(callId: String, method: String, argsJson: String) {
-        if (destroyed.get()) return
+        if (uiDestroyed.get()) return
         if (method == "native.pickImage") {
             webView.post {
-                if (destroyed.get()) return@post
+                if (uiDestroyed.get()) return@post
                 onRequestPickImage { savedJson ->
                     val payload = savedJson ?: errorEnvelope("cancelled", "Image selection cancelled")
                     deliverResult(callId, payload)
@@ -55,9 +74,10 @@ class WebBridge(
         }
 
         val targetExecutor = if (isNetworkOrBackupMethod(method)) syncExecutor else executor
+        val mustFinishOnExit = isFlushCriticalMethod(method)
         try {
             targetExecutor.execute {
-                if (destroyed.get()) return@execute
+                if (uiDestroyed.get() && !mustFinishOnExit) return@execute
                 val resultJson = try {
                     when {
                         method.startsWith("native.") -> handleNativeMethod(method, argsJson)
@@ -72,10 +92,27 @@ class WebBridge(
         }
     }
 
+    private fun isFlushCriticalMethod(method: String): Boolean {
+        return method == "saveRichDocument" ||
+            method == "saveDocument" ||
+            method == "saveBoard" ||
+            method == "mutateDatabase" ||
+            method == "updateDocumentMeta" ||
+            method == "native.savePrefs"
+    }
+
     private fun isNetworkOrBackupMethod(method: String): Boolean {
-        return method.startsWith("sync") ||
-            method.startsWith("cloud") ||
-            method.startsWith("backup")
+        return method == "syncRunNow" ||
+            method == "syncTestProfile" ||
+            method == "cloudConnect" ||
+            method == "cloudSyncNow" ||
+            method == "cloudUnlockE2ee" ||
+            method == "cloudSignOut" ||
+            method == "backupCreate" ||
+            method == "backupRestore" ||
+            method == "listVersions" ||
+            method == "getVersionDiff" ||
+            method == "restoreVersion"
     }
 
     private fun handleNativeMethod(method: String, argsJson: String): String {
@@ -126,10 +163,11 @@ class WebBridge(
 
             "native.savePrefs" -> {
                 val prefsObj = args.optJSONObject("prefs") ?: args
+                remoteImagesEnabled = prefsObj.optBoolean("remoteImages", true)
                 prefs.edit().putString(KEY_STUDIO_PREFS, prefsObj.toString()).commit()
                 val lang = prefsObj.optString("language", "system")
                 webView.post {
-                    if (destroyed.get()) return@post
+                    if (uiDestroyed.get()) return@post
                     val locales = when (lang) {
                         "zh" -> LocaleListCompat.forLanguageTags("zh-CN")
                         "en" -> LocaleListCompat.forLanguageTags("en")
@@ -145,7 +183,7 @@ class WebBridge(
             "native.setSystemBars" -> {
                 val lightIcons = args.optBoolean("lightIcons", false)
                 webView.post {
-                    if (!destroyed.get()) onSystemBarStyle(lightIcons)
+                    if (!uiDestroyed.get()) onSystemBarStyle(lightIcons)
                 }
                 okEnvelope(JSONObject().put("lightIcons", lightIcons))
             }
@@ -153,9 +191,10 @@ class WebBridge(
             "native.haptic" -> {
                 val kind = args.optString("kind", "light")
                 webView.post {
-                    if (destroyed.get()) return@post
+                    if (uiDestroyed.get()) return@post
                     val flag = when (kind) {
                         "heavy", "confirm" -> HapticFeedbackConstants.LONG_PRESS
+                        "medium" -> HapticFeedbackConstants.CONTEXT_CLICK
                         "tick" -> HapticFeedbackConstants.CLOCK_TICK
                         else -> HapticFeedbackConstants.KEYBOARD_TAP
                     }
@@ -167,7 +206,7 @@ class WebBridge(
             "native.copyText" -> {
                 val text = args.optString("text", "")
                 webView.post {
-                    if (destroyed.get()) return@post
+                    if (uiDestroyed.get()) return@post
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     clipboard?.setPrimaryClip(ClipData.newPlainText("Oh My Notes", text))
                 }
@@ -175,40 +214,48 @@ class WebBridge(
             }
 
             "native.readClipboard" -> {
-                var clipText = ""
-                val latch = java.util.concurrent.CountDownLatch(1)
+                val clipRef = AtomicReference("")
+                val latch = CountDownLatch(1)
                 webView.post {
                     try {
-                        if (!destroyed.get()) {
+                        if (!uiDestroyed.get()) {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             val item = clipboard?.primaryClip?.getItemAt(0)
-                            clipText = item?.coerceToText(context)?.toString().orEmpty()
+                            clipRef.set(item?.coerceToText(context)?.toString().orEmpty())
                         }
                     } catch (_: Exception) {
                     } finally {
                         latch.countDown()
                     }
                 }
-                latch.await(1, java.util.concurrent.TimeUnit.SECONDS)
-                okEnvelope(JSONObject().put("text", clipText))
+                latch.await(1, TimeUnit.SECONDS)
+                okEnvelope(JSONObject().put("text", clipRef.get()))
             }
 
             "native.shareText" -> {
                 val title = args.optString("title", "Oh My Notes")
                 val text = args.optString("text", "")
+                val errRef = AtomicReference<String?>(null)
+                val latch = CountDownLatch(1)
                 webView.post {
-                    if (destroyed.get()) return@post
                     try {
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, title)
-                            putExtra(Intent.EXTRA_TEXT, text)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (!uiDestroyed.get()) {
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, title)
+                                putExtra(Intent.EXTRA_TEXT, text)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(Intent.createChooser(intent, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         }
-                        context.startActivity(Intent.createChooser(intent, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (_: Exception) {
+                    } catch (t: Throwable) {
+                        errRef.set(t.message ?: "No app available to share text")
+                    } finally {
+                        latch.countDown()
                     }
                 }
+                latch.await(2, TimeUnit.SECONDS)
+                errRef.get()?.let { return errorEnvelope("unavailable", it) }
                 okEnvelope(JSONObject().put("shared", true))
             }
 
@@ -229,20 +276,28 @@ class WebBridge(
                     return errorEnvelope("invalid_arg", "File outside backup directory")
                 }
                 val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", canonFile)
+                val errRef = AtomicReference<String?>(null)
+                val latch = CountDownLatch(1)
                 webView.post {
-                    if (destroyed.get()) return@post
                     try {
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = mimeType
-                            putExtra(Intent.EXTRA_SUBJECT, title)
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (!uiDestroyed.get()) {
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = mimeType
+                                putExtra(Intent.EXTRA_SUBJECT, title)
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(Intent.createChooser(intent, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         }
-                        context.startActivity(Intent.createChooser(intent, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (_: Exception) {
+                    } catch (t: Throwable) {
+                        errRef.set(t.message ?: "No app available to share file")
+                    } finally {
+                        latch.countDown()
                     }
                 }
+                latch.await(2, TimeUnit.SECONDS)
+                errRef.get()?.let { return errorEnvelope("unavailable", it) }
                 okEnvelope(JSONObject().put("shared", true))
             }
 
@@ -252,14 +307,22 @@ class WebBridge(
                 if (!(lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:"))) {
                     return errorEnvelope("invalid_arg", "Only http, https, and mailto links are supported")
                 }
+                val errRef = AtomicReference<String?>(null)
+                val latch = CountDownLatch(1)
                 webView.post {
-                    if (destroyed.get()) return@post
                     try {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        context.startActivity(intent)
-                    } catch (_: Exception) {
+                        if (!uiDestroyed.get()) {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            context.startActivity(intent)
+                        }
+                    } catch (t: Throwable) {
+                        errRef.set(t.message ?: "No app available to open link")
+                    } finally {
+                        latch.countDown()
                     }
                 }
+                latch.await(2, TimeUnit.SECONDS)
+                errRef.get()?.let { return errorEnvelope("unavailable", it) }
                 okEnvelope(JSONObject().put("opened", true))
             }
 
@@ -275,7 +338,19 @@ class WebBridge(
                 val assetsDir = File(app.libraryDir, ".assets").apply { mkdirs() }
                 val dest = File(assetsDir, "cover-$name.$ext")
                 if (!dest.exists()) {
-                    dest.writeBytes(bytes)
+                    val tmp = File(assetsDir, ".cover-$name-${UUID.randomUUID().toString().take(8)}.tmp")
+                    try {
+                        tmp.writeBytes(bytes)
+                        if (!tmp.renameTo(dest)) {
+                            if (!dest.exists()) {
+                                tmp.copyTo(dest, overwrite = true)
+                            }
+                            tmp.delete()
+                        }
+                    } catch (t: Throwable) {
+                        tmp.delete()
+                        throw t
+                    }
                 }
                 val relPath = ".assets/cover-$name.$ext"
                 val data = JSONObject().apply {
@@ -299,21 +374,30 @@ class WebBridge(
     }
 
     private fun deliverResult(callId: String, resultJson: String) {
-        if (destroyed.get()) return
-        val js = "window.__OMN_RESOLVE__ && window.__OMN_RESOLVE__(${JSONObject.quote(callId)}, ${JSONObject.quote(resultJson)});"
+        if (uiDestroyed.get()) return
+        val quotedId = JSONObject.quote(callId)
+        val quotedPayload = JSONObject.quote(resultJson)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        val js = "window.__OMN_RESOLVE__ && window.__OMN_RESOLVE__($quotedId, $quotedPayload);"
         webView.post {
-            if (!destroyed.get()) {
+            if (!uiDestroyed.get()) {
                 webView.evaluateJavascript(js, null)
             }
         }
     }
 
-    fun isDestroyed(): Boolean = destroyed.get()
+    fun isDestroyed(): Boolean = uiDestroyed.get()
 
     fun shutdown() {
-        destroyed.set(true)
+        uiDestroyed.set(true)
         executor.shutdown()
         syncExecutor.shutdown()
+        try {
+            executor.awaitTermination(1500, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     companion object {

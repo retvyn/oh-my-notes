@@ -2392,7 +2392,7 @@ impl Editor {
         for &i in path { row = list.get(i); list = row.map_or(&[][..], |b| b.children.as_slice()); }
         let b = self.block_bounds.borrow().get(&row?.id).copied()?;
         let (top, h) = (f32::from(b.top() - view.top()) - gap, f32::from(b.size.height) + gap);
-        (h > 0.).then(|| (ix, (y - top) / h, y))
+        (h > 0.).then_some((ix, (y - top) / h, y))
     }
 
     fn tick_zoom(&mut self, window: &mut Window) {

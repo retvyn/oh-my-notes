@@ -507,11 +507,13 @@ impl SecretStore {
         format!("{backend_id}/{field}")
     }
 
-    fn read_file_map(path: &Path) -> BTreeMap<String, String> {
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    fn try_read_file_map(path: &Path) -> Result<BTreeMap<String, String>, String> {
+        match std::fs::read(path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| format!("parse secrets file {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(format!("read secrets file {}: {e}", path.display())),
+        }
     }
 
     fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), String> {
@@ -521,7 +523,7 @@ impl SecretStore {
     fn update_file_map(path: &Path, lock: &Mutex<()>, require_exists: bool, f: impl FnOnce(&mut BTreeMap<String, String>) -> bool) -> Result<(), String> {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if require_exists && !path.exists() { return Ok(()); }
-        let mut map = Self::read_file_map(path);
+        let mut map = Self::try_read_file_map(path)?;
         if f(&mut map) {
             Self::write_file_map(path, &map)?;
         }
@@ -544,7 +546,7 @@ impl SecretStore {
             SecretKind::Memory(m) => Ok(m.lock().unwrap_or_else(|e| e.into_inner()).get(&acct).filter(|v| !v.is_empty()).cloned()),
             SecretKind::FileOnly { file, lock } => {
                 let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(Self::read_file_map(file).get(&acct).filter(|v| !v.is_empty()).cloned())
+                Ok(Self::try_read_file_map(file)?.get(&acct).filter(|v| !v.is_empty()).cloned())
             }
             SecretKind::Keychain { fallback, lock } => {
                 #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
@@ -552,7 +554,7 @@ impl SecretStore {
                     if let Ok(val) = entry.get_password() && !val.is_empty() { return Ok(Some(val)); }
                 }
                 let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(Self::read_file_map(fallback).get(&acct).filter(|v| !v.is_empty()).cloned())
+                Ok(Self::try_read_file_map(fallback)?.get(&acct).filter(|v| !v.is_empty()).cloned())
             }
         }
     }
@@ -1088,12 +1090,18 @@ impl SpaceBindings {
         Self::load_from(&Self::file_path())
     }
 
+    pub fn try_load_from(path: &Path) -> Result<Self, String> {
+        match std::fs::read(path) {
+            Ok(b) => serde_json::from_slice::<SpaceBindings>(&b)
+                .map(|mut bindings| { bindings.version = SPACE_BINDINGS_VERSION; bindings })
+                .map_err(|e| format!("parse space bindings {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("read space bindings {}: {e}", path.display())),
+        }
+    }
+
     pub fn load_from(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<SpaceBindings>(&b).ok())
-            .map(|mut b| { b.version = SPACE_BINDINGS_VERSION; b })
-            .unwrap_or_default()
+        Self::try_load_from(path).unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -2173,6 +2181,7 @@ fn commit_temp_file_timed(
         }
     };
     moved?;
+    crate::local_backup::remove_sqlite_sidecars(&dest);
     let _ = tmp.disarm();
     if accurate_mtime && let Some(ms) = mtime_ms && ms > 0 {
         let _ = crate::vfs::set_modified_ms(&dest, ms);
@@ -6515,7 +6524,9 @@ fn write_local_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     }
-    crate::store::write_atomic(&path, bytes).map_err(|e| format!("write {rel}: {e}"))
+    crate::store::write_atomic(&path, bytes).map_err(|e| format!("write {rel}: {e}"))?;
+    crate::local_backup::remove_sqlite_sidecars(&path);
+    Ok(())
 }
 
 fn delete_local_file(root: &Path, rel: &str) -> Result<(), String> {
@@ -6528,6 +6539,7 @@ fn delete_local_file(root: &Path, rel: &str) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("delete {rel}: {e}")),
     }
+    crate::local_backup::remove_sqlite_sidecars(&path);
     let internal = root.join(crate::store::INTERNAL);
     let mut cur = path.parent();
     while let Some(dir) = cur {

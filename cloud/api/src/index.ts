@@ -78,7 +78,6 @@ function hardened(r: Response): Response {
 
 async function selfRoute(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(req.url), base = url.origin, m = req.method, path = url.pathname.replace(/\/+$/, "") || "/";
-  env.PUBLIC_API ||= base;
   if (m === "GET" && path === "/") return self.home(env, base, req);
   if (m === "GET" && path === "/pair") return self.pairPage(req);
   if (m === "POST" && path === "/setup") return self.claim(env, base, req);
@@ -96,10 +95,10 @@ async function selfRoute(req: Request, env: Env, ctx: ExecutionContext): Promise
     const who = await authenticate(env, req, ctx);
     return json(path === "/v1/pair" ? await self.pairCode(env, base, who.session) : await self.rotate(env, base));
   }
-  return route(req, env, ctx);
+  return route(req, env, ctx, env.PUBLIC_API || base);
 }
 
-async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+async function route(req: Request, env: Env, ctx: ExecutionContext, publicBase?: string): Promise<Response> {
   const url = new URL(req.url);
   const parts = url.pathname.split("/").filter(Boolean);
   const m = req.method;
@@ -136,7 +135,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     return json(await ops.startExport(env, who.user, b.history === true, zoneOf(b.tz_offset, req.cf?.timezone)), 202);
   }
   if (is("GET", "v1", "me", "export")) return json({ exports: await ops.exportsOf(env, who.user) });
-  if (is("GET", "v1", "me", "export", "*")) return json(await ops.exportStatus(env, who.user, parts[3]));
+  if (is("GET", "v1", "me", "export", "*")) return json(await ops.exportStatus(env, who.user, parts[3], publicBase));
 
   if (is("GET", "v1", "libraries")) {
     if (url.searchParams.get("deleted") === "1") return json({ libraries: await ops.deletedLibraries(env, who.user) });
@@ -195,7 +194,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     return json({ missing: await account.missing(shas) });
   }
   if (is("POST", "v1", "objects", "upload")) return upload(req, env, who, account);
-  if (is("POST", "v1", "objects", "batch")) return batch(env, who, account, checkShas((await body<Shas>(req)).shas));
+  if (is("POST", "v1", "objects", "batch")) return batch(env, ctx, who, account, checkShas((await body<Shas>(req)).shas));
   if (is("PUT", "v1", "objects", "*")) return putObject(req, env, who, account, parts[2]);
   if (is("GET", "v1", "objects", "*")) return getObject(env, who, account, parts[2]);
 
@@ -231,7 +230,10 @@ async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who
     return json(ops.library({ ...row, meta: b.meta }));
   }
   if (m === "GET" && r === "keys") return json(await keys.libraryKeys(env, id));
-  if (m === "PUT" && r === "keys") return json(await keys.putLibraryKeys(env, id, keys.checkLibraryKeys((await body<{ keys: unknown }>(req))?.keys)));
+  if (m === "PUT" && r === "keys") {
+    if (!e2ee(env) || !seals) fail("upgrade_required", "end-to-end encryption isn't available here");
+    return json(await keys.putLibraryKeys(env, id, keys.checkLibraryKeys((await body<{ keys: unknown }>(req))?.keys)));
+  }
   if (m === "POST" && r === "encrypt") {
     if (!e2ee(env) || !seals) fail("upgrade_required", "end-to-end encryption isn't available here");
     const b = await body<EncryptLibrary>(req);
@@ -256,6 +258,7 @@ async function inLibrary(req: Request, env: Env, ctx: ExecutionContext, who: Who
     const t = now();
     await env.DB.batch([
       ...keys.putLibraryKeysStmts(env, id, libKeys, t, true),
+      env.DB.prepare("DELETE FROM file_versions WHERE library_id = ?").bind(id),
       env.DB.prepare("UPDATE libraries SET enc = 'x1', meta = ?, name = '', head = ?, seq = ?, bytes = ?, files = 0, plaintext_purged_at = ?, updated_at = ? WHERE id = ?")
         .bind(b.meta, ok.head.commit, ok.head.seq, ok.bytes, t, t, id),
     ]);
@@ -334,10 +337,14 @@ async function index(env: Env, lib: string, m: Extract<Moved, { ok: true }>) {
 
 const e2ee = (env: Env) => ops.e2eeMode(env) !== "off";
 
-async function migratingRoom(env: Env, user: string): Promise<number> {
+async function migratingRoom(env: Env, user: string, account: AccountStub): Promise<number> {
   const r = await env.DB.prepare(`SELECT COALESCE(SUM(l.bytes), 0) AS bytes, COALESCE(SUM(l.files), 0) AS files FROM libraries l WHERE l.user_id = ? AND l.deleted_at IS NULL AND l.enc = 'none'
-      AND EXISTS (SELECT 1 FROM library_keys k WHERE k.library_id = l.id AND k.created_at > ?)`).bind(user, now() - 7 * DAY_MS).first<{ bytes: number; files: number }>();
-  return r ? Math.ceil(r.bytes * 1.1) + r.files * 32 * 1024 : 0;
+      AND EXISTS (SELECT 1 FROM library_keys k WHERE k.library_id = l.id)
+      AND NOT EXISTS (SELECT 1 FROM library_keys k WHERE k.library_id = l.id AND k.created_at <= ?)`).bind(user, now() - 7 * DAY_MS).first<{ bytes: number; files: number }>();
+  if (!r || (!r.bytes && !r.files)) return 0;
+  const quota = await account.quota();
+  const room = Math.ceil(r.bytes * 1.1) + r.files * 32 * 1024;
+  return Math.min(room, Math.ceil(quota * 1.25) + 32 * 1024);
 }
 const DAY_MS = 86_400_000;
 
@@ -356,7 +363,7 @@ async function putObject(req: Request, env: Env, who: Who, account: AccountStub,
   if (!(await acceptable(kind as Kind, sha, bytes, e2ee(env)))) fail("bad_object", "the object doesn't match its id");
   if (kind === "blob" && bytes.length > INLINE_BLOB) {
     let r = await account.reserve(sha, bytes.length);
-    if (r === "full") r = await account.reserve(sha, bytes.length, await migratingRoom(env, who.user));
+    if (r === "full") r = await account.reserve(sha, bytes.length, await migratingRoom(env, who.user, account));
     if (r === "have") return json({});
     if (r === "full") await full(account, who);
     if (!(await account.take("upload", bytes.length, P.upload_bytes_per_hour, 3_600_000))) {
@@ -370,7 +377,7 @@ async function putObject(req: Request, env: Env, who: Who, account: AccountStub,
     fail("too_large", "a tree, commit or chunk list is at most 4 MB");
   } else {
     let r = await account.putSmall(sha, kind as Kind, bytes.buffer as ArrayBuffer, 0, true);
-    if (r === "full") r = await account.putSmall(sha, kind as Kind, bytes.buffer as ArrayBuffer, await migratingRoom(env, who.user), true);
+    if (r === "full") r = await account.putSmall(sha, kind as Kind, bytes.buffer as ArrayBuffer, await migratingRoom(env, who.user, account), true);
     if (r === "rate_limited") fail("rate_limited", "uploading too much at once", { retry_after: 60 });
     if (r === "full") await full(account, who);
   }
@@ -386,7 +393,7 @@ async function getObject(env: Env, who: Who, account: AccountStub, sha: string):
   return new Response(o!.body, { headers: { [P.headers.object]: "blob", "Content-Type": "application/octet-stream", "Cache-Control": "private, max-age=31536000, immutable" } });
 }
 
-async function batch(env: Env, who: Who, account: AccountStub, shas: string[]): Promise<Response> {
+async function batch(env: Env, ctx: ExecutionContext, who: Who, account: AccountStub, shas: string[]): Promise<Response> {
   const small = new Map((await account.getSmall(shas)).map((o) => [o.sha, [o.kind, new Uint8Array(o.bytes)] as const]));
   const blobs = shas.filter((s) => !small.has(s)).slice(0, 32);
   const heads = new Map(blobs.map((s) => [s, env.OBJECTS.get(blobKey(who.user, s)).catch(() => null)] as const));
@@ -408,7 +415,7 @@ async function batch(env: Env, who: Who, account: AccountStub, shas: string[]): 
     take.push(item);
   }
   const taken = new Set(take.map(([s]) => s));
-  for (const [s, h] of heads) if (!taken.has(s)) h.then((o) => o?.body.cancel()).catch(() => {});
+  for (const [s, h] of heads) if (!taken.has(s)) ctx.waitUntil(h.then((o) => o?.body.cancel()).catch(() => {}));
   const out: [string, Kind, Uint8Array][] = await Promise.all(take.map(async ([s, k, b]): Promise<[string, Kind, Uint8Array]> => [s, k, b instanceof Uint8Array ? b : new Uint8Array(await b.arrayBuffer())]));
   return new Response(encodeBatch(out), { headers: { "Content-Type": "application/octet-stream" } });
 }
@@ -442,7 +449,7 @@ async function store(env: Env, who: Who, account: AccountStub, objs: [string, Ki
   if (!(await account.take("upload", size, P.upload_bytes_per_hour, 3_600_000))) fail("rate_limited", "uploading too much at once", { retry_after: 60 });
   const list = objs.map(([sha, kind, b]) => ({ sha, kind, size: b.length, ...(kind === "blob" && b.length > INLINE_BLOB ? {} : { bytes: b.slice().buffer as ArrayBuffer }) }));
   let r = await account.accept(list);
-  if (!r.ok) r = await account.accept(list, await migratingRoom(env, who.user));
+  if (!r.ok) r = await account.accept(list, await migratingRoom(env, who.user, account));
   if (!r.ok) await full(account, who);
   if (r.put.length) {
     const blobs = new Map(objs.map(([s, , b]) => [s, b]));

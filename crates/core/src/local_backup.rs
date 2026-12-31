@@ -382,12 +382,81 @@ fn validate_space_archive_prefix(raw: &str) -> Result<String> {
     Ok(clean)
 }
 
+fn is_safe_in_place_restore_dir(orig: &Path, current_spaces: &[BackupSpaceInput]) -> bool {
+    if !orig.is_absolute() || orig.parent().is_none() {
+        return false;
+    }
+    if orig.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    let orig_canon = canonical_or_plain(orig);
+    let configured_match = current_spaces.iter().any(|s| canonical_or_plain(&s.path) == orig_canon);
+    if configured_match {
+        return orig.is_dir() || (!orig.exists() && orig.parent().is_some_and(Path::is_dir));
+    }
+    if orig_canon.parent().is_none() {
+        return false;
+    }
+    let forbidden_broad = [
+        dirs::home_dir(),
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::download_dir(),
+        dirs::picture_dir(),
+        dirs::config_dir(),
+        dirs::data_dir(),
+        dirs::data_local_dir(),
+    ];
+    if forbidden_broad.into_iter().flatten().any(|d| canonical_or_plain(&d) == orig_canon) {
+        return false;
+    }
+    #[cfg(unix)]
+    if orig_canon.starts_with("/System")
+        || orig_canon.starts_with("/Library")
+        || orig_canon.starts_with("/etc")
+        || orig_canon.starts_with("/usr")
+        || orig_canon.starts_with("/bin")
+        || orig_canon.starts_with("/sbin")
+        || dirs::home_dir().is_some_and(|h| {
+            let hc = canonical_or_plain(&h);
+            orig_canon.starts_with(hc.join("Library"))
+                || orig_canon
+                    .strip_prefix(&hc)
+                    .ok()
+                    .and_then(|r| r.components().next())
+                    .and_then(|c| c.as_os_str().to_str())
+                    .is_some_and(|s| s.starts_with('.'))
+        })
+    {
+        return false;
+    }
+    if orig.is_dir() {
+        let has_marker = orig.join(crate::store::INTERNAL).is_dir();
+        let is_empty = std::fs::read_dir(orig).map(|mut rd| rd.next().is_none()).unwrap_or(false);
+        return has_marker || is_empty;
+    }
+    !orig.exists() && orig.parent().is_some_and(Path::is_dir)
+}
+
+fn ensure_no_symlink_components(base: &Path, rel: &str) -> Result<()> {
+    let mut cur = base.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty() { continue; }
+        cur.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink(),
+                "拒绝通过符号链接路径恢复文件：{}",
+                cur.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn resolve_space_restore_target(space: &BackupSpaceMeta, current_spaces: &[BackupSpaceInput], default_parent: &Path, claimed: &HashSet<PathBuf>) -> (PathBuf, bool) {
     let orig = &space.original_path;
-    let safe_orig = orig.is_absolute() && orig.parent().is_some()
-        && !orig.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
-        && !dirs::home_dir().is_some_and(|h| canonical_or_plain(orig) == canonical_or_plain(&h));
-    if safe_orig && (orig.is_dir() || (!orig.exists() && orig.parent().is_some_and(Path::is_dir))) && !claimed.contains(&canonical_or_plain(orig)) {
+    if is_safe_in_place_restore_dir(orig, current_spaces) && !claimed.contains(&canonical_or_plain(orig)) {
         return (orig.clone(), false);
     }
     let wanted = space.name.trim();
@@ -410,7 +479,7 @@ fn resolve_space_restore_target(space: &BackupSpaceMeta, current_spaces: &[Backu
     (candidate, true)
 }
 
-fn remove_sqlite_sidecars(path: &Path) {
+pub fn remove_sqlite_sidecars(path: &Path) {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sqlite")) { return }
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut s = path.as_os_str().to_os_string();
@@ -565,6 +634,7 @@ pub fn restore_backup_into(
         for (clean, entry) in &validated {
             let Some(rel) = clean.strip_prefix(&prefix) else { continue };
             let rel_clean = zip_io::validate_safe_rel_path(rel)?;
+            ensure_no_symlink_components(target, &rel_clean)?;
             let dest = target.join(&rel_clean);
             let n = zip.extract_entry_to_file(entry, &dest, MAX_SINGLE_FILE_BYTES.min(MAX_TOTAL_RESTORE_BYTES.saturating_sub(extracted_bytes)))?;
             extracted_bytes = extracted_bytes.saturating_add(n);
@@ -1013,5 +1083,29 @@ mod tests {
         let err = create_backup_from(&backup_dir, &bad_spaces, &settings_dir, &folders_file, BackupTrigger::Manual, None, "0.0.13").unwrap_err();
         drop(lock_conn);
         assert!(err.to_string().contains("snapshot sqlite"));
+    }
+
+    #[test]
+    fn restore_relocates_unsafe_unconfigured_original_path_and_rejects_symlinks() {
+        let dir = crate::vfs::TestDir::new("backup-unsafe-orig");
+        let wrap = dir.path();
+        let victim = wrap.join("victim-unrelated-dir");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("precious.txt"), b"must stay").unwrap();
+        assert!(!is_safe_in_place_restore_dir(&victim, &[]));
+
+        let empty_dir = wrap.join("empty-dir");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(is_safe_in_place_restore_dir(&empty_dir, &[]));
+
+        #[cfg(unix)]
+        {
+            let link_parent = wrap.join("restore-target");
+            let outside = wrap.join("outside-target");
+            std::fs::create_dir_all(&link_parent).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, link_parent.join("sub")).unwrap();
+            assert!(ensure_no_symlink_components(&link_parent, "sub/note.md").is_err());
+        }
     }
 }

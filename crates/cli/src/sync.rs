@@ -48,8 +48,8 @@ pub(crate) fn err(e: Error) -> Fail {
 
 fn http_for(base: &str) -> std::sync::Arc<dyn fdl_core::remote::Http + Send + Sync> { local::http_for(base, None) }
 
-fn cf_token(a: &Args) -> R<String> {
-    let t = if a.has("wrangler") { wrangler_token()? } else if a.has("token-stdin") { read_stdin("a Cloudflare API token")? } else { std::env::var("CLOUDFLARE_API_TOKEN").unwrap_or_default() };
+fn cf_token(a: &Args, input: &mut crate::Input) -> R<String> {
+    let t = if a.has("wrangler") { wrangler_token()? } else if a.has("token-stdin") { input.prompt_or_stdin("a Cloudflare API token")? } else { std::env::var("CLOUDFLARE_API_TOKEN").unwrap_or_default() };
     let t = t.trim().to_string();
     if t.is_empty() { return Err(fail("usage", "this needs a Cloudflare API token").hint(format!("make one at {} and pipe it in with --token-stdin, or set CLOUDFLARE_API_TOKEN", deploy::token_page()))) }
     Ok(t)
@@ -61,14 +61,6 @@ fn wrangler_token() -> R<String> {
         .map_err(|e| fail("usage", format!("couldn't run wrangler: {e}")).hint("--wrangler needs Node.js (npx); or make a token and use --token-stdin"))?;
     let token = serde_json::from_slice::<serde_json::Value>(&out.stdout).ok().and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_string)).filter(|t| !t.is_empty());
     token.ok_or_else(|| fail("usage", "wrangler has no Cloudflare sign-in").hint("run `npx -y wrangler@4 login` and choose Allow in the browser, then try again"))
-}
-
-fn read_stdin(what: &str) -> R<String> {
-    use std::io::{IsTerminal, Read};
-    if std::io::stdin().is_terminal() { eprintln!("Paste {what}, then press Return:"); let mut l = String::new(); std::io::stdin().read_line(&mut l)?; return Ok(l) }
-    let mut s = String::new();
-    std::io::stdin().read_to_string(&mut s)?;
-    Ok(s)
 }
 
 fn own(home: &Home) -> R<()> {
@@ -214,27 +206,30 @@ pub(crate) fn sync_one(run: &Run, link: &Link, out: &mut String) -> R<SyncState>
     }
 }
 
-fn ask(prompt: &str) -> Option<String> {
+fn ask(prompt: &str, interactive: bool) -> Option<String> {
     use std::io::Write;
+    if !interactive { return None; }
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     let mut s = String::new();
     (std::io::stdin().read_line(&mut s).ok()? > 0).then(|| s.trim().to_string())
 }
 
-fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
+fn e2ee(home: &Home, a: &Args, input: &mut crate::Input, out: &mut String) -> R<()> {
     use fdl_core::remote::cloud::e2ee::account::{self as acc, DeviceKeys, Hold, Join, PairUi};
     use fdl_core::remote::cloud::e2ee::recovery::RecoveryKey;
     let json_out = a.has("json");
+    let interactive = input.is_interactive();
     let run = run(home)?;
     let api = api(home);
     let e2 = |e: fdl_core::remote::cloud::e2ee::Error| fail("e2ee", e.0);
     let me = run.device.clone();
-    struct Term;
+    struct Term { interactive: bool }
     impl PairUi for Term {
         fn show(&self, code: &str) { eprintln!("On the other device, enter: {code}") }
-        fn confirm(&self, digits: &str) -> bool { ask(&format!("Both screens show {digits}? [y/N] ")).is_some_and(|s| s.eq_ignore_ascii_case("y")) }
+        fn confirm(&self, digits: &str) -> bool { ask(&format!("Both screens show {digits}? [y/N] "), self.interactive).is_some_and(|s| s.eq_ignore_ascii_case("y")) }
     }
+    let term = Term { interactive };
     let unlocked = || home.unlocked(&api).map_err(err)?.ok_or_else(|| fail("locked", "this device has no keys for end-to-end encryption").hint("`omn sync e2ee setup` (the first device), `join` (pair with one that has them) or `recover`"));
     match a.pos.get(1).map(String::as_str).unwrap_or("status") {
         "status" => {
@@ -260,7 +255,7 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
             Ok(())
         }
         "recover" => {
-            let text = match a.get("code").or(a.get("words")) { Some(w) => w.to_string(), None => ask("Recovery code: ").unwrap_or_default() };
+            let text = match a.get("code").or(a.get("words")) { Some(w) => w.to_string(), None => ask("Recovery code: ", interactive).unwrap_or_default() };
             let rk = RecoveryKey::parse(&text).map_err(e2)?;
             let u = acc::recover(&api, &rk, DeviceKeys::generate(&me.id), &me.name).map_err(e2)?;
             home.keep_unlocked(u);
@@ -270,16 +265,16 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
         "pair" => {
             let u = unlocked()?;
             let mut u = u.lock().unwrap();
-            let id = acc::hold(&api, &mut u, if a.has("qr") { Hold::Qr } else { Hold::Code }, &Term).map_err(e2)?;
+            let id = acc::hold(&api, &mut u, if a.has("qr") { Hold::Qr } else { Hold::Code }, &term).map_err(e2)?;
             home.note_trusted(&u);
             *out += &if json_out { format!("{}\n", json!({ "added": id })) } else { format!("{} has the keys now\n", u.device_name(&id).unwrap_or(id)) };
             Ok(())
         }
         "join" => {
             if home.device_keys().is_some() { return Err(fail("exists", "this device has its keys already")) }
-            let code = match a.pos.get(2) { Some(c) => c.clone(), None => ask("Code from the other device: ").unwrap_or_default() };
+            let code = match a.pos.get(2) { Some(c) => c.clone(), None => ask("Code from the other device: ", interactive).unwrap_or_default() };
             let how = if code.split_once("://").is_some_and(|(s, _)| fdl_core::app_url::is_scheme(s)) { Join::Qr(code) } else { Join::Code(code) };
-            let u = acc::join(&api, DeviceKeys::generate(&me.id), &me.name, how, &Term).map_err(e2)?;
+            let u = acc::join(&api, DeviceKeys::generate(&me.id), &me.name, how, &term).map_err(e2)?;
             home.keep_unlocked(u);
             *out += if json_out { "{\"joined\":true}\n" } else { "this device has the keys now\n" };
             Ok(())
@@ -295,7 +290,7 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             };
             let mut u = u.lock().unwrap();
-            let added = acc::allow(&api, &mut u, &id, &Term).map_err(e2)?;
+            let added = acc::allow(&api, &mut u, &id, &term).map_err(e2)?;
             home.note_trusted(&u);
             *out += &if json_out { format!("{}\n", json!({ "added": added })) } else { format!("{} has the keys now\n", u.device_name(&added).unwrap_or(added)) };
             Ok(())
@@ -303,7 +298,7 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
         "request" => {
             if home.device_keys().is_some() { return Err(fail("exists", "this device has its keys already")) }
             eprintln!("Waiting for another device to allow this one (Settings › Sync there, or `omn sync e2ee allow`)…");
-            let u = acc::request(&api, DeviceKeys::generate(&me.id), &me.name, &Term).map_err(e2)?;
+            let u = acc::request(&api, DeviceKeys::generate(&me.id), &me.name, &term).map_err(e2)?;
             home.keep_unlocked(u);
             *out += if json_out { "{\"joined\":true}\n" } else { "this device has the keys now\n" };
             Ok(())
@@ -337,7 +332,7 @@ fn e2ee(home: &Home, a: &Args, out: &mut String) -> R<()> {
     }
 }
 
-pub fn sync(a: &Args, out: &mut String) -> R<()> {
+pub fn sync(a: &Args, input: &mut crate::Input, out: &mut String) -> R<()> {
     let home = Home::new();
     let json_out = a.has("json");
     let sub = a.pos.first().map(String::as_str).unwrap_or("status");
@@ -346,7 +341,7 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
         "login" => Err(fail("self_hosted_only", "hosted Oh My Notes accounts are not used")
             .hint("sync with your own server via `omn sync deploy` or `omn sync connect LINK`")),
         "deploy" => {
-            let token = cf_token(a)?;
+            let token = cf_token(a, input)?;
             let mut o = Options::new(env!("CARGO_PKG_VERSION"));
             if let Some(n) = a.get("name") { o.name = n.into() }
             o.account = a.get("account").map(String::from);
@@ -366,7 +361,7 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
         }
         "connect" => {
             let text = match (a.pos.get(1).map(String::as_str), a.pos.get(2)) {
-                (Some("-") | None, _) => read_stdin("a connection link")?,
+                (Some("-") | None, _) => input.prompt_or_stdin("a connection link")?,
                 (Some(addr), Some(k)) => format!("{addr} {k}"),
                 (Some(l), None) => l.to_string(),
             };
@@ -384,7 +379,7 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
         "recover" => {
             let base = local::server_base(arg(1, "the server's address")?).ok_or_else(|| fail("bad_args", "that isn't a server address"))?;
             let kept = Home::for_base(&base).cloudflare_token();
-            let token = match kept { Some(t) if !a.has("wrangler") && !a.has("token-stdin") => t, _ => cf_token(a)? };
+            let token = match kept { Some(t) if !a.has("wrangler") && !a.has("token-stdin") => t, _ => cf_token(a, input)? };
             let cf = local::http_for(deploy::API, None);
             let c = deploy::recover(&*cf, &token, &base).map_err(|e| match e {
                 Error::NotFound(m) => fail("not_found", m).hint(format!("sign in to the Cloudflare account it was deployed with and make a token at {}", deploy::token_page())),
@@ -442,7 +437,7 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
         "upgrade-server" => {
             own(&home)?;
             let name = a.get("name").map(String::from).or_else(|| deploy::worker_name(&home.base)).or_else(|| home.load().worker).ok_or_else(|| fail("usage", "which Worker? the server isn't on workers.dev").hint("pass --name WORKER"))?;
-            let token = cf_token(a)?;
+            let token = cf_token(a, input)?;
             let cf = local::http_for(deploy::API, None);
             deploy::upgrade(&*cf, &token, a.get("account"), &name, env!("CARGO_PKG_VERSION")).map_err(|e| deploy_err(e, a.has("wrangler")))?;
             *out += &format!("{name} now runs the server of Oh My Notes {}\n", env!("CARGO_PKG_VERSION"));
@@ -572,11 +567,15 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
             let all = a.pos.get(1).is_none();
             let mut states = serde_json::Map::new();
             let mut text = String::new();
+            let mut failed = 0usize;
+            let mut first_err: Option<String> = None;
             for k in keys {
                 let Some(link) = home.load().link(&k).cloned() else { continue };
                 let st = match sync_one(&run, &link, &mut text) {
                     Ok(st) => st,
                     Err(f) if all && f.code != "signed_out" => {
+                        failed += 1;
+                        if first_err.is_none() { first_err = Some(f.message.clone()); }
                         let st = home.last_state(&k).unwrap_or_default();
                         text += &format!("{}\t{}\n", name_of(&link.path), if matches!(st, SyncState::Attention(_)) { state_line(&st) } else { f.message.clone() });
                         st
@@ -588,10 +587,13 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
             let keys: Vec<String> = states.keys().cloned().collect();
             if !json_out { crate::history::mirror_after_sync(&home, &keys, &mut text); }
             *out += &if json_out { format!("{}\n", Value::Object(states)) } else { text };
+            if failed > 0 {
+                return Err(fail("sync", format!("{failed} folder(s) failed to sync{}", first_err.map(|e| format!(": {e}")).unwrap_or_default())));
+            }
             Ok(())
         }
-        "mirror" => crate::history::mirror(&home, a, out),
-        "e2ee" => e2ee(&home, a, out),
+        "mirror" => crate::history::mirror(&home, a, input, out),
+        "e2ee" => e2ee(&home, a, input, out),
         "list-remote" | "ls" => {
             run(&home)?;
             let mut libs = api(&home).libraries().map_err(|e| noting(&home, e))?;
@@ -717,7 +719,7 @@ pub fn sync(a: &Args, out: &mut String) -> R<()> {
             run(&home)?;
             space(&home, a, json_out, out)
         }
-        "storage" | "backends" => storage_cmd(a, out),
+        "storage" | "backends" => storage_cmd(a, input, out),
         x => Err(fail("usage", format!("unknown sync command {x:?}")).hint("`omn help sync` lists them")),
     }
 }
@@ -1006,11 +1008,22 @@ fn format_storage_outcome(o: &fdl_core::remote::storage_sync::SyncOutcome) -> St
     if parts.is_empty() { "up to date".to_string() } else { parts.join(", ") }
 }
 
-fn storage_cmd(a: &Args, out: &mut String) -> R<()> {
+fn storage_cmd(a: &Args, input: &mut crate::Input, out: &mut String) -> R<()> {
     let cfg_path = fdl_core::remote::storage_sync::MultiSyncConfig::config_path();
     let library_dir = resolve_storage_library(a)?;
     let secrets = fdl_core::remote::storage_sync::SecretStore::system();
-    storage_cmd_with(a, &cfg_path, &library_dir, &secrets, out)
+    storage_cmd_with_input(a, &cfg_path, &library_dir, &secrets, input, out)
+}
+
+#[cfg(test)]
+fn storage_cmd_with(
+    a: &Args,
+    cfg_path: &Path,
+    library_dir: &Path,
+    secrets: &fdl_core::remote::storage_sync::SecretStore,
+    out: &mut String,
+) -> R<()> {
+    storage_cmd_with_input(a, cfg_path, library_dir, secrets, &mut crate::Input::buffered(None), out)
 }
 
 fn parse_bool_opt(key: &str, raw: &str) -> R<bool> {
@@ -1021,11 +1034,12 @@ fn parse_bool_opt(key: &str, raw: &str) -> R<bool> {
     }
 }
 
-fn storage_cmd_with(
+fn storage_cmd_with_input(
     a: &Args,
     cfg_path: &Path,
     library_dir: &Path,
     secrets: &fdl_core::remote::storage_sync::SecretStore,
+    input: &mut crate::Input,
     out: &mut String,
 ) -> R<()> {
     use fdl_core::remote::storage_sync::{
@@ -1338,7 +1352,7 @@ fn storage_cmd_with(
         "import" => {
             let spec = a.pos.get(2).map(String::as_str).unwrap_or("-");
             let raw = if spec == "-" {
-                read_stdin("a sync settings JSON or ohmynotes://sync-import URI")?
+                input.prompt_or_stdin("a sync settings JSON or ohmynotes://sync-import URI")?
             } else if Path::new(spec).is_file() {
                 std::fs::read_to_string(spec).map_err(|e| fail("io", format!("read {spec}: {e}")))?
             } else {

@@ -68,8 +68,20 @@ pub fn open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u
 pub(crate) fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
 pub(crate) fn unhex(s: &str) -> Result<Vec<u8>> {
-    if !s.len().is_multiple_of(2) { return fail("odd hex") }
+    if !s.is_ascii() || !s.len().is_multiple_of(2) { return fail("bad hex") }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| Error("bad hex".into()))).collect()
+}
+
+#[cfg(test)]
+mod unhex_tests {
+    use super::unhex;
+
+    #[test]
+    fn unhex_rejects_non_ascii_without_panicking() {
+        assert!(unhex("你好").is_err());
+        assert!(unhex("aé").is_err());
+        assert_eq!(unhex("deadbeef").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+    }
 }
 
 pub(crate) mod b64 {

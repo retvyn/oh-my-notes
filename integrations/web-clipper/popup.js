@@ -52,7 +52,7 @@ function setError(msg) {
 
 function sanitizeTitle(raw) {
   const cleaned = String(raw || "")
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return "";
@@ -185,16 +185,26 @@ async function triggerClip() {
   let useClipboard = false;
   const clippingSelection = state.mode === "full" && state.selectionChars > 0;
   try {
-    if (state.mode === "full" && (state.selectionHtml || state.renderedHtml)) {
-      const html = state.selectionHtml || state.renderedHtml;
-      try {
-        useClipboard = await copyHtmlToClipboard(html, state.url);
-      } catch {
-        useClipboard = false;
-      }
-      if (clippingSelection && !useClipboard) {
-        setError("Could not copy selection to clipboard.");
-        return;
+    if (state.mode === "full") {
+      const html = clippingSelection ? state.selectionHtml : state.renderedHtml;
+      if (html) {
+        if (new Blob([html]).size > 10 * 1024 * 1024) {
+          setError("This page is larger than the 10 MB clip limit.");
+          return;
+        }
+        try {
+          useClipboard = await copyHtmlToClipboard(html, state.url);
+        } catch {
+          useClipboard = false;
+        }
+        if (!useClipboard) {
+          setError(
+            clippingSelection
+              ? "Could not copy selection to clipboard."
+              : "Could not copy rendered page to clipboard."
+          );
+          return;
+        }
       }
     }
     const target = buildAppUrl(useClipboard);

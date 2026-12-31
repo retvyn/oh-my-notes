@@ -452,16 +452,6 @@ fn try_load_sync_cfg_with_state(
     Ok((cfg, secrets, config_path, state_root))
 }
 
-fn load_sync_cfg_with_state(
-    library_dir: &Path,
-    app_data_dir: &Path,
-) -> (MultiSyncConfig, SecretStore, PathBuf, PathBuf) {
-    let (config_path, secrets_path, state_root) = sync_paths(library_dir, app_data_dir);
-    let secrets = SecretStore::file_only(secrets_path);
-    let cfg = MultiSyncConfig::load_from(&config_path, &secrets);
-    (cfg, secrets, config_path, state_root)
-}
-
 fn norm_url(raw: &str) -> &str {
     raw.trim().trim_end_matches('/')
 }
@@ -636,8 +626,8 @@ pub fn cloud_status(app_data_dir: &Path) -> CloudSyncStatusDto {
     }
 }
 
-pub fn sync_get_overview(library_dir: &Path, app_data_dir: &Path) -> SyncOverviewDto {
-    let (cfg, secrets, _, state_root) = load_sync_cfg_with_state(library_dir, app_data_dir);
+pub fn sync_get_overview(library_dir: &Path, app_data_dir: &Path) -> BridgeResult<SyncOverviewDto> {
+    let (cfg, secrets, _, state_root) = try_load_sync_cfg_with_state(library_dir, app_data_dir)?;
     let states = storage_sync::load_all_backend_states(&state_root, library_dir, &cfg);
     let has_passphrase = secrets.get_global_passphrase().ok().flatten().is_some();
     let settings = GlobalSyncSettingsDto {
@@ -664,11 +654,11 @@ pub fn sync_get_overview(library_dir: &Path, app_data_dir: &Path) -> SyncOvervie
             map_profile(p, &st)
         })
         .collect();
-    SyncOverviewDto {
+    Ok(SyncOverviewDto {
         settings,
         profiles,
         cloud: cloud_status(app_data_dir),
-    }
+    })
 }
 
 pub fn sync_save_profile(
@@ -776,7 +766,7 @@ pub fn sync_save_profile(
     cfg.upsert_profile(profile);
     cfg.save_to(&config_path, &secrets)
         .map_err(|e| BridgeError::new("io_error", e))?;
-    Ok(sync_get_overview(library_dir, app_data_dir))
+    sync_get_overview(library_dir, app_data_dir)
 }
 
 pub fn sync_toggle_profile(
@@ -792,7 +782,7 @@ pub fn sync_toggle_profile(
     profile.enabled = enabled;
     cfg.save_to(&config_path, &secrets)
         .map_err(|e| BridgeError::new("io_error", e))?;
-    Ok(sync_get_overview(library_dir, app_data_dir))
+    sync_get_overview(library_dir, app_data_dir)
 }
 
 pub fn sync_delete_profile(
@@ -805,7 +795,7 @@ pub fn sync_delete_profile(
         .map_err(|e| BridgeError::new("io_error", e))?;
     cfg.save_to(&config_path, &secrets)
         .map_err(|e| BridgeError::new("io_error", e))?;
-    Ok(sync_get_overview(library_dir, app_data_dir))
+    sync_get_overview(library_dir, app_data_dir)
 }
 
 pub fn sync_update_global_settings(
@@ -877,7 +867,7 @@ pub fn sync_update_global_settings(
         .map_err(|e| BridgeError::new("invalid_arg", e))?;
     cfg.save_to(&config_path, &secrets)
         .map_err(|e| BridgeError::new("io_error", e))?;
-    Ok(sync_get_overview(library_dir, app_data_dir))
+    sync_get_overview(library_dir, app_data_dir)
 }
 
 pub fn sync_test_profile(app_data_dir: &Path, id: &str) -> BridgeResult<TestConnectionDto> {
@@ -1284,9 +1274,16 @@ pub fn backup_restore(
         name: "Oh My Notes".to_string(),
         path: library_dir.to_path_buf(),
     }];
-    let rep = local_backup::restore_backup(
+    let settings_dir = app_data_dir.join("settings");
+    let folders_file = app_data_dir.join("folders.json");
+    let safety_dir = app_data_dir.join("local-backup-pre-restore");
+    let rep = local_backup::restore_backup_into(
         &archive_path,
+        &settings_dir,
+        &folders_file,
         &spaces,
+        library_dir,
+        Some(&safety_dir),
         Some(&dir),
         LocalRestoreOptions {
             restore_config: false,
@@ -1380,7 +1377,7 @@ mod tests {
             sync_import_bundle(&lib, &app2, &exported.uri, Some("bundle-key")).unwrap();
         assert_eq!(imported.added, 1);
         assert!(imported.was_encrypted);
-        let ov3 = sync_get_overview(&lib, &app2);
+        let ov3 = sync_get_overview(&lib, &app2).unwrap();
         assert_eq!(ov3.profiles.len(), 1);
         assert_eq!(ov3.settings.encryption_mode, EncryptionMode::OmnE2ee);
         assert!(ov3.settings.has_passphrase);

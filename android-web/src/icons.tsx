@@ -47,6 +47,7 @@ export const IconSearch = icon([['c', 11, 11, 7], 'M16.65 16.65L21 21'], 18);
 export const IconPlus = icon(['M12 5v14M5 12h14'], 18, 1.9);
 export const IconBack = icon(['M15 18l-6-6 6-6'], 18, 1.85);
 export const IconChevronRight = icon(['M9 18l6-6-6-6'], 15, 1.8);
+export const IconChevronDown = icon(['M6 9l6 6 6-6'], 15, 1.8);
 export const IconClose = icon(['M18 6L6 18M6 6l12 12'], 18, 1.8);
 export const IconDoc = icon(['M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9 13h6M9 17h4'], 18, 1.7);
 export const IconFolder = icon(['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'], 18, 1.7);
@@ -94,9 +95,46 @@ export const IconSliders = icon(['M4 6h16M4 12h16M4 18h16', ['c', 9, 6, 2, 'var(
 export const IconGlobe = icon([['c', 12, 12, 9], 'M3 12h18M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z']);
 export const IconHardDrive = icon([['r', 3, 13, 18, 7, 2], 'M5.5 13 7.5 5.5A2 2 0 0 1 9.4 4h5.2a2 2 0 0 1 1.9 1.5L18.5 13', ['c', 7.5, 16.5, 0.8, 'current']]);
 export const IconServer = icon([['r', 3, 4, 18, 6.5, 2], ['r', 3, 13.5, 18, 6.5, 2], ['c', 7, 7.25, 0.9, 'current'], ['c', 7, 16.75, 0.9, 'current']]);
-export const IconEdit = icon(['M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4 11.5-11.5Z']);
+export const IconEdit = icon(['M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4 11.5-11.5Z']);
 export const IconDownload = icon(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'], 16, 1.8);
 export const IconUpload = icon(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12'], 16, 1.8);
+
+/* Unified editorial block & feedback icons (replacing raw Unicode & emoji chrome) */
+export const IconParagraph = icon(['M13 4v16M17 4v16M19 4H9.5a4.5 4.5 0 0 0 0 9H13'], 16, 1.75);
+export const IconHeading1 = icon(['M4 6v12M12 6v12M4 12h8M17 10l2-2v10'], 16, 1.75);
+export const IconHeading2 = icon(['M4 6v12M12 6v12M4 12h8M16 10a2 2 0 1 1 4 0c0 1.4-2 2.5-4 4.5V18h4'], 16, 1.75);
+export const IconHeading3 = icon(['M4 6v12M12 6v12M4 12h8M16 9.5a2 2 0 1 1 2 2.5 2 2 0 1 1-2 2.5'], 16, 1.75);
+export const IconTodo = icon([['r', 4, 4, 16, 16, 3.5], 'M8.5 12.2l2.4 2.4 4.8-5.1'], 16, 1.75);
+export const IconOrderedList = icon(['M10 6h11M10 12h11M10 18h11M4 6h1v4M4 10h2M6 18H4c0-1 2-2 2-3s-1-1.5-2-1'], 16, 1.75);
+export const IconQuote = icon(['M4 6v12M9 8h11M9 12h9M9 16h7'], 16, 1.75);
+export const IconCallout = icon([['r', 3, 4, 18, 16, 3], 'M12 8v4M12 16h.01'], 16, 1.75);
+export const IconDivider = icon(['M4 12h16M8 8h8M8 16h8'], 16, 1.75);
+export const IconTable = icon([['r', 3, 4, 18, 16, 2.5], 'M3 10h18M9 4v16M15 4v16'], 16, 1.75);
+export const IconCheckCircle = icon([['c', 12, 12, 9], 'M8.5 12.3l2.3 2.3 4.8-5.2'], 16, 1.85);
+export const IconAlertCircle = icon([['c', 12, 12, 9], 'M12 8v4.5M12 16h.01'], 16, 1.85);
+export const IconInfo = icon([['c', 12, 12, 9], 'M12 11v5M12 8h.01'], 16, 1.85);
+
+export const IconStar: FC<IconProps & { filled?: boolean }> = ({
+  size = 15,
+  filled = false,
+  className,
+  strokeWidth = 1.7,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill={filled ? 'currentColor' : 'none'}
+    stroke="currentColor"
+    strokeWidth={strokeWidth}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <path d="M12 2.8l2.82 5.72 6.31.92-4.57 4.45 1.08 6.29L12 17.2l-5.64 2.98 1.08-6.29L2.87 9.44l6.31-.92L12 2.8z" />
+  </svg>
+);
 
 export const IconFolioFolder = () => (
   <svg width="56" height="44" viewBox="0 0 56 44" fill="none" aria-hidden="true">

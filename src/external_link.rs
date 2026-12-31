@@ -13,7 +13,7 @@ pub(crate) enum Kind {
     Refused,
 }
 
-const WEB: [&str; 4] = ["http", "https", "mailto", "vscode"];
+const WEB: [&str; 3] = ["http", "https", "mailto"];
 
 use fdl_core::paste::{REFUSED_SCHEMES as REFUSED, scheme_of, windows_drive};
 
@@ -137,7 +137,7 @@ impl Workspace {
         let existing = self.entries.iter().find(|e| self.store.file_path(&e.id)
             .is_some_and(|p| p.file_name() == path.file_name() && p.fs_canonicalize().is_ok_and(|p| p == path))).map(|e| e.id.clone());
         if existing.is_none() && !(crate::local_files::is_markdown_path(&path) && path.fs_is_file()) {
-            if !path.fs_is_dir() && crate::local_files::runs_program(&path) { self.confirm = Some(Confirm::RunFile(path)); cx.notify(); }
+            if crate::local_files::runs_program(&path) { self.confirm = Some(Confirm::RunFile(path)); cx.notify(); }
             else if crate::devtools::scripted() { eprintln!("devtools: open {}", path.display()) }
             else { cx.open_with_system(&path) }
             return;

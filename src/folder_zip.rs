@@ -23,6 +23,8 @@ fn save_path(name: &str, cx: &mut App) -> impl std::future::Future<Output = Opti
 impl Workspace {
     pub(crate) fn export_folder_zip(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.row_menu = None;
+        self.flush(cx);
+        self.settle_tree_writes(cx);
         cx.notify();
         let top = self.store.folder_of_path(&dir).and_then(|k| self.store.top_path(&k)).unwrap_or_else(|| dir.clone());
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Oh My Notes".into());
@@ -51,7 +53,8 @@ impl Workspace {
                     }
                     Err(err) => {
                         log::warn!("export as zip: {err:#}");
-                        w.show_toast_kind(ToastKind::Error, crate::settings::text("导出失败，请重试"), cx);
+                        let msg = crate::localized_format!("导出失败：{}", "Export failed: {}", crate::settings::diagnostic(&err.to_string()));
+                        w.show_toast_kind(ToastKind::Error, &msg, cx);
                     }
                 }
             });

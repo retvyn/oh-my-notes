@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub struct Options<'a> {
     pub sub_pages: &'a [String],
     pub style: &'a crate::themes::Style,
+    pub library: Option<&'a std::path::Path>,
 }
 
 const CSS: &str = r#"
@@ -393,7 +394,8 @@ impl Writer<'_> {
                 out.push_str("</div>");
             }
             BlockKind::DataTable(t) => {
-                let grid = fdl_core::table::block_grid(&crate::store::Store::active_dir(), t);
+                let lib = self.opts.library.map(PathBuf::from).unwrap_or_else(crate::store::Store::active_dir);
+                let grid = fdl_core::table::block_grid(&lib, t);
                 if !grid.is_empty() {
                     out.push_str("<table>");
                     for (i, row) in grid.iter().enumerate() {
@@ -406,7 +408,8 @@ impl Writer<'_> {
             }
             BlockKind::Board(bd) => {
                 if !bd.elements.is_empty() {
-                    let _ = write!(out, "<div class=\"board\">{}</div>", bd.svg_in(&crate::store::Store::active_dir()));
+                    let lib = self.opts.library.map(PathBuf::from).unwrap_or_else(crate::store::Store::active_dir);
+                    let _ = write!(out, "<div class=\"board\">{}</div>", bd.svg_in(&lib));
                 }
             }
             BlockKind::Countdown(c) => {
@@ -683,7 +686,7 @@ mod tests {
 
     #[test]
     fn html_export_security_csp_sanitization_and_toc() {
-        let html = |md: &str| to_html(&crate::markdown::parse_file(md, "t", None), &Options { sub_pages: &[], style: crate::themes::active() });
+        let html = |md: &str| to_html(&crate::markdown::parse_file(md, "t", None), &Options { sub_pages: &[], style: crate::themes::active(), library: None });
         let h = html("[TOC]\n\n# One\n\n## Two & more\n\ntext\n");
         assert!(!h.contains("[TOC]") && h.contains("padding-inline-start:0em\">One</div>") && h.contains("padding-inline-start:1.5em\">Two &amp; more</div>"));
         assert!(html("[TOC]\n\ntext\n").contains("[TOC]"));
@@ -710,7 +713,7 @@ mod tests {
 
         let cell = |v: &str| TableCell { blocks: vec![Block::new(BlockKind::Text, RichText::plain("x"))], bg: None, valign: Some(v.into()), colspan: 1, rowspan: 1 };
         let table = Table { col_widths: vec![100., 100.], header_rows: 0, header_col: false, caption: None, rows: vec![vec![cell("center"), cell("top\"><img src=x onerror=alert(1)><x \"")]], nowrap: vec![] };
-        let h = to_html(&Document { title: RichText::plain("T"), blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() }, &Options { sub_pages: &[], style: crate::themes::active() });
+        let h = to_html(&Document { title: RichText::plain("T"), blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() }, &Options { sub_pages: &[], style: crate::themes::active(), library: None });
         assert!(h.contains("<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'; base-uri 'none'\">"));
         assert!(h.contains("vertical-align:middle;") && !h.contains("onerror") && !h.contains("vertical-align:top"));
     }
@@ -737,7 +740,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let h = to_html(&doc, &Options { sub_pages: &["子页".into()], style: crate::themes::active() });
+        let h = to_html(&doc, &Options { sub_pages: &["子页".into()], style: crate::themes::active(), library: None });
         for needle in ["a <b><span style=\"color:#cb0424;\">b</span></b>", "<div class=\"b\" dir=\"auto\" style=\"text-align:justify\">x</div>", ">2.</span>", "📄 子页", "href=\"https://e.x\""] {
             assert!(h.contains(needle), "{needle}");
         }
@@ -753,7 +756,7 @@ mod tests {
             blocks: vec![Block::new(BlockKind::Text, RichText::plain("فقرة عربية")), quote, callout, list, Block::new(BlockKind::code("Rust"), RichText::plain("// تعليق"))],
             ..Default::default()
         };
-        let rh = to_html(&rtl, &Options { sub_pages: &[], style: crate::themes::active() });
+        let rh = to_html(&rtl, &Options { sub_pages: &[], style: crate::themes::active(), library: None });
         assert_eq!((html_lang(crate::settings::Lang::Zh), html_lang(crate::settings::Lang::Ar)), ("zh-CN", "ar"));
         for needle in [format!("<html lang=\"{}\">", html_lang(crate::settings::lang())), "border-inline-start:".into(), "padding-inline-start:".into(), "margin-inline-end:".into(), "text-align: start;".into(), "<h1 class=\"title\" dir=\"auto\">ملاحظة عربية</h1>".into(), "<div class=\"b\" dir=\"auto\">فقرة عربية</div>".into(), "<div class=\"quote\" dir=\"rtl\">".into(), "<div class=\"callout\" dir=\"rtl\"".into(), "<div class=\"li\" dir=\"rtl\">".into(), "<pre dir=\"ltr\">".into()] {
             assert!(rh.contains(&needle), "{needle}");
@@ -790,7 +793,7 @@ mod tests {
         let frame = crate::mermaid::Frame::new(640.);
         let mut diagrams = Diagrams::default();
         diagrams.insert(diag.id, crate::mermaid::draw(&diag.text.text, &style, frame, &renderer).unwrap());
-        let html = crate::theme::light(|| page(&doc, &Options { sub_pages: &[], style: crate::themes::active() }, &diagrams));
+        let html = crate::theme::light(|| page(&doc, &Options { sub_pages: &[], style: crate::themes::active(), library: None }, &diagrams));
 
         assert!(html.contains(r#"<img alt="Mermaid""#), "{html}");
         assert!(html.contains("src=\"data:image/svg+xml;base64,"), "{html}");

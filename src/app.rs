@@ -587,17 +587,18 @@ impl Workspace {
             cx.background_executor().timer(Duration::from_secs(30)).await;
             let alive = this.update_in(cx, |w, window, cx| {
                 let has_expired = w.store.key_cache().with(|c| c.has_expired());
+                let mut flush_ok = true;
                 if has_expired {
                     let all_clean = !w.has_any_unsaved(cx)
                         && Self::other_workspaces(cx).iter().all(|p| !p.read(cx).has_any_unsaved(cx));
                     if !all_clean {
-                        w.flush_all_unsaved(cx);
+                        if !w.flush_all_unsaved(cx) { flush_ok = false; }
                         for peer in Self::other_workspaces(cx) {
-                            peer.update(cx, |pw, cx| { pw.flush_all_unsaved(cx); });
+                            if !peer.update(cx, |pw, cx| pw.flush_all_unsaved(cx)) { flush_ok = false; }
                         }
                     }
                 }
-                let evicted = w.store.key_cache().with(|c| c.evict_expired());
+                let evicted = if flush_ok { w.store.key_cache().with(|c| c.evict_expired()) } else { 0 };
                 let stale = evicted > 0
                     || w.has_stale_unlocked_view(cx)
                     || Self::other_workspaces(cx).iter().any(|p| p.read(cx).has_stale_unlocked_view(cx));
@@ -2434,10 +2435,10 @@ impl Workspace {
         self.land_markdown_rest(cx);
         if let Some(ed) = self.editor.clone() { ed.update(cx, |e, cx| { e.save_table_notes(cx); e.save_board_notes(cx); e.save_embeds(cx); }); }
         self.flush_folder_tables(cx);
-        crate::table::flush_all(cx);
-        if self.preview.is_some() { return true }
+        let tables_ok = crate::table::flush_all(cx);
+        if self.preview.is_some() { return tables_ok }
         if !self.unsaved {
-            return true;
+            return tables_ok;
         }
         let (Some(id), Some(ed)) = (self.current.clone(), self.editor.clone()) else {
             self.unsaved = false;

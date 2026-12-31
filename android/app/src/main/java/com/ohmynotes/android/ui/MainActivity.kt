@@ -30,6 +30,8 @@ import com.ohmynotes.android.bridge.AssetsSubdirHandler
 import com.ohmynotes.android.bridge.LibraryAssetsHandler
 import com.ohmynotes.android.bridge.SafePathUtils
 import com.ohmynotes.android.bridge.WebBridge
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
@@ -38,6 +40,34 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bridge: WebBridge
     private var pendingImageCallback: ((String?) -> Unit)? = null
     private var lastInsetsJs: String = ""
+
+    private fun readStreamBounded(uri: Uri, maxBytes: Int): Pair<ByteArray?, Boolean> {
+        val stream = contentResolver.openInputStream(uri) ?: return Pair(null, false)
+        stream.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    return Pair(null, true)
+                }
+                out.write(buf, 0, n)
+            }
+            return Pair(out.toByteArray(), false)
+        }
+    }
+
+    private fun ensureImageExtension(rawName: String?, fallbackExt: String): String {
+        val base = rawName?.trim().orEmpty()
+        if (base.isEmpty()) return "img-${UUID.randomUUID().toString().take(8)}.$fallbackExt"
+        val lower = base.lowercase()
+        val hasImageExt = lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+            lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".bmp") || lower.endsWith(".heic")
+        return if (hasImageExt) base else "$base.$fallbackExt"
+    }
 
     private val pickImageLauncher =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
@@ -58,9 +88,11 @@ class MainActivity : AppCompatActivity() {
                         mime.contains("gif") -> "gif"
                         else -> "jpg"
                     }
-                    val displayName = queryDisplayName(uri) ?: "img-${UUID.randomUUID().toString().take(8)}.$ext"
-                    val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    if (bytes == null || bytes.isEmpty()) {
+                    val displayName = ensureImageExtension(queryDisplayName(uri), ext)
+                    val (bytes, tooLarge) = readStreamBounded(uri, MAX_PICK_IMAGE_BYTES)
+                    if (tooLarge) {
+                        WebBridge.errorEnvelope("too_large", "Image exceeds the 20 MB limit")
+                    } else if (bytes == null || bytes.isEmpty()) {
                         WebBridge.errorEnvelope("io_error", "Unable to read selected image")
                     } else if (isDestroyed || bridge.isDestroyed()) {
                         return@Thread
@@ -137,7 +169,21 @@ class MainActivity : AppCompatActivity() {
                     view: WebView,
                     request: WebResourceRequest
                 ): WebResourceResponse? {
-                    return assetLoader.shouldInterceptRequest(request.url)
+                    val uri = request.url
+                    if (!uri.host.equals("appassets.androidplatform.net", ignoreCase = true) &&
+                        (uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true)) &&
+                        ::bridge.isInitialized && !bridge.isRemoteImagesEnabled()
+                    ) {
+                        return WebResourceResponse(
+                            "text/plain",
+                            "UTF-8",
+                            403,
+                            "Blocked",
+                            mapOf("Cache-Control" to "no-store"),
+                            ByteArrayInputStream(ByteArray(0))
+                        )
+                    }
+                    return assetLoader.shouldInterceptRequest(uri)
                 }
 
                 override fun shouldOverrideUrlLoading(
@@ -172,7 +218,12 @@ class MainActivity : AppCompatActivity() {
                 val previous = pendingImageCallback
                 pendingImageCallback = callback
                 previous?.invoke(null)
-                pickImageLauncher.launch("image/*")
+                try {
+                    pickImageLauncher.launch("image/*")
+                } catch (t: Throwable) {
+                    pendingImageCallback = null
+                    callback(WebBridge.errorEnvelope("unavailable", t.message ?: "No image picker available"))
+                }
             }
         )
         webView.addJavascriptInterface(bridge, "OmnNative")
@@ -307,6 +358,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        applySystemOrientationPolicy()
+    }
+
     override fun onPause() {
         if (::webView.isInitialized) {
             webView.evaluateJavascript("window.__OMN_FLUSH__ && window.__OMN_FLUSH__();", null)
@@ -324,5 +380,9 @@ class MainActivity : AppCompatActivity() {
             webView.destroy()
         }
         super.onDestroy()
+    }
+
+    companion object {
+        private const val MAX_PICK_IMAGE_BYTES = 20 * 1024 * 1024
     }
 }

@@ -96,7 +96,7 @@ impl BaseState {
             let read_only = locked || (path.components().any(|c| c.as_os_str() == ".ohmynote") && path.components().any(|c| c.as_os_str() == "history"));
             let mut s = BaseState { doc: Doc::default(), path: path.clone(), error: None, stamp: None, save: None, read_only, folder: None };
             s.read();
-            cx.on_release(|s: &mut BaseState, _| s.write()).detach();
+            cx.on_release(|s: &mut BaseState, _| { s.write(); }).detach();
             s
         });
         let hub = cx.default_global::<Hub>();
@@ -116,7 +116,7 @@ impl BaseState {
             let src = FolderSource { map: Default::default(), name: name.to_string(), asked: HashSet::new(), views: views.unwrap_or_default(), cache: Default::default(), loading: None, store };
             let mut s = BaseState { doc: Doc::default(), path: dir.clone(), error: None, stamp: None, save: None, read_only: folder_locked, folder: Some(src) };
             s.read_folder(cx);
-            cx.on_release(|s: &mut BaseState, _| s.write()).detach();
+            cx.on_release(|s: &mut BaseState, _| { s.write(); }).detach();
             s
         });
         let hub = cx.default_global::<Hub>();
@@ -292,9 +292,9 @@ impl BaseState {
         }
     }
 
-    pub fn write(&mut self) {
+    pub fn write(&mut self) -> bool {
         self.save = None;
-        if self.read_only || self.doc.dirty.is_clean() || self.path.as_os_str().is_empty() { self.doc.dirty = Dirty::default(); return; }
+        if self.read_only || self.doc.dirty.is_clean() || self.path.as_os_str().is_empty() { self.doc.dirty = Dirty::default(); return true; }
         if let Some(src) = self.folder.as_mut() {
             let mut had_err = false;
             for c in folder::plan(&src.map, &self.doc.base, &self.doc.dirty) {
@@ -323,18 +323,26 @@ impl BaseState {
                 }
                 src.cache = cache;
                 self.stamp = Self::folder_stamp(&self.path);
-                return;
+                return false;
             }
             src.map.settle(&self.doc.base, &[], &[]);
             self.doc.dirty = Dirty::default();
             self.stamp = Self::folder_stamp(&self.path);
-            return;
+            return true;
         }
-        if !sqlite::available() { self.doc.dirty = Dirty::default(); return; }
-        if !fdl_core::vfs::PathExt::fs_exists(self.path.as_path()) { log::error!("数据库文件不在原处，未写入 {}", self.path.display()); return; }
+        if !sqlite::available() { self.doc.dirty = Dirty::default(); return true; }
+        if !fdl_core::vfs::PathExt::fs_exists(self.path.as_path()) {
+            log::error!("数据库文件不在原处，未写入 {}", self.path.display());
+            self.error = Some(crate::settings::tr("数据库文件已移走或删除，无法保存", "Database file was moved or deleted; could not save").into());
+            return false;
+        }
         match sqlite::save(&self.path, &self.doc.base, &self.doc.dirty) {
-            Ok(()) => { self.doc.dirty = Dirty::default(); self.stamp = sqlite::stamp(&self.path); }
-            Err(e) => log::error!("数据库保存失败 {}: {e}", self.path.display()),
+            Ok(()) => { self.error = None; self.doc.dirty = Dirty::default(); self.stamp = sqlite::stamp(&self.path); true }
+            Err(e) => {
+                log::error!("数据库保存失败 {}: {e}", self.path.display());
+                self.error = Some(format!("{}：{e}", crate::settings::label("保存失败")).into());
+                false
+            }
         }
     }
 
@@ -356,8 +364,10 @@ impl BaseState {
                 let _ = this.update(cx, |s, cx| {
                     let dirty = !s.read_only && !s.doc.dirty.is_clean();
                     let is_folder = s.folder.is_some();
-                    s.write();
-                    if dirty {
+                    let ok = s.write();
+                    if !ok {
+                        cx.notify();
+                    } else if dirty {
                         let (me, path) = (cx.entity_id(), s.path.clone());
                         if is_folder { cx.defer(move |cx| others_follow(me, &path, cx)); }
                         else { cx.defer(move |cx| others_reload_sqlite(me, &path, cx)); }
@@ -486,9 +496,19 @@ pub fn reload(path: &Path, cx: &mut App) {
     }
 }
 
-pub fn flush_all(cx: &mut App) {
+pub fn flush_all(cx: &mut App) -> bool {
     let open: Vec<Entity<BaseState>> = cx.default_global::<Hub>().0.values().filter_map(|w| w.upgrade()).collect();
-    for s in open { s.update(cx, |s, _| s.write()); }
+    let mut all_ok = true;
+    for s in open {
+        if !s.update(cx, |s, cx| {
+            let ok = s.write();
+            if !ok { cx.notify(); }
+            ok
+        }) {
+            all_ok = false;
+        }
+    }
+    all_ok
 }
 
 fn store_folder_locked(st: &crate::shared_store::SharedStore, dir: &Path) -> bool {

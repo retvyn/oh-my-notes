@@ -104,7 +104,7 @@
 - **macOS：** 開啟對應 `.dmg` 並將 **Oh My Notes** 拖曳至「應用程式」（`.zip` 包含相同的 `.app`）。
 - **Windows 安裝版（`-setup.exe`）：** 僅安裝給目前使用者、自動將 `omn.exe` 加入 `PATH`，解除安裝絕不會刪除筆記（若出現 SmartScreen 請點選 **其他資訊 → 仍要執行**）。
 - **Windows 免安裝版（`-portable.zip`）：** 解壓縮後直接執行 `oh_my_notes.exe`，設定與快取儲存在程式旁的 `data/` 資料夾。
-- **Android（`.apk`）：** 現代 64 位元 ARM 手機與平板推薦安裝精簡版 `android-arm64-v8a.apk`（約 8.7 MB）；舊 32 位元 ARM 或 `x86_64` 裝置與模擬器請選擇 `android-universal.apk`（約 21 MB）。共用同一 `fdl_core` Rust 核心，支援自動直橫向平板與手機版面、富文本、白板、SQLite 資料庫、WebDAV/S3/Cloudflare 同步與本機 Zip64 備份。
+- **Android（`.apk`）：** 現代 64 位元 ARM 手機與平板推薦安裝精簡版 `android-arm64-v8a.apk`（約 8.7 MB）；舊 32 位元 ARM 或 `x86_64` 裝置與模擬器請選擇 `android-universal.apk`（約 21 MB）。共用同一 `fdl_core` Rust 核心，支援自動直橫向平板與手機版面、立體口袋資料夾卡片、GPU 加速分段控制項、具備慣性手勢的可拖曳底部抽屜與邊緣滑出導覽欄、LIFO 返回／Escape 堆疊、自適應深色 120 Hz 白板、保留桌面中繼資料的富文本編輯、SQLite 資料庫、WebDAV/S3/Cloudflare 同步與本機 Zip64 備份。
 
 發行版本與 `SHA256SUMS.txt` 發佈於 [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases)。桌面版（macOS `.app`、Windows 安裝版與免安裝版）支援直接從 GitHub Releases 進行 SHA-256 校驗的**應用內自動／手動更新**，可在設定中切換**自動更新**（`設定 › 關於` 與 `設定 › 網路與隱私`），下載完成後一律等待您手動點擊**重新啟動以更新**（會先儲存已開啟的文件，絕不自動重啟）。首次啟動會開啟「文件」中的 **Oh My Notes** 資料夾並附帶互動式**開始指南**，絕不覆蓋既有檔案。
 
@@ -158,7 +158,7 @@ claude plugin install oh-my-notes@oh-my-notes
 
 **體積：** macOS `arm64` DMG 約 26 MB · Windows `x64` 安裝包約 27 MB · Android `arm64-v8a` APK 約 8.7 MB · 無背景常駐服務。
 
-**核心引擎與驗證：** 零配置 SIMD 搜尋（1.35 MB 文件約 0.09–0.11 ms，CJK 提速 26× / ASCII 提速 5×）、Myers 差異比對（最高提速 35×）、單區塊樣式切換（提速 >1,000×）、約 1.3 GB/s 本機 Zip64 備份，具備白名單式 Android WebView XSS/SVG 淨化、沙箱隔離本機附件與競態安全儲存/版本還原機制，以及 MCP 固定文件庫隔離，並搭配 **115 項 Z3 形式化不變量證明**（`formal/z3/verify.sh`）、冪等性與歷史缺陷屬性測試及 15 項靜態衛生門檻（`python3 scripts/lint.py`）。
+**核心引擎與驗證：** 零配置 SIMD 搜尋（1.35 MB 文件約 0.09–0.11 ms，CJK 提速 26× / ASCII 提速 5×）、Myers 差異比對（最高提速 35×）、單區塊樣式切換（提速 >1,000×）、約 1.3 GB/s 本機 Zip64 備份（具路徑／符號連結安全還原隔離與 SQLite WAL 附屬檔清理）、有界 XML 巢狀深度與表格跨欄解析、非阻塞 MCP 標準輸入隔離與固定文件庫沙箱、桌面端簽章更新與外部應用／封裝檔防護，以及嚴格 CSP 與白名單式 Android WebView XSS/SVG 淨化、沙箱隔離本機附件與競態安全編輯／版本還原機制，並搭配 **115 項 Z3 形式化不變量證明**（`formal/z3/verify.sh`）、冪等性與歷史缺陷屬性測試及 15 項靜態衛生門檻（`python3 scripts/lint.py`）。
 
 <sub>測試環境：Apple M5 Pro / 48 GiB，macOS 26.5，Release 建置。確定性核心配置與延遲預算門檻：`python3 tools/perf/check_core_budget.py`；完整驗證套件：`python3 scripts/check.py --full`。</sub>
 

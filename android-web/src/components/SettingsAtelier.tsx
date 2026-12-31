@@ -35,6 +35,9 @@ import type {
   SyncRunResultDto,
 } from '../types';
 import { AppearanceControls } from './AppearanceControls';
+import { SegmentedControl } from './SegmentedControl';
+import { prefersReducedMotion } from '../motion/physics';
+import { useBackHandler } from '../motion/backStack';
 
 export type SettingsTabId =
   | 'sync'
@@ -164,6 +167,34 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
   const [cloudBusy, setCloudBusy] = useState(false);
 
   const [backupBusy, setBackupBusy] = useState(false);
+  const [stage, setStage] = useState<'entering' | 'entered' | 'exiting'>('entering');
+  const closingRef = React.useRef(false);
+  const closeTimerRef = React.useRef<number | null>(null);
+  const mountedRef = React.useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => setStage('entered'));
+    });
+    return () => {
+      mountedRef.current = false;
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  const requestClose = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    setStage('exiting');
+    const dur = prefersReducedMotion() ? 110 : 170;
+    closeTimerRef.current = window.setTimeout(() => onClose(), dur);
+  }, [onClose]);
+
+  useBackHandler(true, requestClose);
 
   const loadAll = useCallback(async () => {
     try {
@@ -172,6 +203,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
         api.syncGetOverview(),
         api.backupList(),
       ]);
+      if (!mountedRef.current) return;
       setCoreSettings(core);
       setDeviceNameInput(core.deviceName);
       setProxyInput(core.syncProxy);
@@ -179,7 +211,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
       onSyncOverviewChange?.(syncOv);
       setBackups(bkList);
     } catch (e) {
-      onToast(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) onToast(e instanceof Error ? e.message : String(e));
     }
   }, [onSyncOverviewChange, onToast]);
 
@@ -463,14 +495,20 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
   );
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="settings-atelier" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-host">
+      <div className={`modal-backdrop stage-${stage}`} onClick={requestClose} aria-hidden="true" />
+      <div
+        role="dialog"
+        aria-modal="true"
+        className={`settings-atelier stage-${stage}`}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-head settings-atelier-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <img src="/branding/app-icon-352.webp" alt="Oh My Notes" style={{ width: 28, height: 28, borderRadius: 8 }} />
             <h3 className="modal-title">{dict.settings}</h3>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label={dict.cancel}>
+          <button type="button" className="icon-btn" onClick={requestClose} aria-label={dict.cancel}>
             <IconClose size={18} />
           </button>
         </div>
@@ -762,6 +800,9 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                               </div>
                               <button
                                 type="button"
+                                role="switch"
+                                aria-checked={p.enabled}
+                                aria-label={p.name}
                                 className={`toggle-switch ${p.enabled ? 'on' : ''}`}
                                 onClick={async () => {
                                   try {
@@ -890,7 +931,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                               <span className="sync-state-tag on">{dict.syncPassphraseSet}</span>
                             )}
                           </div>
-                          <div style={{ display: 'flex', gap: 8 }}>
+                          <div className="inline-field-row">
                             <input
                               className="field-input"
                               type="password"
@@ -996,10 +1037,16 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                       </div>
                       <input
                         type="range"
+                        className="studio-range"
+                        aria-label={dict.syncProtectLabel}
                         min={10}
                         max={100}
                         step={5}
                         value={syncOverview.settings.protectModifyPercentage}
+                        style={{
+                          width: '100%',
+                          ['--range-pct' as string]: `${Math.round(((syncOverview.settings.protectModifyPercentage - 10) / 90) * 100)}%`,
+                        }}
                         onChange={(e) =>
                           void handleGlobalSyncPatch({ protectModifyPercentage: parseInt(e.target.value, 10) })
                         }
@@ -1026,7 +1073,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                     onChange={(e) => setBundleImportText(e.target.value)}
                     style={{ resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12 }}
                   />
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="inline-field-row" style={{ flexWrap: 'wrap' }}>
                     <input
                       className="field-input"
                       type="password"
@@ -1059,7 +1106,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                     </button>
                   </div>
 
-                  <div style={{ paddingTop: 10, borderTop: '1px solid var(--line-subtle)', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="inline-field-row" style={{ paddingTop: 10, borderTop: '1px solid var(--line-subtle)', flexWrap: 'wrap' }}>
                     <input
                       className="field-input"
                       type="password"
@@ -1160,9 +1207,13 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                               type="button"
                               className="pill-btn subtle"
                               style={{ height: 30, fontSize: 12 }}
+                              disabled={backupBusy}
                               onClick={async () => {
+                                if (backupBusy) return;
+                                setBackupBusy(true);
                                 try {
                                   await api.backupRestore(b.fileName);
+                                  if (!mountedRef.current) return;
                                   if (onBackupRestored) {
                                     onBackupRestored();
                                   } else {
@@ -1170,7 +1221,9 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                                   }
                                   onToast(dict.backupRestored);
                                 } catch (e) {
-                                  onToast(e instanceof Error ? e.message : String(e));
+                                  if (mountedRef.current) onToast(e instanceof Error ? e.message : String(e));
+                                } finally {
+                                  if (mountedRef.current) setBackupBusy(false);
                                 }
                               }}
                             >
@@ -1180,12 +1233,17 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                               type="button"
                               className="pill-btn danger"
                               style={{ height: 30, fontSize: 12 }}
+                              disabled={backupBusy}
                               onClick={async () => {
+                                if (backupBusy) return;
+                                setBackupBusy(true);
                                 try {
                                   const list = await api.backupDelete(b.fileName);
-                                  setBackups(list);
+                                  if (mountedRef.current) setBackups(list);
                                 } catch (e) {
-                                  onToast(e instanceof Error ? e.message : String(e));
+                                  if (mountedRef.current) onToast(e instanceof Error ? e.message : String(e));
+                                } finally {
+                                  if (mountedRef.current) setBackupBusy(false);
                                 }
                               }}
                             >
@@ -1233,7 +1291,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                       </div>
 
                       {syncOverview.cloud.e2eeLocked && (
-                        <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                        <div className="inline-field-row" style={{ marginTop: 10 }}>
                           <input
                             className="field-input"
                             type="password"
@@ -1294,24 +1352,23 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
               <>
                 <div className="settings-card">
                   <div className="settings-card-title">{dict.settingsLanguage}</div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    {(['system', 'zh', 'en'] as LanguageMode[]).map((lm) => (
-                      <button
-                        key={lm}
-                        type="button"
-                        className={`pill-btn ${prefs.language === lm ? 'primary' : 'subtle'}`}
-                        style={{ flex: 1, minWidth: 92 }}
-                        onClick={() => onUpdatePrefs({ language: lm })}
-                      >
-                        {lm === 'system' ? dict.langSystem : lm === 'zh' ? dict.langZh : dict.langEn}
-                      </button>
-                    ))}
-                  </div>
+                  <SegmentedControl<LanguageMode>
+                    options={[
+                      { value: 'system', label: dict.langSystem },
+                      { value: 'zh', label: dict.langZh },
+                      { value: 'en', label: dict.langEn },
+                    ]}
+                    value={prefs.language}
+                    onChange={(language) => onUpdatePrefs({ language })}
+                    fullWidth
+                    size="md"
+                    ariaLabel={dict.settingsLanguage}
+                  />
                 </div>
 
                 <div className="settings-card">
                   <div className="settings-card-title">{dict.deviceNameLabel}</div>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <div className="inline-field-row">
                     <input
                       className="field-input"
                       value={deviceNameInput}
@@ -1330,19 +1387,17 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
 
                 <div className="settings-card">
                   <div className="settings-card-title">{dict.defaultFormatLabel}</div>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    {(['xml', 'md'] as DefaultNewFormat[]).map((fmt) => (
-                      <button
-                        key={fmt}
-                        type="button"
-                        className={`pill-btn ${prefs.defaultNewFormat === fmt ? 'primary' : 'subtle'}`}
-                        style={{ flex: 1 }}
-                        onClick={() => onUpdatePrefs({ defaultNewFormat: fmt })}
-                      >
-                        {fmt === 'xml' ? dict.defaultFormatXml : dict.defaultFormatMd}
-                      </button>
-                    ))}
-                  </div>
+                  <SegmentedControl<DefaultNewFormat>
+                    options={[
+                      { value: 'xml', label: dict.defaultFormatXml },
+                      { value: 'md', label: dict.defaultFormatMd },
+                    ]}
+                    value={prefs.defaultNewFormat}
+                    onChange={(defaultNewFormat) => onUpdatePrefs({ defaultNewFormat })}
+                    fullWidth
+                    size="md"
+                    ariaLabel={dict.defaultFormatLabel}
+                  />
 
                   <ToggleRow
                     title={dict.hapticsLabel}
@@ -1469,19 +1524,18 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
 
                 <div className="settings-card">
                   <div className="settings-card-title">{dict.trashRetentionLabel}</div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    {[7, 14, 30].map((days) => (
-                      <button
-                        key={days}
-                        type="button"
-                        className={`pill-btn ${coreSettings.trashDays === days ? 'primary' : 'subtle'}`}
-                        style={{ flex: 1 }}
-                        onClick={() => void handleCorePatch({ trashDays: days })}
-                      >
-                        {days} {dict.retentionDays}
-                      </button>
-                    ))}
-                  </div>
+                  <SegmentedControl<'7' | '14' | '30'>
+                    options={[
+                      { value: '7', label: `7 ${dict.retentionDays}` },
+                      { value: '14', label: `14 ${dict.retentionDays}` },
+                      { value: '30', label: `30 ${dict.retentionDays}` },
+                    ]}
+                    value={String(coreSettings.trashDays) as '7' | '14' | '30'}
+                    onChange={(v) => void handleCorePatch({ trashDays: Number(v) })}
+                    fullWidth
+                    size="md"
+                    ariaLabel={dict.trashRetentionLabel}
+                  />
                   <div className="settings-row" style={{ paddingTop: 10, borderTop: '1px solid var(--line-subtle)' }}>
                     <span style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>
                       {dict.trash}: {libraryInfo?.trashCount ?? 0} {dict.itemsUnit}
@@ -1512,7 +1566,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
               <>
                 <div className="settings-card">
                   <div className="settings-card-title">{dict.syncProxyLabel}</div>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <div className="inline-field-row">
                     <input
                       className="field-input"
                       placeholder={dict.syncProxyPlaceholder}
@@ -1599,7 +1653,7 @@ export const SettingsAtelier: React.FC<SettingsAtelierProps> = ({
                   />
                   <h3 style={{ margin: '10px 0 2px', fontSize: 19, fontWeight: 720 }}>{dict.appName}</h3>
                   <div style={{ fontSize: 13, color: 'var(--ink-muted)' }}>
-                    v{env?.versionName || '0.0.14'}
+                    v{env?.versionName || '0.0.15'}
                   </div>
                 </div>
               </>

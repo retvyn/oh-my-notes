@@ -5506,7 +5506,7 @@ mod marquee_tests {
         let md = std::fs::read_to_string(&md_path).unwrap();
         assert!(!md.contains("PREEDIT_LEAK"), "markdown export leaked IME preedit: {md}");
 
-        let html = crate::html::to_html(&committed, &crate::html::Options { sub_pages: &[], style: crate::themes::active() });
+        let html = crate::html::to_html(&committed, &crate::html::Options { sub_pages: &[], style: crate::themes::active(), library: Some(dir.as_ref()) });
         assert!(!html.contains("PREEDIT_LEAK"), "html export leaked IME preedit");
     }
 

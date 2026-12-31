@@ -112,13 +112,17 @@ pub fn quick_extract_cover_url(store: &Store, entry: &Entry) -> Option<String> {
     let path = store.file_path(&entry.id)?;
     let mut f = std::fs::File::open(path).ok()?;
     use std::io::Read;
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 4096];
     let n = f.read(&mut buf).ok()?;
     let head = String::from_utf8_lossy(&buf[..n]);
-    let idx = head.find("cover=\"")?;
-    let rest = &head[idx + 7..];
+    let title_start = head.find("<title")?;
+    let after_title = &head[title_start..];
+    let tag_end = after_title.find('>')?;
+    let title_tag = &after_title[..tag_end];
+    let idx = title_tag.find("cover=\"")?;
+    let rest = &title_tag[idx + 7..];
     let end = rest.find('"')?;
-    let raw = rest[..end].replace("&amp;", "&");
+    let raw = rest[..end].replace("&amp;", "&").replace("&quot;", "\"");
     resolve_media_url(store.top_dir(), &raw)
 }
 
@@ -807,9 +811,188 @@ pub fn document_to_rich_dto(
     }
 }
 
+fn flatten_existing_blocks<'a>(blocks: &'a [Block], out: &mut Vec<&'a Block>) {
+    for b in blocks {
+        out.push(b);
+        flatten_existing_blocks(&b.children, out);
+        if let BlockKind::Table(t) = &b.kind {
+            for row in &t.rows {
+                for cell in row {
+                    flatten_existing_blocks(&cell.blocks, out);
+                }
+            }
+        }
+    }
+}
+
+fn preserve_desktop_block_fields(
+    blocks: &mut [Block],
+    existing: &[&Block],
+    used: &mut [bool],
+) {
+    for b in blocks {
+        match &mut b.kind {
+            BlockKind::DataTable(tr) => {
+                if let Some((i, orig)) = existing.iter().enumerate().find(|(i, e)| {
+                    !used[*i]
+                        && matches!(&e.kind, BlockKind::DataTable(et) if et.src == tr.src)
+                }) {
+                    used[i] = true;
+                    if let BlockKind::DataTable(et) = &orig.kind {
+                        tr.doc_id = et.doc_id.clone();
+                        tr.table = et.table.clone();
+                        tr.view = et.view.clone();
+                        tr.height = et.height;
+                        tr.width = et.width;
+                    }
+                }
+            }
+            BlockKind::File(fb) => {
+                if let Some((i, orig)) = existing.iter().enumerate().find(|(i, e)| {
+                    !used[*i] && matches!(&e.kind, BlockKind::File(ef) if ef.src == fb.src)
+                }) {
+                    used[i] = true;
+                    if let BlockKind::File(ef) = &orig.kind {
+                        fb.view = ef.view;
+                    }
+                }
+            }
+            BlockKind::Countdown(cd) => {
+                if let Some((i, orig)) = existing.iter().enumerate().find(|(i, e)| {
+                    !used[*i]
+                        && matches!(
+                            &e.kind,
+                            BlockKind::Countdown(ec)
+                                if ec.date == cd.date && ec.start == cd.start
+                        )
+                }).or_else(|| {
+                    existing.iter().enumerate().find(|(i, e)| {
+                        !used[*i] && matches!(&e.kind, BlockKind::Countdown(_))
+                    })
+                }) {
+                    used[i] = true;
+                    if let BlockKind::Countdown(ec) = &orig.kind {
+                        cd.notify = ec.notify;
+                        cd.dhms = ec.dhms;
+                        cd.time = ec.time.clone();
+                    }
+                }
+            }
+            BlockKind::Image {
+                src, crop, share, ..
+            } => {
+                if let Some((i, orig)) = existing.iter().enumerate().find(|(i, e)| {
+                    !used[*i] && matches!(&e.kind, BlockKind::Image { src: es, .. } if es == src)
+                }) {
+                    used[i] = true;
+                    if let BlockKind::Image {
+                        crop: ec,
+                        share: es,
+                        ..
+                    } = &orig.kind
+                    {
+                        *crop = *ec;
+                        *share = *es;
+                    }
+                }
+            }
+            BlockKind::Code {
+                lang,
+                show_code,
+                raw,
+                ..
+            } => {
+                if let Some((i, orig)) = existing.iter().enumerate().find(|(i, e)| {
+                    !used[*i]
+                        && matches!(&e.kind, BlockKind::Code { lang: el, .. } if el == lang && e.text.text == b.text.text)
+                }).or_else(|| {
+                    existing.iter().enumerate().find(|(i, e)| {
+                        !used[*i] && matches!(&e.kind, BlockKind::Code { lang: el, .. } if el == lang)
+                    })
+                }) {
+                    used[i] = true;
+                    if let BlockKind::Code {
+                        show_code: es,
+                        raw: er,
+                        ..
+                    } = &orig.kind
+                    {
+                        *show_code = *es;
+                        *raw = *er;
+                    }
+                }
+            }
+            BlockKind::Callout { emoji, md, .. } => {
+                if let Some((i, orig)) = existing.iter().enumerate().find(|(i, e)| {
+                    !used[*i] && matches!(&e.kind, BlockKind::Callout { emoji: ee, .. } if ee == emoji)
+                }).or_else(|| {
+                    existing.iter().enumerate().find(|(i, e)| {
+                        !used[*i] && matches!(&e.kind, BlockKind::Callout { .. })
+                    })
+                }) {
+                    used[i] = true;
+                    if let BlockKind::Callout { md: emd, .. } = &orig.kind {
+                        *md = emd.clone();
+                    }
+                }
+            }
+            BlockKind::Table(t) => {
+                if let Some((i, orig)) = existing.iter().enumerate().find(|(i, e)| {
+                    !used[*i] && matches!(&e.kind, BlockKind::Table(_))
+                }) {
+                    used[i] = true;
+                    if let BlockKind::Table(et) = &orig.kind {
+                        if t.nowrap.is_empty() && !et.nowrap.is_empty() {
+                            t.nowrap = et.nowrap.clone();
+                            t.nowrap.resize(t.col_widths.len(), false);
+                        }
+                        for (r_idx, row) in t.rows.iter_mut().enumerate() {
+                            for (c_idx, cell) in row.iter_mut().enumerate() {
+                                if cell.valign.is_none()
+                                    && let Some(orig_cell) =
+                                        et.rows.get(r_idx).and_then(|er| er.get(c_idx))
+                                {
+                                    cell.valign = orig_cell.valign.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                for row in &mut t.rows {
+                    for cell in row {
+                        preserve_desktop_block_fields(&mut cell.blocks, existing, used);
+                    }
+                }
+            }
+            BlockKind::Board(bd) => {
+                if let Some((i, orig)) = existing.iter().enumerate().find(|(i, e)| {
+                    !used[*i] && matches!(&e.kind, BlockKind::Board(_))
+                }) {
+                    used[i] = true;
+                    if bd.elements.is_empty()
+                        && let BlockKind::Board(obd) = &orig.kind
+                        && !obd.elements.is_empty()
+                    {
+                        *bd = Arc::clone(obd);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !b.children.is_empty() {
+            preserve_desktop_block_fields(&mut b.children, existing, used);
+        }
+    }
+}
+
 pub fn apply_rich_input(existing: &Document, input: &SaveRichDocumentInput) -> Document {
     let mut updated = existing.clone();
-    updated.title = RichText::plain(input.title.trim());
+    let incoming_title = input.title.trim();
+    if existing.title.text.trim() == incoming_title {
+        updated.title = existing.title.clone();
+    } else {
+        updated.title = RichText::plain(incoming_title);
+    }
     updated.icon = input.icon.clone().filter(|s| !s.trim().is_empty());
     updated.cover = input.cover.as_ref().and_then(|c| {
         let src = c.src.trim();
@@ -823,7 +1006,11 @@ pub fn apply_rich_input(existing: &Document, input: &SaveRichDocumentInput) -> D
             })
         }
     });
-    let blocks: Vec<Block> = input.blocks.iter().map(dto_to_block).collect();
+    let mut existing_flat = Vec::new();
+    flatten_existing_blocks(&existing.blocks, &mut existing_flat);
+    let mut used = vec![false; existing_flat.len()];
+    let mut blocks: Vec<Block> = input.blocks.iter().map(dto_to_block).collect();
+    preserve_desktop_block_fields(&mut blocks, &existing_flat, &mut used);
     updated.blocks = if blocks.is_empty() {
         vec![Block::text("")]
     } else {

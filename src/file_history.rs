@@ -179,12 +179,17 @@ impl Workspace {
         let doc_keys = (self.view == View::Doc && self.editor.as_ref().is_some_and(|e| e.read(cx).holds_focus(window, cx))) || self.folder_table_focused(window, cx);
         if !files_take_undo(self.rename.is_some() || self.search_open || self.move_dlg.is_some(), doc_keys) { return; }
         cx.stop_propagation();
+        if self.store.file_task_busy() { return; }
         self.file_history.requests.push_back(redo);
         self.run_file_history(window, cx);
     }
 
     fn run_file_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.file_history.busy || self.file_history.requests.is_empty() { return; }
+        if self.store.file_task_busy() {
+            self.file_history.requests.clear();
+            return;
+        }
         if self.tree_writes_pending() {
             self.file_history.busy = true;
             cx.spawn_in(window, async move |this, cx| {
@@ -202,11 +207,16 @@ impl Workspace {
         let Some(record) = record else { self.file_history.requests.clear(); return; };
         if record.changes.is_empty() && record.across.is_empty() && record.tops.is_empty() {
             let done = self.apply_places(&record.places, redo, cx);
-            if redo { self.file_history.redo.pop(); self.file_history.undo.push(record.clone()); }
-            else { self.file_history.undo.pop(); self.file_history.redo.push(record.clone()); }
             match done {
-                Ok(()) => self.show_toast(&format!("{}{}", if redo { crate::settings::tr("已重做：", "Redone: ") } else { crate::settings::tr("已撤销：", "Undone: ") }, record.label), cx),
-                Err(e) => { self.file_history.requests.clear(); self.show_toast_kind(crate::ui::ToastKind::Error, &e.to_string(), cx); }
+                Ok(()) => {
+                    if redo { self.file_history.redo.pop(); self.file_history.undo.push(record.clone()); }
+                    else { self.file_history.undo.pop(); self.file_history.redo.push(record.clone()); }
+                    self.show_toast(&format!("{}{}", if redo { crate::settings::tr("已重做：", "Redone: ") } else { crate::settings::tr("已撤销：", "Undone: ") }, record.label), cx);
+                }
+                Err(e) => {
+                    self.file_history.requests.clear();
+                    self.show_toast_kind(crate::ui::ToastKind::Error, &e.to_string(), cx);
+                }
             }
             self.sort();
             cx.notify();
@@ -287,6 +297,21 @@ impl Workspace {
                         w.entries.set(entries);
                         if redo { w.file_history.redo.pop(); w.file_history.undo.push(record.clone()); }
                         else { w.file_history.undo.pop(); w.file_history.redo.push(record.clone()); }
+                        let removed_ids: Vec<String> = record
+                            .entries
+                            .iter()
+                            .filter_map(|(a, b)| {
+                                let target = if redo { b } else { a };
+                                if target.is_none() {
+                                    a.as_ref().or(b.as_ref()).map(|e| e.id.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !removed_ids.is_empty() {
+                            w.clear_deleted_tabs(&removed_ids);
+                        }
                         if let Some(id) = w.current.clone() {
                             if let Some(entry) = w.entries.iter().find(|e| e.id == id) {
                                 if let Some(ed) = &w.editor { let title = entry.title.clone(); let _ = w.store.accept_file_title(&id, &title); ed.update(cx, |e, cx| e.receive_file_title(&title, cx)); }

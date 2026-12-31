@@ -1228,7 +1228,9 @@ fn stage(m: &Manifest, download: bool) -> Result<PathBuf, String> {
             if !macos_team_allowed(mine.as_deref(), team(&app).as_deref(), m.is_signed_manifest(), override_url().is_some()) {
                 return Err(failed("team"));
             }
-            warm(&app.join("Contents/MacOS/oh_my_notes"));
+            if m.is_signed_manifest() {
+                warm(&app.join("Contents/MacOS/oh_my_notes"));
+            }
             Ok(app)
         })();
         if app.is_err() { let _ = std::fs::remove_dir_all(&unpacked); discard(); }
@@ -1237,12 +1239,14 @@ fn stage(m: &Manifest, download: bool) -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
         if name.to_ascii_lowercase().ends_with(".zip") {
-            let unpacked = unpack_portable_zip(&file, &dir);
+            let unpacked = unpack_portable_zip(&file, &dir, m.is_signed_manifest());
             if unpacked.is_err() { discard(); }
             unpacked
         } else {
             let _ = discard;
-            unpack_setup(&file, &dir, &m.version);
+            if m.is_signed_manifest() {
+                unpack_setup(&file, &dir, &m.version);
+            }
             Ok(file)
         }
     }
@@ -1262,7 +1266,7 @@ fn windows_system_tar() -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-fn unpack_portable_zip(zip: &Path, dir: &Path) -> Result<PathBuf, String> {
+fn unpack_portable_zip(zip: &Path, dir: &Path, allow_warm: bool) -> Result<PathBuf, String> {
     let failed = |what: &str| format!("{}: {what}", crate::settings::tr("更新包校验失败", "The update package failed verification"));
     let dest = dir.join(format!("portable-{}", fdl_core::vfs::process_id()));
     let _ = std::fs::remove_dir_all(&dest);
@@ -1289,7 +1293,9 @@ fn unpack_portable_zip(zip: &Path, dir: &Path) -> Result<PathBuf, String> {
             return Err(failed("portable"));
         }
     }
-    warm(&dest.join("oh_my_notes.exe"));
+    if allow_warm {
+        warm(&dest.join("oh_my_notes.exe"));
+    }
     Ok(dest)
 }
 
@@ -1498,8 +1504,6 @@ fn curl_via_flags(testing: bool, proxy: Option<&CurlProxy>, flags: &str) -> Comm
     let proto = if testing { "=https,http" } else { "=https" };
     let mut c = command("curl");
     c.args([flags, "--proto", proto, "--proto-redir", proto, "--connect-timeout", "15"]);
-    #[cfg(windows)]
-    c.arg("--ssl-no-revoke");
     match proxy {
         Some(p) => { c.arg("-x").arg(&p.url).arg("--noproxy").arg(&p.bypass); }
         None => {

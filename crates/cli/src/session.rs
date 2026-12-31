@@ -1460,8 +1460,9 @@ fn snippet(text: &str, q: &str) -> String {
     let low = flat.to_lowercase();
     let Some(at) = low.find(q) else { return blocks::clip(&flat, 120) };
     let chars: Vec<char> = flat.chars().collect();
-    let at = low[..at].chars().count();
-    let (from, to) = (at.saturating_sub(50), (at + q.chars().count() + 70).min(chars.len()));
+    let at = low[..at].chars().count().min(chars.len());
+    let to = at.saturating_add(q.chars().count()).saturating_add(70).min(chars.len());
+    let from = at.saturating_sub(50).min(to);
     format!("{}{}{}", if from > 0 { "…" } else { "" }, chars[from..to].iter().collect::<String>(), if to < chars.len() { "…" } else { "" })
 }
 
@@ -1482,4 +1483,16 @@ pub(crate) fn diff_lines(lines: &[fdl_core::diff::Line]) -> Vec<String> {
     let mut out: Vec<String> = lines.iter().filter(|l| l.kind != fdl_core::diff::Kind::Same).map(|l| format!("{} {}", if l.kind == fdl_core::diff::Kind::Added { "+" } else { "-" }, l.text)).collect();
     if out.len() > 200 { let n = out.len() - 200; out.truncate(200); out.push(format!("… {n} more lines")); }
     out
+}
+
+#[cfg(test)]
+mod snippet_tests {
+    use super::snippet;
+
+    #[test]
+    fn snippet_handles_case_folding_unicode_expansion() {
+        let text = "İ".repeat(80) + " target";
+        let out = snippet(&text, "target");
+        assert!(out.contains("target"));
+    }
 }

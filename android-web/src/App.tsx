@@ -2,9 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './bridge';
 import { DatabaseStudio } from './components/DatabaseStudio';
 import { InspectorPanel } from './components/InspectorPanel';
+import { PocketFolderCard } from './components/PocketFolderCard';
 import { RichEditor } from './components/RichEditor';
+import { SegmentedControl } from './components/SegmentedControl';
 import { EntryActionsSheet, ModalShell, PromptModal, SearchModal } from './components/StudioModals';
 import { SettingsAtelier, type SettingsTabId } from './components/SettingsAtelier';
+import { ToastStack, type ToastItem, type ToastTone } from './components/ToastStack';
 import { WhiteboardStudio } from './components/WhiteboardStudio';
 import { getDict, resolveLang } from './i18n';
 import {
@@ -16,7 +19,6 @@ import {
   IconCloud,
   IconDatabase,
   IconDoc,
-  IconFolioFolder,
   IconFolder,
   IconGrid,
   IconInspector,
@@ -31,12 +33,21 @@ import {
   IconSidebar,
   IconTrash,
 } from './icons';
+import {
+  AxisVelocityTracker,
+  projectMomentum,
+  rubberband,
+  usePresence,
+} from './motion/physics';
+import { popAndRunBackHandler } from './motion/backStack';
 import type {
   BoardDto,
   BreadcrumbDto,
+  CanvasTheme,
   DatabaseDto,
   EntryDto,
   FilterMode,
+  GalleryViewMode,
   LibraryInfoDto,
   NativeEnv,
   RichDocumentDto,
@@ -46,6 +57,15 @@ import type {
   TrashEntryDto,
 } from './types';
 import { DEFAULT_PREFS } from './types';
+
+const CANVAS_THEME_COLORS: Record<CanvasTheme, string> = {
+  meadow: '#dce5da',
+  mist: '#dde5e3',
+  paper: '#f2eee5',
+  studio: '#f4f5f7',
+  'obsidian-dark': '#101215',
+  nocturne: '#0b111a',
+};
 
 type ActiveSurface =
   | { kind: 'gallery' }
@@ -66,6 +86,9 @@ export const App: React.FC = () => {
   const [initError, setInitError] = useState<string | null>(null);
   const [bootSeq, setBootSeq] = useState(0);
   const [docSyncNonce, setDocSyncNonce] = useState(0);
+  const [boardSyncNonce, setBoardSyncNonce] = useState(0);
+  const [findToggleNonce, setFindToggleNonce] = useState(0);
+  const [drawerDraggingOpen, setDrawerDraggingOpen] = useState(false);
 
   const [filterMode, setFilterMode] = useState<FilterMode>('folder');
   const [folderId, setFolderId] = useState<string | null>(null);
@@ -91,7 +114,31 @@ export const App: React.FC = () => {
     initial: string;
     onConfirm: (v: string) => void;
   } | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastItem | null>(null);
+  const toastSeqRef = useRef(0);
+  const railRef = useRef<HTMLElement | null>(null);
+  const railBackdropRef = useRef<HTMLDivElement | null>(null);
+  const drawerVelocityRef = useRef(new AxisVelocityTracker());
+  const drawerDragRef = useRef<{
+    active: boolean;
+    mode: 'close' | 'open';
+    pointerId: number;
+    startX: number;
+    startY: number;
+    locked: boolean;
+    dx: number;
+    width: number;
+  }>({
+    active: false,
+    mode: 'close',
+    pointerId: -1,
+    startX: 0,
+    startY: 0,
+    locked: false,
+    dx: 0,
+    width: 292,
+  });
+  const drawerPresence = usePresence(drawerOpen || drawerDraggingOpen, 260);
   const [viewport, setViewport] = useState<{
     width: number;
     height: number;
@@ -150,10 +197,17 @@ export const App: React.FC = () => {
   const lang = resolveLang(prefs.language, env?.locale || navigator.language || 'en');
   const dict = useMemo(() => getDict(lang), [lang]);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
+  const showToast = useCallback((msg: string, explicitTone?: ToastTone) => {
+    const tone: ToastTone =
+      explicitTone ??
+      (/error|fail|失败|错误|无法|invalid|unavailable/i.test(msg)
+        ? 'error'
+        : /已|saved|copied|restored|created|done|完成|成功/i.test(msg)
+        ? 'success'
+        : 'info');
+    setToast({ id: ++toastSeqRef.current, message: msg, tone });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
   const requestPrompt = useCallback(
@@ -195,6 +249,10 @@ export const App: React.FC = () => {
         ? '100%'
         : '780px';
     root.style.setProperty('--doc-max-width', maxW);
+    const themeColor = CANVAS_THEME_COLORS[prefs.canvas] || '#f3f0e8';
+    document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
+      m.setAttribute('content', themeColor);
+    });
     if (window.OmnNative) {
       void api.setSystemBars(isDark);
     }
@@ -214,11 +272,43 @@ export const App: React.FC = () => {
     isDark,
   ]);
 
+  const prefsSaveTimerRef = useRef<number | null>(null);
+  const pendingPrefsRef = useRef<StudioPrefs | null>(null);
+
+  const flushPendingPrefs = useCallback(() => {
+    if (prefsSaveTimerRef.current !== null) {
+      window.clearTimeout(prefsSaveTimerRef.current);
+      prefsSaveTimerRef.current = null;
+    }
+    if (pendingPrefsRef.current && window.OmnNative) {
+      const toSave = pendingPrefsRef.current;
+      pendingPrefsRef.current = null;
+      void api.savePrefs(toSave);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      flushPendingPrefs();
+    };
+  }, [flushPendingPrefs]);
+
   const updatePrefs = useCallback((patch: Partial<StudioPrefs>) => {
     setPrefs((prev) => {
       const next = { ...prev, ...patch };
       if (window.OmnNative) {
-        void api.savePrefs(next);
+        pendingPrefsRef.current = next;
+        if (prefsSaveTimerRef.current !== null) {
+          window.clearTimeout(prefsSaveTimerRef.current);
+        }
+        prefsSaveTimerRef.current = window.setTimeout(() => {
+          prefsSaveTimerRef.current = null;
+          if (pendingPrefsRef.current) {
+            const toSave = pendingPrefsRef.current;
+            pendingPrefsRef.current = null;
+            void api.savePrefs(toSave);
+          }
+        }, 220);
       }
       return next;
     });
@@ -352,6 +442,7 @@ export const App: React.FC = () => {
         setSurface((prev) =>
           prev.kind === 'board' && prev.board.id === fresh.id ? { kind: 'board', board: fresh } : prev
         );
+        setBoardSyncNonce((n) => n + 1);
       } else if (cur.kind === 'db') {
         const fresh = await api.loadDatabase(cur.db.id);
         setSurface((prev) =>
@@ -479,9 +570,13 @@ export const App: React.FC = () => {
   // Register Android back & flush hooks
   useEffect(() => {
     window.__OMN_FLUSH__ = () => {
+      flushPendingPrefs();
       flushRef.current();
     };
     window.__OMN_ON_BACK__ = () => {
+      if (popAndRunBackHandler()) {
+        return true;
+      }
       if (promptState) {
         setPromptState(null);
         return true;
@@ -534,6 +629,7 @@ export const App: React.FC = () => {
       return false;
     };
   }, [
+    flushPendingPrefs,
     promptState,
     actionEntry,
     showCreateSheet,
@@ -675,20 +771,31 @@ export const App: React.FC = () => {
   };
 
   const handleToggleCurrentPin = async () => {
-    if (surface.kind === 'gallery') return;
+    const cur = surfaceRef.current;
+    if (cur.kind === 'gallery') return;
     const id =
-      surface.kind === 'doc' ? surface.doc.id : surface.kind === 'board' ? surface.board.id : surface.db.id;
-    const pinned =
-      surface.kind === 'doc'
-        ? surface.doc.pinned
-        : surface.kind === 'board'
-        ? surface.board.pinned
-        : surface.db.pinned;
+      cur.kind === 'doc' ? cur.doc.id : cur.kind === 'board' ? cur.board.id : cur.db.id;
+    const nextPinned = !(
+      cur.kind === 'doc'
+        ? cur.doc.pinned
+        : cur.kind === 'board'
+        ? cur.board.pinned
+        : cur.db.pinned
+    );
     try {
-      await api.setPinned(id, !pinned);
-      if (surface.kind === 'doc') setSurface({ kind: 'doc', doc: { ...surface.doc, pinned: !pinned } });
-      if (surface.kind === 'board') setSurface({ kind: 'board', board: { ...surface.board, pinned: !pinned } });
-      if (surface.kind === 'db') setSurface({ kind: 'db', db: { ...surface.db, pinned: !pinned } });
+      await api.setPinned(id, nextPinned);
+      setSurface((prev) => {
+        if (prev.kind === 'doc' && prev.doc.id === id) {
+          return { kind: 'doc', doc: { ...prev.doc, pinned: nextPinned } };
+        }
+        if (prev.kind === 'board' && prev.board.id === id) {
+          return { kind: 'board', board: { ...prev.board, pinned: nextPinned } };
+        }
+        if (prev.kind === 'db' && prev.db.id === id) {
+          return { kind: 'db', db: { ...prev.db, pinned: nextPinned } };
+        }
+        return prev;
+      });
       void refreshLibrary();
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e));
@@ -779,17 +886,189 @@ export const App: React.FC = () => {
     { id: 'trash', label: dict.trash, icon: <IconTrash size={17} />, count: libraryInfo?.trashCount },
   ];
 
+  // 1:1 Pointer Drag for Mobile Drawer (both edge swipe-to-open and swipe-to-close)
+  const handleRootPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isNarrow || e.pointerType === 'mouse' && e.button !== 0) return;
+    if (!drawerOpen && e.clientX <= 22 && surface.kind !== 'board') {
+      const railW = Math.min(292, Math.round(window.innerWidth * 0.84));
+      drawerDragRef.current = {
+        active: true,
+        mode: 'open',
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        locked: false,
+        dx: 0,
+        width: railW,
+      };
+      drawerVelocityRef.current.reset(e.clientX);
+    }
+  };
+
+  const handleRailPointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    if (!isNarrow || !drawerOpen) return;
+    const rail = railRef.current;
+    if (!rail) return;
+    const rect = rail.getBoundingClientRect();
+    drawerDragRef.current = {
+      active: true,
+      mode: 'close',
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      locked: false,
+      dx: 0,
+      width: Math.max(220, rect.width),
+    };
+    drawerVelocityRef.current.reset(e.clientX);
+  };
+
+  const handleRootPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = drawerDragRef.current;
+    if (!d.active || e.pointerId !== d.pointerId) return;
+    const rawDx = e.clientX - d.startX;
+    const rawDy = e.clientY - d.startY;
+    if (!d.locked) {
+      if (Math.abs(rawDy) > 12 && Math.abs(rawDy) > Math.abs(rawDx)) {
+        d.active = false;
+        return;
+      }
+      if (Math.abs(rawDx) < 10) return;
+      if (d.mode === 'open' && rawDx <= 0) {
+        d.active = false;
+        return;
+      }
+      d.locked = true;
+      if (d.mode === 'open') setDrawerDraggingOpen(true);
+      if (railRef.current) {
+        railRef.current.style.transition = 'none';
+        railRef.current.style.willChange = 'transform';
+        if (d.mode === 'open') railRef.current.style.visibility = 'visible';
+      }
+      if (railBackdropRef.current) railBackdropRef.current.style.transition = 'none';
+    }
+
+    drawerVelocityRef.current.push(e.clientX);
+    const rail = railRef.current;
+    if (!rail) return;
+
+    if (d.mode === 'close') {
+      const clamped = rawDx > 0 ? rubberband(rawDx, d.width, 0.25) : Math.max(-d.width, rawDx);
+      d.dx = clamped;
+      rail.style.transform = `translate3d(${clamped}px, 0, 0)`;
+      if (railBackdropRef.current) {
+        const progress = Math.max(0, Math.min(1, 1 + clamped / d.width));
+        railBackdropRef.current.style.opacity = String(progress);
+      }
+    } else {
+      const progressPx = Math.min(d.width, Math.max(0, rawDx));
+      const offset = -d.width + progressPx;
+      d.dx = progressPx;
+      rail.style.transform = `translate3d(${offset}px, 0, 0)`;
+      if (railBackdropRef.current) {
+        railBackdropRef.current.style.opacity = String(Math.max(0, Math.min(1, progressPx / d.width)));
+      }
+    }
+  };
+
+  const handleRootPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = drawerDragRef.current;
+    if (!d.active || e.pointerId !== d.pointerId) return;
+    const wasLocked = d.locked;
+    d.active = false;
+    d.locked = false;
+    setDrawerDraggingOpen(false);
+    if (!wasLocked) return;
+
+    const rail = railRef.current;
+    const vel = drawerVelocityRef.current.velocity();
+    if (rail) {
+      rail.style.transition = '';
+      rail.style.willChange = '';
+      rail.style.visibility = '';
+    }
+    if (railBackdropRef.current) railBackdropRef.current.style.transition = '';
+
+    if (d.mode === 'close') {
+      const projected = d.dx + projectMomentum(vel, 0.99);
+      const shouldClose = vel < -480 || d.dx < -d.width * 0.35 || projected < -d.width * 0.48;
+      if (rail) rail.style.transform = '';
+      if (railBackdropRef.current) railBackdropRef.current.style.opacity = '';
+      if (shouldClose) {
+        if (prefs.haptics) void api.haptic('tick');
+        setDrawerOpen(false);
+      }
+    } else {
+      const projected = d.dx + projectMomentum(vel, 0.99);
+      const shouldOpen = vel > 480 || d.dx > d.width * 0.32 || projected > d.width * 0.45;
+      if (rail) rail.style.transform = '';
+      if (railBackdropRef.current) railBackdropRef.current.style.opacity = '';
+      if (shouldOpen) {
+        if (prefs.haptics) void api.haptic('tick');
+        setDrawerOpen(true);
+      }
+    }
+  };
+
+  const fmtUnit = (n: number, zhUnit: string, enSing: string, enPlur: string) =>
+    lang === 'zh' ? `${n} ${zhUnit}` : `${n} ${n === 1 ? enSing : enPlur}`;
+
+  const isRootAllView = filterMode === 'folder' && folderId === null;
+  const scopedCounts = isRootAllView && libraryInfo
+    ? {
+        notes: libraryInfo.noteCount,
+        boards: libraryInfo.boardCount,
+        dbs: libraryInfo.databaseCount,
+        folders: libraryInfo.folderCount,
+      }
+    : entries.reduce(
+        (acc, e) => {
+          if (e.isFolder) acc.folders += 1;
+          else if (e.kind === 'board') acc.boards += 1;
+          else if (e.kind === 'table') acc.dbs += 1;
+          else acc.notes += 1;
+          return acc;
+        },
+        { notes: 0, boards: 0, dbs: 0, folders: 0 }
+      );
+
+  const summaryParts = [
+    scopedCounts.notes > 0 ? fmtUnit(scopedCounts.notes, dict.notesCount, 'Note', 'Notes') : null,
+    scopedCounts.boards > 0 ? fmtUnit(scopedCounts.boards, dict.boardsCount, 'Board', 'Boards') : null,
+    scopedCounts.dbs > 0 ? fmtUnit(scopedCounts.dbs, dict.databasesCount, 'Database', 'Databases') : null,
+    scopedCounts.folders > 0 ? fmtUnit(scopedCounts.folders, dict.foldersCount, 'Folder', 'Folders') : null,
+  ].filter(Boolean);
+
+  const railHidden = isNarrow ? !drawerOpen && !drawerDraggingOpen : prefs.sidebarCollapsed;
+
   return (
-    <div className="studio-root">
+    <div
+      className="studio-root"
+      onPointerDown={handleRootPointerDown}
+      onPointerMove={handleRootPointerMove}
+      onPointerUp={handleRootPointerUp}
+      onPointerCancel={handleRootPointerUp}
+    >
       <div className="studio-meadow-bg" />
       <div className="studio-meadow-scrim" />
 
-      {drawerOpen && <div className="rail-backdrop" onClick={() => setDrawerOpen(false)} />}
+      {isNarrow && (drawerPresence.mounted || drawerDraggingOpen) && (
+        <div
+          ref={railBackdropRef}
+          className={`rail-backdrop stage-${drawerDraggingOpen ? 'dragging' : drawerPresence.stage}`}
+          onClick={() => setDrawerOpen(false)}
+          aria-hidden="true"
+        />
+      )}
 
       {/* LEFT ATELIER RAIL */}
       <nav
-        className={`studio-rail ${prefs.sidebarCollapsed ? 'collapsed' : ''} ${drawerOpen ? 'drawer-open' : ''}`}
+        ref={railRef}
+        className={`studio-rail ${prefs.sidebarCollapsed ? 'collapsed' : ''} ${drawerOpen ? 'drawer-open' : ''} ${drawerDraggingOpen ? 'drawer-dragging' : ''}`}
         aria-label="Library navigation"
+        aria-hidden={railHidden || undefined}
+        {...(railHidden ? ({ inert: '' } as React.HTMLAttributes<HTMLElement>) : {})}
+        onPointerDown={handleRailPointerDown}
       >
         <div className="rail-brand">
           <img src="/branding/app-icon-352.webp" alt="Oh My Notes" className="rail-brand-icon" />
@@ -797,7 +1076,13 @@ export const App: React.FC = () => {
             <div className="rail-brand-title">{dict.appName}</div>
           </div>
           {drawerOpen && (
-            <button type="button" className="icon-btn" style={{ width: 32, height: 32 }} onClick={() => setDrawerOpen(false)}>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 32, height: 32 }}
+              aria-label="Close navigation"
+              onClick={() => setDrawerOpen(false)}
+            >
               <IconClose size={16} />
             </button>
           )}
@@ -935,29 +1220,31 @@ export const App: React.FC = () => {
 
           {surface.kind !== 'gallery' ? (
             <>
-              <button type="button" className="pill-btn subtle" style={{ height: 34 }} onClick={handleBackToGallery} aria-label={dict.backToLibrary}>
-                <IconBack size={15} /> <span className="topbar-back-label">{dict.backToLibrary}</span>
-              </button>
-              <div
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  fontWeight: 650,
-                  fontSize: 15,
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  paddingLeft: 4,
-                }}
+              <button
+                type="button"
+                className="pill-btn subtle topbar-back-btn"
+                onClick={handleBackToGallery}
+                aria-label={dict.backToLibrary}
               >
-                {activeTitle}
-              </div>
-              <span className="save-badge">
+                <IconBack size={16} /> <span className="topbar-back-label">{dict.backToLibrary}</span>
+              </button>
+              <div className="topbar-doc-title">{activeTitle}</div>
+              <span className={`save-badge status-${saveStatus}`}>
                 <span className={`save-dot ${saveStatus === 'saved' ? '' : 'saving'}`} />
                 <span className="save-badge-text">
                   {saveStatus === 'saving' ? dict.saving : saveStatus === 'unsaved' ? dict.unsaved : dict.saved}
                 </span>
               </span>
+              {surface.kind === 'doc' && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={dict.findInDoc}
+                  onClick={() => setFindToggleNonce((n) => n + 1)}
+                >
+                  <IconSearch size={17} />
+                </button>
+              )}
               <button
                 type="button"
                 className={`icon-btn ${activePinned ? 'active' : ''}`}
@@ -1022,77 +1309,69 @@ export const App: React.FC = () => {
 
         <div className="workspace-split">
           {surface.kind === 'gallery' && (
-            <div className="workspace-scroll">
+            <div className="workspace-scroll surface-enter" key={`gallery-${filterMode}-${folderId || 'root'}`}>
               <div className="atelier-wrap">
                 {filterMode !== 'trash' ? (
                   <>
-                    {/* EDITORIAL HERO ATELIER HEADER */}
-                    <section className="atelier-hero">
-                      <div className="atelier-hero-top">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                          {(isNarrow || prefs.sidebarCollapsed) && !folderId && (
-                            <img
-                              src="/branding/app-icon-352.webp"
-                              alt="Oh My Notes"
-                              style={{ width: 46, height: 46, borderRadius: 13, boxShadow: '0 3px 12px rgba(0,0,0,0.12)', flexShrink: 0 }}
-                            />
-                          )}
-                          <div>
-                            <h1 className="atelier-hero-title">
-                              {folderId
-                                ? breadcrumbs[breadcrumbs.length - 1]?.title || dict.library
-                                : filterMode === 'pinned'
-                                ? dict.pinned
-                                : filterMode === 'recent'
-                                ? dict.recent
-                                : filterMode === 'boards'
-                                ? dict.boards
-                                : filterMode === 'databases'
-                                ? dict.databases
-                                : dict.appName}
-                            </h1>
-                          </div>
-                        </div>
-
-                        {libraryInfo && (
-                          <div className="atelier-stats-strip">
-                            <span className="atelier-stat">
-                              <strong>{libraryInfo.noteCount}</strong> {dict.notesCount}
-                            </span>
-                            <span className="atelier-stat">
-                              <strong>{libraryInfo.boardCount}</strong> {dict.boardsCount}
-                            </span>
-                            <span className="atelier-stat">
-                              <strong>{libraryInfo.databaseCount}</strong> {dict.databasesCount}
-                            </span>
-                            <span className="atelier-stat">
-                              <strong>{libraryInfo.folderCount}</strong> {dict.foldersCount}
-                            </span>
+                    {/* CALM EDITORIAL ATELIER HEADER */}
+                    <section className="atelier-header">
+                      <div className="atelier-header-copy">
+                        <h1 className="atelier-header-title">
+                          {folderId
+                            ? breadcrumbs[breadcrumbs.length - 1]?.title || dict.library
+                            : filterMode === 'pinned'
+                            ? dict.pinned
+                            : filterMode === 'recent'
+                            ? dict.recent
+                            : filterMode === 'boards'
+                            ? dict.boards
+                            : filterMode === 'databases'
+                            ? dict.databases
+                            : dict.library}
+                        </h1>
+                        {summaryParts.length > 0 && (
+                          <div className="atelier-header-sub">
+                            {summaryParts.join(' · ')}
                           </div>
                         )}
                       </div>
 
-                      <div className="atelier-actions-row">
-                        <button type="button" className="pill-btn primary" onClick={() => void handleCreateNote(false)}>
-                          <IconPlus size={15} /> {dict.newNote}
+                      <div className="atelier-header-actions">
+                        <button
+                          type="button"
+                          className="pill-btn primary atelier-create-primary"
+                          onClick={() =>
+                            isNarrow
+                              ? setShowCreateSheet(true)
+                              : void handleCreateNote(prefs.defaultNewFormat === 'md')
+                          }
+                        >
+                          <IconPlus size={15} /> {isNarrow ? dict.create : dict.newNote}
                         </button>
-                        <button type="button" className="pill-btn" onClick={() => void handleCreateNote(true)}>
-                          <IconDoc size={15} /> {dict.newMarkdown}
-                        </button>
-                        <button type="button" className="pill-btn" onClick={() => void handleCreateBoard()}>
-                          <IconBoard size={15} /> {dict.newBoard}
-                        </button>
-                        <button type="button" className="pill-btn" onClick={() => void handleCreateDatabase('demo')}>
-                          <IconDatabase size={15} /> {dict.newDatabase}
-                        </button>
-                        <button type="button" className="pill-btn subtle" onClick={handleCreateFolder}>
-                          <IconFolder size={15} /> {dict.newFolder}
-                        </button>
+                        {!isNarrow && (
+                          <>
+                            <button type="button" className="pill-btn glass-pill" onClick={() => void handleCreateBoard()}>
+                              <IconBoard size={15} /> {dict.newBoard}
+                            </button>
+                            <button type="button" className="pill-btn glass-pill" onClick={() => void handleCreateDatabase('demo')}>
+                              <IconDatabase size={15} /> {dict.newDatabase}
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn glass-icon-btn"
+                              aria-label={dict.create}
+                              title={dict.create}
+                              onClick={() => setShowCreateSheet(true)}
+                            >
+                              <IconMore size={17} />
+                            </button>
+                          </>
+                        )}
                       </div>
                     </section>
 
                     <div className="atelier-toolbar">
-                      <div className="filter-tabs">
+                      <div className="filter-tabs" role="tablist" aria-label="Library filters">
                         {(
                           [
                             ['folder', dict.allNotes],
@@ -1105,8 +1384,9 @@ export const App: React.FC = () => {
                           <button
                             key={mode}
                             type="button"
-                            className={`pill-btn ${filterMode === mode ? 'primary' : 'subtle'}`}
-                            style={{ height: 32, fontSize: 13 }}
+                            role="tab"
+                            aria-selected={filterMode === mode}
+                            className={`filter-chip ${filterMode === mode ? 'active' : ''}`}
                             onClick={() => {
                               setFilterMode(mode);
                               if (mode === 'folder') setFolderId(null);
@@ -1117,140 +1397,185 @@ export const App: React.FC = () => {
                         ))}
                       </div>
 
-                      <div className="view-seg">
-                        <button
-                          type="button"
-                          className={`view-seg-btn ${prefs.galleryMode === 'gallery' ? 'active' : ''}`}
-                          onClick={() => updatePrefs({ galleryMode: 'gallery' })}
-                        >
-                          <IconGrid size={14} /> {dict.galleryView}
-                        </button>
-                        <button
-                          type="button"
-                          className={`view-seg-btn ${prefs.galleryMode === 'list' ? 'active' : ''}`}
-                          onClick={() => updatePrefs({ galleryMode: 'list' })}
-                        >
-                          <IconList size={14} /> {dict.listView}
-                        </button>
-                      </div>
+                      <SegmentedControl<GalleryViewMode>
+                        value={prefs.galleryMode}
+                        onChange={(galleryMode) => updatePrefs({ galleryMode })}
+                        size="sm"
+                        className="gallery-view-seg"
+                        ariaLabel="Gallery view mode"
+                        options={[
+                          {
+                            value: 'gallery',
+                            ariaLabel: dict.galleryView,
+                            label: (
+                              <>
+                                <IconGrid size={14} />
+                                <span className="seg-text-hide-sm">{dict.galleryView}</span>
+                              </>
+                            ),
+                          },
+                          {
+                            value: 'list',
+                            ariaLabel: dict.listView,
+                            label: (
+                              <>
+                                <IconList size={14} />
+                                <span className="seg-text-hide-sm">{dict.listView}</span>
+                              </>
+                            ),
+                          },
+                        ]}
+                      />
                     </div>
 
                     {entries.length === 0 ? (
                       <div className="empty-atelier">
                         <img src="/illus/empty-list.svg" alt="" />
                         <h3>{dict.emptyFolderTitle}</h3>
-                        <button type="button" className="pill-btn primary" onClick={() => void handleCreateNote(false)}>
+                        <button
+                          type="button"
+                          className="pill-btn primary"
+                          onClick={() => void handleCreateNote(prefs.defaultNewFormat === 'md')}
+                        >
                           <IconPlus size={15} /> {dict.newNote}
                         </button>
                       </div>
                     ) : prefs.galleryMode === 'gallery' ? (
                       <div className="gallery-grid">
-                        {entries.map((entry, idx) => (
-                          <div
-                            key={entry.id}
-                            className="folio-card"
-                            style={{ animationDelay: `${Math.min(idx, 10) * 28}ms`, cursor: 'pointer' }}
-                            onClick={() => void openEntry(entry)}
-                          >
-                            {entry.isFolder ? (
-                              <div className="folio-folder-banner">
-                                <span className="folio-kind-chip">
-                                  <IconFolder size={12} /> {entry.childCount} {dict.itemsUnit}
-                                </span>
-                                <div style={{ display: 'flex', alignItems: 'center' }}>
-                                  <IconFolioFolder />
+                        {entries.map((entry, idx) =>
+                          entry.isFolder ? (
+                            <PocketFolderCard
+                              key={entry.id}
+                              entry={entry}
+                              itemsUnit={dict.itemsUnit}
+                              emptyHint={dict.emptyFolderTitle}
+                              style={{ animationDelay: `${Math.min(idx, 7) * 32}ms` }}
+                              onOpen={() => void openEntry(entry)}
+                              onMore={(e) => {
+                                e.stopPropagation();
+                                setActionEntry(entry);
+                              }}
+                            />
+                          ) : (
+                            <article
+                              key={entry.id}
+                              className="folio-card"
+                              style={{ animationDelay: `${Math.min(idx, 7) * 32}ms` }}
+                            >
+                              <button
+                                type="button"
+                                className="folio-card-hit"
+                                aria-label={entry.title}
+                                onClick={() => void openEntry(entry)}
+                              />
+                              {entry.coverUrl ? (
+                                <div className="folio-cover">
+                                  <img src={entry.coverUrl} alt="" loading="lazy" />
+                                  <div className="folio-cover-vignette" aria-hidden="true" />
                                 </div>
-                              </div>
-                            ) : entry.coverUrl ? (
-                              <div className="folio-cover">
-                                <img src={entry.coverUrl} alt="" loading="lazy" />
-                                <span className="folio-kind-chip">
-                                  {entry.markdown ? dict.badgeMd : dict.badgeDoc}
-                                </span>
-                              </div>
-                            ) : entry.kind === 'board' ? (
-                              <div className="folio-specimen folio-specimen-board">
-                                <span className="folio-kind-chip">
-                                  <IconBoard size={12} /> {dict.badgeBoard}
-                                </span>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, opacity: 0.85 }}>
-                                  <div style={{ width: 48, height: 30, borderRadius: 7, border: '1.8px solid var(--accent)', background: 'var(--accent-soft)' }} />
-                                  <span style={{ color: 'var(--accent)', fontWeight: 700 }}>→</span>
-                                  <div style={{ width: 34, height: 34, borderRadius: '50%', border: '1.8px solid var(--ink-secondary)', background: 'var(--bg-surface-alt)' }} />
+                              ) : entry.kind === 'board' ? (
+                                <div className="folio-specimen folio-specimen-board">
+                                  <svg
+                                    className="mini-board-svg"
+                                    viewBox="0 0 210 92"
+                                    fill="none"
+                                    aria-hidden="true"
+                                  >
+                                    <rect x="14" y="18" width="66" height="32" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" strokeWidth="1.5" />
+                                    <line x1="25" y1="31" x2="62" y2="31" stroke="var(--accent)" strokeOpacity="0.65" strokeWidth="2.2" strokeLinecap="round" />
+                                    <line x1="25" y1="39" x2="49" y2="39" stroke="var(--accent)" strokeOpacity="0.38" strokeWidth="2" strokeLinecap="round" />
+                                    <path d="M84 34C98 34 102 34 118 34" stroke="var(--ink-muted)" strokeWidth="1.5" strokeDasharray="3.5 3" strokeLinecap="round" />
+                                    <path d="M114 29.5L120 34L114 38.5" stroke="var(--ink-muted)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                                    <rect x="124" y="14" width="72" height="40" rx="10" fill="var(--bg-surface)" stroke="var(--line-strong)" strokeWidth="1.4" />
+                                    <line x1="136" y1="29" x2="180" y2="29" stroke="var(--ink-secondary)" strokeOpacity="0.55" strokeWidth="2.2" strokeLinecap="round" />
+                                    <line x1="136" y1="39" x2="168" y2="39" stroke="var(--ink-muted)" strokeOpacity="0.45" strokeWidth="2" strokeLinecap="round" />
+                                    <rect x="34" y="60" width="44" height="22" rx="6" fill="var(--callout-light-yellow)" stroke="var(--border-yellow)" strokeWidth="1.2" />
+                                    <rect x="88" y="60" width="44" height="22" rx="6" fill="var(--callout-light-blue)" stroke="var(--border-blue)" strokeWidth="1.2" />
+                                  </svg>
                                 </div>
-                              </div>
-                            ) : entry.kind === 'table' ? (
-                              <div className="folio-specimen folio-specimen-db">
-                                <span className="folio-kind-chip">
-                                  <IconDatabase size={12} /> {dict.badgeTable}
-                                </span>
-                                <div className="mini-db-grid">
-                                  <div className="mini-db-cell head" />
-                                  <div className="mini-db-cell head" />
-                                  <div className="mini-db-cell head" />
-                                  <div className="mini-db-cell" />
-                                  <div className="mini-db-cell" />
-                                  <div className="mini-db-cell" />
-                                  <div className="mini-db-cell" />
-                                  <div className="mini-db-cell" />
-                                  <div className="mini-db-cell" />
+                              ) : entry.kind === 'table' ? (
+                                <div className="folio-specimen folio-specimen-db">
+                                  <div className="mini-db-table">
+                                    <div className="mini-db-row head">
+                                      <span className="mini-db-bar w-68" />
+                                      <span className="mini-db-bar w-45" />
+                                      <span className="mini-db-bar w-38" />
+                                    </div>
+                                    <div className="mini-db-row">
+                                      <span className="mini-db-bar w-78" />
+                                      <span className="mini-db-tag blue" />
+                                      <span className="mini-db-prog"><i style={{ width: '76%' }} /></span>
+                                    </div>
+                                    <div className="mini-db-row">
+                                      <span className="mini-db-bar w-62" />
+                                      <span className="mini-db-tag green" />
+                                      <span className="mini-db-prog"><i style={{ width: '100%' }} /></span>
+                                    </div>
+                                    <div className="mini-db-row">
+                                      <span className="mini-db-bar w-70" />
+                                      <span className="mini-db-tag purple" />
+                                      <span className="mini-db-prog"><i style={{ width: '48%' }} /></span>
+                                    </div>
+                                  </div>
                                 </div>
-                              </div>
-                            ) : (
-                              <div className="folio-specimen">
-                                <span className="folio-kind-chip">
-                                  {entry.markdown ? dict.badgeMd : dict.badgeDoc}
-                                </span>
-                                <div className="folio-specimen-excerpt">
-                                  {entry.snippet || dict.untitled}
+                              ) : (
+                                <div className="folio-specimen folio-specimen-text">
+                                  <div className="folio-specimen-accent" aria-hidden="true" />
+                                  <div className="folio-specimen-excerpt">
+                                    {entry.snippet || dict.untitled}
+                                  </div>
                                 </div>
-                              </div>
-                            )}
+                              )}
 
-                            <div className="folio-body">
-                              <div className="folio-title-row">
-                                <div className="folio-title">
-                                  {entry.icon && !entry.isFolder ? `${entry.icon} ` : ''}
-                                  {entry.title}
+                              <div className="folio-body">
+                                <div className="folio-title-row">
+                                  <div className="folio-title">
+                                    {entry.icon ? `${entry.icon} ` : ''}
+                                    {entry.title}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="icon-btn folio-more-btn"
+                                    aria-label={`${entry.title} actions`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setActionEntry(entry);
+                                    }}
+                                  >
+                                    <IconMore size={15} />
+                                  </button>
                                 </div>
-                                <button
-                                  type="button"
-                                  className="icon-btn"
-                                  style={{ width: 28, height: 28, marginTop: -3, marginRight: -6 }}
-                                  aria-label="Actions"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setActionEntry(entry);
-                                  }}
-                                >
-                                  <IconMore size={16} />
-                                </button>
-                              </div>
 
-                              <div className="folio-meta">
-                                <span>
-                                  {entry.isFolder
-                                    ? `${entry.childCount} ${dict.itemsUnit}`
-                                    : entry.wordCount > 0
-                                    ? `${entry.wordCount} ${dict.wordsUnit}`
-                                    : entry.kind === 'board'
-                                    ? dict.badgeBoard
-                                    : entry.kind === 'table'
-                                    ? dict.badgeTable
-                                    : dict.badgeDoc}
-                                </span>
-                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                                  {entry.pinned && (
-                                    <span className="folio-pin-dot">
-                                      <IconPin size={12} />
-                                    </span>
-                                  )}
-                                  {formatShortDate(entry.modified)}
-                                </span>
+                                <div className="folio-meta">
+                                  <span className="folio-meta-kind">
+                                    {entry.kind === 'board'
+                                      ? dict.badgeBoard
+                                      : entry.kind === 'table'
+                                      ? dict.badgeTable
+                                      : entry.wordCount > 0
+                                      ? `${entry.wordCount} ${dict.wordsUnit}`
+                                      : entry.markdown
+                                      ? dict.badgeMd
+                                      : dict.badgeDoc}
+                                  </span>
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                    {(entry.locked || entry.readOnly) && (
+                                      <span aria-label="Locked" title="Locked" style={{ fontSize: 11, opacity: 0.72 }}>
+                                        🔒
+                                      </span>
+                                    )}
+                                    {entry.pinned && (
+                                      <span className="folio-pin-dot">
+                                        <IconPin size={11.5} />
+                                      </span>
+                                    )}
+                                    {formatShortDate(entry.modified)}
+                                  </span>
+                                </div>
                               </div>
-                            </div>
-                          </div>
-                        ))}
+                            </article>
+                          )
+                        )}
                       </div>
                     ) : (
                       <div className="list-stack">
@@ -1277,7 +1602,14 @@ export const App: React.FC = () => {
                               )}
                             </div>
                             <div className="list-row-body">
-                              <div className="list-row-title">{entry.title}</div>
+                              <div className="list-row-title">
+                                {entry.title}
+                                {(entry.locked || entry.readOnly) && (
+                                  <span aria-label="Locked" title="Locked" style={{ marginLeft: 5, fontSize: 11, opacity: 0.72 }}>
+                                    🔒
+                                  </span>
+                                )}
+                              </div>
                               <div className="list-row-sub">
                                 {entry.snippet ||
                                   (entry.isFolder
@@ -1292,6 +1624,7 @@ export const App: React.FC = () => {
                               type="button"
                               className="icon-btn"
                               style={{ width: 32, height: 32 }}
+                              aria-label={`${entry.title} actions`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setActionEntry(entry);
@@ -1386,10 +1719,12 @@ export const App: React.FC = () => {
             <RichEditor
               doc={surface.doc}
               docSyncNonce={docSyncNonce}
+              findToggleNonce={findToggleNonce}
               dict={dict}
               isDark={isDark}
               haptics={prefs.haptics}
               autoSave={prefs.autoSave}
+              remoteImages={prefs.remoteImages}
               railCollapsed={prefs.sidebarCollapsed || isNarrow}
               inspectorOpen={inspectorOpen}
               onDocUpdated={(next) =>
@@ -1413,6 +1748,7 @@ export const App: React.FC = () => {
           {surface.kind === 'board' && (
             <WhiteboardStudio
               board={surface.board}
+              boardSyncNonce={boardSyncNonce}
               dict={dict}
               isDark={isDark}
               haptics={prefs.haptics}
@@ -1451,28 +1787,27 @@ export const App: React.FC = () => {
             />
           )}
 
-          {inspectorOpen && (
-            <InspectorPanel
-              doc={surface.kind === 'doc' ? surface.doc : null}
-              dict={dict}
-              prefs={prefs}
-              onUpdatePrefs={updatePrefs}
-              onClose={() => setInspectorOpen(false)}
-              onOpenDoc={(id) => void openEntry({ id, kind: 'doc' })}
-              onDocRestored={(next) => {
-                cancelPendingRef.current();
-                setSurface((prev) =>
-                  prev.kind === 'doc' && prev.doc.id === next.id ? { kind: 'doc', doc: next } : prev
-                );
-                setDocSyncNonce((n) => n + 1);
-                scheduleSaveSync();
-              }}
-              onTogglePin={() => void handleToggleCurrentPin()}
-              onTrashCurrent={() => void handleTrashCurrent()}
-              onFlushBeforeExport={() => flushRef.current()}
-              onToast={showToast}
-            />
-          )}
+          <InspectorPanel
+            open={inspectorOpen}
+            doc={surface.kind === 'doc' ? surface.doc : null}
+            dict={dict}
+            prefs={prefs}
+            onUpdatePrefs={updatePrefs}
+            onClose={() => setInspectorOpen(false)}
+            onOpenDoc={(id) => void openEntry({ id, kind: 'doc' })}
+            onDocRestored={(next) => {
+              cancelPendingRef.current();
+              setSurface((prev) =>
+                prev.kind === 'doc' && prev.doc.id === next.id ? { kind: 'doc', doc: next } : prev
+              );
+              setDocSyncNonce((n) => n + 1);
+              scheduleSaveSync();
+            }}
+            onTogglePin={() => void handleToggleCurrentPin()}
+            onTrashCurrent={() => void handleTrashCurrent()}
+            onFlushBeforeExport={() => flushRef.current()}
+            onToast={showToast}
+          />
         </div>
       </div>
 
@@ -1481,22 +1816,28 @@ export const App: React.FC = () => {
         <ModalShell variant="sheet" title={dict.create} onClose={() => setShowCreateSheet(false)}>
           <div className="tile-grid">
             <button type="button" className="tile-btn" onClick={() => void handleCreateNote(false)}>
-              <IconDoc size={18} /> {dict.newNote}
+              <span className="tile-icon-well"><IconDoc size={17} /></span>
+              <span>{dict.newNote}</span>
             </button>
             <button type="button" className="tile-btn" onClick={() => void handleCreateNote(true)}>
-              <IconDoc size={18} /> {dict.newMarkdown}
+              <span className="tile-icon-well"><IconDoc size={17} /></span>
+              <span>{dict.newMarkdown}</span>
             </button>
             <button type="button" className="tile-btn" onClick={() => void handleCreateBoard()}>
-              <IconBoard size={18} /> {dict.newBoard}
+              <span className="tile-icon-well"><IconBoard size={17} /></span>
+              <span>{dict.newBoard}</span>
             </button>
             <button type="button" className="tile-btn" onClick={() => void handleCreateDatabase('blank')}>
-              <IconDatabase size={18} /> {dict.newDatabase}
+              <span className="tile-icon-well"><IconDatabase size={17} /></span>
+              <span>{dict.newDatabase}</span>
             </button>
             <button type="button" className="tile-btn" onClick={() => void handleCreateDatabase('demo')}>
-              <IconDatabase size={18} /> {dict.newDatabaseDemo}
+              <span className="tile-icon-well"><IconDatabase size={17} /></span>
+              <span>{dict.newDatabaseDemo}</span>
             </button>
             <button type="button" className="tile-btn" onClick={handleCreateFolder}>
-              <IconFolder size={18} /> {dict.newFolder}
+              <span className="tile-icon-well"><IconFolder size={17} /></span>
+              <span>{dict.newFolder}</span>
             </button>
           </div>
         </ModalShell>
@@ -1596,7 +1937,11 @@ export const App: React.FC = () => {
         />
       )}
 
-      {toast && <div className="studio-toast">{toast}</div>}
+      <ToastStack
+        toast={toast}
+        hasBottomDock={surface.kind === 'doc' || surface.kind === 'board'}
+        onDismiss={() => setToast(null)}
+      />
     </div>
   );
 };

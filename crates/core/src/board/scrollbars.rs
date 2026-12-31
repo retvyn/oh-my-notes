@@ -25,12 +25,12 @@ pub fn get_scroll_bars(elements: Option<Bounds>, width: f64, height: f64, v: Vie
     let h_mult = if ext_width > scene_width { ext_width * v.zoom / (bar_width + offset_w) } else { width / (bar_width + offset_w) };
     let v_mult = if ext_height > scene_height { ext_height * v.zoom / (bar_height + offset_h) } else { height / (bar_height + offset_h) };
     ScrollBars {
-        horizontal: (!(view_min_x == scene_min_x && view_max_x == scene_max_x)).then(|| ScrollBar {
+        horizontal: (!(view_min_x == scene_min_x && view_max_x == scene_max_x)).then_some(ScrollBar {
             x: SCROLLBAR_MARGIN + SCROLLBAR_WIDTH + (view_min_x - scene_min_x) / ext_width * width,
             y: height - SCROLLBAR_WIDTH - SCROLLBAR_MARGIN,
             width: bar_width, height: SCROLLBAR_WIDTH, delta_multiplier: h_mult,
         }),
-        vertical: (!(view_min_y == scene_min_y && view_max_y == scene_max_y)).then(|| ScrollBar {
+        vertical: (!(view_min_y == scene_min_y && view_max_y == scene_max_y)).then_some(ScrollBar {
             x: width - SCROLLBAR_WIDTH - SCROLLBAR_MARGIN,
             y: SCROLLBAR_MARGIN + SCROLLBAR_WIDTH + (view_min_y - scene_min_y) / ext_height * height,
             width: SCROLLBAR_WIDTH, height: bar_height, delta_multiplier: v_mult,

@@ -30,7 +30,8 @@ pub enum Event {
     Expired,
     Account { token: Option<String>, usage: Option<Usage>, sign_ins: Option<Vec<api::SignInMethod>>, libraries: Option<Vec<Library>>, sessions: Option<Vec<api::Session>>, deleted: Option<Vec<DeletedLibrary>>, export: Option<Option<Export>> },
     Revoked(Result<(), String>),
-    Space(api::Space),
+    Space { base: String, token: String, space: api::Space },
+    RemovedFromCloud { key: String, result: Result<(), Error> },
     ExportLink(Result<String, String>),
     Restored(String),
     Failed(String),
@@ -500,7 +501,16 @@ fn sync_loop(ctx: Ctx, link: Link, rx: Receiver<Cmd>, busy: Arc<AtomicBool>, pau
             report(SyncState::Syncing { phase: p, done, total, bytes });
         };
         let sync = if edit { local::sync_edit } else { local::sync_folder };
-        let r = sync(&Run { stop: Some(paused.clone()), ..ctx.run() }, &link, &|| paused.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst), &progress);
+        let mut r = sync(&Run { stop: Some(paused.clone()), ..ctx.run() }, &link, &|| paused.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst), &progress);
+        if matches!(r, Ok((Done::Synced, _))) && !paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) && local::migration_due(&ctx.home, &ctx.run().api(), &link) {
+            let name = link.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let m = local::encrypt_folder(&Run { stop: Some(paused.clone()), ..ctx.run() }, &link, &name, &|done, total| report(SyncState::Syncing { phase: Phase::Encrypting, done, total, bytes: None }));
+            if let Err(e) = m {
+                log(&format!("cloud: {} not encrypted yet: {e}", link.path.display()));
+                retry = Some(Instant::now() + Duration::from_secs(600));
+                r = Err(e);
+            }
+        }
         busy.store(false, Ordering::SeqCst);
         warmed = Instant::now();
         if let Ok((_, o)) = &r {
@@ -529,11 +539,6 @@ fn sync_loop(ctx: Ctx, link: Link, rx: Receiver<Cmd>, busy: Arc<AtomicBool>, pau
                 log(&format!("cloud: {} didn't sync: {e}", link.path.display()));
             }
         }
-        if matches!(r, Ok((Done::Synced, _))) && !paused.load(Ordering::SeqCst) && local::migration_due(&ctx.home, &ctx.run().api(), &link) {
-            let name = link.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let m = local::encrypt_folder(&ctx.run(), &link, &name, &|done, total| report(SyncState::Syncing { phase: Phase::Encrypting, done, total, bytes: None }));
-            if let Err(e) = m { log(&format!("cloud: {} not encrypted yet: {e}", link.path.display())); retry = Some(Instant::now() + Duration::from_secs(600)); }
-        }
         let next = local::folder_state(&state, &r);
         let next = match (&r, &next) { (Err(Error::Other(_)), _) if failures < 3 => state.clone(), _ => next };
         state = next;
@@ -560,15 +565,21 @@ pub fn account_action(home: Home, http: Arc<dyn Http + Send + Sync>, token: Stri
 
 pub fn space_action(home: Home, http: Arc<dyn Http + Send + Sync>, token: String, tx: Sender<Event>, name: &'static str, f: impl FnOnce(&local::Api) -> Result<api::Space, Error> + Send + 'static) {
     background(name, move || {
+        let base = home.base.clone();
         let mut api = home.api(http, local::platform());
-        api.token = Some(token);
+        api.token = Some(token.clone());
         match f(&api) {
-            Ok(s) => { let _ = tx.send(Event::Space(s)); }
-            Err(e) => { log(&format!("cloud: {name}: {e}")); let _ = tx.send(Event::Failed(super::ui::error_text(&e))); if let Ok(s) = api.space() { let _ = tx.send(Event::Space(s)); } return }
+            Ok(space) => { let _ = tx.send(Event::Space { base: base.clone(), token: token.clone(), space }); }
+            Err(e) => {
+                log(&format!("cloud: {name}: {e}"));
+                let _ = tx.send(Event::Failed(super::ui::error_text(&e)));
+                if let Ok(space) = api.space() { let _ = tx.send(Event::Space { base, token, space }); }
+                return
+            }
         }
         for wait in [4, 15, 45] {
             std::thread::sleep(Duration::from_secs(wait));
-            if let Ok(s) = api.space() { let _ = tx.send(Event::Space(s)); }
+            if let Ok(space) = api.space() { let _ = tx.send(Event::Space { base: base.clone(), token: token.clone(), space }); }
         }
     });
 }

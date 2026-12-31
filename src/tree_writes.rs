@@ -32,6 +32,16 @@ pub(crate) struct TreeWrites {
     saving: bool,
     epoch: u64,
     after: VecDeque<Later>,
+    in_flight: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+}
+
+struct InFlightGuard(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut done = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.0.1.notify_all();
+    }
 }
 
 struct Written { result: anyhow::Result<()>, entries: Option<Vec<Entry>>, changes: Vec<FileDelta>, writer: Store, warnings: Vec<String> }
@@ -156,9 +166,12 @@ impl Workspace {
         if let TreeWrite::Move(m) = &write && let Some((from, to)) = self.store.crossing(&m.id, m.parent.as_deref()) { return self.save_cross_write(m.clone(), from, to, cx); }
         let Some((key, n, mut writer)) = self.store.tree_writer_at(write.id()) else { self.tree_writes.pending.pop_front(); return self.save_next_tree_write(cx); };
         self.tree_writes.saving = true;
+        let done_signal = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        self.tree_writes.in_flight = Some(done_signal.clone());
         let (epoch, window, place) = (self.tree_writes.epoch, self.window, self.tree_write_place(&write));
         let job = write.clone();
         let task = cx.background_executor().spawn(async move {
+            let _guard = InFlightGuard(done_signal);
             #[cfg(feature = "devtools")]
             if let Some(ms) = std::env::var("FDL_TREE_WRITE_DELAY").ok().and_then(|v| v.parse().ok()) { std::thread::sleep(Duration::from_millis(ms)); }
             let journal = writer.track_file_changes();
@@ -176,6 +189,7 @@ impl Workspace {
                     if w.tree_writes.epoch != epoch { return; }
                     w.tree_writes.pending.pop_front();
                     w.tree_writes.saving = false;
+                    w.tree_writes.in_flight = None;
                     w.tree_write_done(&key, n, write, done, window, cx);
                     w.save_next_tree_write(cx);
                     cx.notify();
@@ -188,10 +202,13 @@ impl Workspace {
         let mut writers = self.store.writers(&[from.clone(), to.clone()]);
         if writers.len() != 2 { self.tree_writes.pending.pop_front(); return self.save_next_tree_write(cx); }
         self.tree_writes.saving = true;
+        let done_signal = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        self.tree_writes.in_flight = Some(done_signal.clone());
         let (epoch, window) = (self.tree_writes.epoch, self.window);
         let (parent, before) = (self.store.real_parent(m.parent.as_deref()).map(str::to_string), self.store.real_parent(m.before.as_deref()).map(str::to_string));
         let id = m.id.clone();
         let task = cx.background_executor().spawn(async move {
+            let _guard = InFlightGuard(done_signal);
             #[cfg(feature = "devtools")]
             if let Some(ms) = std::env::var("FDL_TREE_WRITE_DELAY").ok().and_then(|v| v.parse().ok()) { std::thread::sleep(Duration::from_millis(ms)); }
             let (mut b, mut a) = (writers.pop().unwrap(), writers.pop().unwrap());
@@ -208,6 +225,7 @@ impl Workspace {
                     if w.tree_writes.epoch != epoch { return; }
                     w.tree_writes.pending.pop_front();
                     w.tree_writes.saving = false;
+                    w.tree_writes.in_flight = None;
                     w.cross_write_done(&m, &from, &to, done, cx);
                     w.save_next_tree_write(cx);
                     cx.notify();
@@ -317,9 +335,25 @@ impl Workspace {
 
     pub(crate) fn settle_tree_writes(&mut self, cx: &mut Context<Self>) {
         if !self.tree_writes_pending() { return; }
+        let was_saving = self.tree_writes.saving;
+        if let Some(sig) = self.tree_writes.in_flight.take() {
+            let mut guard = sig.0.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !*guard {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+                let (next, res) = sig.1.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+                guard = next;
+                if res.timed_out() { break; }
+            }
+        }
         self.tree_writes.epoch += 1;
         self.tree_writes.saving = false;
-        for write in std::mem::take(&mut self.tree_writes.pending) {
+        let mut remaining = std::mem::take(&mut self.tree_writes.pending);
+        if was_saving {
+            remaining.pop_front();
+            self.entries.set(self.store.list());
+        }
+        for write in remaining {
             let journal = self.store.track_file_changes();
             if let TreeWrite::Move(m) = &write && let Some((from, to)) = self.store.crossing(&m.id, m.parent.as_deref()) {
                 let moved = crate::tree::Tree::new(&self.entries).subtree(&m.id);

@@ -637,23 +637,22 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let done = write_task.await;
             drop(task_guard);
-            if cancel.load(Ordering::SeqCst) {
-                return;
-            }
             let Some((saved, changes, listed)) = done else {
                 return;
             };
+            let cancelled = cancel.load(Ordering::SeqCst);
             let _ = this.update_in(cx, |w, window, cx| {
-                if cancel.load(Ordering::SeqCst) {
-                    return;
-                }
                 w.take_import(listed, cx);
                 match saved {
                     Ok(id) => {
+                        w.remember_file_changes(changes, tr("剪藏网页", "Clip web page"));
+                        if cancelled {
+                            cx.notify();
+                            return;
+                        }
                         if w.web_clipper.as_ref().is_some_and(|c| c.state.matches_id(clip_id)) {
                             w.web_clipper = None;
                         }
-                        w.remember_file_changes(changes, tr("剪藏网页", "Clip web page"));
                         if let Some(top) = w.entries.iter().find(|e| e.id == id).map(|e| e.top.clone())
                             && !top.is_empty()
                             && w.store.active_space().as_deref() != Some(top.as_str())

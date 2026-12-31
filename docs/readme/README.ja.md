@@ -104,7 +104,7 @@ Excalidraw 互換ホワイトボードをノート内に埋め込むことも、
 - **macOS：** 対応する `.dmg` を開き、**Oh My Notes** を「アプリケーション」へドラッグします（`.zip` にも同じ `.app` を同梱）。
 - **Windows インストーラー（`-setup.exe`）：** ユーザー単位で導入され、`omn.exe` を自動で `PATH` に追加し、アンインストールしてもノートは消しません（SmartScreen が表示された場合は **詳細情報 → 実行**）。
 - **Windows ポータブル版（`-portable.zip`）：** 展開して `oh_my_notes.exe` を実行すると、設定とキャッシュが同じ階層の `data/` に保存されます。
-- **Android（`.apk`）：** 最新の 64 ビット ARM スマートフォン／タブレットには軽量な `android-arm64-v8a.apk`（約 8.7 MB）、32 ビット ARM や `x86_64` 端末・エミュレータには `android-universal.apk`（約 21 MB）をご利用ください。同じ `fdl_core` Rust コアで動作し、縦横自動レイアウト、リッチノート、ホワイトボード、SQLite データベース、WebDAV/S3/Cloudflare 同期、ローカル Zip64 バックアップを備えます。
+- **Android（`.apk`）：** 最新の 64 ビット ARM スマートフォン／タブレットには軽量な `android-arm64-v8a.apk`（約 8.7 MB）、32 ビット ARM や `x86_64` 端末・エミュレータには `android-universal.apk`（約 21 MB）をご利用ください。同じ `fdl_core` Rust コアで動作し、縦横自動レイアウト、立体ポケット風フォルダカード、GPU 加速セグメントコントロール、慣性ドラッグ対応ボトムシート＆エッジスワイプドロワー、LIFO 戻る／Escape スタック、ダーク対応 120 Hz キャンバスホワイトボード、デスクトップ固有メタデータを保持するリッチノート編集、SQLite データベース、WebDAV/S3/Cloudflare 同期、ローカル Zip64 バックアップを備えます。
 
 バイナリと `SHA256SUMS.txt` は [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases) で公開しています。デスクトップ版（macOS `.app`、Windows インストーラー版／ポータブル版）は GitHub Releases からの SHA-256 検証付き**アプリ内セルフアップデート**に対応し、設定（`設定 › このアプリについて` / `設定 › ネットワークとプライバシー`）で**自動アップデート**を切り替えられます。ダウンロード完了後は開いているドキュメントを保存してから手動で**再起動してアップデート**をクリックするまで待機し、自動再起動しません。初回起動時は書類フォルダ内に **Oh My Notes** フォルダとインタラクティブな **Getting started** ガイドを開き、既存ファイルには一切触れません。
 
@@ -158,7 +158,7 @@ claude plugin install oh-my-notes@oh-my-notes
 
 **フットプリント：** macOS `arm64` DMG 約 26 MB · Windows `x64` インストーラー約 27 MB · Android `arm64-v8a` APK 約 8.7 MB · 常駐デーモンなし。
 
-**コアエンジンと検証：** ゼロアロケーション SIMD 検索（1.35 MB 文書で約 0.09–0.11 ms、CJK 26× / ASCII 5× 高速化）、Myers 差分（最大 35× 高速化）、単一ブロックのマーク切替（1,000× 超高速化）、約 1.3 GB/s のローカル Zip64 バックアップ、許可リスト方式の Android WebView XSS/SVG サニタイズとオリジン隔離ライブラリ配信・競合安全な保存／バージョン復元、固定ライブラリ指定時の MCP サンドボックス隔離に加え、**115 件の Z3 形式的不変条件証明**（`formal/z3/verify.sh`）、べき等性＆不具合履歴プロパティテスト、15 の静的衛生ゲート（`python3 scripts/lint.py`）を備えます。
+**コアエンジンと検証：** ゼロアロケーション SIMD 検索（1.35 MB 文書で約 0.09–0.11 ms、CJK 26× / ASCII 5× 高速化）、Myers 差分（最大 35× 高速化）、単一ブロックのマーク切替（1,000× 超高速化）、パス／シンボリックリンク安全隔離と SQLite WAL サイドカー整理を備えた約 1.3 GB/s のローカル Zip64 バックアップ、上限付き XML 深度・表スパン解析、非ブロッキング MCP 標準入力隔離と固定ライブラリ保護、デスクトップの署名済み更新・外部リンク／アプリバンドル保護、厳格な CSP と許可リスト方式の Android WebView XSS/SVG サニタイズ・オリジン隔離配信・競合安全な編集／バージョン復元に加え、**115 件の Z3 形式的不変条件証明**（`formal/z3/verify.sh`）、べき等性＆不具合履歴プロパティテスト、15 の静的衛生ゲート（`python3 scripts/lint.py`）を備えます。
 
 <sub>測定環境：Apple M5 Pro / 48 GiB、macOS 26.5、リリースビルド。決定論的コア割り当て・レイテンシ予算ゲート：`python3 tools/perf/check_core_budget.py`；完全検証スイート：`python3 scripts/check.py --full`。</sub>
 

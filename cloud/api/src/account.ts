@@ -71,7 +71,37 @@ export class Account extends DurableObject<Env> {
   private touch(shas: string[]) {
     if (!shas.length) return;
     const t = Date.now();
-    this.sql.exec("UPDATE objects SET created = ? WHERE created < ? AND sha IN (SELECT value FROM json_each(?))", t, t - DAY, JSON.stringify(shas));
+    this.sql.exec("UPDATE objects SET created = ? WHERE created < ? AND sha IN (SELECT value FROM json_each(?))", t, t - 60_000, JSON.stringify(shas));
+  }
+
+  private markLive(shas: string[]) {
+    if (!shas.length) return;
+    const t = Date.now();
+    const stale = t - 60_000;
+    const gcJob = this.job("gc");
+    const activeEpoch = typeof gcJob?.state?.epoch === "number" ? (gcJob.state.epoch as number) : null;
+    const jsonShas = JSON.stringify(shas);
+    if (activeEpoch !== null) {
+      this.sql.exec(
+        "UPDATE objects SET epoch = ?, created = MAX(created, ?) WHERE (epoch IS NULL OR epoch != ? OR created < ?) AND sha IN (SELECT value FROM json_each(?))",
+        activeEpoch,
+        t,
+        activeEpoch,
+        stale,
+        jsonShas,
+      );
+    } else {
+      this.sql.exec(
+        "UPDATE objects SET epoch = 0 WHERE epoch IS NULL AND sha IN (SELECT value FROM json_each(?))",
+        jsonShas,
+      );
+      this.sql.exec(
+        "UPDATE objects SET created = ? WHERE created < ? AND sha IN (SELECT value FROM json_each(?))",
+        t,
+        stale,
+        jsonShas,
+      );
+    }
   }
 
   missing(shas: string[]): string[] {
@@ -158,6 +188,14 @@ export class Account extends DurableObject<Env> {
     return out;
   }
 
+  getSmallNodes(shas: string[]): Small[] {
+    if (!shas.length) return [];
+    const out: Small[] = [];
+    for (const r of this.sql.exec("SELECT sha, kind, bytes FROM objects WHERE state = 1 AND kind != 'blob' AND bytes IS NOT NULL AND sha IN (SELECT value FROM json_each(?))", JSON.stringify(shas)))
+      out.push({ sha: r.sha as string, kind: r.kind as Kind, bytes: r.bytes as ArrayBuffer });
+    return out;
+  }
+
   kinds(shas: string[]): Record<string, Kind> {
     const out: Record<string, Kind> = {};
     if (!shas.length) return out;
@@ -171,9 +209,9 @@ export class Account extends DurableObject<Env> {
   }
 
   refsOf(sha: string): string[] | null {
-    const r = this.sql.exec("SELECT bytes FROM objects WHERE sha = ? AND state = 1", sha).toArray()[0];
+    const r = this.sql.exec("SELECT kind, CASE WHEN kind = 'blob' THEN NULL ELSE bytes END AS bytes FROM objects WHERE sha = ? AND state = 1", sha).toArray()[0];
     if (!r) return null;
-    if (!r.bytes) return [];
+    if (r.kind === "blob" || !r.bytes) return [];
     const b = new Uint8Array(r.bytes as ArrayBuffer);
     return isSealed(b) ? parseEnvelope(b).refs : [];
   }
@@ -226,7 +264,7 @@ export class Account extends DurableObject<Env> {
       const missing = this.missing([...new Set(need.map(([s]) => s))]);
       if (missing.length) return { ok: false, code: "missing_objects", message: `${missing.length} objects aren't stored`, missing: missing.slice(0, 100) };
       const all = [...new Set([sha, ...need.map(([s]) => s)])];
-      if (all.length) this.sql.exec("UPDATE objects SET epoch = 0 WHERE epoch IS NULL AND sha IN (SELECT value FROM json_each(?))", JSON.stringify(all));
+      this.markLive(all);
       const d = await diff(oldTree, c.tree, fetchTree);
       if (c.parent && user && this.get("history") === null) await this.scheduleGc(user, 10 * 60_000);
       const changes = d.map(([path, , after]) => ({ path, sha: after?.sha ?? null, size: after?.size ?? 0 }));
@@ -262,7 +300,7 @@ export class Account extends DurableObject<Env> {
   private async verifySealed(sha: string, expect: string | null, user?: string): Promise<Verified> {
     const { added, missing, removed } = await introducedRefs(sha, expect, async (s) => this.refsOf(s), true);
     if (missing.length) return { ok: false, code: "missing_objects", message: `${missing.length} objects aren't stored`, missing: missing.slice(0, 100) };
-    if (added.length) this.sql.exec("UPDATE objects SET epoch = 0 WHERE epoch IS NULL AND sha IN (SELECT value FROM json_each(?))", JSON.stringify(added));
+    this.markLive(added);
     const sum = (shas: string[]) => shas.length ? (this.sql.exec("SELECT COALESCE(SUM(size), 0) AS n FROM objects WHERE sha IN (SELECT value FROM json_each(?))", JSON.stringify(shas)).one().n as number) : 0;
     const bytes = sum(added) - sum(removed);
     if (expect && user && this.get("history") === null) await this.scheduleGc(user, 10 * 60_000);
@@ -273,7 +311,7 @@ export class Account extends DurableObject<Env> {
 
   async changesSealed(from: string | null, to: string): Promise<{ objects: Small[]; blobs: string[] }> {
     const { added } = await introducedRefs(to, from, async (s) => this.refsOf(s));
-    const nodes = this.getSmall(added).filter((o) => o.kind !== "blob");
+    const nodes = this.getSmallNodes(added);
     nodes.sort((a, b) => (a.sha === to ? -1 : b.sha === to ? 1 : a.bytes.byteLength - b.bytes.byteLength));
     const objects: Small[] = [];
     let size = 0;

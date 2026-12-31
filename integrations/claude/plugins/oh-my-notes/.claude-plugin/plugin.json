@@ -1,5 +1,5 @@
 {
   "name": "oh-my-notes",
-  "version": "0.0.14",
+  "version": "0.0.15",
   "description": "Oh My Notes local-first MCP server (omn mcp): read, search, and edit notes, databases, and boards with the omn and omn_run tools."
 }

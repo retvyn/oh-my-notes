@@ -155,7 +155,7 @@ export async function revokeSessions(env: Env, user: string, id: string | null, 
 
 export async function revokeDevice(env: Env, user: string, device: string, current: string | null = null): Promise<Revoked> {
   if (!/^[A-Za-z0-9-]{8,80}$/.test(device)) fail("bad_request", "device: its id on the device list");
-  const which = " AND device_id != '' AND (device_id = ? OR device_id LIKE ? || '-%' OR ? LIKE device_id || '-%')";
+  const which = " AND device_id != '' AND (device_id = ? OR device_id LIKE ? || '-%' ESCAPE '\\' OR ? LIKE REPLACE(REPLACE(REPLACE(device_id, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '-%' ESCAPE '\\')";
   const rows = (await env.DB.prepare(`SELECT token_hash FROM sessions WHERE user_id = ? AND revoked_at IS NULL${which}`).bind(user, device, device, device).all<{ token_hash: string }>()).results;
   if (current !== null && rows.some((r) => r.token_hash === current)) fail("bad_request", "that is this device");
   if (!rows.length) return { revoked: 0, current: false };
@@ -201,13 +201,14 @@ export async function exportsOf(env: Env, user: string): Promise<Export[]> {
   return rows.results.map((r) => exportBody(r));
 }
 
-export async function exportStatus(env: Env, user: string, id: string): Promise<Export> {
+export async function exportStatus(env: Env, user: string, id: string, publicBase?: string): Promise<Export> {
   const r = await env.DB.prepare("SELECT * FROM exports WHERE id = ? AND user_id = ?").bind(id, user).first<any>();
   if (!r) fail("not_found", "no such export");
   if (r.status !== "ready" || r.expires_at < now()) return exportBody(r);
   const token = newId("") + newId("");
   await env.DB.prepare("UPDATE exports SET token_hash = ? WHERE id = ? AND user_id = ?").bind(await sha256hex(token), id, user).run();
-  return exportBody(r, `${env.PUBLIC_API.replace(/\/$/, "")}/v1/exports/${id}/${token}`);
+  const origin = (publicBase || env.PUBLIC_API).replace(/\/$/, "");
+  return exportBody(r, `${origin}/v1/exports/${id}/${token}`);
 }
 
 export async function downloadExport(env: Env, ctx: ExecutionContext, id: string, token: string, day: string | null = null, zone: string | null = null): Promise<Response> {

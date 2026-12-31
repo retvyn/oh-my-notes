@@ -119,6 +119,7 @@ pub struct BridgeState {
 }
 
 static ASYNC_OP_BUSY: AtomicBool = AtomicBool::new(false);
+static RESTORE_BUSY: AtomicBool = AtomicBool::new(false);
 
 struct AsyncOpGuard;
 
@@ -135,6 +136,55 @@ impl Drop for AsyncOpGuard {
     fn drop(&mut self) {
         ASYNC_OP_BUSY.store(false, Ordering::Release);
     }
+}
+
+struct RestoreBusyGuard;
+
+impl RestoreBusyGuard {
+    fn acquire() -> Self {
+        RESTORE_BUSY.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for RestoreBusyGuard {
+    fn drop(&mut self) {
+        RESTORE_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn is_mutating_method(method: &str) -> bool {
+    !matches!(
+        method,
+        "listEntries"
+            | "listTrash"
+            | "loadRichDocument"
+            | "searchDocuments"
+            | "exportMarkdown"
+            | "listVersions"
+            | "getVersionDiff"
+            | "loadBoard"
+            | "loadDatabase"
+            | "renderMermaid"
+            | "getLibraryInfo"
+            | "getCoreSettings"
+            | "syncGetOverview"
+            | "syncExportBundle"
+            | "backupList"
+    )
+}
+
+fn folder_child_counts(all: &[Entry]) -> HashMap<&str, usize> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for e in all {
+        if !e.meta.local()
+            && !e.meta.attachment()
+            && let Some(pid) = e.meta.parent.as_deref()
+        {
+            *counts.entry(pid).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 pub(crate) fn is_crypto_locked(store: &Store, id: &str) -> bool {
@@ -441,11 +491,18 @@ impl BridgeState {
         })
     }
 
-    pub fn reload_store(&mut self) -> BridgeResult<()> {
+    pub fn reload_store(&mut self, preserve_baselines: bool) -> BridgeResult<()> {
         let Some(lib) = self.library_dir.clone() else {
             return Ok(());
         };
         let store = Store::open_library(lib).map_err(BridgeError::from_anyhow)?;
+        if preserve_baselines {
+            if let Some(prev) = self.store.as_ref() {
+                store.carry_baselines_from(prev);
+            }
+        } else {
+            self.req_cache.clear();
+        }
         self.store = Some(store);
         Ok(())
     }
@@ -896,8 +953,8 @@ impl BridgeState {
             .map_err(BridgeError::from_anyhow)?;
         let all = store.list();
         let entry = Self::find_entry(&all, &id)?;
-        let empty = HashMap::new();
-        Ok(entry_dto(store, entry, &empty))
+        let counts = folder_child_counts(&all);
+        Ok(entry_dto(store, entry, &counts))
     }
 
     pub fn rename_entry(&mut self, id: &str, new_title: &str) -> BridgeResult<EntryDto> {
@@ -915,8 +972,8 @@ impl BridgeState {
         store.rename(id, clean).map_err(BridgeError::from_anyhow)?;
         let all = store.list();
         let entry = Self::find_entry(&all, id)?;
-        let empty = HashMap::new();
-        Ok(entry_dto(store, entry, &empty))
+        let counts = folder_child_counts(&all);
+        Ok(entry_dto(store, entry, &counts))
     }
 
     pub fn set_pinned(&mut self, id: &str, pinned: bool) -> BridgeResult<EntryDto> {
@@ -929,8 +986,8 @@ impl BridgeState {
             .map_err(BridgeError::from_anyhow)?;
         let all = store.list();
         let entry = Self::find_entry(&all, id)?;
-        let empty = HashMap::new();
-        Ok(entry_dto(store, entry, &empty))
+        let counts = folder_child_counts(&all);
+        Ok(entry_dto(store, entry, &counts))
     }
 
     pub fn duplicate_entry(&mut self, id: &str, new_title: Option<&str>) -> BridgeResult<EntryDto> {
@@ -953,8 +1010,8 @@ impl BridgeState {
             .map_err(BridgeError::from_anyhow)?;
         let all = store.list();
         let entry = Self::find_entry(&all, &new_id)?;
-        let empty = HashMap::new();
-        Ok(entry_dto(store, entry, &empty))
+        let counts = folder_child_counts(&all);
+        Ok(entry_dto(store, entry, &counts))
     }
 
     pub fn trash_entry(&mut self, id: &str) -> BridgeResult<TrashOpResult> {
@@ -1104,9 +1161,12 @@ impl BridgeState {
         if is_crypto_locked(store, id) {
             return Err(BridgeError::new("locked", "Encrypted document is locked"));
         }
-        store
+        let restored = store
             .restore_version(id, name)
             .map_err(BridgeError::from_anyhow)?;
+        if store.kind(id) != DocKind::Table {
+            store.save(id, &restored).map_err(BridgeError::from_anyhow)?;
+        }
         self.load_rich_document(id)
     }
 
@@ -1252,6 +1312,9 @@ impl BridgeState {
     }
 
     pub fn dispatch(&mut self, method: &str, args: &serde_json::Value) -> String {
+        if RESTORE_BUSY.load(Ordering::Acquire) && is_mutating_method(method) {
+            return error_json("busy", "A backup restore is currently in progress");
+        }
         let req_id = args
             .get("_reqId")
             .and_then(|v| v.as_str())
@@ -1417,7 +1480,7 @@ impl BridgeState {
             "syncGetOverview" => {
                 let res = self
                     .paths()
-                    .map(|(lib, app)| sync_settings::sync_get_overview(&lib, &app));
+                    .and_then(|(lib, app)| sync_settings::sync_get_overview(&lib, &app));
                 to_json(res)
             }
             "syncSaveProfile" => {
@@ -1560,6 +1623,12 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
                     if is_crypto_locked(store, &id) {
                         return Err(BridgeError::new("locked", "Encrypted document is locked"));
                     }
+                    if store.kind(&id) == DocKind::Table {
+                        return Err(BridgeError::new(
+                            "invalid_arg",
+                            "Binary database versions cannot be text-diffed",
+                        ));
+                    }
                     let doc_rel = store
                         .file_path(&id)
                         .and_then(|p| p.strip_prefix(&lib).ok().map(|r| r.to_string_lossy().replace('\\', "/")))
@@ -1602,8 +1671,11 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
             let id = s("id").unwrap_or_default().to_string();
             let name = s("name").unwrap_or_default().to_string();
             let remote_id = name.strip_prefix(sync_settings::STORAGE_VERSION_PREFIX)?.to_string();
+            if RESTORE_BUSY.load(Ordering::Acquire) {
+                return Some(error_json("busy", "A backup restore is currently in progress"));
+            }
             let res = (|| -> BridgeResult<RichDocumentDto> {
-                let (lib, app, doc_rel) = {
+                let (lib, app, doc_rel, doc_kind) = {
                     let mut state = lock_state();
                     let (lib, app) = state.paths()?;
                     let store = state.store_mut()?;
@@ -1621,7 +1693,8 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
                         .and_then(|p| p.strip_prefix(&lib).ok().map(|r| r.to_string_lossy().replace('\\', "/")))
                         .or_else(|| store.list().into_iter().find(|e| e.id == id).map(|e| e.meta.rel))
                         .unwrap_or_default();
-                    (lib, app, doc_rel)
+                    let doc_kind = store.kind(&id);
+                    (lib, app, doc_rel, doc_kind)
                 };
                 let bytes =
                     sync_settings::fetch_remote_version_bytes(&lib, &app, &id, &doc_rel, &remote_id)?;
@@ -1631,9 +1704,45 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
                         "Encrypted remote version cannot be restored directly",
                     ));
                 }
-                let kind = fdl_core::merge_file::Kind::of_name(&doc_rel);
-                let mut doc = fdl_core::merge_file::parse_doc(&bytes, kind)
-                    .ok_or_else(|| BridgeError::new("invalid_arg", "Could not parse remote version"))?;
+                if doc_kind == DocKind::Table {
+                    if !bytes.starts_with(b"SQLite format 3\0") {
+                        return Err(BridgeError::new("invalid_arg", "Remote version is not a valid SQLite database"));
+                    }
+                    let mut state = lock_state();
+                    let store = state.store_mut()?;
+                    if !store.has(&id) {
+                        return Err(BridgeError::new("not_found", format!("Document {id} not found")));
+                    }
+                    if store.is_locked(&id) || is_crypto_locked(store, &id) {
+                        return Err(BridgeError::new("locked", "Document is locked"));
+                    }
+                    let target = store
+                        .file_path(&id)
+                        .ok_or_else(|| BridgeError::new("not_found", format!("Database {id} file not found")))?;
+                    let _ = store.save_version_now(&id);
+                    let tmp = target.with_extension(format!("sqlite.restore.tmp.{}", std::process::id()));
+                    std::fs::write(&tmp, &bytes)
+                        .map_err(|e| BridgeError::new("io_error", format!("Write restored database: {e}")))?;
+                    if let Err(e) = std::fs::rename(&tmp, &target) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(BridgeError::new("io_error", format!("Commit restored database: {e}")));
+                    }
+                    fdl_core::local_backup::remove_sqlite_sidecars(&target);
+                    return state.load_rich_document(&id);
+                }
+                let mut doc = if doc_kind == DocKind::Board {
+                    let text = String::from_utf8(bytes)
+                        .map_err(|e| BridgeError::new("invalid_arg", format!("Invalid UTF-8 board version: {e}")))?;
+                    let board = fdl_core::whiteboard::Board::from_file(&text)
+                        .ok()
+                        .or_else(|| fdl_core::whiteboard::Board::from_scene(&text, fdl_core::whiteboard::DEFAULT_HEIGHT))
+                        .ok_or_else(|| BridgeError::new("invalid_arg", "Could not parse remote board version"))?;
+                    fdl_core::whiteboard::file_doc(board, "")
+                } else {
+                    let kind = fdl_core::merge_file::Kind::of_name(&doc_rel);
+                    fdl_core::merge_file::parse_doc(&bytes, kind)
+                        .ok_or_else(|| BridgeError::new("invalid_arg", "Could not parse remote version"))?
+                };
                 let mut state = lock_state();
                 let store = state.store_mut()?;
                 if !store.has(&id) {
@@ -1671,7 +1780,7 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
                 let r = sync_settings::sync_run_now(&lib, &app, only, override_protect)?;
                 if r.local_mutated {
                     let mut state = lock_state();
-                    let _ = state.reload_store();
+                    let _ = state.reload_store(true);
                 }
                 Ok(r)
             });
@@ -1706,7 +1815,7 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
                 let r = sync_settings::cloud_sync_now(&lib, &app)?;
                 if r.local_mutated {
                     let mut state = lock_state();
-                    let _ = state.reload_store();
+                    let _ = state.reload_store(true);
                 }
                 Ok(r)
             });
@@ -1734,11 +1843,12 @@ fn dispatch_unlocked(method: &str, args: &serde_json::Value) -> Option<String> {
                     "Another sync or backup operation is already in progress",
                 ));
             };
+            let _restore_guard = RestoreBusyGuard::acquire();
             let file_name = s("fileName").unwrap_or_default().to_string();
             let res = get_paths().and_then(|(lib, app)| {
                 let r = sync_settings::backup_restore(&lib, &app, &file_name)?;
                 let mut state = lock_state();
-                let _ = state.reload_store();
+                let _ = state.reload_store(false);
                 Ok(r)
             });
             Some(to_json(res))
@@ -2562,5 +2672,109 @@ mod tests {
             b.get_version_diff(&created.id, "v1").unwrap_err().code,
             "locked"
         );
+    }
+
+    #[test]
+    fn restore_version_persists_content_and_save_board_rejects_non_board() {
+        let env = TempEnv::new("restore-and-board-guard");
+        let mut b = BridgeState::default();
+        b.init_library(&env.lib_dir(), &env.app_dir(), "Tablet", false, false)
+            .unwrap();
+
+        let created = b
+            .create_rich_document("Note A", None, false, Some("Original body text"), None, None)
+            .unwrap();
+        let vers = b.save_version_now(&created.id, Some("v1")).unwrap();
+        assert!(!vers.is_empty());
+
+        let mut edited_blocks = created.blocks.clone();
+        edited_blocks[0].runs = vec![RichRunDto {
+            text: "Mutated body text".to_string(),
+            marks: RichMarksDto::default(),
+        }];
+        let _ = b
+            .save_rich_document(SaveRichDocumentInput {
+                id: created.id.clone(),
+                title: "Note A".to_string(),
+                icon: None,
+                cover: None,
+                blocks: edited_blocks,
+            })
+            .unwrap();
+
+        let restored = b.restore_version(&created.id, &vers[0].name).unwrap();
+        let restored_text: String = restored
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.runs.iter().map(|r| r.text.as_str()))
+            .collect();
+        assert!(restored_text.contains("Original body text"));
+
+        let reloaded = b.load_rich_document(&created.id).unwrap();
+        let reloaded_text: String = reloaded
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.runs.iter().map(|r| r.text.as_str()))
+            .collect();
+        assert!(reloaded_text.contains("Original body text"));
+
+        let bad_board = b.save_board(&created.id, "Wrong Kind", "{\"elements\":[]}");
+        assert_eq!(bad_board.unwrap_err().code, "invalid_arg");
+    }
+
+    #[test]
+    fn rich_save_preserves_desktop_only_block_metadata() {
+        let env = TempEnv::new("desktop-meta-preserve");
+        let mut b = BridgeState::default();
+        b.init_library(&env.lib_dir(), &env.app_dir(), "Tablet", false, false)
+            .unwrap();
+
+        let mut tr = fdl_core::table::TableRef::new("tasks.sqlite");
+        tr.table = Some("Sprint".to_string());
+        tr.view = Some("Kanban".to_string());
+        tr.height = 420.;
+        let doc = Document {
+            title: RichText::plain("Desktop Note"),
+            blocks: vec![
+                Block::new(BlockKind::DataTable(tr), RichText::default()),
+                Block::new(
+                    BlockKind::File(fdl_core::model::FileBlock {
+                        src_kind: "src".to_string(),
+                        src: ".assets/spec.pdf".to_string(),
+                        name: "spec.pdf".to_string(),
+                        view: fdl_core::model::FileView::Preview,
+                    }),
+                    RichText::default(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let id = b.store_mut().unwrap().create_from_in(&doc, None).unwrap();
+        let dto = b.load_rich_document(&id).unwrap();
+        let _ = b
+            .save_rich_document(SaveRichDocumentInput {
+                id: id.clone(),
+                title: dto.title.clone(),
+                icon: dto.icon.clone(),
+                cover: dto.cover.clone(),
+                blocks: dto.blocks.clone(),
+            })
+            .unwrap();
+
+        let disk_doc = b.store().unwrap().load(&id).unwrap();
+        match &disk_doc.blocks[0].kind {
+            BlockKind::DataTable(saved_tr) => {
+                assert_eq!(saved_tr.table.as_deref(), Some("Sprint"));
+                assert_eq!(saved_tr.view.as_deref(), Some("Kanban"));
+                assert!((saved_tr.height - 420.).abs() < 1.0);
+            }
+            other => panic!("expected DataTable, got {other:?}"),
+        }
+        match &disk_doc.blocks[1].kind {
+            BlockKind::File(saved_fb) => {
+                assert_eq!(saved_fb.view, fdl_core::model::FileView::Preview);
+            }
+            other => panic!("expected File, got {other:?}"),
+        }
     }
 }

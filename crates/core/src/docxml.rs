@@ -52,6 +52,10 @@ fn validate_attrs(e: &BytesStart<'_>) -> Result<()> {
     Ok(())
 }
 
+const MAX_XML_DEPTH: usize = 128;
+const MAX_TABLE_SPAN: usize = 256;
+const MAX_TABLE_COLS: usize = 512;
+
 fn parse_dom<'a>(xml: &'a str) -> Result<Vec<Node<'a>>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -60,6 +64,9 @@ fn parse_dom<'a>(xml: &'a str) -> Result<Vec<Node<'a>>> {
     loop {
         match reader.read_event()? {
             Event::Start(e) => {
+                if stack.len() > MAX_XML_DEPTH {
+                    return Err(anyhow!("xml nesting depth exceeds limit ({MAX_XML_DEPTH})"));
+                }
                 validate_attrs(&e)?;
                 stack.push(Element { start: e, children: Vec::new() });
             }
@@ -753,9 +760,10 @@ fn parse_table(e: &Element<'_>) -> Table {
             for col in &c.children {
                 if let Node::El(col) = col {
                     let w = col.attr("width").and_then(|v| v.trim_end_matches("px").parse().ok()).unwrap_or(100.0);
-                    let span: usize = col.attr("span").and_then(|v| v.parse().ok()).unwrap_or(1);
+                    let span: usize = col.attr("span").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, MAX_TABLE_SPAN);
                     let nw = col.attr("wrap").as_deref() == Some("false");
-                    for _ in 0..span.max(1) {
+                    let remaining = MAX_TABLE_COLS.saturating_sub(col_widths.len());
+                    for _ in 0..span.min(remaining) {
                         col_widths.push(w);
                         nowrap.push(nw);
                     }
@@ -783,6 +791,9 @@ fn parse_table(e: &Element<'_>) -> Table {
                 while taken[r].get(c).copied().unwrap_or(false) {
                     c += 1;
                 }
+                if c >= MAX_TABLE_COLS {
+                    continue;
+                }
                 let is_th = td.name() == "th";
                 if c == 0 {
                     first_th = Some(is_th);
@@ -791,7 +802,12 @@ fn parse_table(e: &Element<'_>) -> Table {
                 all_th &= is_th;
                 any = true;
                 cells += 1;
-                let colspan: usize = td.attr("colspan").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+                let colspan: usize = td
+                    .attr("colspan")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1)
+                    .clamp(1, MAX_TABLE_SPAN)
+                    .min(MAX_TABLE_COLS - c);
                 let rowspan: usize = td.attr("rowspan").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, trs.len() - r);
                 for rr in r..r + rowspan {
                     if rows.len() <= rr {
@@ -2483,6 +2499,28 @@ mod tests {
         assert_eq!(doc6.blocks.len(), 2);
         assert_eq!(doc6.blocks[0].as_image_row().unwrap().items.len(), 5);
         assert!(matches!(&doc6.blocks[1].kind, BlockKind::Image { src, .. } if src == "6.png"));
+    }
+
+    #[test]
+    fn parse_caps_extreme_xml_depth_and_table_spans() {
+        let mut deep = String::from("<title>Deep</title>\n");
+        for _ in 0..200 {
+            deep.push_str("<quote>");
+        }
+        deep.push_str("<p>leaf</p>");
+        for _ in 0..200 {
+            deep.push_str("</quote>");
+        }
+        assert!(parse(&deep).is_err());
+
+        let bomb = "<title>Bomb</title>\n<table><colgroup><col span=\"999999999\" width=\"100\"/></colgroup><tr><td colspan=\"999999\"><p>a</p></td></tr></table>\n";
+        let doc = parse(bomb).unwrap();
+        if let BlockKind::Table(t) = &doc.blocks[0].kind {
+            assert!(t.col_widths.len() <= MAX_TABLE_COLS);
+            assert!((t.rows[0][0].colspan as usize) <= MAX_TABLE_SPAN);
+        } else {
+            panic!("expected table block");
+        }
     }
 
     #[test]

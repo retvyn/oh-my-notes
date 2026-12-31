@@ -351,7 +351,7 @@ fn resolve_images(blocks: &mut [Block], base: &Path) {
 }
 
 pub fn markdown_document(path: &Path, assets: &Path) -> std::io::Result<Document> {
-    let bytes = fdl_core::vfs::read(path)?;
+    let bytes = crate::store::read_bounded(path, IMPORT_FILE_LIMIT).map_err(std::io::Error::other)?;
     let text = String::from_utf8_lossy(&bytes);
     let text = text.trim_start_matches('\u{feff}');
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().trim().to_string();
@@ -393,10 +393,10 @@ impl Workspace {
         cx.notify();
         let Some(doc) = self.doc_of(&id, cx) else { return };
         let subs = self.sub_page_titles(&id);
+        let dir = self.store.top_of(&id).and_then(|k| self.store.top_path(&k)).unwrap_or_else(crate::store::Store::active_dir);
         let path = save_path(&format!("{}.md", file_name(&doc)), cx);
         cx.spawn_in(window, async move |this, cx| {
             let Some(path) = path.await else { return };
-            let dir = crate::store::Store::active_dir();
             let written = cx.background_executor().spawn(async move {
                 crate::markdown::export_to(&doc, &path, &subs, all, &dir)
             }).await;
@@ -419,6 +419,7 @@ impl Workspace {
         cx.notify();
         let Some(doc) = self.doc_of(id, cx) else { return };
         let subs = self.sub_page_titles(id);
+        let dir = self.store.top_of(id).and_then(|k| self.store.top_path(&k)).unwrap_or_else(crate::store::Store::active_dir);
         let name = file_name(&doc);
         let path = save_path(&format!("{name}.pdf"), cx);
         let view = printing::parent_of(window);
@@ -436,10 +437,22 @@ impl Workspace {
             }
             let _ = this.update(cx, |w, cx| w.show_toast_kind(ToastKind::Info, crate::settings::text("正在导出文档"), cx));
             let style = crate::themes::active();
-            let html = crate::html::print_html(&doc, &crate::html::Options { sub_pages: &subs, style }, cx).await;
-            let _ = fdl_core::vfs::remove_file(&path);
-            let res = printing::run(html, name, Job::Pdf(path.clone()), view, cx).await;
-            let ok = matches!(res, Ok(true)) && path.fs_is_file();
+            let html = crate::html::print_html(&doc, &crate::html::Options { sub_pages: &subs, style, library: Some(&dir) }, cx).await;
+            let tmp_pdf = path.with_extension(format!("pdf.tmp-{}", fdl_core::vfs::process_id()));
+            let _ = fdl_core::vfs::remove_file(&tmp_pdf);
+            let res = printing::run(html, name, Job::Pdf(tmp_pdf.clone()), view, cx).await;
+            let ok = if matches!(res, Ok(true)) && tmp_pdf.fs_is_file() {
+                if let Err(e) = fdl_core::vfs::rename(&tmp_pdf, &path) {
+                    let _ = fdl_core::vfs::remove_file(&tmp_pdf);
+                    log::warn!("pdf export rename failed: {e}");
+                    false
+                } else {
+                    true
+                }
+            } else {
+                let _ = fdl_core::vfs::remove_file(&tmp_pdf);
+                false
+            };
             let err = match res { Err(e) => e, _ => crate::settings::text("导出失败，请重试").into() };
             let _ = this.update(cx, |w, cx| {
                 if ok {
@@ -460,12 +473,13 @@ impl Workspace {
         }
         let Some(doc) = self.doc_of(id, cx) else { return };
         let subs = self.sub_page_titles(id);
+        let dir = self.store.top_of(id).and_then(|k| self.store.top_path(&k)).unwrap_or_else(crate::store::Store::active_dir);
         let name = file_name(&doc);
         let style = crate::themes::active();
         let view = printing::parent_of(window);
         self.show_toast_kind(ToastKind::Info, crate::settings::text("文档打印中"), cx);
         cx.spawn_in(window, async move |this, cx| {
-            let html = crate::html::print_html(&doc, &crate::html::Options { sub_pages: &subs, style }, cx).await;
+            let html = crate::html::print_html(&doc, &crate::html::Options { sub_pages: &subs, style, library: Some(&dir) }, cx).await;
             let res = printing::run(html, name, Job::Print, view, cx).await;
             let _ = this.update(cx, |w, cx| match res {
                 Ok(_) => w.dismiss_progress(crate::settings::text("文档打印中"), cx),
@@ -977,7 +991,7 @@ impl Workspace {
         let image = crate::docxml::parse(&format!("<img href=\"{}\"/>", outside.display())).unwrap();
         assert!(image.blocks.iter().any(|b| matches!(b.kind, BlockKind::Image { .. })));
         doc.blocks.extend(image.blocks);
-        let html = crate::html::to_html(&doc, &crate::html::Options { sub_pages: &[], style: crate::themes::active() });
+        let html = crate::html::to_html(&doc, &crate::html::Options { sub_pages: &[], style: crate::themes::active(), library: Some(&root) });
         assert!(!html.contains("PRIVATE-MUST-NOT-EXPORT"));
         assert!(!html.contains("UFJJVkFURS1NVVNULU5PVC1FWFBPUlQ="));
         assert!(!html.contains(&*outside.to_string_lossy()));

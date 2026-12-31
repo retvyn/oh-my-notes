@@ -63,12 +63,14 @@ impl Workspace {
                 self.search.update(cx, |s, cx| s.set_text("", cx));
                 self.open(&id, window, cx);
                 if let Some(ed) = &self.editor { { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); } }
+                self.set_pref(|p| p.last_new = if markdown { "markdown" } else { "doc" }.into(), cx);
             }
             Err(e) => if !self.handle_lock_error(&e, parent.as_deref().unwrap_or(""), false, cx) && !self.handle_crypto_error(&e, cx) {
-                self.status = crate::app::SaveStatus::Failed(crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string())));
+                let msg = crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string()));
+                self.status = crate::app::SaveStatus::Failed(msg.clone());
+                self.show_toast_kind(crate::ui::ToastKind::Error, &msg, cx);
             },
         }
-        self.set_pref(|p| p.last_new = if markdown { "markdown" } else { "doc" }.into(), cx);
         self.remember_files(file_before, crate::settings::tr(if markdown { "新建 Markdown" } else { "新建文档" }, if markdown { "New Markdown" } else { "New document" }));
         cx.notify();
     }
@@ -89,7 +91,9 @@ impl Workspace {
                 self.open(&id, window, cx);
             }
             Err(e) => if !self.handle_lock_error(&e, parent.as_deref().unwrap_or(""), false, cx) && !self.handle_crypto_error(&e, cx) {
-                self.status = crate::app::SaveStatus::Failed(crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string())));
+                let msg = crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string()));
+                self.status = crate::app::SaveStatus::Failed(msg.clone());
+                self.show_toast_kind(crate::ui::ToastKind::Error, &msg, cx);
             },
         }
         self.remember_files(file_before, tr("新建画板", "New board"));
@@ -112,7 +116,9 @@ impl Workspace {
                 self.open(&id, window, cx);
             }
             Err(e) => if !self.handle_lock_error(&e, parent.as_deref().unwrap_or(""), false, cx) && !self.handle_crypto_error(&e, cx) {
-                self.status = crate::app::SaveStatus::Failed(crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string())));
+                let msg = crate::localized_format!("新建失败：{}", "Could not create document: {}", crate::settings::diagnostic(&e.to_string()));
+                self.status = crate::app::SaveStatus::Failed(msg.clone());
+                self.show_toast_kind(crate::ui::ToastKind::Error, &msg, cx);
             },
         }
         self.remember_files(file_before, tr("新建数据库", "New database"));

@@ -34,7 +34,8 @@ export function jobTables(sql: SqlStorage) {
 
 export async function migrating(env: Env, user: string): Promise<boolean> {
   return !!(await env.DB.prepare(`SELECT 1 FROM libraries l WHERE l.user_id = ? AND l.deleted_at IS NULL AND l.enc = 'none'
-      AND EXISTS (SELECT 1 FROM library_keys k WHERE k.library_id = l.id AND k.created_at > ?)`).bind(user, Date.now() - 7 * DAY).first());
+      AND EXISTS (SELECT 1 FROM library_keys k WHERE k.library_id = l.id)
+      AND NOT EXISTS (SELECT 1 FROM library_keys k WHERE k.library_id = l.id AND k.created_at <= ?)`).bind(user, Date.now() - 7 * DAY).first());
 }
 
 async function gc(a: Account, user: string, s: any): Promise<Step> {
@@ -306,7 +307,7 @@ async function exportStep(a: Account, user: string, s: any): Promise<Step> {
         for (const it of items) {
           const o = old.get(it.name);
           if (o && o.kind === it.kind && o.sha === it.sha && o.chunks === it.chunks) continue;
-          const path = `${r.prefix}/${it.name}`;
+          const path = `${r.prefix}/${component(it.name)}`;
           if (it.kind === "dir") todo(o?.kind === "dir" ? o.sha : null, it.sha, path, r.hist as number, r.time as number);
           else if (r.hist && !a.sql.exec("SELECT 1 FROM objects WHERE sha = ? AND state = 1", it.chunks ?? it.sha).toArray().length) continue;
           else a.sql.exec("INSERT INTO ex_files (path, sha, size, chunks, time) VALUES (?, ?, ?, ?, ?)",
@@ -382,13 +383,7 @@ async function exportStep(a: Account, user: string, s: any): Promise<Step> {
 }
 
 async function readRange(a: Account, user: string, f: { sha: string; size: number; chunks: string | null }, off: number, want: number): Promise<Uint8Array> {
-  let key = blobKey(user, f.sha), at = off, len = want;
-  const held = f.chunks ? null : a.small(f.sha, "blob");
-  if (held) {
-    const data = held.subarray(off, off + want);
-    if (!data.length) throw new ExportFailed(`${f.sha} is shorter than its tree says`);
-    return data;
-  }
+  let sha = f.sha, at = off, len = want;
   if (f.chunks) {
     const b = a.small(f.chunks, "chunks");
     if (!b) throw new ExportFailed(`chunk list ${f.chunks} isn't stored`);
@@ -396,8 +391,15 @@ async function readRange(a: Account, user: string, f: { sha: string; size: numbe
     if (i >= c.chunks.length) throw new ExportFailed(`chunk list ${f.chunks} is short`);
     at = off - i * cs;
     len = Math.min(want, (i === c.chunks.length - 1 ? f.size - i * cs : cs) - at);
-    key = blobKey(user, c.chunks[i]);
+    sha = c.chunks[i];
   }
+  const held = a.small(sha, "blob");
+  if (held) {
+    const data = held.subarray(at, at + len);
+    if (!data.length) throw new ExportFailed(`${sha} is shorter than its tree says`);
+    return data;
+  }
+  const key = blobKey(user, sha);
   const o = await a.x.OBJECTS.get(key, { range: { offset: at, length: len } });
   if (!o) throw new ExportFailed(`${key} isn't stored`);
   const data = new Uint8Array(await o.arrayBuffer());
@@ -409,6 +411,7 @@ async function dropLibrary(a: Account, user: string, id: string): Promise<boolea
   const env = a.x;
   await env.LIBRARY.get(env.LIBRARY.idFromName(id)).purge(user);
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM file_versions WHERE library_id = ?").bind(id),
     env.DB.prepare("DELETE FROM library_keys WHERE library_id = ?").bind(id),
     env.DB.prepare("DELETE FROM libraries WHERE id = ? AND user_id = ?").bind(id, user),
   ]);
@@ -458,6 +461,7 @@ async function purge(a: Account, user: string, s: any): Promise<Step> {
     case "rows": {
       const t = Date.now();
       await env.DB.batch([
+        env.DB.prepare("DELETE FROM file_versions WHERE library_id IN (SELECT id FROM libraries WHERE user_id = ?)").bind(user),
         env.DB.prepare("DELETE FROM library_keys WHERE library_id IN (SELECT id FROM libraries WHERE user_id = ?)").bind(user),
         env.DB.prepare("DELETE FROM key_boxes WHERE user_id = ?").bind(user),
         env.DB.prepare("DELETE FROM key_log WHERE user_id = ?").bind(user),

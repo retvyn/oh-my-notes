@@ -68,6 +68,8 @@ class SafePathUtilsTest {
     fun restrictsWebViewNavigationToBundledWebOriginOnly() {
         assertTrue(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/web/index.html"))
         assertTrue(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/web/"))
+        assertTrue(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/web"))
+        assertFalse(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/web/some-relative-link"))
         assertFalse(SafePathUtils.isAllowedWebViewNavigation("http", "appassets.androidplatform.net", "/web/index.html"))
         assertFalse(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/library/.assets/payload.html"))
         assertFalse(SafePathUtils.isAllowedWebViewNavigation("https", "appassets.androidplatform.net", "/web/../library/payload.html"))

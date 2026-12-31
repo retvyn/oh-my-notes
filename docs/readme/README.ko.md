@@ -104,7 +104,7 @@ Excalidraw 호환 화이트보드를 노트에 삽입하거나 excalidraw.com과
 - **macOS:** 해당하는 `.dmg`를 열어 **Oh My Notes**를 응용 프로그램 폴더로 끌어다 놓으세요(`.zip`에도 같은 `.app`이 들어 있습니다).
 - **Windows 설치 프로그램(`-setup.exe`):** 사용자 단위로 설치되고 `omn.exe`를 `PATH`에 추가하며, 제거해도 노트는 삭제되지 않습니다(SmartScreen이 뜨면 **추가 정보 → 실행** 클릭).
 - **Windows 포터블(`-portable.zip`):** 압축을 풀어 `oh_my_notes.exe`를 실행하면 설정과 캐시가 실행 파일 옆 `data/`에 저장됩니다.
-- **Android(`.apk`):** 최신 64비트 ARM 스마트폰·태블릿에는 경량 `android-arm64-v8a.apk`(약 8.7 MB)를, 32비트 ARM이나 `x86_64` 기기·에뮬레이터에는 `android-universal.apk`(약 21 MB)를 설치하세요. 동일한 `fdl_core` Rust 엔진으로 동작하며 자동 가로/세로 반응형 레이아웃, 리치 문서, 화이트보드, SQLite 데이터베이스, WebDAV/S3/Cloudflare 동기화 및 로컬 Zip64 백업을 지원합니다.
+- **Android(`.apk`):** 최신 64비트 ARM 스마트폰·태블릿에는 경량 `android-arm64-v8a.apk`(약 8.7 MB)를, 32비트 ARM이나 `x86_64` 기기·에뮬레이터에는 `android-universal.apk`(약 21 MB)를 설치하세요. 동일한 `fdl_core` Rust 엔진으로 동작하며 자동 가로/세로 반응형 레이아웃, 입체 포켓 폴더 카드, GPU 가속 세그먼트 컨트롤, 관성 드래그 바텀 시트 및 엣지 스와이프 서랍, LIFO 뒤로가기/Escape 스택, 다크 모드 대응 120 Hz 캔버스 화이트보드, 데스크톱 메타데이터를 보존하는 리치 문서 편집, SQLite 데이터베이스, WebDAV/S3/Cloudflare 동기화 및 로컬 Zip64 백업을 지원합니다.
 
 바이너리와 `SHA256SUMS.txt`는 [GitHub Releases](https://github.com/retvyn/oh-my-notes/releases)에 공개됩니다. 데스크톱 빌드(macOS `.app`, Windows 설치 버전 및 포터블)는 GitHub Releases에서 SHA-256 검증을 거친 **앱 내 자동/수동 업데이트**를 지원하며, 설정(`설정 › 정보` 및 `설정 › 네트워크 및 개인정보`)에서 **자동 업데이트**를 켜고 끌 수 있습니다. 다운로드가 끝나도 자동으로 재시작하지 않으며, **재시작하여 업데이트**를 클릭하면 열려 있는 문서를 먼저 저장한 뒤 안전하게 업데이트를 완료합니다. 첫 실행 시 문서 폴더의 **Oh My Notes** 폴더에 대화형 **Getting started** 가이드가 열리며 기존 파일은 건드리지 않습니다.
 
@@ -158,7 +158,7 @@ claude plugin install oh-my-notes@oh-my-notes
 
 **규모:** macOS `arm64` DMG 약 26 MB · Windows `x64` 설치 프로그램 약 27 MB · Android `arm64-v8a` APK 약 8.7 MB · 백그라운드 데몬 없음.
 
-**코어 엔진 및 검증:** 제로 할당 SIMD 검색(1.35 MB 문서 약 0.09–0.11 ms, CJK 26× / ASCII 5× 가속), Myers diff(최대 35× 가속), 단일 블록 서식 토글(1,000× 이상 가속), 약 1.3 GB/s 로컬 Zip64 백업, 허용 목록 기반 Android WebView XSS/SVG 정화·오리진 샌드박스 라이브러리 서빙·경합 안전 저장/버전 복원 경로, 고정 라이브러리 MCP 격리와 함께 **115개 Z3 형식 불변식 증명**(`formal/z3/verify.sh`), 멱등성·버그 이력 속성 테스트 및 15개 정적 위생 게이트(`python3 scripts/lint.py`)를 갖추었습니다.
+**코어 엔진 및 검증:** 제로 할당 SIMD 검색(1.35 MB 문서 약 0.09–0.11 ms, CJK 26× / ASCII 5× 가속), Myers diff(최대 35× 가속), 단일 블록 서식 토글(1,000× 이상 가속), 경로·심볼릭 링크 안전 격리 및 SQLite WAL 사이드카 정리를 포함한 약 1.3 GB/s 로컬 Zip64 백업, 상한이 있는 XML 중첩/표 스팬 파싱, 논블로킹 MCP stdin 및 고정 라이브러리 격리, 데스크톱 서명 업데이트·외부 링크/번들 실행 보호, 엄격한 CSP와 허용 목록 기반 Android WebView XSS/SVG 정화·오리진 샌드박스 서빙·경합 안전 편집/버전 복원 경로와 함께 **115개 Z3 형식 불변식 증명**(`formal/z3/verify.sh`), 멱등성·버그 이력 속성 테스트 및 15개 정적 위생 게이트(`python3 scripts/lint.py`)를 갖추었습니다.
 
 <sub>측정 환경: Apple M5 Pro / 48 GiB, macOS 26.5, 릴리스 빌드. 결정적 코어 할당·지연 예산 게이트: `python3 tools/perf/check_core_budget.py`; 전체 검증 스위트: `python3 scripts/check.py --full`.</sub>
 

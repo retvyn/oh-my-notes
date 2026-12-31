@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub(crate) struct FolderTables(std::cell::RefCell<HashMap<String, Open>>);
 
+impl FolderTables {
+    pub(crate) fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+}
+
 struct Open {
     dir: PathBuf,
     view: Entity<TableView>,

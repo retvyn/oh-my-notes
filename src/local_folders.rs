@@ -542,19 +542,50 @@ impl Workspace {
     }
 
     pub(crate) fn remove_folder(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.file_task_busy() {
+            self.show_toast_kind(ToastKind::Info, tr("正在处理其他文件任务，请稍候", "Another file task is running; please wait"), cx);
+            return;
+        }
         let retry = key.to_string();
         if !self.leave_folder(key, cx, move |w, window, cx| w.remove_folder(&retry, window, cx)) { return; }
+        self.settle_tree_writes(cx);
         self.clear_folder_tabs(&[key.to_string()], cx);
+        for peer in Self::other_workspaces(cx) {
+            let k = key.to_string();
+            peer.update(cx, |pw, cx| {
+                pw.settle_tree_writes(cx);
+                pw.clear_folder_tabs(std::slice::from_ref(&k), cx);
+                if pw.current.as_ref().is_some_and(|id| pw.store.top_of(id).as_deref() == Some(k.as_str())) {
+                    pw.editor = None;
+                    pw.editor_sub = None;
+                    pw.current = None;
+                    pw.unsaved = false;
+                    pw.view = View::Default;
+                }
+                if pw.folder_current.as_ref().is_some_and(|id| id == &crate::shared_store::top_row(&k) || pw.store.top_of(id).as_deref() == Some(k.as_str())) {
+                    pw.folder_current = None;
+                    if pw.view == View::Folder { pw.view = View::Default; }
+                }
+            });
+        }
         let _ = window;
         match self.store.remove_folder(key) {
             Ok(()) => if cx.try_global::<crate::cloud::Cloud>().is_some() && crate::cloud::Cloud::folder(key, cx).is_some_and(|f| f.library.is_some()) { crate::cloud::Cloud::set_folder(key, false, cx) },
             Err(e) => self.show_toast_kind(ToastKind::Error, &crate::settings::diagnostic(&e.to_string()), cx),
         }
         cx.defer(crate::settings::top_switched);
-        self.entries.set(self.store.list());
+        let listed = self.store.list();
+        self.entries.set(listed);
         self.trash = self.store.list_trash();
         self.sort();
         self.sync_active_space_theme(cx);
+        for peer in Self::other_workspaces(cx) {
+            peer.update(cx, |pw, cx| {
+                let entries = pw.store.list();
+                pw.folders_relisted(entries, cx);
+                pw.sync_active_space_theme(cx);
+            });
+        }
     }
 
     pub(crate) fn remove_from_cloud(&mut self, key: &str, cx: &mut Context<Self>) {

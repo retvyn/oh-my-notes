@@ -859,7 +859,7 @@ impl Workspace {
                 if !self.flush_parked_tab(pi, ti, cx) { all_ok = false; }
             }
         }
-        crate::table::flush_all(cx);
+        if !crate::table::flush_all(cx) { all_ok = false; }
         self.flush_view_state();
         all_ok
     }
@@ -887,7 +887,12 @@ impl Workspace {
             }
         }
         self.flush_folder_tables(cx);
-        crate::table::flush_all(cx);
+        if !crate::table::flush_all(cx) {
+            self.after_save = Some(Box::new(then));
+            self.confirm = Some(crate::app::Confirm::SaveFailed);
+            cx.notify();
+            return false;
+        }
         self.flush_view_state();
         true
     }

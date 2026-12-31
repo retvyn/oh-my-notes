@@ -4688,7 +4688,9 @@ impl Store {
         if self.kind(id) == DocKind::Table {
             let bytes = self.version_bytes(id, name)?;
             let _ = self.snapshot_table(id, true);
-            write_atomic(&self.path(id), &bytes)?;
+            let target = self.path(id);
+            write_atomic(&target, &bytes)?;
+            crate::local_backup::remove_sqlite_sidecars(&target);
             return Ok(crate::table::file_doc(&self.markdown_title(id), &self.index[id].rel));
         }
         let text = self.version_text(id, name)?;
@@ -5152,6 +5154,21 @@ impl Store {
 
     pub fn key_cache(&self) -> std::sync::Arc<crate::doc_crypto::SharedKeyCache> {
         self.keys.clone()
+    }
+
+    pub fn carry_baselines_from(&self, prev: &Store) {
+        let mut dst = self.loaded.borrow_mut();
+        for (id, text) in prev.loaded.borrow().iter() {
+            if self.index.contains_key(id) {
+                dst.entry(id.clone()).or_insert_with(|| text.clone());
+            }
+        }
+        let mut dst_w = self.written.borrow_mut();
+        for (id, &w) in prev.written.borrow().iter() {
+            if self.index.contains_key(id) {
+                dst_w.entry(id.clone()).or_insert(w);
+            }
+        }
     }
 
     pub fn set_key_cache(&mut self, keys: std::sync::Arc<crate::doc_crypto::SharedKeyCache>) {

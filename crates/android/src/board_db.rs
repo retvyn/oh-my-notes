@@ -304,6 +304,12 @@ pub fn save_board(
     if !store.has(id) {
         return Err(BridgeError::new("not_found", format!("Board {id} not found")));
     }
+    if store.kind(id) != DocKind::Board {
+        return Err(BridgeError::new(
+            "invalid_arg",
+            format!("Entry {id} is not a whiteboard"),
+        ));
+    }
     if store.is_locked(id) {
         return Err(BridgeError::new("locked", "Board is locked"));
     }

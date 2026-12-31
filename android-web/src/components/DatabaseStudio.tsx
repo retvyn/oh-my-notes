@@ -2,8 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../bridge';
 import { DB_PILL_PALETTE } from '../covers';
 import type { Dict } from '../i18n';
-import { IconCheck, IconGrid, IconKanban, IconList, IconPlus, IconSearch, IconTrash } from '../icons';
+import { IconCheck, IconGrid, IconKanban, IconList, IconPlus, IconSearch, IconStar, IconTrash } from '../icons';
 import type { DatabaseDto, DbFieldDto, DbRecordDto } from '../types';
+import { SegmentedControl } from './SegmentedControl';
 import { ModalShell } from './StudioModals';
 
 export interface DatabaseStudioProps {
@@ -36,9 +37,20 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
   const [busy, setBusy] = useState(false);
   const [progressDraft, setProgressDraft] = useState<Record<string, number>>({});
   const latestDbIdRef = useRef(db.id);
+  const mountedRef = useRef(true);
   const inflightCountRef = useRef(0);
-  const mutSeqRef = useRef(0);
+  const mutQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const editingRecordIdRef = useRef<string | null>(null);
+  const activeTableIdRef = useRef<string | null>(null);
   latestDbIdRef.current = db.id;
+  editingRecordIdRef.current = editingRecord?.id ?? null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setTableIdx(0);
@@ -49,6 +61,7 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
   }, [db.id]);
 
   const table = db.tables[Math.min(tableIdx, Math.max(0, db.tables.length - 1))];
+  activeTableIdRef.current = table?.id ?? null;
 
   const stackField = useMemo(() => {
     if (!table) return null;
@@ -69,28 +82,41 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
     );
   }, [table, filterText]);
 
-  const runMutation = async (mutation: Record<string, unknown>) => {
-    if (db.locked) return;
+  const runMutation = (mutation: Record<string, unknown>): Promise<void> => {
+    if (db.locked) return Promise.resolve();
     const targetId = db.id;
-    const seq = ++mutSeqRef.current;
-    inflightCountRef.current += 1;
-    setBusy(true);
-    try {
-      const updated = await api.mutateDatabase(targetId, mutation);
-      if (latestDbIdRef.current !== targetId || seq !== mutSeqRef.current) return;
-      onDbUpdated(updated);
-      if (editingRecord && table) {
-        const nextTable = updated.tables.find((t) => t.id === table.id);
-        const refreshed = nextTable?.records.find((r) => r.id === editingRecord.id) || null;
-        setEditingRecord(refreshed);
+    const exec = async () => {
+      if (!mountedRef.current || latestDbIdRef.current !== targetId) return;
+      inflightCountRef.current += 1;
+      setBusy(true);
+      try {
+        const updated = await api.mutateDatabase(targetId, mutation);
+        if (!mountedRef.current || latestDbIdRef.current !== targetId) return;
+        onDbUpdated(updated);
+        const openRecId = editingRecordIdRef.current;
+        const activeTblId = activeTableIdRef.current;
+        if (openRecId && activeTblId) {
+          const nextTable = updated.tables.find((t) => t.id === activeTblId);
+          const refreshed = nextTable?.records.find((r) => r.id === openRecId) || null;
+          setEditingRecord(refreshed);
+        }
+        if (haptics) void api.haptic('tick');
+      } catch (e) {
+        if (mountedRef.current) onToast(e instanceof Error ? e.message : String(e));
+      } finally {
+        inflightCountRef.current = Math.max(0, inflightCountRef.current - 1);
+        if (mountedRef.current && inflightCountRef.current === 0) setBusy(false);
       }
-      if (haptics) void api.haptic('tick');
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : String(e));
-    } finally {
-      inflightCountRef.current = Math.max(0, inflightCountRef.current - 1);
-      if (inflightCountRef.current === 0) setBusy(false);
-    }
+    };
+    const next = mutQueueRef.current.then(exec, exec);
+    mutQueueRef.current = next;
+    return next;
+  };
+
+  const closeRecordModal = () => {
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    editingRecordIdRef.current = null;
+    setEditingRecord(null);
   };
 
   if (!table) {
@@ -122,8 +148,13 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
             type="button"
             className="block-todo-box"
             style={{ width: 18, height: 18 }}
+            role="checkbox"
+            aria-checked={false}
+            aria-label={f.name}
+            disabled={db.locked}
             onClick={(e) => {
               e.stopPropagation();
+              if (db.locked) return;
               void runMutation({
                 op: 'updateCell',
                 tableId: table.id,
@@ -145,8 +176,13 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
           type="button"
           className={`block-todo-box ${checked ? 'checked' : ''}`}
           style={{ width: 18, height: 18 }}
+          role="checkbox"
+          aria-checked={checked}
+          aria-label={f.name}
+          disabled={db.locked}
           onClick={(e) => {
             e.stopPropagation();
+            if (db.locked) return;
             void runMutation({
               op: 'updateCell',
               tableId: table.id,
@@ -183,9 +219,11 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
       return (
         <div style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
           <span className="db-progress-bar" style={compact ? { width: 52 } : undefined}>
-            <span className="db-progress-fill" style={{ width: `${pct}%` }} />
+            <span className="db-progress-fill" style={{ transform: `scaleX(${pct / 100})` }} />
           </span>
-          <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>{pct}%</span>
+          <span style={{ fontSize: 12, color: 'var(--ink-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+            {pct}%
+          </span>
         </div>
       );
     }
@@ -194,9 +232,18 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
       const val = Math.round(cell.number || 0);
       const max = f.maxStars || 5;
       return (
-        <span style={{ color: '#eab308', letterSpacing: 1, fontSize: 13 }}>
-          {'★'.repeat(Math.min(max, Math.max(0, val)))}
-          <span style={{ color: 'var(--line-strong)' }}>{'★'.repeat(Math.max(0, max - val))}</span>
+        <span className="db-stars" aria-label={`${val} of ${max}`}>
+          {Array.from({ length: max }, (_, idx) => {
+            const on = idx < val;
+            return (
+              <IconStar
+                key={idx}
+                size={13.5}
+                filled={on}
+                className={on ? 'db-star-on' : 'db-star-off'}
+              />
+            );
+          })}
         </span>
       );
     }
@@ -208,7 +255,9 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
           style={{ color: 'var(--accent)', textDecoration: 'underline', fontSize: 13, maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
           onClick={(e) => {
             e.stopPropagation();
-            void api.openExternalUrl(cell.display);
+            void api.openExternalUrl(cell.display).catch((err) => {
+              onToast(err instanceof Error ? err.message : String(err));
+            });
           }}
         >
           {cell.display}
@@ -240,7 +289,7 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
               key={t.id}
               type="button"
               className={`pill-btn ${idx === tableIdx ? 'primary' : 'subtle'}`}
-              style={{ height: 32, fontSize: 13 }}
+              style={{ height: 34, fontSize: 13 }}
               onClick={() => setTableIdx(idx)}
             >
               {t.name}
@@ -250,45 +299,53 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-            <IconSearch size={14} className="" />
+          <label className="db-search-box">
+            <IconSearch size={14} className="db-search-icon" />
             <input
-              className="field-input"
-              style={{ width: 158, padding: '6px 10px', fontSize: 13, marginLeft: 6 }}
+              className="db-search-input"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
               placeholder={dict.dbSearchPlaceholder}
             />
-          </div>
+          </label>
 
-          <div className="view-seg">
-            <button
-              type="button"
-              className={`view-seg-btn ${viewMode === 'grid' ? 'active' : ''}`}
-              onClick={() => setViewMode('grid')}
-            >
-              <IconList size={14} /> {dict.dbGrid}
-            </button>
-            <button
-              type="button"
-              className={`view-seg-btn ${viewMode === 'kanban' ? 'active' : ''}`}
-              onClick={() => setViewMode('kanban')}
-            >
-              <IconKanban size={14} /> {dict.dbKanban}
-            </button>
-            <button
-              type="button"
-              className={`view-seg-btn ${viewMode === 'gallery' ? 'active' : ''}`}
-              onClick={() => setViewMode('gallery')}
-            >
-              <IconGrid size={14} /> {dict.dbGallery}
-            </button>
-          </div>
+          <SegmentedControl<DbMode>
+            value={viewMode}
+            onChange={setViewMode}
+            size="sm"
+            ariaLabel="Database view"
+            options={[
+              {
+                value: 'grid',
+                label: (
+                  <>
+                    <IconList size={14} /> {dict.dbGrid}
+                  </>
+                ),
+              },
+              {
+                value: 'kanban',
+                label: (
+                  <>
+                    <IconKanban size={14} /> {dict.dbKanban}
+                  </>
+                ),
+              },
+              {
+                value: 'gallery',
+                label: (
+                  <>
+                    <IconGrid size={14} /> {dict.dbGallery}
+                  </>
+                ),
+              },
+            ]}
+          />
 
           <button
             type="button"
             className="pill-btn subtle"
-            style={{ height: 32, fontSize: 12.5 }}
+            style={{ height: 34, fontSize: 12.5 }}
             disabled={db.locked}
             onClick={() => setShowAddField(true)}
           >
@@ -298,7 +355,7 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
           <button
             type="button"
             className="pill-btn primary"
-            style={{ height: 32, fontSize: 12.5 }}
+            style={{ height: 34, fontSize: 12.5 }}
             disabled={busy || db.locked}
             onClick={() => {
               const cells: Record<string, unknown> = {};
@@ -337,6 +394,24 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                   ))}
                 </tr>
               ))}
+              {!db.locked && (
+                <tr className="db-add-row">
+                  <td colSpan={table.fields.length} className="db-add-row-cell">
+                    <button
+                      type="button"
+                      className="db-add-row-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        const cells: Record<string, unknown> = {};
+                        if (primaryField) cells[primaryField.id] = `${dict.dbAddRecord} ${table.records.length + 1}`;
+                        void runMutation({ op: 'addRecord', tableId: table.id, cells });
+                      }}
+                    >
+                      <IconPlus size={14} /> {dict.dbAddRecord}
+                    </button>
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -369,13 +444,27 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                       const progressField = table.fields.find((f) => f.ty === 'progress');
                       const personField = table.fields.find((f) => f.ty === 'person' || f.ty === 'multi_select');
                       return (
-                        <div key={rec.id} className="kanban-card" onClick={() => setEditingRecord(rec)}>
+                        <div
+                          key={rec.id}
+                          className="kanban-card"
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => setEditingRecord(rec)}
+                          onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setEditingRecord(rec);
+                            }
+                          }}
+                        >
                           <div style={{ fontWeight: 650, fontSize: 14, color: 'var(--ink-primary)' }}>{cardTitle}</div>
                           {progressField && renderCellDisplay(rec, progressField, true)}
                           {personField && renderCellDisplay(rec, personField, true)}
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginTop: 2 }}>
                             <select
                               className="code-lang-select"
+                              aria-label={`${cardTitle} — ${stackField.name}`}
                               style={{
                                 background: 'var(--bg-surface-alt)',
                                 borderRadius: 7,
@@ -412,11 +501,12 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                         </div>
                       );
                     })}
-                    {opt.id !== '__none__' && (
+                    {opt.id !== '__none__' && !db.locked && (
                       <button
                         type="button"
                         className="pill-btn subtle"
                         style={{ width: '100%', height: 34, fontSize: 12.5 }}
+                        disabled={busy || db.locked}
                         onClick={() => {
                           const cells: Record<string, unknown> = { [stackField.id]: opt.id };
                           if (primaryField) cells[primaryField.id] = `${opt.name} #${table.records.length + 1}`;
@@ -447,8 +537,17 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
               <div
                 key={rec.id}
                 className="folio-card"
+                role="button"
+                tabIndex={0}
                 style={{ padding: 15, gap: 10, cursor: 'pointer' }}
                 onClick={() => setEditingRecord(rec)}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setEditingRecord(rec);
+                  }
+                }}
               >
                 <div style={{ fontSize: 15.5, fontWeight: 700, color: 'var(--ink-primary)' }}>{cardTitle}</div>
                 {table.fields.slice(1, 6).map((f) => (
@@ -469,20 +568,23 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
           portal
           title={`${dict.dbRecordDetail} #${editingRecord.auto}`}
           bodyStyle={{ display: 'flex', flexDirection: 'column', gap: 14 }}
-          onClose={() => setEditingRecord(null)}
+          onClose={closeRecordModal}
           headerActions={
-            <button
-              type="button"
-              className="pill-btn danger"
-              style={{ height: 32, fontSize: 12.5 }}
-              onClick={() => {
-                const rid = editingRecord.id;
-                setEditingRecord(null);
-                void runMutation({ op: 'deleteRecord', tableId: table.id, recordId: rid });
-              }}
-            >
-              <IconTrash size={14} /> {dict.dbDeleteRecord}
-            </button>
+            !db.locked ? (
+              <button
+                type="button"
+                className="pill-btn danger"
+                style={{ height: 32, fontSize: 12.5 }}
+                onClick={() => {
+                  const rid = editingRecord.id;
+                  editingRecordIdRef.current = null;
+                  setEditingRecord(null);
+                  void runMutation({ op: 'deleteRecord', tableId: table.id, recordId: rid });
+                }}
+              >
+                <IconTrash size={14} /> {dict.dbDeleteRecord}
+              </button>
+            ) : undefined
           }
         >
                 {table.fields.map((f) => {
@@ -499,16 +601,21 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                       ) : f.ty === 'checkbox' ? (
                         <button
                           type="button"
+                          role="switch"
+                          aria-checked={Boolean(cell?.boolVal)}
+                          aria-label={f.name}
+                          disabled={db.locked}
                           className={`toggle-switch ${cell?.boolVal ? 'on' : ''}`}
-                          onClick={() =>
+                          onClick={() => {
+                            if (db.locked) return;
                             void runMutation({
                               op: 'updateCell',
                               tableId: table.id,
                               recordId: editingRecord.id,
                               fieldId: f.id,
                               value: !cell?.boolVal,
-                            })
-                          }
+                            });
+                          }}
                         >
                           <span className="toggle-knob" />
                         </button>
@@ -521,20 +628,22 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                                 key={opt.id}
                                 type="button"
                                 className="db-pill"
+                                disabled={db.locked}
                                 style={{
                                   ...pillStyle(opt.color),
                                   padding: '5px 12px',
                                   border: active ? '2px solid var(--ink-primary)' : '2px solid transparent',
                                 }}
-                                onClick={() =>
+                                onClick={() => {
+                                  if (db.locked) return;
                                   void runMutation({
                                     op: 'updateCell',
                                     tableId: table.id,
                                     recordId: editingRecord.id,
                                     fieldId: f.id,
                                     value: active ? '' : opt.id,
-                                  })
-                                }
+                                  });
+                                }}
                               >
                                 {opt.name}
                               </button>
@@ -551,12 +660,14 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                                 key={opt.id}
                                 type="button"
                                 className="db-pill"
+                                disabled={db.locked}
                                 style={{
                                   ...pillStyle(opt.color),
                                   padding: '5px 12px',
                                   border: active ? '2px solid var(--ink-primary)' : '2px solid transparent',
                                 }}
                                 onClick={() => {
+                                  if (db.locked) return;
                                   const next = active ? cur.filter((x) => x !== opt.id) : [...cur, opt.id];
                                   void runMutation({
                                     op: 'updateCell',
@@ -574,27 +685,31 @@ export const DatabaseStudio: React.FC<DatabaseStudioProps> = ({
                         </div>
                       ) : f.ty === 'rating' ? (
                         <div style={{ display: 'flex', gap: 6 }}>
-                          {Array.from({ length: f.maxStars || 5 }, (_, i) => i + 1).map((star) => (
-                            <button
-                              key={star}
-                              type="button"
-                              style={{
-                                fontSize: 22,
-                                color: star <= Math.round(cell?.number || 0) ? '#eab308' : 'var(--line-strong)',
-                              }}
-                              onClick={() =>
-                                void runMutation({
-                                  op: 'updateCell',
-                                  tableId: table.id,
-                                  recordId: editingRecord.id,
-                                  fieldId: f.id,
-                                  value: star,
-                                })
-                              }
-                            >
-                              ★
-                            </button>
-                          ))}
+                          {Array.from({ length: f.maxStars || 5 }, (_, i) => i + 1).map((star) => {
+                            const on = star <= Math.round(cell?.number || 0);
+                            return (
+                              <button
+                                key={star}
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 32, height: 32 }}
+                                aria-label={`${star} stars`}
+                                disabled={db.locked}
+                                onClick={() => {
+                                  if (db.locked) return;
+                                  void runMutation({
+                                    op: 'updateCell',
+                                    tableId: table.id,
+                                    recordId: editingRecord.id,
+                                    fieldId: f.id,
+                                    value: star,
+                                  });
+                                }}
+                              >
+                                <IconStar size={19} filled={on} className={on ? 'db-star-on' : 'db-star-off'} />
+                              </button>
+                            );
+                          })}
                         </div>
                       ) : f.ty === 'progress' ? (() => {
                         const draftKey = `${editingRecord.id}:${f.id}`;

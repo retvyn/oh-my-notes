@@ -187,13 +187,27 @@ pub(crate) fn main_window_options(scripted: bool, at: Option<Bounds<Pixels>>, cx
 }
 
 pub(crate) fn open_main_window(scripted: bool, at: Option<Bounds<Pixels>>, cx: &mut App) {
+    open_main_window_with(scripted, at, None, cx);
+}
+
+fn open_main_window_with(scripted: bool, at: Option<Bounds<Pixels>>, initial_confirm: Option<app::Confirm>, cx: &mut App) {
     let options = devtools::parked(main_window_options(scripted, at, cx), cx);
-    let open = cx.open_window(options, |window, cx| {
+    let open = cx.open_window(options, move |window, cx| {
         devtools::start(window, cx);
         selftest::start(window, cx);
-        cx.new(|cx| app::Workspace::new(window, cx))
+        cx.new(|cx| {
+            let mut w = app::Workspace::new(window, cx);
+            if let Some(confirm) = initial_confirm {
+                w.confirm = Some(confirm);
+            }
+            w
+        })
     });
-    cx.spawn(async move |_| { open.await.expect("open window"); }).detach();
+    cx.spawn(async move |_| {
+        if let Err(err) = open.await {
+            logging::write(&format!("open window skipped: {err}"));
+        }
+    }).detach();
 }
 
 fn start(scripted: bool, background: bool, opening: impl FnOnce() -> (fdl_core::top_folders::TopFolders, Option<(std::path::PathBuf, anyhow::Error)>), incoming: local_files::Incoming, cx: &mut App) {
@@ -209,16 +223,16 @@ fn start(scripted: bool, background: bool, opening: impl FnOnce() -> (fdl_core::
     local_backup::init(cx);
     crash::init(cx);
     devtools::before_windows();
-    let quiet = background && failed.is_none() && (cfg!(target_os = "macos") || tray::keeps_running());
+    let initial_confirm = if let Some((at, err)) = failed {
+        Some(local_folders::library_failed(at, &err))
+    } else if let store::MigrationState::NeedsConsent(r) = store::Store::migration_state(&store::Store::active_dir()) && settings::migrate_ask_due() {
+        Some(app::Confirm::Migrate(r))
+    } else {
+        None
+    };
+    let quiet = background && initial_confirm.is_none() && (cfg!(target_os = "macos") || tray::keeps_running());
     if quiet { logging::write("started at login: no window") }
-    else { open_main_window(scripted, None, cx) }
-    if let store::MigrationState::NeedsConsent(r) = store::Store::migration_state(&store::Store::active_dir()) && settings::migrate_ask_due()
-        && let Some(ws) = cx.windows().into_iter().find_map(|w| w.downcast::<app::Workspace>()) {
-        let _ = ws.update(cx, |w, _, cx| { w.confirm = Some(app::Confirm::Migrate(r)); cx.notify(); });
-    }
-    if let Some((at, err)) = failed && let Some(ws) = cx.windows().into_iter().find_map(|w| w.downcast::<app::Workspace>()) {
-        let _ = ws.update(cx, |w, _, cx| { w.confirm = Some(local_folders::library_failed(at, &err)); cx.notify(); });
-    }
+    else { open_main_window_with(scripted, None, initial_confirm, cx) }
     incoming.deliver(cx);
     local_folders::follow_folder_list(cx);
 }

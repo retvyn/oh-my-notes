@@ -37,9 +37,18 @@ function dos(ms: number): [number, number] {
 }
 
 const FLAGS = 0x0808;
+const MAX_ZIP_NAME_BYTES = 0xffff;
+
+function fitName(name: string): Uint8Array {
+  const raw = enc.encode(name);
+  if (raw.length <= MAX_ZIP_NAME_BYTES) return raw;
+  let end = MAX_ZIP_NAME_BYTES;
+  while (end > 0 && (raw[end] & 0xc0) === 0x80) end--;
+  return raw.subarray(0, end);
+}
 
 export function localHeader(name: string, time: number): Uint8Array {
-  const n = enc.encode(name), [t, d] = dos(time);
+  const n = fitName(name), [t, d] = dos(time);
   return new Out(30 + n.length).u32(0x04034b50).u16(20).u16(FLAGS).u16(0).u16(t).u16(d).u32(0).u32(0).u32(0).u16(n.length).u16(0).bytes(n).done();
 }
 
@@ -48,7 +57,7 @@ export function dataDescriptor(crc: number, size: number): Uint8Array {
 }
 
 export function centralHeader(name: string, time: number, crc: number, size: number, offset: number): Uint8Array {
-  const n = enc.encode(name), [t, d] = dos(time), z64 = offset >= MAX32;
+  const n = fitName(name), [t, d] = dos(time), z64 = offset >= MAX32;
   const o = new Out(46 + n.length + (z64 ? 12 : 0))
     .u32(0x02014b50).u16(z64 ? 45 : 20).u16(z64 ? 45 : 20).u16(FLAGS).u16(0).u16(t).u16(d)
     .u32(crc).u32(size).u32(size).u16(n.length).u16(z64 ? 12 : 0).u16(0).u16(0).u16(0).u32(0)

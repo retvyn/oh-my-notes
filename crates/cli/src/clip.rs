@@ -210,7 +210,7 @@ mod tests {
         let mut dry_out = String::new();
         execute(
             vec!["--library".into(), lib_str.clone(), "--json".into(), "clip".into(), "https://example.com/post".into(), "--html".into(), "-".into(), "--dry-run".into()],
-            Input(Some(HTML.into())),
+            Input::buffered(Some(HTML.into())),
             &mut dry_out,
         ).unwrap();
         let dry_v: serde_json::Value = serde_json::from_str(&dry_out).unwrap();
@@ -229,7 +229,7 @@ mod tests {
                 "--kind".into(), "md".into(),
                 "--no-images".into(),
             ],
-            Input(Some(HTML.into())),
+            Input::buffered(Some(HTML.into())),
             &mut out,
         ).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -253,7 +253,7 @@ mod tests {
                 "--kind".into(), "doc".into(),
                 "--no-images".into(),
             ],
-            Input(Some(HTML.into())),
+            Input::buffered(Some(HTML.into())),
             &mut bm_out,
         ).unwrap();
         let bv: serde_json::Value = serde_json::from_str(&bm_out).unwrap();
@@ -270,7 +270,7 @@ mod tests {
                 "--mode".into(), "full".into(),
                 "--no-images".into(),
             ],
-            Input(Some("<p>Selected <b>snippet</b></p>".into())),
+            Input::buffered(Some("<p>Selected <b>snippet</b></p>".into())),
             &mut full_out,
         ).unwrap();
         let fv: serde_json::Value = serde_json::from_str(&full_out).unwrap();
@@ -279,7 +279,7 @@ mod tests {
         let mut sandbox_out = String::new();
         let sandbox_err = execute(
             vec!["--library".into(), lib_str, "run".into(), "-e".into(), "lib.call('clip', { url: 'https://example.com' })".into()],
-            Input(None),
+            Input::buffered(None),
             &mut sandbox_out,
         );
         assert!(sandbox_err.is_err());

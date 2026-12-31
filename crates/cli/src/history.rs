@@ -85,7 +85,7 @@ pub fn mirror_after_sync(home: &Home, keys: &[String], out: &mut String) {
     }
 }
 
-pub fn mirror(home: &Home, a: &Args, out: &mut String) -> R<()> {
+pub fn mirror(home: &Home, a: &Args, input: &mut crate::Input, out: &mut String) -> R<()> {
     let p = place(home);
     let json_out = a.has("json");
     let url = a.pos.get(1);
@@ -131,7 +131,7 @@ pub fn mirror(home: &Home, a: &Args, out: &mut String) -> R<()> {
         if folders.len() > 1 { return Err(fail("usage", "say which folder: --in FOLDER").hint("one remote repository per folder")) }
         let (key, path) = &folders[0];
         let token = match a.get("token") {
-            Some("-") => { let mut t = String::new(); std::io::stdin().read_line(&mut t).map_err(|e| fail("io", e.to_string()))?; Some(t.trim().to_string()) }
+            Some("-") => Some(input.prompt_or_stdin("a mirror token")?.trim().to_string()),
             Some(_) => return Err(fail("bad_args", "--token takes - (read it from stdin), not the token itself").hint("echo \"$TOKEN\" | omn sync mirror URL --token -, or set OH_MY_NOTES_MIRROR_TOKEN")),
             None => fdl_core::app_dirs::env_var("OH_MY_NOTES_MIRROR_TOKEN", "OH_MY_NOTE_MIRROR_TOKEN"),
         };
@@ -174,13 +174,22 @@ pub fn export_git(a: &Args, out: &mut String) -> R<()> {
             Err(f) => return Err(f),
         }
     }
-    if a.has("json") { *out += &format!("{}\n", json!({ "exported": done, "failed": failed })); return Ok(()) }
+    if a.has("json") {
+        *out += &format!("{}\n", json!({ "exported": done, "failed": failed }));
+        if !failed.is_empty() {
+            return Err(fail("export_git", format!("{} folder(s) failed to export", failed.len())));
+        }
+        return Ok(());
+    }
     for v in &done {
         let skipped = v["incomplete"].as_u64().unwrap_or(0);
         *out += &format!("{}\t{}\t{} new commits{}\n", v["folder"].as_str().unwrap_or(""), v["to"].as_str().unwrap_or(""), v["added"], if skipped > 0 { format!(" ({skipped} older versions left out: their contents are gone)") } else { String::new() });
         for k in v["kept"].as_array().into_iter().flatten() { *out += &format!("  kept as you changed it: {}\n", k.as_str().unwrap_or("")); }
     }
     for f in &failed { *out += &format!("{}\tnot exported: {}\n", f["folder"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or("")); }
+    if !failed.is_empty() {
+        return Err(fail("export_git", format!("{} folder(s) failed to export", failed.len())));
+    }
     Ok(())
 }
 
